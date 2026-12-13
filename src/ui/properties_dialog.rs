@@ -2,7 +2,9 @@ use crate::model::location::WidePath;
 use crate::settings::clamp_rect_to_monitor;
 use crate::shell::companions::{file_ext_lower, is_lightframe_image_ext};
 use crate::ui::listview::format_thousands;
-use crate::ui::theme::{Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar};
+use crate::ui::theme::{
+    Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
+};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -385,6 +387,8 @@ pub fn show_properties_dialog(
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(props_dialog_proc),
             hInstance: instance,
+            hIcon: load_app_icon(false),
+            hIconSm: load_app_icon(true),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()

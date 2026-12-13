@@ -1,3 +1,4 @@
 #include <windows.h>
 
+1 ICON "lightcommander.ico"
 1 RT_MANIFEST "lightcommander.manifest"

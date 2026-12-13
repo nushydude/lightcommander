@@ -1,5 +1,5 @@
 use crate::ui::dpi::scale_dip;
-use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
@@ -9,12 +9,16 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, GetSysColor, HBRUSH,
     HFONT, HGDIOBJ, HPEN, PS_SOLID,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RegCloseKey,
     RegGetValueW, RegOpenKeyExW,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, SM_CXICON,
+    SM_CXSMICON, SPI_GETHIGHCONTRAST, SystemParametersInfoW,
+};
 use windows::core::PCWSTR;
 
 #[inline]
@@ -233,6 +237,24 @@ pub fn apply_control_theme(ctrl: HWND, dark: bool) {
     };
     unsafe {
         let _ = SetWindowTheme(ctrl, PCWSTR(sub.as_ptr()), PCWSTR::null());
+    }
+}
+
+pub fn load_app_icon(small: bool) -> HICON {
+    let metric = if small { SM_CXSMICON } else { SM_CXICON };
+    let size = unsafe { GetSystemMetrics(metric) }.max(if small { 16 } else { 32 });
+    let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
+    unsafe {
+        LoadImageW(
+            Some(hinst),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
     }
 }
 

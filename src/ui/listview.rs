@@ -5,7 +5,7 @@ use crate::model::tab::CommittedView;
 use crate::ui::theme::ThemeResources;
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::{FILETIME, HINSTANCE, HWND, LPARAM, SYSTEMTIME, WPARAM};
-use windows::Win32::Graphics::Gdi::FrameRect;
+use windows::Win32::Graphics::Gdi::{FrameRect, InvalidateRect};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FileTimeToLocalFileTime,
 };
@@ -17,11 +17,11 @@ use windows::Win32::UI::Controls::{
     LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
     LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
     LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
-    LVM_INSERTCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
-    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
-    LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCACHEHINT, NMLVCUSTOMDRAW,
-    NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, WC_LISTVIEWW,
+    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS,
+    LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCACHEHINT,
+    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
@@ -229,52 +229,12 @@ impl ListViewController {
         }
     }
 
-    pub fn set_sort_header(&self, sort: SortSpec) {
-        let hdr_raw = unsafe { SendMessageW(self.hwnd, LVM_GETHEADER, None, None).0 };
-        if hdr_raw == 0 {
-            return;
-        }
-        let hdr = HWND(hdr_raw as *mut _);
-        let active_col = match sort.column {
-            SortColumn::Name => 0,
-            SortColumn::DateModified => 1,
-            SortColumn::Type => 2,
-            SortColumn::Size => 3,
-        };
-        let arrow = match sort.direction {
-            SortDirection::Ascending => HDF_SORTUP,
-            SortDirection::Descending => HDF_SORTDOWN,
-        };
-        for col in 0..4i32 {
-            let mut item = HDITEMW {
-                mask: HDI_FORMAT,
-                ..Default::default()
-            };
-            // HDM_GETITEMW = 0x120B, HDM_SETITEMW = 0x120C
-            unsafe {
-                let got = SendMessageW(
-                    hdr,
-                    0x120B,
-                    Some(WPARAM(col as usize)),
-                    Some(LPARAM(&mut item as *mut _ as isize)),
-                );
-                if got.0 != 0 {
-                    item.fmt.0 &= !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
-                    if col == active_col {
-                        item.fmt.0 |= arrow.0;
-                    }
-                    SendMessageW(
-                        hdr,
-                        0x120C,
-                        Some(WPARAM(col as usize)),
-                        Some(LPARAM(&item as *const _ as isize)),
-                    );
-                }
-            }
-        }
-    }
-
-    pub fn layout_columns(&mut self, total_width_px: i32, dip_width: i32, dpi: u32) {
+    pub fn compute_column_layout(
+        &mut self,
+        total_width_px: i32,
+        dip_width: i32,
+        dpi: u32,
+    ) -> [i32; 4] {
         let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
         let show_type = dip_width >= 680;
         let show_size = dip_width >= 560;
@@ -288,101 +248,12 @@ impl ListViewController {
 
         self.visible_cols = [true, show_date, show_type, show_size];
         self.col_widths = [name_w, date_w, type_w, size_w];
-        for (idx, w) in self.col_widths.iter().enumerate() {
-            unsafe {
-                SendMessageW(
-                    self.hwnd,
-                    LVM_SETCOLUMNWIDTH,
-                    Some(WPARAM(idx)),
-                    Some(LPARAM(*w as isize)),
-                );
-            }
-        }
+        self.col_widths
     }
 
     pub fn invalidate_cache(&mut self, rev: u64) {
         self.cache_rev = rev;
         self.cell_cache.clear();
-    }
-
-    pub fn set_virtual_count(&mut self, count: usize, invalidate: bool, reset_scroll: bool) {
-        let mut flags = 0usize;
-        if !invalidate {
-            flags |= LVSICF_NOINVALIDATEALL as usize;
-        }
-        if !reset_scroll {
-            flags |= LVSICF_NOSCROLL as usize;
-        }
-        unsafe {
-            SendMessageW(
-                self.hwnd,
-                LVM_SETITEMCOUNT,
-                Some(WPARAM(count)),
-                Some(LPARAM(flags as isize)),
-            );
-        }
-    }
-
-    pub fn sync_selection_from_model(&mut self, view: &CommittedView) {
-        self.suppressing_sel_events = true;
-        unsafe {
-            // Clear all first via iItem = -1
-            let clear_item = LVITEMW {
-                stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
-                state: LIST_VIEW_ITEM_STATE_FLAGS(0),
-                ..Default::default()
-            };
-            SendMessageW(
-                self.hwnd,
-                LVM_SETITEMSTATE,
-                Some(WPARAM(usize::MAX)),
-                Some(LPARAM(&clear_item as *const _ as isize)),
-            );
-
-            let mut focused_row: Option<usize> = None;
-            let mut anchor_row: Option<usize> = None;
-            for (row_idx, &entry_idx) in view.ordered_indices.iter().enumerate() {
-                let key = view.snapshot.entry_key(entry_idx as usize);
-                let is_sel = view.selected_keys.contains(&key);
-                let is_foc = view.focused_key.as_ref() == Some(&key);
-                if is_foc {
-                    focused_row = Some(row_idx);
-                }
-                if view.top_anchor_key.as_ref() == Some(&key) {
-                    anchor_row = Some(row_idx);
-                }
-                if is_sel || is_foc {
-                    let mut st = 0u32;
-                    if is_sel {
-                        st |= LVIS_SELECTED.0;
-                    }
-                    if is_foc {
-                        st |= LVIS_FOCUSED.0;
-                    }
-                    let lv = LVITEMW {
-                        stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
-                        state: LIST_VIEW_ITEM_STATE_FLAGS(st),
-                        ..Default::default()
-                    };
-                    SendMessageW(
-                        self.hwnd,
-                        LVM_SETITEMSTATE,
-                        Some(WPARAM(row_idx)),
-                        Some(LPARAM(&lv as *const _ as isize)),
-                    );
-                }
-            }
-
-            if let Some(row) = anchor_row.or(focused_row) {
-                SendMessageW(
-                    self.hwnd,
-                    LVM_ENSUREVISIBLE,
-                    Some(WPARAM(row)),
-                    Some(LPARAM(0)),
-                );
-            }
-        }
-        self.suppressing_sel_events = false;
     }
 
     pub fn focused_row(&self) -> Option<usize> {
@@ -848,4 +719,235 @@ fn format_filetime_local_z(ft_u64: u64) -> Vec<u16> {
         st.wDay, st.wMonth, st.wYear, hour12, st.wMinute, ampm
     );
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectionSyncPlan {
+    pub selected_rows: Vec<usize>,
+    pub focused_row: Option<usize>,
+    pub ensure_visible_row: Option<usize>,
+}
+
+pub fn build_selection_sync_plan(view: &CommittedView) -> SelectionSyncPlan {
+    let mut selected_rows = Vec::new();
+    let mut focused_row: Option<usize> = None;
+    let mut anchor_row: Option<usize> = None;
+    for (row_idx, &entry_idx) in view.ordered_indices.iter().enumerate() {
+        let key = view.snapshot.entry_key(entry_idx as usize);
+        if view.selected_keys.contains(&key) {
+            selected_rows.push(row_idx);
+        }
+        if view.focused_key.as_ref() == Some(&key) {
+            focused_row = Some(row_idx);
+        }
+        if view.top_anchor_key.as_ref() == Some(&key) {
+            anchor_row = Some(row_idx);
+        }
+    }
+    SelectionSyncPlan {
+        selected_rows,
+        focused_row,
+        ensure_visible_row: anchor_row.or(focused_row),
+    }
+}
+
+pub fn apply_sort_header(hwnd: HWND, sort: SortSpec) {
+    let hdr_raw = unsafe { SendMessageW(hwnd, LVM_GETHEADER, None, None).0 };
+    if hdr_raw == 0 {
+        return;
+    }
+    let hdr = HWND(hdr_raw as *mut _);
+    let active_col = match sort.column {
+        SortColumn::Name => 0,
+        SortColumn::DateModified => 1,
+        SortColumn::Type => 2,
+        SortColumn::Size => 3,
+    };
+    let arrow = match sort.direction {
+        SortDirection::Ascending => HDF_SORTUP,
+        SortDirection::Descending => HDF_SORTDOWN,
+    };
+    for col in 0..4i32 {
+        let mut item = HDITEMW {
+            mask: HDI_FORMAT,
+            ..Default::default()
+        };
+        unsafe {
+            let got = SendMessageW(
+                hdr,
+                0x120B,
+                Some(WPARAM(col as usize)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            );
+            if got.0 != 0 {
+                item.fmt.0 &= !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
+                if col == active_col {
+                    item.fmt.0 |= arrow.0;
+                }
+                SendMessageW(
+                    hdr,
+                    0x120C,
+                    Some(WPARAM(col as usize)),
+                    Some(LPARAM(&item as *const _ as isize)),
+                );
+            }
+        }
+    }
+}
+
+pub fn apply_column_widths(hwnd: HWND, widths: &[i32; 4]) {
+    for (idx, w) in widths.iter().enumerate() {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                LVM_SETCOLUMNWIDTH,
+                Some(WPARAM(idx)),
+                Some(LPARAM(*w as isize)),
+            );
+        }
+    }
+}
+
+pub fn apply_selection_sync_plan(hwnd: HWND, plan: &SelectionSyncPlan) {
+    unsafe {
+        let clear_item = LVITEMW {
+            stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+            state: LIST_VIEW_ITEM_STATE_FLAGS(0),
+            ..Default::default()
+        };
+        SendMessageW(
+            hwnd,
+            LVM_SETITEMSTATE,
+            Some(WPARAM(usize::MAX)),
+            Some(LPARAM(&clear_item as *const _ as isize)),
+        );
+
+        let sel_item = LVITEMW {
+            stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0),
+            state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0),
+            ..Default::default()
+        };
+        for &row_idx in &plan.selected_rows {
+            SendMessageW(
+                hwnd,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(row_idx)),
+                Some(LPARAM(&sel_item as *const _ as isize)),
+            );
+        }
+
+        if let Some(foc_row) = plan.focused_row {
+            let foc_item = LVITEMW {
+                stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_FOCUSED.0),
+                state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_FOCUSED.0),
+                ..Default::default()
+            };
+            SendMessageW(
+                hwnd,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(foc_row)),
+                Some(LPARAM(&foc_item as *const _ as isize)),
+            );
+        }
+
+        if let Some(row) = plan.ensure_visible_row {
+            SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(row)), Some(LPARAM(0)));
+        }
+    }
+}
+
+pub fn apply_virtual_count_and_selection(
+    hwnd: HWND,
+    count: usize,
+    invalidate: bool,
+    reset_scroll: bool,
+    plan: Option<&SelectionSyncPlan>,
+) {
+    let mut flags = 0usize;
+    if !invalidate {
+        flags |= LVSICF_NOINVALIDATEALL as usize;
+    }
+    if !reset_scroll {
+        flags |= LVSICF_NOSCROLL as usize;
+    }
+    unsafe {
+        SendMessageW(
+            hwnd,
+            LVM_SETITEMCOUNT,
+            Some(WPARAM(count)),
+            Some(LPARAM(flags as isize)),
+        );
+    }
+    if let Some(p) = plan {
+        apply_selection_sync_plan(hwnd, p);
+    }
+    if invalidate {
+        unsafe {
+            if count > 0 {
+                SendMessageW(
+                    hwnd,
+                    LVM_REDRAWITEMS,
+                    Some(WPARAM(0)),
+                    Some(LPARAM((count - 1) as isize)),
+                );
+            }
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::entry::{DirSnapshot, EntryKey, EntryRecord};
+    use crate::model::filter::build_projection;
+    use crate::model::location::WidePath;
+    use std::sync::Arc;
+
+    #[test]
+    fn selection_sync_plan_maps_keys_to_rows() {
+        let wp = Arc::new(WidePath::from_str_lossless(r"C:\Temp"));
+        let mut snap = DirSnapshot::new(wp);
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            let off = snap.name_arena.len() as u32;
+            snap.name_arena.extend(name.encode_utf16());
+            snap.entries.push(EntryRecord {
+                name_offset: off,
+                name_len: name.encode_utf16().count() as u16,
+                ext_offset: 0,
+                attrs: 0x20,
+                reparse_tag: 0,
+                size: 10,
+                modified_ft: 0,
+            });
+        }
+        snap.is_complete = true;
+        let snap = Arc::new(snap);
+        let (ordered_indices, stats) = build_projection(&snap, "", true, SortSpec::default());
+        let beta = EntryKey::from_slice(&"beta.txt".encode_utf16().collect::<Vec<u16>>());
+        let gamma = EntryKey::from_slice(&"gamma.txt".encode_utf16().collect::<Vec<u16>>());
+        let mut sel = HashSet::new();
+        sel.insert(beta.clone());
+        sel.insert(gamma);
+        let view = CommittedView {
+            location: Location::ThisPc,
+            snapshot: snap,
+            ordered_indices,
+            base_sorted: None,
+            stats,
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: sel,
+            focused_key: Some(beta),
+            top_anchor_key: None,
+            is_streaming: false,
+            is_dirty: false,
+        };
+
+        let plan = build_selection_sync_plan(&view);
+        assert_eq!(plan.selected_rows, vec![1, 2]);
+        assert_eq!(plan.focused_row, Some(1));
+        assert_eq!(plan.ensure_visible_row, Some(1));
+    }
 }

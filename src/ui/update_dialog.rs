@@ -1,5 +1,7 @@
 use crate::settings::clamp_rect_to_monitor;
-use crate::ui::theme::{Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar};
+use crate::ui::theme::{
+    Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
+};
 use crate::update::{self, UpdateInfo};
 use std::cell::Cell;
 use std::sync::Once;
@@ -168,6 +170,8 @@ pub fn show_update_dialog(owner: HWND, info: &UpdateInfo, palette: &Palette) -> 
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(update_dialog_proc),
             hInstance: instance,
+            hIcon: load_app_icon(false),
+            hIconSm: load_app_icon(true),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()

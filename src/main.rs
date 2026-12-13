@@ -25,7 +25,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GA_ROOT, GetAncestor, GetMessageW, IsDialogMessageW, MSG, TranslateMessage,
-    WM_KEYDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
+    WM_KEYDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONUP,
 };
 
 struct OleGuard;
@@ -79,6 +79,13 @@ fn main() {
                 && try_handle_listview_middle_click(&window, msg.hwnd, msg.lParam)
             {
                 continue;
+            }
+            if msg.message == WM_XBUTTONUP {
+                let root = GetAncestor(msg.hwnd, GA_ROOT);
+                let xb = ((msg.wParam.0 >> 16) & 0xFFFF) as u16;
+                if root == window.hwnd() && window.handle_xbutton(xb) {
+                    continue;
+                }
             }
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
                 let focus = GetFocus();

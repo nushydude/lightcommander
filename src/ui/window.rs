@@ -10,7 +10,7 @@ use crate::model::commands::{Command, CommandEligibility, capture_selection};
 use crate::model::entry::{DirSnapshot, EntryKey, StorageLimits};
 use crate::model::filter::{build_projection, filter_sorted_indices};
 use crate::model::location::{Location, WidePath, parse_address_input};
-use crate::model::sort::{SortColumn, SortDirection};
+use crate::model::sort::{SortColumn, SortDirection, SortSpec};
 use crate::model::tab::{
     CommittedView, FocusRegion, InactiveCache, NavError, PendingNav, TabState,
 };
@@ -38,9 +38,14 @@ use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, filter_cue_for_location, middle_click_folder_location,
 };
 use crate::ui::dpi::DpiMetrics;
-use crate::ui::listview::{IDC_LISTVIEW, ListViewController};
+use crate::ui::listview::{
+    IDC_LISTVIEW, ListViewController, SelectionSyncPlan, apply_column_widths, apply_sort_header,
+    apply_virtual_count_and_selection, build_selection_sync_plan,
+};
 use crate::ui::properties_dialog::{PropertiesDialogAction, show_properties_dialog};
-use crate::ui::theme::{Palette, ThemeKind, ThemeResources, apply_immersive_dark_titlebar};
+use crate::ui::theme::{
+    Palette, ThemeKind, ThemeResources, apply_immersive_dark_titlebar, load_app_icon,
+};
 use crate::ui::treeview::{IDC_TREEVIEW, TreeNodeKind, TreeViewController};
 use crate::ui::update_dialog::show_update_dialog;
 use crate::update::{self, UpdateChannel, UpdateInfo};
@@ -52,9 +57,10 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, PAINTSTRUCT, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT, UpdateWindow,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_END_ELLIPSIS, DT_LEFT,
+    DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    UpdateWindow,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IDataObject};
 use windows::Win32::System::DataExchange::{
@@ -75,31 +81,34 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_F3, VK_F5,
-    VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_XBUTTON1,
-    VK_XBUTTON2,
+    VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FileOpenDialog, IFileOpenDialog, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
     SIGDN_FILESYSPATH, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BN_CLICKED, CREATESTRUCTW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
-    IDC_SIZEWE, IDOK, IDYES, IsZoomed, KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_MAXIMIZE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOWPLACEMENT, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    AppendMenuW, BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, EN_CHANGE, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
+    HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEWE, IDOK, IDYES, IsZoomed, KillTimer, LoadCursorW,
+    MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_BORDER, WS_CHILD,
     WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
     WS_TABSTOP, WS_VISIBLE,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
+
+const EM_SETSEL_MSG: u32 = 0x00B1;
+const EM_SETCUEBANNER_MSG: u32 = 0x1501;
 
 const IDC_EDIT_ADDRESS: usize = 2010;
 const IDC_EDIT_FILTER: usize = 2011;
@@ -165,10 +174,20 @@ const IDM_CMD_CHANNEL_PREVIEW: u32 = 12_243;
 const IDM_PIN_OPEN: u32 = 12_301;
 const IDM_PIN_OPEN_TAB: u32 = 12_302;
 const IDM_PIN_REMOVE: u32 = 12_303;
+const IDM_TREE_OPEN: u32 = 12_310;
+const IDM_TREE_OPEN_TAB: u32 = 12_311;
+const IDM_TREE_OPEN_WIN: u32 = 12_312;
+const IDM_TREE_PIN_TOGGLE: u32 = 12_313;
+const IDM_TREE_LIGHTFRAME: u32 = 12_314;
+const IDM_TREE_PROPS: u32 = 12_315;
 
 const EVENT_OBJECT_NAMECHANGE_ID: u32 = 0x800C;
 const OBJID_CLIENT_ID: i32 = -4;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const WM_APPCOMMAND_MSG: u32 = 0x0319;
+const APPCOMMAND_BROWSER_BACKWARD: usize = 1;
+const APPCOMMAND_BROWSER_FORWARD: usize = 2;
+const EN_KILLFOCUS_CODE: u32 = 0x0200;
 
 #[derive(Clone)]
 pub struct LaunchOptions {
@@ -198,7 +217,7 @@ enum InlineEditMode {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PopupKind {
     Elided,
     TabOverflow,
@@ -210,6 +229,68 @@ enum PopupKind {
     LightPadConfig,
     LightFrameConfig,
     TreePin(usize),
+    TreeNode(Location),
+}
+
+#[derive(Clone, Default)]
+struct PendingLvSync {
+    count: usize,
+    invalidate: bool,
+    reset_scroll: bool,
+    sort: Option<SortSpec>,
+    selection: Option<SelectionSyncPlan>,
+}
+
+#[derive(Clone)]
+struct PendingChildLayout {
+    col_widths: [i32; 4],
+    lv_rect: RECT,
+    tree_rect: Option<RECT>,
+    addr_rect: Option<RECT>,
+    filter_rect: Option<RECT>,
+    overlay_primary_rect: RECT,
+    overlay_secondary_rect: RECT,
+    filter_cue: String,
+    buttons_for_tips: Vec<(RECT, &'static str)>,
+}
+
+#[derive(Default)]
+struct PendingWinSync {
+    title: Option<String>,
+    address_edit_text: Option<String>,
+    lv_sync: Option<PendingLvSync>,
+    lv_visible: Option<bool>,
+    overlay_primary: Option<(String, bool)>,
+    overlay_secondary: Option<(String, bool)>,
+    layout: Option<PendingChildLayout>,
+    focus_target: Option<HWND>,
+    inline_show: Option<(RECT, String, usize, usize)>,
+    inline_hide: bool,
+    repaint_main: bool,
+    repaint_lv: bool,
+    repaint_tv: bool,
+    repaint_filter: bool,
+    force_update_window: bool,
+}
+
+impl PendingWinSync {
+    fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.address_edit_text.is_none()
+            && self.lv_sync.is_none()
+            && self.lv_visible.is_none()
+            && self.overlay_primary.is_none()
+            && self.overlay_secondary.is_none()
+            && self.layout.is_none()
+            && self.focus_target.is_none()
+            && self.inline_show.is_none()
+            && !self.inline_hide
+            && !self.repaint_main
+            && !self.repaint_lv
+            && !self.repaint_tv
+            && !self.repaint_filter
+            && !self.force_update_window
+    }
 }
 
 struct UpdateCheckEvent {
@@ -272,9 +353,12 @@ struct WindowInner {
     btn_overlay_secondary: HWND,
     chrome: ChromeLayout,
     hover_target: Option<ChromeTarget>,
+    pressed_target: Option<ChromeTarget>,
     focused_chrome_idx: Option<usize>,
     address_editing: bool,
     inline_mode: Option<InlineEditMode>,
+    in_modal_prompt: bool,
+    list_view_intended_visible: bool,
     narrow_filter_swapped: bool,
     drawer_open: bool,
     dragging_splitter: bool,
@@ -320,6 +404,7 @@ struct WindowInner {
     install_events: Arc<Mutex<VecDeque<Result<PathBuf, String>>>>,
     status_banner_notice: Option<String>,
     deferred_ui: Option<DeferredUiAction>,
+    pending_sync: PendingWinSync,
 }
 
 pub struct AppWindow {
@@ -334,8 +419,11 @@ impl AppWindow {
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(main_wnd_proc),
             hInstance: hinst,
+            hIcon: load_app_icon(false),
+            hIconSm: load_app_icon(true),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
@@ -474,9 +562,12 @@ impl AppWindow {
             btn_overlay_secondary,
             chrome: ChromeLayout::default(),
             hover_target: None,
+            pressed_target: None,
             focused_chrome_idx: None,
             address_editing: false,
             inline_mode: None,
+            in_modal_prompt: false,
+            list_view_intended_visible: true,
             narrow_filter_swapped: false,
             drawer_open: false,
             dragging_splitter: false,
@@ -522,6 +613,7 @@ impl AppWindow {
             install_events: Arc::new(Mutex::new(VecDeque::new())),
             status_banner_notice: loaded.notice,
             deferred_ui: None,
+            pending_sync: PendingWinSync::default(),
         }));
 
         let raw_ptr = Rc::into_raw(Rc::clone(&state)) as isize;
@@ -539,6 +631,7 @@ impl AppWindow {
                 }
             }
         }
+        flush_win_sync(&state);
 
         let show_cmd = if state.borrow().settings.placement.maximized {
             SW_MAXIMIZE
@@ -787,8 +880,8 @@ impl AppWindow {
                 return true;
             }
             if ctrl && vk == b'A' as u16 {
-                let mut inner = self.state.borrow_mut();
-                inner.select_all_visible();
+                self.state.borrow_mut().select_all_visible();
+                flush_win_sync(&self.state);
                 return true;
             }
             if ctrl && vk == b'C' as u16 {
@@ -839,18 +932,31 @@ impl AppWindow {
         {
             inner.activate_chrome_target(&btn.target);
             drop(inner);
+            flush_win_sync(&self.state);
             drain_deferred_ui(&self.state);
+            flush_win_sync(&self.state);
             return true;
         }
         false
     }
 
+    pub fn handle_xbutton(&self, xbutton: u16) -> bool {
+        let Some(cmd) = command_for_xbutton(xbutton) else {
+            return false;
+        };
+        self.dispatch_command(cmd);
+        true
+    }
+
     fn adjust_tree_width(&self, delta_dip: i32) {
-        let mut inner = self.state.borrow_mut();
-        inner.settings.nav_pane_width_dip =
-            (inner.settings.nav_pane_width_dip + delta_dip).clamp(150, 460);
-        inner.dirty_settings.nav_pane_width_dip = true;
-        inner.layout_children();
+        {
+            let mut inner = self.state.borrow_mut();
+            inner.settings.nav_pane_width_dip =
+                (inner.settings.nav_pane_width_dip + delta_dip).clamp(150, 460);
+            inner.dirty_settings.nav_pane_width_dip = true;
+            inner.layout_children();
+        }
+        flush_win_sync(&self.state);
     }
 
     fn show_context_menu_for_focus(&self, focus: HWND) {
@@ -865,32 +971,36 @@ impl AppWindow {
         if focus == tv_hwnd {
             self.state.borrow_mut().prepare_tree_context_menu(pt);
             drain_deferred_ui(&self.state);
-        } else if focus == lv_hwnd {
+            flush_win_sync(&self.state);
+        } else if focus == lv_hwnd || focus == self.hwnd {
             self.state.borrow_mut().prepare_list_context_menu(pt);
             drain_deferred_ui(&self.state);
+            flush_win_sync(&self.state);
         }
     }
 
     pub fn dispatch_command(&self, cmd: Command) {
         self.state.borrow_mut().execute_command(cmd);
+        flush_win_sync(&self.state);
         drain_deferred_ui(&self.state);
+        flush_win_sync(&self.state);
     }
 
     fn commit_inline_edit(&self) {
         self.state.borrow_mut().commit_inline_edit_inner();
+        flush_win_sync(&self.state);
         drain_deferred_ui(&self.state);
+        flush_win_sync(&self.state);
     }
 
     fn cancel_inline_edit(&self) {
-        let lv = {
+        {
             let mut inner = self.state.borrow_mut();
             inner.inline_mode = None;
-            show_hwnd(inner.edit_inline, false);
-            inner.listview.hwnd
-        };
-        unsafe {
-            let _ = SetFocus(Some(lv));
+            inner.pending_sync.inline_hide = true;
+            inner.pending_sync.focus_target = Some(inner.listview.hwnd);
         }
+        flush_win_sync(&self.state);
     }
 
     fn commit_address_bar(&self) {
@@ -943,16 +1053,16 @@ impl AppWindow {
                 inner.refresh_chrome_and_overlays();
             }
         }
+        flush_win_sync(&self.state);
     }
 
     fn cancel_address_edit(&self) {
-        let mut inner = self.state.borrow_mut();
-        inner.set_address_editing(false);
-        let lv = inner.listview.hwnd;
-        drop(inner);
-        unsafe {
-            let _ = SetFocus(Some(lv));
+        {
+            let mut inner = self.state.borrow_mut();
+            inner.set_address_editing(false);
+            inner.pending_sync.focus_target = Some(inner.listview.hwnd);
         }
+        flush_win_sync(&self.state);
     }
 
     fn focus_list_from_filter(&self) {
@@ -1055,33 +1165,18 @@ impl WindowInner {
         self.address_editing = editing;
         if editing {
             self.narrow_filter_swapped = false;
-            let text = self.active_tab().visible_location().edit_string();
-            set_window_text_str(self.edit_address, &text);
+            self.pending_sync.address_edit_text =
+                Some(self.active_tab().visible_location().edit_string());
             self.layout_children();
-            show_hwnd(self.edit_address, true);
-            unsafe {
-                let _ = SetFocus(Some(self.edit_address));
-                SendMessageW(self.edit_address, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
-            }
+            self.pending_sync.focus_target = Some(self.edit_address);
         } else {
-            show_hwnd(self.edit_address, false);
             self.layout_children();
         }
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.pending_sync.repaint_main = true;
     }
 
-    fn layout_children(&mut self) {
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rc);
-        }
-        let w = (rc.right - rc.left).max(200);
-        let h = (rc.bottom - rc.top).max(200);
+    fn compute_chrome_and_tips(&mut self, w: i32, h: i32) {
         let d = self.dpi;
-        let dip_w = d.dip_width(w);
-
         let can_ev = self.is_everything_available();
         let elig = CommandEligibility::compute(
             self.active_tab(),
@@ -1104,55 +1199,47 @@ impl WindowInner {
             can_ev,
             update_label.as_deref(),
         );
+    }
 
-        // Update filter edit cue banner dynamically
-        let cue = filter_cue_for_location(self.active_tab().visible_location());
-        let cue_w: Vec<u16> = cue.encode_utf16().chain(Some(0)).collect();
+    fn refresh_chrome_only(&mut self) {
+        let mut rc = RECT::default();
         unsafe {
-            SendMessageW(
-                self.edit_filter,
-                0x1501,
-                Some(WPARAM(1)),
-                Some(LPARAM(cue_w.as_ptr() as isize)),
-            );
+            let _ = GetClientRect(self.hwnd, &mut rc);
         }
+        let w = (rc.right - rc.left).max(200);
+        let h = (rc.bottom - rc.top).max(200);
+        self.compute_chrome_and_tips(w, h);
+        self.pending_sync.repaint_main = true;
+    }
 
-        // Address edit placement
-        if self.address_editing
+    fn layout_children(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(200);
+        let h = (rc.bottom - rc.top).max(200);
+        let d = self.dpi;
+
+        self.compute_chrome_and_tips(w, h);
+
+        let filter_cue = filter_cue_for_location(self.active_tab().visible_location());
+        let addr_rect = if self.address_editing
             && self.chrome.address_edit_rect.right > self.chrome.address_edit_rect.left
         {
-            let ar = self.chrome.address_edit_rect;
-            move_hwnd(
-                self.edit_address,
-                ar.left,
-                ar.top,
-                ar.right - ar.left,
-                ar.bottom - ar.top,
-            );
-            show_hwnd(self.edit_address, true);
+            Some(self.chrome.address_edit_rect)
         } else {
-            show_hwnd(self.edit_address, false);
-        }
-
-        // Filter edit placement
-        if self.chrome.filter_edit_rect.right > self.chrome.filter_edit_rect.left {
-            let fr = self.chrome.filter_edit_rect;
-            move_hwnd(
-                self.edit_filter,
-                fr.left,
-                fr.top,
-                fr.right - fr.left,
-                fr.bottom - fr.top,
-            );
-            show_hwnd(self.edit_filter, true);
+            None
+        };
+        let filter_rect = if self.chrome.filter_edit_rect.right > self.chrome.filter_edit_rect.left
+        {
+            Some(self.chrome.filter_edit_rect)
         } else {
-            show_hwnd(self.edit_filter, false);
-        }
+            None
+        };
 
-        // Content area: TreeView + Splitter + ListView
         let top = self.chrome.content_top;
         let bot = self.chrome.status_top - 1;
-        let content_h = (bot - top).max(40);
         let narrow = self.chrome.narrow_mode;
         if !narrow && self.drawer_open {
             self.drawer_open = false;
@@ -1163,14 +1250,15 @@ impl WindowInner {
             .clamp(d.min_tree_w, w / 2);
         let show_persistent_tree = !narrow && self.settings.nav_pane_visible;
 
-        if narrow && self.drawer_open {
+        let tree_rect = if narrow && self.drawer_open {
             let drawer_w = tree_w.min(w - d.scale(48));
-            self.tree_rect = RECT {
+            let tr = RECT {
                 left: 0,
                 top,
                 right: drawer_w,
                 bottom: bot,
             };
+            self.tree_rect = tr;
             self.splitter_rect = RECT {
                 left: drawer_w,
                 top,
@@ -1183,15 +1271,15 @@ impl WindowInner {
                 right: w,
                 bottom: bot,
             };
-            move_hwnd(self.treeview.hwnd, 0, top, drawer_w, content_h);
-            show_hwnd(self.treeview.hwnd, true);
+            Some(tr)
         } else if show_persistent_tree {
-            self.tree_rect = RECT {
+            let tr = RECT {
                 left: 0,
                 top,
                 right: tree_w,
                 bottom: bot,
             };
+            self.tree_rect = tr;
             self.splitter_rect = RECT {
                 left: tree_w,
                 top,
@@ -1205,8 +1293,7 @@ impl WindowInner {
                 right: w,
                 bottom: bot,
             };
-            move_hwnd(self.treeview.hwnd, 0, top, tree_w, content_h);
-            show_hwnd(self.treeview.hwnd, true);
+            Some(tr)
         } else {
             self.tree_rect = RECT::default();
             self.splitter_rect = RECT::default();
@@ -1216,98 +1303,48 @@ impl WindowInner {
                 right: w,
                 bottom: bot,
             };
-            show_hwnd(self.treeview.hwnd, false);
-        }
+            None
+        };
 
         let list_w = (self.list_rect.right - self.list_rect.left).max(120);
-        move_hwnd(
-            self.listview.hwnd,
-            self.list_rect.left,
-            top,
-            list_w,
-            content_h,
-        );
-        self.listview
-            .layout_columns(list_w, d.dip_width(list_w), d.dpi);
-        let _ = dip_w;
+        let col_widths = self
+            .listview
+            .compute_column_layout(list_w, d.dip_width(list_w), d.dpi);
 
-        // Overlay buttons positioned inside list_rect
         let ob_x = self.list_rect.left + d.scale(24);
         let ob_y = top + d.scale(92);
         let ob_w = d.scale(116);
         let ob_h = d.scale(33).max(d.btn_h);
-        move_hwnd(self.btn_overlay_primary, ob_x, ob_y, ob_w, ob_h);
-        move_hwnd(
-            self.btn_overlay_secondary,
-            ob_x + ob_w + d.scale(12),
-            ob_y,
-            ob_w,
-            ob_h,
-        );
 
-        self.sync_tooltips();
-    }
+        let buttons_for_tips = self
+            .chrome
+            .buttons
+            .iter()
+            .map(|b| (b.rect, b.tooltip))
+            .collect();
 
-    fn sync_tooltips(&mut self) {
-        if self.tooltip.is_invalid() {
-            return;
-        }
-        let count = self.chrome.buttons.len();
-        for (idx, b) in self.chrome.buttons.iter().enumerate() {
-            let mut tip_w: Vec<u16> = b.tooltip.encode_utf16().chain(Some(0)).collect();
-            let ti = TTTOOLINFOW {
-                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-                uFlags: TTF_SUBCLASS,
-                hwnd: self.hwnd,
-                uId: idx + 1,
-                rect: b.rect,
-                lpszText: windows::core::PWSTR(tip_w.as_mut_ptr()),
-                ..Default::default()
-            };
-            unsafe {
-                if idx >= self.tooltip_count {
-                    SendMessageW(
-                        self.tooltip,
-                        TTM_ADDTOOLW,
-                        None,
-                        Some(LPARAM(&ti as *const _ as isize)),
-                    );
-                    self.tooltip_count = idx + 1;
-                } else {
-                    SendMessageW(
-                        self.tooltip,
-                        TTM_NEWTOOLRECTW,
-                        None,
-                        Some(LPARAM(&ti as *const _ as isize)),
-                    );
-                    SendMessageW(
-                        self.tooltip,
-                        TTM_UPDATETIPTEXTW,
-                        None,
-                        Some(LPARAM(&ti as *const _ as isize)),
-                    );
-                }
-            }
-        }
-        if count < self.tooltip_count {
-            for idx in count..self.tooltip_count {
-                let ti = TTTOOLINFOW {
-                    cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-                    hwnd: self.hwnd,
-                    uId: idx + 1,
-                    ..Default::default()
-                };
-                unsafe {
-                    SendMessageW(
-                        self.tooltip,
-                        TTM_DELTOOLW,
-                        None,
-                        Some(LPARAM(&ti as *const _ as isize)),
-                    );
-                }
-            }
-            self.tooltip_count = count;
-        }
+        self.pending_sync.layout = Some(PendingChildLayout {
+            col_widths,
+            lv_rect: self.list_rect,
+            tree_rect,
+            addr_rect,
+            filter_rect,
+            overlay_primary_rect: RECT {
+                left: ob_x,
+                top: ob_y,
+                right: ob_x + ob_w,
+                bottom: ob_y + ob_h,
+            },
+            overlay_secondary_rect: RECT {
+                left: ob_x + ob_w + d.scale(12),
+                top: ob_y,
+                right: ob_x + ob_w * 2 + d.scale(12),
+                bottom: ob_y + ob_h,
+            },
+            filter_cue,
+            buttons_for_tips,
+        });
+        self.pending_sync.repaint_main = true;
     }
 
     fn start_navigation(
@@ -1341,6 +1378,7 @@ impl WindowInner {
 
         if tab_idx == self.active_tab {
             self.treeview.set_active_location(&target);
+            self.pending_sync.repaint_tv = true;
             self.refresh_chrome_and_overlays();
             unsafe {
                 SetTimer(Some(self.hwnd), IDT_PENDING_OVERLAY, 150, None);
@@ -1384,9 +1422,7 @@ impl WindowInner {
                 let _ = self.listview.register_resolved_icon(&info.ext_key, hicon);
                 self.icon_cache
                     .insert(info.ext_key, info.dpi, info.type_name, hicon);
-                unsafe {
-                    let _ = InvalidateRect(Some(self.listview.hwnd), None, false);
-                }
+                self.pending_sync.repaint_lv = true;
             }
             JobEvent::KnownFolders(seeds) => {
                 if !self.settings.pins_seeded {
@@ -1468,9 +1504,7 @@ impl WindowInner {
             }
             self.watcher.take();
             self.watched_dir = None;
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            self.pending_sync.repaint_main = true;
         }
     }
 
@@ -1590,14 +1624,10 @@ impl WindowInner {
                         self.refresh_chrome_and_overlays();
                         self.attach_watcher_for_active_tab();
                         if pending.focus_was_in_list {
-                            unsafe {
-                                let _ = SetFocus(Some(self.listview.hwnd));
-                            }
+                            self.pending_sync.focus_target = Some(self.listview.hwnd);
                         }
-                        unsafe {
-                            let _ = UpdateWindow(self.hwnd);
-                            let _ = UpdateWindow(self.listview.hwnd);
-                        }
+                        self.pending_sync.force_update_window = true;
+                        announce_accessibility(self.hwnd);
                         if let Some(ref m) = self.metrics {
                             let count = self.tabs[tab_idx]
                                 .committed
@@ -1644,10 +1674,15 @@ impl WindowInner {
                     }
                     if tab_idx == self.active_tab {
                         let count = view.ordered_indices.len();
-                        self.listview.set_virtual_count(count, false, false);
-                        unsafe {
-                            let _ = InvalidateRect(Some(self.hwnd), None, false);
-                        }
+                        let need_inv = old_len < 64;
+                        self.pending_sync.lv_sync = Some(PendingLvSync {
+                            count,
+                            invalidate: need_inv,
+                            reset_scroll: false,
+                            sort: None,
+                            selection: None,
+                        });
+                        self.pending_sync.repaint_main = true;
                     }
                 }
             }
@@ -1691,10 +1726,7 @@ impl WindowInner {
                         self.refresh_chrome_and_overlays();
                         self.attach_watcher_for_active_tab();
                         announce_accessibility(self.hwnd);
-                        unsafe {
-                            let _ = UpdateWindow(self.hwnd);
-                            let _ = UpdateWindow(self.listview.hwnd);
-                        }
+                        self.pending_sync.force_update_window = true;
                         if let Some(ref m) = self.metrics {
                             m.record(
                                 "first_page_painted",
@@ -1748,10 +1780,7 @@ impl WindowInner {
                         if tab_idx == self.active_tab {
                             self.refresh_chrome_and_overlays();
                             announce_accessibility(self.hwnd);
-                            unsafe {
-                                let _ = UpdateWindow(self.hwnd);
-                                let _ = UpdateWindow(self.listview.hwnd);
-                            }
+                            self.pending_sync.force_update_window = true;
                             if let Some(ref m) = self.metrics {
                                 m.record(
                                     "final_sorted_paint",
@@ -1853,10 +1882,7 @@ impl WindowInner {
             self.sync_active_view_to_listview(true, false);
             self.refresh_chrome_and_overlays();
             announce_accessibility(self.hwnd);
-            unsafe {
-                let _ = UpdateWindow(self.hwnd);
-                let _ = UpdateWindow(self.listview.hwnd);
-            }
+            self.pending_sync.force_update_window = true;
             if let Some(ref m) = self.metrics {
                 m.record(
                     "final_sorted_paint",
@@ -1888,12 +1914,22 @@ impl WindowInner {
         let rev = self.tabs[self.active_tab].view_rev;
         self.listview.invalidate_cache(rev);
         if let Some(ref view) = self.tabs[self.active_tab].committed {
-            self.listview.set_sort_header(view.sort);
-            self.listview
-                .set_virtual_count(view.ordered_indices.len(), invalidate, reset_scroll);
-            self.listview.sync_selection_from_model(view);
+            let selection = Some(build_selection_sync_plan(view));
+            self.pending_sync.lv_sync = Some(PendingLvSync {
+                count: view.ordered_indices.len(),
+                invalidate,
+                reset_scroll,
+                sort: Some(view.sort),
+                selection,
+            });
         } else {
-            self.listview.set_virtual_count(0, true, true);
+            self.pending_sync.lv_sync = Some(PendingLvSync {
+                count: 0,
+                invalidate: true,
+                reset_scroll: true,
+                sort: None,
+                selection: None,
+            });
         }
     }
 
@@ -1915,39 +1951,35 @@ impl WindowInner {
                 .is_some_and(|c| c.ordered_indices.is_empty() && !c.filter_text.is_empty());
             (tab.visible_location().clone(), sp, se, sez, eb, zf)
         };
-        let title = format!("{} - LightCommander", vis_loc.title_name());
-        set_window_text_str(self.hwnd, &title);
+        let title = format_window_title(&vis_loc);
+        self.pending_sync.title = Some(title);
         self.treeview.set_active_location(&vis_loc);
+        self.pending_sync.repaint_tv = true;
 
         if self.address_editing && unsafe { GetFocus() } != self.edit_address {
-            set_window_text_str(self.edit_address, &vis_loc.edit_string());
+            self.pending_sync.address_edit_text = Some(vis_loc.edit_string());
         }
 
         let show_overlay = show_pending || show_error || show_empty_or_zero;
-        show_hwnd(self.listview.hwnd, !show_overlay);
+        self.list_view_intended_visible = !show_overlay;
+        self.pending_sync.lv_visible = Some(!show_overlay);
 
         if show_pending {
-            set_window_text_str(self.btn_overlay_primary, "Cancel");
-            show_hwnd(self.btn_overlay_primary, true);
-            show_hwnd(self.btn_overlay_secondary, false);
+            self.pending_sync.overlay_primary = Some(("Cancel".to_string(), true));
+            self.pending_sync.overlay_secondary = Some(("Retry".to_string(), false));
         } else if show_error {
-            set_window_text_str(self.btn_overlay_primary, "Back");
-            set_window_text_str(self.btn_overlay_secondary, "Retry");
-            show_hwnd(self.btn_overlay_primary, err_back);
-            show_hwnd(self.btn_overlay_secondary, true);
+            self.pending_sync.overlay_primary = Some(("Back".to_string(), err_back));
+            self.pending_sync.overlay_secondary = Some(("Retry".to_string(), true));
         } else if zero_filtered {
-            set_window_text_str(self.btn_overlay_primary, "Clear filter");
-            show_hwnd(self.btn_overlay_primary, true);
-            show_hwnd(self.btn_overlay_secondary, false);
+            self.pending_sync.overlay_primary = Some(("Clear filter".to_string(), true));
+            self.pending_sync.overlay_secondary = Some(("Retry".to_string(), false));
         } else {
-            show_hwnd(self.btn_overlay_primary, false);
-            show_hwnd(self.btn_overlay_secondary, false);
+            self.pending_sync.overlay_primary = Some(("Cancel".to_string(), false));
+            self.pending_sync.overlay_secondary = Some(("Retry".to_string(), false));
         }
 
         self.layout_children();
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.pending_sync.repaint_main = true;
     }
 
     fn switch_to_tab(&mut self, new_idx: usize) {
@@ -1992,12 +2024,10 @@ impl WindowInner {
             self.attach_watcher_for_active_tab();
         }
         let target_focus = match self.tabs[new_idx].last_focused_region {
-            FocusRegion::Tree if is_hwnd_visible(self.treeview.hwnd) => self.treeview.hwnd,
+            FocusRegion::Tree if self.tree_rect.right > self.tree_rect.left => self.treeview.hwnd,
             _ => self.listview.hwnd,
         };
-        unsafe {
-            let _ = SetFocus(Some(target_focus));
-        }
+        self.pending_sync.focus_target = Some(target_focus);
     }
 
     fn open_tab(&mut self, loc: Location, switch_immediately: bool) {
@@ -2145,9 +2175,7 @@ impl WindowInner {
                     }
                     self.refresh_chrome_and_overlays();
                     if pending.focus_was_in_list {
-                        unsafe {
-                            let _ = SetFocus(Some(self.listview.hwnd));
-                        }
+                        self.pending_sync.focus_target = Some(self.listview.hwnd);
                     }
                 }
             }
@@ -2165,10 +2193,7 @@ impl WindowInner {
                     self.address_editing = false;
                     self.layout_children();
                 }
-                unsafe {
-                    let _ = SetFocus(Some(self.edit_filter));
-                    SendMessageW(self.edit_filter, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
-                }
+                self.pending_sync.focus_target = Some(self.edit_filter);
             }
             Command::ClearFilter => {
                 self.suppress_edit_change = true;
@@ -2179,9 +2204,7 @@ impl WindowInner {
                     self.layout_children();
                 }
                 self.apply_filter_text(String::new());
-                unsafe {
-                    let _ = SetFocus(Some(self.listview.hwnd));
-                }
+                self.pending_sync.focus_target = Some(self.listview.hwnd);
             }
             Command::OpenFilterMenu => self.prepare_filter_menu(),
             Command::OpenInEverything => self.launch_everything_current(),
@@ -2190,36 +2213,26 @@ impl WindowInner {
                 if self.chrome.narrow_mode {
                     self.drawer_open = !self.drawer_open;
                     self.layout_children();
-                    if self.drawer_open {
-                        unsafe {
-                            let _ = SetFocus(Some(self.treeview.hwnd));
-                        }
+                    self.pending_sync.focus_target = Some(if self.drawer_open {
+                        self.treeview.hwnd
                     } else {
-                        unsafe {
-                            let _ = SetFocus(Some(self.listview.hwnd));
-                        }
-                    }
+                        self.listview.hwnd
+                    });
                 } else {
                     self.settings.nav_pane_visible = !self.settings.nav_pane_visible;
                     self.dirty_settings.nav_pane_visible = true;
                     self.layout_children();
                     if self.settings.nav_pane_visible {
-                        unsafe {
-                            let _ = SetFocus(Some(self.treeview.hwnd));
-                        }
+                        self.pending_sync.focus_target = Some(self.treeview.hwnd);
                     }
                 }
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
+                self.pending_sync.repaint_main = true;
             }
             Command::ToggleNavPane => {
                 self.settings.nav_pane_visible = !self.settings.nav_pane_visible;
                 self.dirty_settings.nav_pane_visible = true;
                 self.layout_children();
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
+                self.pending_sync.repaint_main = true;
             }
             Command::ToggleHidden => {
                 self.settings.show_hidden = !self.settings.show_hidden;
@@ -2393,19 +2406,24 @@ impl WindowInner {
             return;
         };
         let suggested = suggest_unique_folder_name(&dir);
+        let sel_end = suggested.encode_utf16().count();
         self.inline_mode = Some(InlineEditMode::NewFolder { dir });
         let edit_w = (self.list_rect.right - self.list_rect.left - self.dpi.scale(48))
             .clamp(self.dpi.scale(140), self.dpi.scale(320));
         let edit_h = self.dpi.scale(26).max(self.dpi.row_h - 4);
         let edit_x = self.list_rect.left + self.dpi.scale(28);
         let edit_y = self.list_rect.top + self.dpi.scale(28);
-        set_window_text_str(self.edit_inline, &suggested);
-        move_hwnd(self.edit_inline, edit_x, edit_y, edit_w, edit_h);
-        show_hwnd(self.edit_inline, true);
-        unsafe {
-            let _ = SetFocus(Some(self.edit_inline));
-            SendMessageW(self.edit_inline, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
-        }
+        self.pending_sync.inline_show = Some((
+            RECT {
+                left: edit_x,
+                top: edit_y,
+                right: edit_x + edit_w,
+                bottom: edit_y + edit_h,
+            },
+            suggested,
+            0,
+            sel_end,
+        ));
     }
 
     fn begin_inline_rename(&mut self) {
@@ -2484,18 +2502,17 @@ impl WindowInner {
             is_dir,
             expected_id,
         });
-        set_window_text_str(self.edit_inline, &old_str);
-        move_hwnd(self.edit_inline, ex, ey, ew, eh);
-        show_hwnd(self.edit_inline, true);
-        unsafe {
-            let _ = SetFocus(Some(self.edit_inline));
-            SendMessageW(
-                self.edit_inline,
-                0x00B1,
-                Some(WPARAM(sel_start)),
-                Some(LPARAM(sel_end as isize)),
-            );
-        }
+        self.pending_sync.inline_show = Some((
+            RECT {
+                left: ex,
+                top: ey,
+                right: ex + ew,
+                bottom: ey + eh,
+            },
+            old_str,
+            sel_start,
+            sel_end,
+        ));
     }
 
     fn commit_inline_edit_inner(&mut self) {
@@ -2509,7 +2526,7 @@ impl WindowInner {
             InlineEditMode::NewFolder { dir } => match create_new_folder(&dir, trimmed) {
                 Ok(created) => {
                     self.inline_mode = None;
-                    show_hwnd(self.edit_inline, false);
+                    self.pending_sync.inline_hide = true;
                     self.reveal_created_or_renamed(&dir, created.file_name_u16(), "Created folder");
                 }
                 Err(msg) => {
@@ -2535,10 +2552,8 @@ impl WindowInner {
                 let old_str = String::from_utf16_lossy(&old_name_u16);
                 if old_str == trimmed {
                     self.inline_mode = None;
-                    show_hwnd(self.edit_inline, false);
-                    unsafe {
-                        let _ = SetFocus(Some(self.listview.hwnd));
-                    }
+                    self.pending_sync.inline_hide = true;
+                    self.pending_sync.focus_target = Some(self.listview.hwnd);
                     return;
                 }
                 if extension_changed(&old_str, trimmed, is_dir) {
@@ -2565,7 +2580,7 @@ impl WindowInner {
         match rename_item_safe(dir, old_name_u16, new_name, expected_id) {
             Ok(renamed) => {
                 self.inline_mode = None;
-                show_hwnd(self.edit_inline, false);
+                self.pending_sync.inline_hide = true;
                 self.reveal_created_or_renamed(dir, renamed.file_name_u16(), "Renamed item");
             }
             Err(msg) => {
@@ -2594,9 +2609,7 @@ impl WindowInner {
         let key = EntryKey::from_slice(child_u16);
         let cur_h = self.tabs[idx].history_cursor;
         self.start_navigation(idx, Location::FsPath(dir.clone()), Some(key), cur_h);
-        unsafe {
-            let _ = SetFocus(Some(self.listview.hwnd));
-        }
+        self.pending_sync.focus_target = Some(self.listview.hwnd);
     }
 
     fn perform_clipboard_copy_cut(&mut self, is_cut: bool) {
@@ -2624,9 +2637,8 @@ impl WindowInner {
                     self.cut_paths.insert(s.to_wide_z());
                 }
             }
-            unsafe {
-                let _ = InvalidateRect(Some(self.listview.hwnd), None, false);
-            }
+            self.pending_sync.repaint_lv = true;
+            self.refresh_chrome_only();
         } else if let Err(msg) = res {
             self.self_clipboard_write = false;
             self.deferred_ui = Some(DeferredUiAction::MessageError {
@@ -2827,9 +2839,7 @@ impl WindowInner {
         }
 
         self.layout_children();
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.pending_sync.repaint_main = true;
 
         if self.close_after_ops && !self.ops_is_busy() {
             unsafe {
@@ -2859,16 +2869,14 @@ impl WindowInner {
                 view.selected_keys
                     .insert(view.snapshot.entry_key(ei as usize));
             }
-            self.listview.sync_selection_from_model(view);
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            self.sync_active_view_to_listview(false, false);
+            self.refresh_chrome_only();
         }
     }
 
     fn cycle_focus_region(&mut self, forward: bool) {
         let cur = unsafe { GetFocus() };
-        let tree_vis = is_hwnd_visible(self.treeview.hwnd);
+        let tree_vis = self.tree_rect.right > self.tree_rect.left;
         let mut order: Vec<HWND> = Vec::with_capacity(4);
         order.push(self.hwnd); // chrome / tabs / toolbar
         if self.address_editing {
@@ -3128,9 +3136,7 @@ impl WindowInner {
         self.checking_update = true;
         if manual {
             self.status_banner_notice = Some("Checking for updates…".to_string());
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            self.pending_sync.repaint_main = true;
         }
         let channel = self.settings.update_channel;
         let events = Arc::clone(&self.update_events);
@@ -3162,9 +3168,7 @@ impl WindowInner {
         self.installing_update = true;
         self.status_banner_notice = Some("Downloading and verifying update…".to_string());
         self.layout_children();
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.pending_sync.repaint_main = true;
         let events = Arc::clone(&self.install_events);
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -3227,9 +3231,7 @@ impl WindowInner {
                 }
             }
         }
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.pending_sync.repaint_main = true;
     }
 
     fn handle_update_install_events(&mut self) {
@@ -3269,9 +3271,7 @@ impl WindowInner {
                 }
             }
             self.layout_children();
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            self.pending_sync.repaint_main = true;
         }
     }
 
@@ -3287,18 +3287,20 @@ impl WindowInner {
     }
 
     fn copy_as_path_text(&self) {
-        let Some(cap) = capture_selection(self.active_tab()) else {
+        let joined = if let Some(cap) = capture_selection(self.active_tab())
+            && !cap.sources.is_empty()
+        {
+            let lines: Vec<String> = cap
+                .sources
+                .iter()
+                .map(|p| format!("\"{}\"", p.to_string_lossy()))
+                .collect();
+            lines.join("\r\n")
+        } else if let Some(dir) = self.active_tab().visible_location().as_fs_path() {
+            format!("\"{}\"", dir.to_string_lossy())
+        } else {
             return;
         };
-        if cap.sources.is_empty() {
-            return;
-        }
-        let lines: Vec<String> = cap
-            .sources
-            .iter()
-            .map(|p| format!("\"{}\"", p.to_string_lossy()))
-            .collect();
-        let joined = lines.join("\r\n");
         copy_unicode_text_to_clipboard(self.hwnd, &joined);
     }
 
@@ -3316,9 +3318,7 @@ impl WindowInner {
                 self.narrow_filter_swapped = true;
                 self.address_editing = false;
                 self.layout_children();
-                unsafe {
-                    let _ = SetFocus(Some(self.edit_filter));
-                }
+                self.pending_sync.focus_target = Some(self.edit_filter);
             }
             other => {
                 if let Some(cmd) = ChromeLayout::target_command(other) {
@@ -3786,6 +3786,12 @@ impl WindowInner {
                     elig.can_properties,
                 );
             } else {
+                let sort = self
+                    .active_tab()
+                    .committed
+                    .as_ref()
+                    .map(|c| c.sort)
+                    .unwrap_or(self.settings.default_sort);
                 append_menu_item(hmenu, IDM_CMD_PASTE, "Paste\tCtrl+V", false, elig.can_paste);
                 append_menu_item(
                     hmenu,
@@ -3802,7 +3808,35 @@ impl WindowInner {
                     elig.can_refresh,
                 );
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                append_menu_item(hmenu, IDM_SORT_NAME, "Sort by Name", false, true);
+                append_menu_item(
+                    hmenu,
+                    IDM_SORT_NAME,
+                    "Sort by Name",
+                    sort.column == SortColumn::Name,
+                    true,
+                );
+                append_menu_item(
+                    hmenu,
+                    IDM_SORT_DATE,
+                    "Sort by Date modified",
+                    sort.column == SortColumn::DateModified,
+                    true,
+                );
+                append_menu_item(
+                    hmenu,
+                    IDM_SORT_TYPE,
+                    "Sort by Type",
+                    sort.column == SortColumn::Type,
+                    true,
+                );
+                append_menu_item(
+                    hmenu,
+                    IDM_SORT_SIZE,
+                    "Sort by Size",
+                    sort.column == SortColumn::Size,
+                    true,
+                );
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                 append_menu_item(
                     hmenu,
                     IDM_VIEW_HIDDEN,
@@ -3810,16 +3844,34 @@ impl WindowInner {
                     self.settings.show_hidden,
                     true,
                 );
-                if lf_avail && has_fs {
+                append_menu_item(
+                    hmenu,
+                    IDM_VIEW_COMPACT,
+                    "Compact rows",
+                    self.settings.compact_rows,
+                    true,
+                );
+                if has_fs {
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                    if lf_avail {
+                        append_menu_item(
+                            hmenu,
+                            IDM_CMD_LIGHTFRAME,
+                            "Open folder in LightFrame",
+                            false,
+                            true,
+                        );
+                    }
                     append_menu_item(
                         hmenu,
-                        IDM_CMD_LIGHTFRAME,
-                        "Open folder in LightFrame",
+                        IDM_CMD_EVERYTHING,
+                        "Open folder in Everything\tCtrl+Shift+F",
                         false,
                         true,
                     );
+                    append_menu_item(hmenu, IDM_CMD_COPYPATH, "Copy folder path", false, true);
+                    append_menu_item(hmenu, IDM_CMD_PROPS, "Properties\tAlt+Enter", false, true);
                 }
-                append_menu_item(hmenu, IDM_CMD_PROPS, "Properties\tAlt+Enter", false, has_fs);
             }
         }
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
@@ -3851,22 +3903,92 @@ impl WindowInner {
         let Some(meta) = self.treeview.node_by_hitem(hitem).cloned() else {
             return;
         };
-        let TreeNodeKind::Pin { index, path } = meta.kind else {
-            return;
-        };
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
-        unsafe {
-            append_menu_item(hmenu, IDM_PIN_OPEN, "Open", false, true);
-            append_menu_item(hmenu, IDM_PIN_OPEN_TAB, "Open in new tab", false, true);
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu_item(hmenu, IDM_PIN_REMOVE, "Remove from Pinned", false, true);
+        let lf_avail = self.is_companion_available(CompanionApp::LightFrame);
+        match meta.kind {
+            TreeNodeKind::Pin { index, path } => {
+                let hmenu = unsafe { CreatePopupMenu().unwrap() };
+                unsafe {
+                    append_menu_item(hmenu, IDM_PIN_OPEN, "Open", false, true);
+                    append_menu_item(hmenu, IDM_PIN_OPEN_TAB, "Open in new tab", false, true);
+                    append_menu_item(hmenu, IDM_TREE_OPEN_WIN, "Open in new window", false, true);
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                    if lf_avail {
+                        append_menu_item(
+                            hmenu,
+                            IDM_TREE_LIGHTFRAME,
+                            "Open folder in LightFrame",
+                            false,
+                            true,
+                        );
+                    }
+                    append_menu_item(hmenu, IDM_TREE_PROPS, "Properties", false, true);
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                    append_menu_item(hmenu, IDM_PIN_REMOVE, "Remove from Pinned", false, true);
+                }
+                self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+                    hmenu_raw: hmenu.0 as isize,
+                    pt: screen_pt,
+                    kind: PopupKind::TreePin(index),
+                    pin_path: Some(path),
+                });
+            }
+            TreeNodeKind::Drive { path } | TreeNodeKind::Folder { path } => {
+                let s = path.to_string_lossy();
+                let is_pinned = self
+                    .settings
+                    .pins
+                    .iter()
+                    .any(|p| p.path.eq_ignore_ascii_case(&s));
+                let hmenu = unsafe { CreatePopupMenu().unwrap() };
+                unsafe {
+                    append_menu_item(hmenu, IDM_TREE_OPEN, "Open", false, true);
+                    append_menu_item(hmenu, IDM_TREE_OPEN_TAB, "Open in new tab", false, true);
+                    append_menu_item(hmenu, IDM_TREE_OPEN_WIN, "Open in new window", false, true);
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                    append_menu_item(
+                        hmenu,
+                        IDM_TREE_PIN_TOGGLE,
+                        if is_pinned {
+                            "Remove from Pinned"
+                        } else {
+                            "Pin to sidebar"
+                        },
+                        false,
+                        true,
+                    );
+                    if lf_avail {
+                        append_menu_item(
+                            hmenu,
+                            IDM_TREE_LIGHTFRAME,
+                            "Open folder in LightFrame",
+                            false,
+                            true,
+                        );
+                    }
+                    append_menu_item(hmenu, IDM_TREE_PROPS, "Properties", false, true);
+                }
+                self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+                    hmenu_raw: hmenu.0 as isize,
+                    pt: screen_pt,
+                    kind: PopupKind::TreeNode(Location::FsPath(path.clone())),
+                    pin_path: Some(path),
+                });
+            }
+            TreeNodeKind::ThisPc => {
+                let hmenu = unsafe { CreatePopupMenu().unwrap() };
+                unsafe {
+                    append_menu_item(hmenu, IDM_TREE_OPEN, "Open", false, true);
+                    append_menu_item(hmenu, IDM_TREE_OPEN_TAB, "Open in new tab", false, true);
+                }
+                self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+                    hmenu_raw: hmenu.0 as isize,
+                    pt: screen_pt,
+                    kind: PopupKind::TreeNode(Location::ThisPc),
+                    pin_path: None,
+                });
+            }
+            TreeNodeKind::PinnedHeader | TreeNodeKind::More { .. } => {}
         }
-        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
-            pt: screen_pt,
-            kind: PopupKind::TreePin(index),
-            pin_path: Some(path),
-        });
     }
 
     fn dispatch_popup_command(&mut self, kind: PopupKind, cmd: u32, pin_path: Option<WidePath>) {
@@ -3975,12 +4097,83 @@ impl WindowInner {
                         self.open_tab(Location::FsPath(p), false);
                     }
                 }
+                IDM_TREE_OPEN_WIN => {
+                    if let Some(p) = pin_path {
+                        launch_new_window_at(&Location::FsPath(p));
+                    }
+                }
+                IDM_TREE_LIGHTFRAME => {
+                    if let Some(p) = pin_path {
+                        let _ = launch_companion(
+                            CompanionApp::LightFrame,
+                            self.settings.lightframe_mode,
+                            &self.settings.lightframe_custom_path,
+                            &[p],
+                        );
+                    }
+                }
+                IDM_TREE_PROPS => {
+                    if let Some(p) = pin_path {
+                        self.deferred_ui = Some(DeferredUiAction::ShowProperties(p));
+                    }
+                }
                 IDM_PIN_REMOVE if index < self.settings.pins.len() => {
                     self.settings.pins.remove(index);
                     self.settings.pins_seeded = true;
                     self.dirty_settings.pins = true;
                     let pins = self.settings.pins.clone();
                     self.treeview.set_pins(&pins);
+                    self.pending_sync.repaint_tv = true;
+                }
+                _ => {}
+            },
+            PopupKind::TreeNode(loc) => match cmd {
+                IDM_TREE_OPEN => {
+                    self.start_navigation(self.active_tab, loc, None, None);
+                }
+                IDM_TREE_OPEN_TAB => {
+                    self.open_tab(loc, false);
+                }
+                IDM_TREE_OPEN_WIN => {
+                    launch_new_window_at(&loc);
+                }
+                IDM_TREE_PIN_TOGGLE => {
+                    if let Some(p) = pin_path {
+                        let target_str = p.to_string_lossy();
+                        if let Some(pos) = self
+                            .settings
+                            .pins
+                            .iter()
+                            .position(|pin| pin.path.eq_ignore_ascii_case(&target_str))
+                        {
+                            self.settings.pins.remove(pos);
+                        } else {
+                            self.settings.pins.push(PinEntry {
+                                label: p.display_name(),
+                                path: target_str,
+                            });
+                        }
+                        self.settings.pins_seeded = true;
+                        self.dirty_settings.pins = true;
+                        let pins = self.settings.pins.clone();
+                        self.treeview.set_pins(&pins);
+                        self.pending_sync.repaint_tv = true;
+                    }
+                }
+                IDM_TREE_LIGHTFRAME => {
+                    if let Some(p) = pin_path {
+                        let _ = launch_companion(
+                            CompanionApp::LightFrame,
+                            self.settings.lightframe_mode,
+                            &self.settings.lightframe_custom_path,
+                            &[p],
+                        );
+                    }
+                }
+                IDM_TREE_PROPS => {
+                    if let Some(p) = pin_path {
+                        self.deferred_ui = Some(DeferredUiAction::ShowProperties(p));
+                    }
                 }
                 _ => {}
             },
@@ -4019,6 +4212,9 @@ impl WindowInner {
             }
             IDM_CMD_ABOUT => self.execute_command(Command::About),
             IDM_SORT_NAME => self.execute_command(Command::SortBy(SortColumn::Name)),
+            IDM_SORT_DATE => self.execute_command(Command::SortBy(SortColumn::DateModified)),
+            IDM_SORT_TYPE => self.execute_command(Command::SortBy(SortColumn::Type)),
+            IDM_SORT_SIZE => self.execute_command(Command::SortBy(SortColumn::Size)),
             IDM_VIEW_HIDDEN => self.execute_command(Command::ToggleHidden),
             IDM_VIEW_COMPACT => self.execute_command(Command::ToggleCompactRows),
             _ => {}
@@ -4085,10 +4281,7 @@ impl WindowInner {
             self.sync_active_view_to_listview(true, false);
             self.refresh_chrome_and_overlays();
             announce_accessibility(self.hwnd);
-            unsafe {
-                let _ = UpdateWindow(self.hwnd);
-                let _ = UpdateWindow(self.listview.hwnd);
-            }
+            self.pending_sync.force_update_window = true;
             if let Some(ref m) = self.metrics {
                 m.record(
                     "final_sorted_paint",
@@ -4100,9 +4293,7 @@ impl WindowInner {
             }
             self.arm_bench_exit_if_needed();
         } else {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            self.pending_sync.repaint_main = true;
         }
     }
 
@@ -4196,8 +4387,49 @@ impl WindowInner {
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
-        let w = rc.right - rc.left;
-        let h = rc.bottom - rc.top;
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+
+        let (target_dc, mem_dc, mem_bmp, old_bmp) = unsafe {
+            let mdc = CreateCompatibleDC(Some(hdc));
+            if !mdc.is_invalid() {
+                let mbmp = CreateCompatibleBitmap(hdc, w, h);
+                if !mbmp.is_invalid() {
+                    let obmp = SelectObject(mdc, HGDIOBJ(mbmp.0));
+                    (mdc, mdc, mbmp, obmp)
+                } else {
+                    let _ = DeleteDC(mdc);
+                    (
+                        hdc,
+                        windows::Win32::Graphics::Gdi::HDC::default(),
+                        windows::Win32::Graphics::Gdi::HBITMAP::default(),
+                        HGDIOBJ::default(),
+                    )
+                }
+            } else {
+                (
+                    hdc,
+                    windows::Win32::Graphics::Gdi::HDC::default(),
+                    windows::Win32::Graphics::Gdi::HBITMAP::default(),
+                    HGDIOBJ::default(),
+                )
+            }
+        };
+
+        self.paint_chrome_onto(target_dc, w, h);
+
+        unsafe {
+            if !mem_dc.is_invalid() {
+                let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+                let _ = SelectObject(mem_dc, old_bmp);
+                let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+                let _ = DeleteDC(mem_dc);
+            }
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    fn paint_chrome_onto(&self, hdc: windows::Win32::Graphics::Gdi::HDC, w: i32, h: i32) {
         let d = self.dpi;
         let p = &self.theme.palette;
 
@@ -4228,7 +4460,7 @@ impl WindowInner {
             }
 
             // Content overlay surface when ListView is hidden
-            if !is_hwnd_visible(self.listview.hwnd) {
+            if !self.list_view_intended_visible {
                 FillRect(hdc, &self.list_rect, self.theme.brush_page);
                 let tab = self.active_tab();
                 let (title, sub) = if let Some(ref pend) = tab.pending
@@ -4268,10 +4500,7 @@ impl WindowInner {
 
                 if !title.is_empty() {
                     SetBkMode(hdc, TRANSPARENT);
-                    SelectObject(
-                        hdc,
-                        windows::Win32::Graphics::Gdi::HGDIOBJ(self.theme.font_title.0),
-                    );
+                    SelectObject(hdc, HGDIOBJ(self.theme.font_title.0));
                     SetTextColor(hdc, p.text);
                     let mut trc = RECT {
                         left: self.list_rect.left + d.scale(24),
@@ -4288,10 +4517,7 @@ impl WindowInner {
                     );
 
                     if !sub.is_empty() {
-                        SelectObject(
-                            hdc,
-                            windows::Win32::Graphics::Gdi::HGDIOBJ(self.theme.font_body.0),
-                        );
+                        SelectObject(hdc, HGDIOBJ(self.theme.font_body.0));
                         SetTextColor(hdc, p.secondary);
                         let mut src = RECT {
                             left: self.list_rect.left + d.scale(24),
@@ -4309,7 +4535,6 @@ impl WindowInner {
                     }
                 }
             }
-            let _ = EndPaint(self.hwnd, &ps);
         }
     }
 }
@@ -4650,7 +4875,25 @@ fn get_window_text_string(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..copied.max(0) as usize])
 }
 
+struct ModalPromptGuard<'a>(&'a Rc<RefCell<WindowInner>>);
+
+impl<'a> ModalPromptGuard<'a> {
+    fn enter(state: &'a Rc<RefCell<WindowInner>>) -> Self {
+        state.borrow_mut().in_modal_prompt = true;
+        Self(state)
+    }
+}
+
+impl Drop for ModalPromptGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.0.try_borrow_mut() {
+            inner.in_modal_prompt = false;
+        }
+    }
+}
+
 fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
+    flush_win_sync(state);
     while let Some(action) = state.borrow_mut().deferred_ui.take() {
         let hwnd = state.borrow().hwnd;
         match action {
@@ -4660,11 +4903,15 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 kind,
                 pin_path,
             } => {
+                let _guard = ModalPromptGuard::enter(state);
                 let hmenu = HMENU(hmenu_raw as *mut _);
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                }
                 let cmd = unsafe {
                     TrackPopupMenu(
                         hmenu,
-                        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
                         pt.x,
                         pt.y,
                         Some(0),
@@ -4676,14 +4923,17 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 unsafe {
                     let _ = DestroyMenu(hmenu);
                 }
+                drop(_guard);
                 state
                     .borrow_mut()
                     .dispatch_popup_command(kind, cmd, pin_path);
             }
             DeferredUiAction::MessageInfo { title, msg } => {
+                let _guard = ModalPromptGuard::enter(state);
                 show_info_box(hwnd, &title, &msg);
             }
             DeferredUiAction::MessageError { title, msg } => {
+                let _guard = ModalPromptGuard::enter(state);
                 let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
                 let m: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
                 unsafe {
@@ -4699,6 +4949,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 sources,
                 folder_name,
             } => {
+                let _guard = ModalPromptGuard::enter(state);
                 let desc = if sources.len() == 1 {
                     format!("'{}'", sources[0].display_name())
                 } else {
@@ -4717,16 +4968,14 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
                     )
                 };
+                drop(_guard);
                 if res == IDOK {
                     let mut inner = state.borrow_mut();
                     let hwnd_main = inner.hwnd;
                     let ops = inner.ensure_ops_sta();
                     match ops.submit(WriteVerb::Recycle, sources, None, false, hwnd_main) {
                         Ok(_) => {
-                            inner.layout_children();
-                            unsafe {
-                                let _ = InvalidateRect(Some(hwnd_main), None, false);
-                            }
+                            inner.refresh_chrome_only();
                         }
                         Err(e) => {
                             inner.deferred_ui = Some(DeferredUiAction::MessageError {
@@ -4742,6 +4991,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 folder_name,
                 reason,
             } => {
+                let _guard = ModalPromptGuard::enter(state);
                 let desc = if sources.len() == 1 {
                     format!("'{}'", sources[0].display_name())
                 } else {
@@ -4766,6 +5016,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                     )
                 };
+                drop(_guard);
                 if res == IDYES {
                     match delete_paths_permanently_no_follow(&sources) {
                         Ok(_) => {
@@ -4790,6 +5041,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 new_name,
                 expected_id,
             } => {
+                let _guard = ModalPromptGuard::enter(state);
                 let t: Vec<u16> = "Rename\0".encode_utf16().collect();
                 let m: Vec<u16> =
                     "If you change a file name extension, the file might become unusable.\n\nAre you sure you want to change it?\0"
@@ -4803,6 +5055,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                     )
                 };
+                drop(_guard);
                 if res == IDYES {
                     state
                         .borrow_mut()
@@ -4810,6 +5063,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 }
             }
             DeferredUiAction::ConfirmCloseWhileBusy => {
+                let _guard = ModalPromptGuard::enter(state);
                 let t: Vec<u16> = "File operation in progress\0".encode_utf16().collect();
                 let m: Vec<u16> =
                     "A file operation is still running.\n\nPress OK to request cancellation and wait for shutdown, or Cancel to keep the window open.\0"
@@ -4823,6 +5077,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
                     )
                 };
+                drop(_guard);
                 if res == IDOK {
                     let mut inner = state.borrow_mut();
                     if let Some(ref ops) = inner.ops_sta {
@@ -4832,10 +5087,13 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 }
             }
             DeferredUiAction::StartDrag(sources) => {
+                let _guard = ModalPromptGuard::enter(state);
                 start_shell_drag(&sources);
             }
             DeferredUiAction::PickEverythingExe => {
+                let _guard = ModalPromptGuard::enter(state);
                 if let Some(p) = pick_everything_exe(hwnd) {
+                    drop(_guard);
                     let mut inner = state.borrow_mut();
                     inner.settings.everything_mode = EverythingMode::Custom;
                     inner.settings.everything_custom_path = p;
@@ -4849,8 +5107,10 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 }
             }
             DeferredUiAction::PickCompanionExe(app) => {
+                let _guard = ModalPromptGuard::enter(state);
                 let title = format!("Locate {} executable", app.display_name());
                 if let Some(p) = pick_exe_dialog(hwnd, &title) {
+                    drop(_guard);
                     let mut inner = state.borrow_mut();
                     match app {
                         CompanionApp::LightPad => {
@@ -4873,13 +5133,16 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 }
             }
             DeferredUiAction::ShowProperties(path) => {
+                let _guard = ModalPromptGuard::enter(state);
                 let (palette, lp_avail, lf_avail) = {
                     let mut inner = state.borrow_mut();
                     let lp = inner.is_companion_available(CompanionApp::LightPad);
                     let lf = inner.is_companion_available(CompanionApp::LightFrame);
                     (inner.theme.palette, lp, lf)
                 };
-                match show_properties_dialog(hwnd, &path, &palette, lp_avail, lf_avail) {
+                let action_res = show_properties_dialog(hwnd, &path, &palette, lp_avail, lf_avail);
+                drop(_guard);
+                match action_res {
                     PropertiesDialogAction::OpenInLightPad => {
                         let (mode, custom) = {
                             let inner = state.borrow();
@@ -4924,12 +5187,16 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 }
             }
             DeferredUiAction::ConfirmUpdate(info) => {
+                let _guard = ModalPromptGuard::enter(state);
                 let palette = state.borrow().theme.palette;
-                if show_update_dialog(hwnd, &info, &palette) {
+                let accepted = show_update_dialog(hwnd, &info, &palette);
+                drop(_guard);
+                if accepted {
                     state.borrow_mut().start_update_install(info);
                 }
             }
         }
+        flush_win_sync(state);
     }
 }
 
@@ -4963,19 +5230,30 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
             state.borrow_mut().layout_children();
+            flush_win_sync(&state);
             return LRESULT(0);
         }
         WM_PAINT => {
-            state.borrow().paint_chrome();
+            if let Ok(inner) = state.try_borrow() {
+                inner.paint_chrome();
+            } else {
+                let mut ps = PAINTSTRUCT::default();
+                unsafe {
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+            }
             return LRESULT(0);
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0;
-            state.borrow_mut().window_active = active;
-            let lv = state.borrow().listview.hwnd;
-            unsafe {
-                let _ = InvalidateRect(Some(lv), None, false);
+            {
+                let mut inner = state.borrow_mut();
+                inner.window_active = active;
+                inner.pending_sync.repaint_lv = true;
+                inner.pending_sync.repaint_main = true;
             }
+            flush_win_sync(&state);
         }
         WM_SETCURSOR => {
             let mut pt = POINT::default();
@@ -4996,99 +5274,191 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut inner = state.borrow_mut();
-            if inner.dragging_splitter {
-                let new_dip = inner.dpi.dip_width(x).clamp(150, 460);
-                if inner.settings.nav_pane_width_dip != new_dip {
-                    inner.settings.nav_pane_width_dip = new_dip;
-                    inner.dirty_settings.nav_pane_width_dip = true;
-                    inner.layout_children();
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+            let mut need_flush = false;
+            {
+                let mut inner = state.borrow_mut();
+                if inner.dragging_splitter {
+                    let new_dip = inner.dpi.dip_width(x).clamp(150, 460);
+                    if inner.settings.nav_pane_width_dip != new_dip {
+                        inner.settings.nav_pane_width_dip = new_dip;
+                        inner.dirty_settings.nav_pane_width_dip = true;
+                        inner.layout_children();
+                        inner.pending_sync.repaint_main = true;
+                        need_flush = true;
+                    }
+                } else {
+                    let new_hover = inner.chrome.hit_test(x, y);
+                    if new_hover != inner.hover_target {
+                        inner.hover_target = new_hover;
+                        inner.pending_sync.repaint_main = true;
+                        need_flush = true;
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe {
+                            let _ = TrackMouseEvent(&mut tme);
+                        }
                     }
                 }
-                return LRESULT(0);
             }
-            let new_hover = inner.chrome.hit_test(x, y);
-            if new_hover != inner.hover_target {
-                inner.hover_target = new_hover;
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                unsafe {
-                    let _ = TrackMouseEvent(&mut tme);
-                }
+            if need_flush {
+                flush_win_sync(&state);
             }
             return LRESULT(0);
         }
         WM_MOUSELEAVE_MSG => {
-            let mut inner = state.borrow_mut();
-            if inner.hover_target.is_some() {
-                inner.hover_target = None;
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+            let mut need_flush = false;
+            {
+                let mut inner = state.borrow_mut();
+                if inner.hover_target.is_some() {
+                    inner.hover_target = None;
+                    inner.pending_sync.repaint_main = true;
+                    need_flush = true;
                 }
+            }
+            if need_flush {
+                flush_win_sync(&state);
             }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut inner = state.borrow_mut();
-            let sr = inner.splitter_rect;
-            if x >= sr.left && x < sr.right && y >= sr.top && y < sr.bottom {
-                inner.dragging_splitter = true;
+            let mut capture = false;
+            let mut handled = false;
+            {
+                let mut inner = state.borrow_mut();
+                let sr = inner.splitter_rect;
+                if x >= sr.left && x < sr.right && y >= sr.top && y < sr.bottom {
+                    inner.dragging_splitter = true;
+                    capture = true;
+                    handled = true;
+                } else if let Some(target) = inner.chrome.hit_test(x, y) {
+                    handled = true;
+                    match target {
+                        ChromeTarget::Tab(_)
+                        | ChromeTarget::BreadcrumbSegment(_)
+                        | ChromeTarget::BreadcrumbEmptySpace => {
+                            if inner.address_editing && target != ChromeTarget::BreadcrumbEmptySpace
+                            {
+                                inner.set_address_editing(false);
+                            }
+                            inner.activate_chrome_target(&target);
+                        }
+                        _ => {
+                            if inner.address_editing {
+                                inner.set_address_editing(false);
+                            }
+                            let is_enabled = inner
+                                .chrome
+                                .buttons
+                                .iter()
+                                .find(|b| b.target == target)
+                                .is_none_or(|b| b.enabled);
+                            if is_enabled {
+                                inner.pressed_target = Some(target);
+                                capture = true;
+                            }
+                            inner.pending_sync.repaint_main = true;
+                        }
+                    }
+                } else if inner.address_editing {
+                    inner.set_address_editing(false);
+                }
+            }
+            if capture {
                 unsafe {
                     SetCapture(hwnd);
                 }
-                return LRESULT(0);
             }
-            if let Some(target) = inner.chrome.hit_test(x, y) {
-                inner.activate_chrome_target(&target);
-                drop(inner);
-                drain_deferred_ui(&state);
+            drain_deferred_ui(&state);
+            if handled {
                 return LRESULT(0);
-            }
-            if inner.address_editing {
-                inner.set_address_editing(false);
             }
         }
         WM_LBUTTONUP => {
-            let mut inner = state.borrow_mut();
-            if inner.dragging_splitter {
-                inner.dragging_splitter = false;
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut release = false;
+            {
+                let mut inner = state.borrow_mut();
+                if inner.dragging_splitter {
+                    inner.dragging_splitter = false;
+                    release = true;
+                } else if let Some(pressed) = inner.pressed_target.take() {
+                    release = true;
+                    inner.pending_sync.repaint_main = true;
+                    if inner.chrome.hit_test(x, y).as_ref() == Some(&pressed) {
+                        let is_enabled = inner
+                            .chrome
+                            .buttons
+                            .iter()
+                            .find(|b| b.target == pressed)
+                            .is_none_or(|b| b.enabled);
+                        if is_enabled {
+                            inner.activate_chrome_target(&pressed);
+                        }
+                    }
+                }
+            }
+            if release {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+                drain_deferred_ui(&state);
                 return LRESULT(0);
             }
         }
         WM_CAPTURECHANGED => {
-            state.borrow_mut().dragging_splitter = false;
+            let mut need_flush = false;
+            {
+                let mut inner = state.borrow_mut();
+                inner.dragging_splitter = false;
+                if inner.pressed_target.take().is_some() {
+                    inner.pending_sync.repaint_main = true;
+                    need_flush = true;
+                }
+            }
+            if need_flush {
+                flush_win_sync(&state);
+            }
         }
         WM_MBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut inner = state.borrow_mut();
-            if let Some(ChromeTarget::Tab(idx)) = inner.chrome.hit_test(x, y) {
-                inner.close_tab(idx);
+            let mut closed = false;
+            {
+                let mut inner = state.borrow_mut();
+                if let Some(ChromeTarget::Tab(idx)) = inner.chrome.hit_test(x, y) {
+                    inner.close_tab(idx);
+                    closed = true;
+                }
+            }
+            if closed {
+                drain_deferred_ui(&state);
                 return LRESULT(0);
             }
         }
         WM_XBUTTONUP => {
             let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
-            if xb == VK_XBUTTON1.0 {
-                state.borrow_mut().execute_command(Command::Back);
+            if let Some(cmd) = command_for_xbutton(xb) {
+                state.borrow_mut().execute_command(cmd);
                 drain_deferred_ui(&state);
                 return LRESULT(1);
-            } else if xb == VK_XBUTTON2.0 {
-                state.borrow_mut().execute_command(Command::Forward);
+            }
+        }
+        WM_APPCOMMAND_MSG => {
+            let app_cmd = ((lparam.0 >> 16) & 0x0FFF) as usize;
+            let cmd = match app_cmd {
+                APPCOMMAND_BROWSER_BACKWARD => Some(Command::Back),
+                APPCOMMAND_BROWSER_FORWARD => Some(Command::Forward),
+                _ => None,
+            };
+            if let Some(c) = cmd {
+                state.borrow_mut().execute_command(c);
                 drain_deferred_ui(&state);
                 return LRESULT(1);
             }
@@ -5097,7 +5467,8 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let target_hwnd = HWND(wparam.0 as *mut _);
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let pt = if x == -1 && y == -1 {
+            let is_keyboard = x == -1 && y == -1;
+            let pt = if is_keyboard {
                 let mut cp = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut cp);
@@ -5106,16 +5477,81 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             } else {
                 POINT { x, y }
             };
-            let lv = state.borrow().listview.hwnd;
-            let tv = state.borrow().treeview.hwnd;
-            if target_hwnd == lv {
-                state.borrow_mut().prepare_list_context_menu(pt);
-                drain_deferred_ui(&state);
-                return LRESULT(0);
-            } else if target_hwnd == tv {
+            let (lv, tv, list_rect, overlay_p, overlay_s) = {
+                let inner = state.borrow();
+                (
+                    inner.listview.hwnd,
+                    inner.treeview.hwnd,
+                    inner.list_rect,
+                    inner.btn_overlay_primary,
+                    inner.btn_overlay_secondary,
+                )
+            };
+            if target_hwnd == tv {
                 state.borrow_mut().prepare_tree_context_menu(pt);
                 drain_deferred_ui(&state);
                 return LRESULT(0);
+            } else if target_hwnd == lv
+                || target_hwnd == overlay_p
+                || target_hwnd == overlay_s
+                || target_hwnd == hwnd
+            {
+                let mut client_pt = pt;
+                unsafe {
+                    let _ = ScreenToClient(hwnd, &mut client_pt);
+                }
+                let in_list = target_hwnd == lv
+                    || target_hwnd == overlay_p
+                    || target_hwnd == overlay_s
+                    || (is_keyboard && unsafe { GetFocus() } == lv)
+                    || (client_pt.x >= list_rect.left
+                        && client_pt.x < list_rect.right
+                        && client_pt.y >= list_rect.top
+                        && client_pt.y < list_rect.bottom);
+                if in_list {
+                    if target_hwnd == lv && !is_keyboard {
+                        let mut lv_pt = pt;
+                        unsafe {
+                            let _ = ScreenToClient(lv, &mut lv_pt);
+                        }
+                        let mut ht = LVHITTESTINFO {
+                            pt: lv_pt,
+                            ..Default::default()
+                        };
+                        let hit_row = unsafe {
+                            SendMessageW(
+                                lv,
+                                LVM_HITTEST,
+                                None,
+                                Some(LPARAM(&mut ht as *mut _ as isize)),
+                            )
+                            .0
+                        };
+                        let mut inner = state.borrow_mut();
+                        let idx = inner.active_tab;
+                        if hit_row >= 0 {
+                            if let Some(ref mut view) = inner.tabs[idx].committed
+                                && let Some(ei) = view.entry_index_at_row(hit_row as usize)
+                            {
+                                let key = view.snapshot.entry_key(ei);
+                                if !view.selected_keys.contains(&key) {
+                                    view.selected_keys.clear();
+                                    view.selected_keys.insert(key.clone());
+                                    view.focused_key = Some(key);
+                                    inner.sync_active_view_to_listview(false, false);
+                                }
+                            }
+                        } else if let Some(ref mut view) = inner.tabs[idx].committed
+                            && !view.selected_keys.is_empty()
+                        {
+                            view.selected_keys.clear();
+                            inner.sync_active_view_to_listview(false, false);
+                        }
+                    }
+                    state.borrow_mut().prepare_list_context_menu(pt);
+                    drain_deferred_ui(&state);
+                    return LRESULT(0);
+                }
             }
         }
         WM_DPICHANGED => {
@@ -5174,41 +5610,44 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 );
             }
             state.borrow_mut().layout_children();
+            flush_win_sync(&state);
             return LRESULT(0);
         }
         WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
-            let mut inner = state.borrow_mut();
-            let palette = match inner.theme_override {
-                Some(ThemeKind::Dark) => Palette::dark(),
-                Some(ThemeKind::Light) => Palette::light(),
-                Some(ThemeKind::HighContrast) => Palette::high_contrast(),
-                None => Palette::detect(),
-            };
-            apply_immersive_dark_titlebar(hwnd, &palette);
-            inner.theme = ThemeResources::new(palette, inner.dpi.dpi);
-            let row_h = inner.dpi.row_h;
-            let WindowInner {
-                ref listview,
-                ref treeview,
-                ref theme,
-                ..
-            } = *inner;
-            listview.apply_theme(theme);
-            treeview.apply_theme(theme, row_h);
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, true);
-                let _ = InvalidateRect(Some(listview.hwnd), None, true);
-                let _ = InvalidateRect(Some(treeview.hwnd), None, true);
+            {
+                let mut inner = state.borrow_mut();
+                let palette = match inner.theme_override {
+                    Some(ThemeKind::Dark) => Palette::dark(),
+                    Some(ThemeKind::Light) => Palette::light(),
+                    Some(ThemeKind::HighContrast) => Palette::high_contrast(),
+                    None => Palette::detect(),
+                };
+                apply_immersive_dark_titlebar(hwnd, &palette);
+                inner.theme = ThemeResources::new(palette, inner.dpi.dpi);
+                let row_h = inner.dpi.row_h;
+                let WindowInner {
+                    ref listview,
+                    ref treeview,
+                    ref theme,
+                    ..
+                } = *inner;
+                listview.apply_theme(theme);
+                treeview.apply_theme(theme, row_h);
+                inner.pending_sync.repaint_main = true;
+                inner.pending_sync.repaint_lv = true;
+                inner.pending_sync.repaint_tv = true;
             }
+            flush_win_sync(&state);
         }
         WM_CTLCOLOREDIT => {
-            let inner = state.borrow();
-            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
-            unsafe {
-                SetTextColor(hdc, inner.theme.palette.text);
-                windows::Win32::Graphics::Gdi::SetBkColor(hdc, inner.theme.palette.input_bg);
+            if let Ok(inner) = state.try_borrow() {
+                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+                unsafe {
+                    SetTextColor(hdc, inner.theme.palette.text);
+                    windows::Win32::Graphics::Gdi::SetBkColor(hdc, inner.theme.palette.input_bg);
+                }
+                return LRESULT(inner.theme.brush_input.0 as isize);
             }
-            return LRESULT(inner.theme.brush_input.0 as isize);
         }
         WM_APP_WAKE => {
             let jobs = Rc::clone(&state.borrow().jobs);
@@ -5225,6 +5664,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if more {
                 jobs.schedule_more_drain();
             }
+            drain_deferred_ui(&state);
             return LRESULT(0);
         }
         windows::Win32::UI::WindowsAndMessaging::WM_TIMER => {
@@ -5233,21 +5673,20 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 unsafe {
                     let _ = KillTimer(Some(hwnd), IDT_PENDING_OVERLAY);
                 }
-                let mut inner = state.borrow_mut();
-                let focus_btn = if let Some(ref mut pend) = inner.active_tab_mut().pending {
-                    pend.show_overlay = true;
-                    pend.focus_was_in_list
-                } else {
-                    false
-                };
-                inner.refresh_chrome_and_overlays();
-                if focus_btn {
-                    let btn = inner.btn_overlay_primary;
-                    drop(inner);
-                    unsafe {
-                        let _ = SetFocus(Some(btn));
+                {
+                    let mut inner = state.borrow_mut();
+                    let focus_btn = if let Some(ref mut pend) = inner.active_tab_mut().pending {
+                        pend.show_overlay = true;
+                        pend.focus_was_in_list
+                    } else {
+                        false
+                    };
+                    inner.refresh_chrome_and_overlays();
+                    if focus_btn {
+                        inner.pending_sync.focus_target = Some(inner.btn_overlay_primary);
                     }
                 }
+                flush_win_sync(&state);
                 return LRESULT(0);
             } else if id == IDT_FILTER_DEBOUNCE {
                 unsafe {
@@ -5255,9 +5694,11 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 }
                 let text = get_window_text_string(state.borrow().edit_filter);
                 state.borrow_mut().apply_filter_text(text);
+                flush_win_sync(&state);
                 return LRESULT(0);
             } else if id == IDT_BENCH_STEP {
                 state.borrow_mut().run_next_bench_action();
+                drain_deferred_ui(&state);
                 return LRESULT(0);
             } else if id == IDT_BENCH_EXIT {
                 unsafe {
@@ -5313,6 +5754,26 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     }
                 }
                 return LRESULT(0);
+            } else if id == IDC_EDIT_INLINE && code == EN_KILLFOCUS_CODE {
+                let should_commit = {
+                    let inner = state.borrow();
+                    !inner.in_modal_prompt && inner.inline_mode.is_some()
+                };
+                if should_commit {
+                    state.borrow_mut().commit_inline_edit_inner();
+                    drain_deferred_ui(&state);
+                }
+                return LRESULT(0);
+            } else if id == IDC_EDIT_ADDRESS && code == EN_KILLFOCUS_CODE {
+                let should_close = {
+                    let inner = state.borrow();
+                    !inner.in_modal_prompt && inner.address_editing
+                };
+                if should_close {
+                    state.borrow_mut().set_address_editing(false);
+                    flush_win_sync(&state);
+                }
+                return LRESULT(0);
             }
         }
         WM_NOTIFY => {
@@ -5336,19 +5797,17 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
         }
         WM_CLIPBOARDUPDATE_MSG => {
-            let mut inner = state.borrow_mut();
-            if inner.self_clipboard_write {
-                inner.self_clipboard_write = false;
-            } else if !inner.cut_paths.is_empty() {
-                inner.cut_paths.clear();
-                let lv = inner.listview.hwnd;
-                unsafe {
-                    let _ = InvalidateRect(Some(lv), None, false);
+            {
+                let mut inner = state.borrow_mut();
+                if inner.self_clipboard_write {
+                    inner.self_clipboard_write = false;
+                } else if !inner.cut_paths.is_empty() {
+                    inner.cut_paths.clear();
+                    inner.pending_sync.repaint_lv = true;
                 }
+                inner.refresh_chrome_only();
             }
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+            flush_win_sync(&state);
             return LRESULT(0);
         }
         WM_APP_DEFER_INIT => {
@@ -5478,7 +5937,9 @@ unsafe fn handle_treeview_notify(
         }
         TVN_SELCHANGEDW => {
             let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
-            let mut inner = state.borrow_mut();
+            let Ok(mut inner) = state.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             if inner.treeview.suppressing_sel {
                 return LRESULT(0);
             }
@@ -5530,17 +5991,12 @@ unsafe fn handle_treeview_notify(
             }
             LRESULT(0)
         }
-        NM_RCLICK => {
-            let mut pt = POINT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-            }
-            state.borrow_mut().prepare_tree_context_menu(pt);
-            LRESULT(0)
-        }
+        NM_RCLICK => LRESULT(0),
         NM_CUSTOMDRAW => {
             let cd = unsafe { &mut *(lparam.0 as *mut NMTVCUSTOMDRAW) };
-            let inner = state.borrow();
+            let Ok(inner) = state.try_borrow() else {
+                return LRESULT(windows::Win32::UI::Controls::CDRF_DODEFAULT as isize);
+            };
             LRESULT(inner.treeview.handle_custom_draw(cd, &inner.theme))
         }
         _ => LRESULT(0),
@@ -5557,7 +6013,9 @@ unsafe fn handle_listview_notify(
     match code {
         LVN_GETDISPINFOW => {
             let disp = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
-            let mut inner = state.borrow_mut();
+            let Ok(mut inner) = state.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let dpi = inner.dpi.dpi;
             let jobs = Rc::clone(&inner.jobs);
             let WindowInner {
@@ -5574,7 +6032,9 @@ unsafe fn handle_listview_notify(
         }
         LVN_ODCACHEHINT => {
             let hint = unsafe { &*(lparam.0 as *const NMLVCACHEHINT) };
-            let mut inner = state.borrow_mut();
+            let Ok(mut inner) = state.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let dpi = inner.dpi.dpi;
             let jobs = Rc::clone(&inner.jobs);
             let WindowInner {
@@ -5591,7 +6051,9 @@ unsafe fn handle_listview_notify(
         }
         LVN_ODFINDITEMW => {
             let find = unsafe { &*(lparam.0 as *const NMLVFINDITEMW) };
-            let inner = state.borrow();
+            let Ok(inner) = state.try_borrow() else {
+                return LRESULT(-1);
+            };
             if let Some(ref view) = inner.active_tab().committed {
                 return LRESULT(inner.listview.handle_od_find_item(find, view));
             }
@@ -5599,7 +6061,9 @@ unsafe fn handle_listview_notify(
         }
         LVN_ODSTATECHANGED => {
             let od = unsafe { &*(lparam.0 as *const NMLVODSTATECHANGE) };
-            let mut inner = state.borrow_mut();
+            let Ok(mut inner) = state.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             if inner.listview.suppressing_sel_events {
                 return LRESULT(0);
             }
@@ -5612,14 +6076,14 @@ unsafe fn handle_listview_notify(
             if let Some(ref mut view) = tabs[idx].committed {
                 listview.handle_od_state_changed(od, view);
             }
-            unsafe {
-                let _ = InvalidateRect(Some(inner.hwnd), None, false);
-            }
+            inner.refresh_chrome_only();
             LRESULT(0)
         }
         LVN_ITEMCHANGED => {
             let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-            let mut inner = state.borrow_mut();
+            let Ok(mut inner) = state.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             if inner.listview.suppressing_sel_events {
                 return LRESULT(0);
             }
@@ -5650,9 +6114,7 @@ unsafe fn handle_listview_notify(
                     }
                 }
             }
-            unsafe {
-                let _ = InvalidateRect(Some(inner.hwnd), None, false);
-            }
+            inner.refresh_chrome_only();
             LRESULT(0)
         }
         LVN_COLUMNCLICK => {
@@ -5682,60 +6144,12 @@ unsafe fn handle_listview_notify(
             }
             LRESULT(0)
         }
-        NM_RCLICK => {
-            // Right-click on unselected row selects it; right-click inside selection preserves it (SPEC §2)
-            let mut pt = POINT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-            }
-            let mut client_pt = pt;
-            let lv_hwnd = state.borrow().listview.hwnd;
-            unsafe {
-                let _ = ScreenToClient(lv_hwnd, &mut client_pt);
-            }
-            let mut ht = LVHITTESTINFO {
-                pt: client_pt,
-                ..Default::default()
-            };
-            let hit_row = unsafe {
-                SendMessageW(
-                    lv_hwnd,
-                    LVM_HITTEST,
-                    None,
-                    Some(LPARAM(&mut ht as *mut _ as isize)),
-                )
-                .0
-            };
-            if hit_row >= 0 {
-                let mut inner = state.borrow_mut();
-                let idx = inner.active_tab;
-                if let Some(ref mut view) = inner.tabs[idx].committed
-                    && let Some(ei) = view.entry_index_at_row(hit_row as usize)
-                {
-                    let key = view.snapshot.entry_key(ei);
-                    if !view.selected_keys.contains(&key) {
-                        view.selected_keys.clear();
-                        view.selected_keys.insert(key.clone());
-                        view.focused_key = Some(key);
-                        let view_c = view.clone();
-                        inner.listview.sync_selection_from_model(&view_c);
-                    }
-                }
-            } else {
-                let mut inner = state.borrow_mut();
-                let idx = inner.active_tab;
-                if let Some(ref mut view) = inner.tabs[idx].committed {
-                    view.selected_keys.clear();
-                    let view_c = view.clone();
-                    inner.listview.sync_selection_from_model(&view_c);
-                }
-            }
-            state.borrow_mut().prepare_list_context_menu(pt);
-            LRESULT(0)
-        }
+        NM_RCLICK => LRESULT(0),
         NM_CUSTOMDRAW => {
             let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
-            let inner = state.borrow();
+            let Ok(inner) = state.try_borrow() else {
+                return LRESULT(windows::Win32::UI::Controls::CDRF_DODEFAULT as isize);
+            };
             let list_focus = unsafe { GetFocus() == inner.listview.hwnd } && inner.window_active;
             let res = inner.listview.handle_custom_draw(
                 cd,
@@ -5788,5 +6202,330 @@ pub fn try_handle_listview_middle_click(app: &AppWindow, msg_hwnd: HWND, lparam:
         middle_click_folder_location(&view.location, view.snapshot.name_slice(ei))
     };
     app.state.borrow_mut().open_tab(target, false);
+    drain_deferred_ui(&app.state);
     true
+}
+
+pub fn format_window_title(loc: &Location) -> String {
+    format!("{} - LightCommander", loc.edit_string())
+}
+
+pub fn command_for_xbutton(xbutton: u16) -> Option<Command> {
+    match xbutton {
+        1 => Some(Command::Back),
+        2 => Some(Command::Forward),
+        _ => None,
+    }
+}
+
+fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
+    let (
+        hwnd_main,
+        hwnd_lv,
+        hwnd_tv,
+        hwnd_address,
+        hwnd_filter,
+        hwnd_inline,
+        hwnd_overlay_p,
+        hwnd_overlay_s,
+        hwnd_tooltip,
+        old_tip_count,
+        list_view_intended_visible,
+        sync,
+    ) = {
+        let mut inner = state.borrow_mut();
+        if inner.pending_sync.is_empty() {
+            return;
+        }
+        let sync = std::mem::take(&mut inner.pending_sync);
+        (
+            inner.hwnd,
+            inner.listview.hwnd,
+            inner.treeview.hwnd,
+            inner.edit_address,
+            inner.edit_filter,
+            inner.edit_inline,
+            inner.btn_overlay_primary,
+            inner.btn_overlay_secondary,
+            inner.tooltip,
+            inner.tooltip_count,
+            inner.list_view_intended_visible,
+            sync,
+        )
+    };
+
+    if let Some(title) = sync.title {
+        let w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(hwnd_main, PCWSTR(w.as_ptr()));
+        }
+    }
+
+    if let Some(addr_text) = sync.address_edit_text {
+        let w: Vec<u16> = addr_text.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(hwnd_address, PCWSTR(w.as_ptr()));
+        }
+    }
+
+    if let Some(lay) = sync.layout {
+        let pos_show = |h: HWND, r: RECT, top: bool| {
+            let w = (r.right - r.left).max(0);
+            let h_px = (r.bottom - r.top).max(0);
+            let insert_after = if top { Some(HWND_TOP) } else { None };
+            let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            if !top {
+                flags |= SWP_NOZORDER;
+            }
+            unsafe {
+                let _ = SetWindowPos(h, insert_after, r.left, r.top, w, h_px, flags);
+            }
+        };
+
+        if let Some(tr) = lay.tree_rect {
+            pos_show(hwnd_tv, tr, false);
+        } else {
+            show_hwnd(hwnd_tv, false);
+        }
+
+        move_hwnd(
+            hwnd_lv,
+            lay.lv_rect.left,
+            lay.lv_rect.top,
+            lay.lv_rect.right - lay.lv_rect.left,
+            lay.lv_rect.bottom - lay.lv_rect.top,
+        );
+        if sync.lv_visible.is_none() {
+            show_hwnd(hwnd_lv, list_view_intended_visible);
+        }
+
+        if let Some(ar) = lay.addr_rect {
+            pos_show(hwnd_address, ar, true);
+        } else {
+            show_hwnd(hwnd_address, false);
+        }
+
+        if let Some(fr) = lay.filter_rect {
+            pos_show(hwnd_filter, fr, false);
+        } else {
+            show_hwnd(hwnd_filter, false);
+        }
+
+        move_hwnd(
+            hwnd_overlay_p,
+            lay.overlay_primary_rect.left,
+            lay.overlay_primary_rect.top,
+            lay.overlay_primary_rect.right - lay.overlay_primary_rect.left,
+            lay.overlay_primary_rect.bottom - lay.overlay_primary_rect.top,
+        );
+        move_hwnd(
+            hwnd_overlay_s,
+            lay.overlay_secondary_rect.left,
+            lay.overlay_secondary_rect.top,
+            lay.overlay_secondary_rect.right - lay.overlay_secondary_rect.left,
+            lay.overlay_secondary_rect.bottom - lay.overlay_secondary_rect.top,
+        );
+
+        if !lay.filter_cue.is_empty() {
+            let cw: Vec<u16> = lay.filter_cue.encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd_filter,
+                    EM_SETCUEBANNER_MSG,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(cw.as_ptr() as isize)),
+                );
+            }
+        }
+
+        apply_column_widths(hwnd_lv, &lay.col_widths);
+
+        let new_count = lay.buttons_for_tips.len();
+        for (idx, (rect, tip)) in lay.buttons_for_tips.into_iter().enumerate() {
+            let mut w: Vec<u16> = tip.encode_utf16().chain(Some(0)).collect();
+            let ti = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_SUBCLASS,
+                hwnd: hwnd_main,
+                uId: idx + 1,
+                rect,
+                lpszText: PWSTR(w.as_mut_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                if idx < old_tip_count {
+                    let _ = SendMessageW(
+                        hwnd_tooltip,
+                        TTM_NEWTOOLRECTW,
+                        None,
+                        Some(LPARAM(&ti as *const _ as isize)),
+                    );
+                    let _ = SendMessageW(
+                        hwnd_tooltip,
+                        TTM_UPDATETIPTEXTW,
+                        None,
+                        Some(LPARAM(&ti as *const _ as isize)),
+                    );
+                } else {
+                    let _ = SendMessageW(
+                        hwnd_tooltip,
+                        TTM_ADDTOOLW,
+                        None,
+                        Some(LPARAM(&ti as *const _ as isize)),
+                    );
+                }
+            }
+        }
+        for idx in new_count..old_tip_count {
+            let ti = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                hwnd: hwnd_main,
+                uId: idx + 1,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd_tooltip,
+                    TTM_DELTOOLW,
+                    None,
+                    Some(LPARAM(&ti as *const _ as isize)),
+                );
+            }
+        }
+        state.borrow_mut().tooltip_count = new_count;
+    }
+
+    if let Some(vis) = sync.lv_visible {
+        unsafe {
+            let _ = ShowWindow(hwnd_lv, if vis { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    if let Some((label, vis)) = sync.overlay_primary {
+        let w: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(hwnd_overlay_p, PCWSTR(w.as_ptr()));
+            let _ = ShowWindow(hwnd_overlay_p, if vis { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    if let Some((label, vis)) = sync.overlay_secondary {
+        let w: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(hwnd_overlay_s, PCWSTR(w.as_ptr()));
+            let _ = ShowWindow(hwnd_overlay_s, if vis { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    if let Some(lv_sync) = sync.lv_sync {
+        if let Some(sort) = lv_sync.sort {
+            apply_sort_header(hwnd_lv, sort);
+        }
+        state.borrow_mut().listview.suppressing_sel_events = true;
+        apply_virtual_count_and_selection(
+            hwnd_lv,
+            lv_sync.count,
+            lv_sync.invalidate,
+            lv_sync.reset_scroll,
+            lv_sync.selection.as_ref(),
+        );
+        state.borrow_mut().listview.suppressing_sel_events = false;
+    }
+
+    if sync.inline_hide {
+        unsafe {
+            let _ = ShowWindow(hwnd_inline, SW_HIDE);
+        }
+    }
+
+    if let Some((rect, initial_text, sel_start, sel_end)) = sync.inline_show {
+        let w: Vec<u16> = initial_text.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(hwnd_inline, PCWSTR(w.as_ptr()));
+            let _ = SetWindowPos(
+                hwnd_inline,
+                Some(HWND_TOP),
+                rect.left,
+                rect.top,
+                (rect.right - rect.left).max(16),
+                (rect.bottom - rect.top).max(16),
+                SWP_SHOWWINDOW,
+            );
+            let _ = SetFocus(Some(hwnd_inline));
+            let _ = SendMessageW(
+                hwnd_inline,
+                EM_SETSEL_MSG,
+                Some(WPARAM(sel_start)),
+                Some(LPARAM(sel_end as isize)),
+            );
+        }
+    }
+
+    if let Some(focus_hwnd) = sync.focus_target {
+        unsafe {
+            let _ = SetFocus(Some(focus_hwnd));
+            if focus_hwnd == hwnd_address {
+                let _ = SendMessageW(
+                    hwnd_address,
+                    EM_SETSEL_MSG,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(-1)),
+                );
+            }
+        }
+    }
+
+    if sync.repaint_main {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd_main), None, false);
+        }
+    }
+    if sync.repaint_lv {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd_lv), None, false);
+        }
+    }
+    if sync.repaint_tv {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd_tv), None, false);
+        }
+    }
+    if sync.repaint_filter {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd_filter), None, false);
+        }
+    }
+    if sync.force_update_window {
+        unsafe {
+            let _ = UpdateWindow(hwnd_main);
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_helper_tests {
+    use super::*;
+    use crate::model::location::WidePath;
+
+    #[test]
+    fn title_shows_full_path_and_this_pc() {
+        assert_eq!(
+            format_window_title(&Location::ThisPc),
+            "This PC - LightCommander"
+        );
+        assert_eq!(
+            format_window_title(&Location::FsPath(WidePath::from_str_lossless(
+                r"D:\Backup\AppData\npm-cache"
+            ))),
+            r"D:\Backup\AppData\npm-cache - LightCommander"
+        );
+    }
+
+    #[test]
+    fn xbutton_maps_back_and_forward() {
+        assert_eq!(command_for_xbutton(1), Some(Command::Back));
+        assert_eq!(command_for_xbutton(2), Some(Command::Forward));
+        assert_eq!(command_for_xbutton(0), None);
+        assert_eq!(command_for_xbutton(5), None);
+    }
 }
