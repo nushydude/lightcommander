@@ -1,15 +1,15 @@
 use crate::model::location::WidePath;
-use crate::shell::file_ops::delete_paths_permanently_no_follow;
+use crate::shell::file_ops::{FileIdentity, capture_file_identity};
 use crate::shell::ops_sta::{ItemOutcome, ItemStatus, WriteRequest, WriteResult, WriteVerb};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, FILETIME, HANDLE, HWND, LPARAM,
-    WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_NO_MORE_FILES, FILETIME,
+    GetLastError, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
-    CREATE_ALWAYS, CreateDirectoryW, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_BEGIN,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
@@ -89,6 +89,8 @@ struct ConflictSlot {
 pub struct TransferControl {
     cancel: AtomicBool,
     paused: AtomicBool,
+    #[cfg(test)]
+    pause_before_commit: AtomicBool,
     pause_mu: Mutex<bool>,
     pause_cv: Condvar,
     conflict_mu: Mutex<ConflictSlot>,
@@ -101,6 +103,8 @@ impl TransferControl {
         Arc::new(Self {
             cancel: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            #[cfg(test)]
+            pause_before_commit: AtomicBool::new(false),
             pause_mu: Mutex::new(false),
             pause_cv: Condvar::new(),
             conflict_mu: Mutex::new(ConflictSlot::default()),
@@ -412,16 +416,147 @@ fn query_file_meta(path: &WidePath) -> (u64, u64) {
     (0, 0)
 }
 
-fn clear_readonly_hidden_system(path: &WidePath) {
-    let ext = path.to_extended_wide_z();
-    let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
-    if attrs != INVALID_FILE_ATTRIBUTES {
-        let mask = FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
-        if (attrs & mask) != 0 {
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn create_staging_file(dest_dir: &WidePath) -> std::result::Result<(WidePath, HandleGuard), i32> {
+    let pid = std::process::id();
+    let mut last_err = ERROR_FILE_EXISTS.0 as i32;
+    for _ in 0..64 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_name = format!(".lc-stage-{pid}-{seq}.tmp");
+        let stage_u16: Vec<u16> = stage_name.encode_utf16().collect();
+        let stage_path = dest_dir.join_child(&stage_u16);
+        let stage_ext = stage_path.to_extended_wide_z();
+        match unsafe {
+            CreateFileW(
+                PCWSTR(stage_ext.as_ptr()),
+                FILE_GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        } {
+            Ok(h) if !h.is_invalid() => return Ok((stage_path, HandleGuard(h))),
+            Ok(_) => return Err(5),
+            Err(e) => {
+                last_err = e.code().0;
+                let we = WIN32_ERROR((e.code().0 as u32) & 0xFFFF);
+                if we == ERROR_FILE_EXISTS || we == ERROR_ALREADY_EXISTS {
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn commit_replace_file(
+    src_or_stage_ext: &[u16],
+    target: &WidePath,
+    target_ext: &[u16],
+    expected_dst_id: Option<FileIdentity>,
+) -> std::result::Result<(), (ItemStatus, Option<String>)> {
+    let tgt_attrs = unsafe { GetFileAttributesW(PCWSTR(target_ext.as_ptr())) };
+    if tgt_attrs != INVALID_FILE_ATTRIBUTES && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err((
+            ItemStatus::Failed(5),
+            Some(format!(
+                "Cannot replace directory '{}' with a file.",
+                target.display_name()
+            )),
+        ));
+    }
+    let current_id = capture_file_identity(target);
+    if expected_dst_id.is_none() || current_id != expected_dst_id {
+        return Err((
+            ItemStatus::Failed(ERROR_ALREADY_EXISTS.0 as i32),
+            Some(format!(
+                "Destination '{}' changed after conflict confirmation.",
+                target.display_name()
+            )),
+        ));
+    }
+    let mask = FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+    let cleared = tgt_attrs != INVALID_FILE_ATTRIBUTES && (tgt_attrs & mask) != 0;
+    if cleared {
+        unsafe {
+            let _ = SetFileAttributesW(
+                PCWSTR(target_ext.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES((tgt_attrs & !mask) | FILE_ATTRIBUTE_NORMAL.0),
+            );
+        }
+    }
+    if let Err(e) = unsafe {
+        MoveFileExW(
+            PCWSTR(src_or_stage_ext.as_ptr()),
+            PCWSTR(target_ext.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    } {
+        if cleared {
             unsafe {
                 let _ = SetFileAttributesW(
-                    PCWSTR(ext.as_ptr()),
-                    FILE_FLAGS_AND_ATTRIBUTES((attrs & !mask) | FILE_ATTRIBUTE_NORMAL.0),
+                    PCWSTR(target_ext.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(tgt_attrs),
+                );
+            }
+        }
+        return Err((ItemStatus::Failed(e.code().0), None));
+    }
+    Ok(())
+}
+
+fn move_unique_keep_both(
+    src_or_stage_ext: &[u16],
+    dest_dir: &WidePath,
+    name: &str,
+    is_dir: bool,
+    initial_target: Option<WidePath>,
+) -> std::result::Result<WidePath, i32> {
+    let mut last_err = ERROR_ALREADY_EXISTS.0 as i32;
+    let mut candidate =
+        initial_target.unwrap_or_else(|| suggest_unique_copy_name(dest_dir, name, is_dir));
+    for attempt in 0..64 {
+        if attempt > 0 {
+            candidate = suggest_unique_copy_name(dest_dir, name, is_dir);
+        }
+        let cand_ext = candidate.to_extended_wide_z();
+        match unsafe {
+            MoveFileExW(
+                PCWSTR(src_or_stage_ext.as_ptr()),
+                PCWSTR(cand_ext.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        } {
+            Ok(()) => return Ok(candidate),
+            Err(e) => {
+                last_err = e.code().0;
+                let we = WIN32_ERROR((e.code().0 as u32) & 0xFFFF);
+                if we == ERROR_ALREADY_EXISTS || we == ERROR_FILE_EXISTS {
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn apply_preserved_attrs(target_ext: &[u16], src_attrs: u32) {
+    if src_attrs != INVALID_FILE_ATTRIBUTES {
+        let preserve_mask = FILE_ATTRIBUTE_READONLY.0
+            | FILE_ATTRIBUTE_HIDDEN.0
+            | FILE_ATTRIBUTE_SYSTEM.0
+            | FILE_ATTRIBUTE_ARCHIVE.0;
+        let safe_attrs = src_attrs & preserve_mask;
+        if safe_attrs != 0 {
+            unsafe {
+                let _ = SetFileAttributesW(
+                    PCWSTR(target_ext.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(safe_attrs),
                 );
             }
         }
@@ -564,10 +699,20 @@ impl<'a> TransferCtx<'a> {
     }
 
     fn resolve_conflict(&mut self, src: &WidePath, dst: &WidePath) -> ConflictResolution {
+        let (src_size, src_ft) = query_file_meta(src);
+        self.resolve_conflict_with_meta(src, dst, src_size, src_ft)
+    }
+
+    fn resolve_conflict_with_meta(
+        &mut self,
+        src: &WidePath,
+        dst: &WidePath,
+        src_size: u64,
+        src_ft: u64,
+    ) -> ConflictResolution {
         if let Some(res) = self.remembered_conflict {
             return res;
         }
-        let (src_size, src_ft) = query_file_meta(src);
         let (dst_size, dst_ft) = query_file_meta(dst);
         let prompt = ConflictPrompt {
             file_name: src.display_name(),
@@ -636,6 +781,10 @@ impl<'a> TransferCtx<'a> {
                     self.publish_progress(TransferPhase::Scanning, &disp, 0, 0, false);
                 }
                 if unsafe { FindNextFileW(handle, &mut find) }.is_err() {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_FILES {
+                        return Err(err.0 as i32);
+                    }
                     break;
                 }
             }
@@ -653,50 +802,31 @@ impl<'a> TransferCtx<'a> {
         src: &WidePath,
         dest_dir: &WidePath,
         dest_file_initial: &WidePath,
-    ) -> ItemStatus {
+    ) -> (ItemStatus, Option<WidePath>, Option<String>) {
         if self.wait_pause_or_cancel() {
-            return ItemStatus::Cancelled;
-        }
-        let name = src.display_name();
-        let mut target = if self.rename_on_collision {
-            suggest_unique_copy_name(dest_dir, &name, false)
-        } else {
-            dest_file_initial.clone()
-        };
-
-        if !self.rename_on_collision && path_exists_any(&target) {
-            match self.resolve_conflict(src, &target) {
-                ConflictResolution::Replace => {
-                    let tgt_ext = target.to_extended_wide_z();
-                    let tgt_attrs = unsafe { GetFileAttributesW(PCWSTR(tgt_ext.as_ptr())) };
-                    if tgt_attrs != INVALID_FILE_ATTRIBUTES
-                        && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
-                    {
-                        if delete_paths_permanently_no_follow(std::slice::from_ref(&target))
-                            .is_err()
-                        {
-                            return ItemStatus::Failed(5);
-                        }
-                    } else {
-                        clear_readonly_hidden_system(&target);
-                    }
-                }
-                ConflictResolution::Skip => {
-                    let (sz, _) = query_file_meta(src);
-                    self.files_done += 1;
-                    self.bytes_done += sz;
-                    self.publish_progress(TransferPhase::Transferring, &name, sz, sz, true);
-                    return ItemStatus::Skipped;
-                }
-                ConflictResolution::KeepBoth => {
-                    target = suggest_unique_copy_name(dest_dir, &name, false);
-                }
-                ConflictResolution::Cancel => return ItemStatus::Cancelled,
-            }
+            return (ItemStatus::Cancelled, None, None);
         }
 
+        // Open source and read metadata BEFORE mutating or deleting anything at destination.
         let src_ext = src.to_extended_wide_z();
         let src_attrs = unsafe { GetFileAttributesW(PCWSTR(src_ext.as_ptr())) };
+        if src_attrs == INVALID_FILE_ATTRIBUTES {
+            let code = unsafe { GetLastError() }.0.max(2) as i32;
+            return (ItemStatus::Failed(code), None, None);
+        }
+        if (src_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            || (src_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+        {
+            return (
+                ItemStatus::Failed(5),
+                None,
+                Some(format!(
+                    "Cannot copy reparse point or directory '{}' as a file.",
+                    src.display_name()
+                )),
+            );
+        }
+
         let src_handle = unsafe {
             CreateFileW(
                 PCWSTR(src_ext.as_ptr()),
@@ -710,14 +840,16 @@ impl<'a> TransferCtx<'a> {
         };
         let src_h = match src_handle {
             Ok(h) if !h.is_invalid() => HandleGuard(h),
-            Ok(_) => return ItemStatus::Failed(2),
-            Err(e) => return ItemStatus::Failed(e.code().0),
+            Ok(_) => return (ItemStatus::Failed(2), None, None),
+            Err(e) => return (ItemStatus::Failed(e.code().0), None, None),
         };
 
         let mut file_size_i64 = 0i64;
         if unsafe { GetFileSizeEx(src_h.0, &mut file_size_i64) }.is_err() {
-            return ItemStatus::Failed(
-                unsafe { windows::Win32::Foundation::GetLastError() }.0 as i32,
+            return (
+                ItemStatus::Failed(unsafe { GetLastError() }.0 as i32),
+                None,
+                None,
             );
         }
         let file_size = file_size_i64.max(0) as u64;
@@ -734,95 +866,161 @@ impl<'a> TransferCtx<'a> {
             )
         }
         .is_ok();
+        let src_mtime_u64 = if has_times {
+            ((ft_write.dwHighDateTime as u64) << 32) | (ft_write.dwLowDateTime as u64)
+        } else {
+            0
+        };
 
-        let dst_ext = target.to_extended_wide_z();
-        let dst_handle = unsafe {
-            CreateFileW(
-                PCWSTR(dst_ext.as_ptr()),
-                FILE_GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
+        let name = src.display_name();
+        let mut target = if self.rename_on_collision {
+            suggest_unique_copy_name(dest_dir, &name, false)
+        } else {
+            dest_file_initial.clone()
         };
-        let dst_h = match dst_handle {
-            Ok(h) if !h.is_invalid() => h,
-            Ok(_) => return ItemStatus::Failed(5),
-            Err(e) => return ItemStatus::Failed(e.code().0),
+        let mut keep_both_mode = self.rename_on_collision;
+        let mut replace_mode = false;
+        let mut expected_dst_id: Option<FileIdentity> = None;
+
+        if !self.rename_on_collision && path_exists_any(&target) {
+            let tgt_ext = target.to_extended_wide_z();
+            let tgt_attrs = unsafe { GetFileAttributesW(PCWSTR(tgt_ext.as_ptr())) };
+            let tgt_is_dir = tgt_attrs != INVALID_FILE_ATTRIBUTES
+                && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let dst_id_at_prompt = if !tgt_is_dir {
+                capture_file_identity(&target)
+            } else {
+                None
+            };
+
+            match self.resolve_conflict_with_meta(src, &target, file_size, src_mtime_u64) {
+                ConflictResolution::Replace => {
+                    if tgt_is_dir {
+                        return (
+                            ItemStatus::Failed(5),
+                            None,
+                            Some(format!(
+                                "Cannot replace directory '{}' with a file.",
+                                target.display_name()
+                            )),
+                        );
+                    }
+                    if dst_id_at_prompt.is_none() {
+                        return (
+                            ItemStatus::Failed(5),
+                            None,
+                            Some(format!(
+                                "Could not capture destination identity for '{}'.",
+                                target.display_name()
+                            )),
+                        );
+                    }
+                    replace_mode = true;
+                    expected_dst_id = dst_id_at_prompt;
+                }
+                ConflictResolution::Skip => {
+                    self.files_done += 1;
+                    self.bytes_done += file_size;
+                    self.publish_progress(
+                        TransferPhase::Transferring,
+                        &name,
+                        file_size,
+                        file_size,
+                        true,
+                    );
+                    return (ItemStatus::Skipped, None, None);
+                }
+                ConflictResolution::KeepBoth => {
+                    keep_both_mode = true;
+                    target = suggest_unique_copy_name(dest_dir, &name, false);
+                }
+                ConflictResolution::Cancel => return (ItemStatus::Cancelled, None, None),
+            }
+        }
+
+        // Stage bytes into an exclusively created temp file beside the destination.
+        let (staging_path, staging_guard) = match create_staging_file(dest_dir) {
+            Ok(pair) => pair,
+            Err(code) => return (ItemStatus::Failed(code), None, None),
         };
+        let staging_ext = staging_path.to_extended_wide_z();
 
         let mut aborted_or_err: Option<ItemStatus> = None;
         let mut cur_written = 0u64;
 
         {
-            let dst_guard = HandleGuard(dst_h);
+            let dst_guard = staging_guard;
 
-            // Pre-allocate destination file extents cleanly to reduce fragmentation on large copies.
             if file_size > 0
                 && unsafe { SetFilePointerEx(dst_guard.0, file_size as i64, None, FILE_BEGIN) }
                     .is_ok()
-                && unsafe { SetEndOfFile(dst_guard.0) }.is_ok()
             {
+                if let Err(e) = unsafe { SetEndOfFile(dst_guard.0) } {
+                    let we = (e.code().0 as u32) & 0xFFFF;
+                    if we == 112 || we == 39 {
+                        aborted_or_err = Some(ItemStatus::Failed(e.code().0));
+                    }
+                }
                 let _ = unsafe { SetFilePointerEx(dst_guard.0, 0, None, FILE_BEGIN) };
             }
 
-            self.publish_progress(TransferPhase::Transferring, &name, 0, file_size, true);
+            if aborted_or_err.is_none() {
+                self.publish_progress(TransferPhase::Transferring, &name, 0, file_size, true);
 
-            loop {
-                if self.wait_pause_or_cancel() {
-                    aborted_or_err = Some(ItemStatus::Cancelled);
-                    break;
-                }
-                let mut n_read = 0u32;
-                let read_res =
-                    unsafe { ReadFile(src_h.0, Some(&mut self.buf), Some(&mut n_read), None) };
-                if let Err(e) = read_res {
-                    aborted_or_err = Some(ItemStatus::Failed(e.code().0));
-                    break;
-                }
-                if n_read == 0 {
-                    break;
-                }
-
-                let mut off = 0usize;
-                let total_chunk = n_read as usize;
-                while off < total_chunk {
+                loop {
                     if self.wait_pause_or_cancel() {
                         aborted_or_err = Some(ItemStatus::Cancelled);
                         break;
                     }
-                    let mut n_written = 0u32;
-                    let write_res = unsafe {
-                        WriteFile(
-                            dst_guard.0,
-                            Some(&self.buf[off..total_chunk]),
-                            Some(&mut n_written),
-                            None,
-                        )
-                    };
-                    if let Err(e) = write_res {
+                    let mut n_read = 0u32;
+                    let read_res =
+                        unsafe { ReadFile(src_h.0, Some(&mut self.buf), Some(&mut n_read), None) };
+                    if let Err(e) = read_res {
                         aborted_or_err = Some(ItemStatus::Failed(e.code().0));
                         break;
                     }
-                    if n_written == 0 {
-                        aborted_or_err = Some(ItemStatus::Failed(29));
+                    if n_read == 0 {
                         break;
                     }
-                    off += n_written as usize;
-                    cur_written += n_written as u64;
-                    self.bytes_done += n_written as u64;
-                    self.publish_progress(
-                        TransferPhase::Transferring,
-                        &name,
-                        cur_written,
-                        file_size,
-                        false,
-                    );
-                }
-                if aborted_or_err.is_some() {
-                    break;
+
+                    let mut off = 0usize;
+                    let total_chunk = n_read as usize;
+                    while off < total_chunk {
+                        if self.wait_pause_or_cancel() {
+                            aborted_or_err = Some(ItemStatus::Cancelled);
+                            break;
+                        }
+                        let mut n_written = 0u32;
+                        let write_res = unsafe {
+                            WriteFile(
+                                dst_guard.0,
+                                Some(&self.buf[off..total_chunk]),
+                                Some(&mut n_written),
+                                None,
+                            )
+                        };
+                        if let Err(e) = write_res {
+                            aborted_or_err = Some(ItemStatus::Failed(e.code().0));
+                            break;
+                        }
+                        if n_written == 0 {
+                            aborted_or_err = Some(ItemStatus::Failed(29));
+                            break;
+                        }
+                        off += n_written as usize;
+                        cur_written += n_written as u64;
+                        self.bytes_done += n_written as u64;
+                        self.publish_progress(
+                            TransferPhase::Transferring,
+                            &name,
+                            cur_written,
+                            file_size,
+                            false,
+                        );
+                    }
+                    if aborted_or_err.is_some() {
+                        break;
+                    }
                 }
             }
 
@@ -837,29 +1035,151 @@ impl<'a> TransferCtx<'a> {
                 };
             }
         }
+        drop(src_h);
 
         if let Some(status) = aborted_or_err {
             unsafe {
-                let _ = DeleteFileW(PCWSTR(dst_ext.as_ptr()));
+                let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
             }
-            return status;
+            return (status, None, None);
         }
 
-        if src_attrs != INVALID_FILE_ATTRIBUTES {
-            let preserve_mask = FILE_ATTRIBUTE_READONLY.0
-                | FILE_ATTRIBUTE_HIDDEN.0
-                | FILE_ATTRIBUTE_SYSTEM.0
-                | FILE_ATTRIBUTE_ARCHIVE.0;
-            let safe_attrs = src_attrs & preserve_mask;
-            if safe_attrs != 0 {
+        #[cfg(test)]
+        if self
+            .control
+            .pause_before_commit
+            .swap(false, Ordering::AcqRel)
+        {
+            self.control.set_paused(true);
+        }
+
+        if self.wait_pause_or_cancel() {
+            unsafe {
+                let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+            }
+            return (ItemStatus::Cancelled, None, None);
+        }
+
+        let mut final_target = target;
+        let mut final_target_ext = final_target.to_extended_wide_z();
+
+        if replace_mode {
+            if let Err((st, detail)) = commit_replace_file(
+                &staging_ext,
+                &final_target,
+                &final_target_ext,
+                expected_dst_id,
+            ) {
                 unsafe {
-                    let _ = SetFileAttributesW(
-                        PCWSTR(dst_ext.as_ptr()),
-                        FILE_FLAGS_AND_ATTRIBUTES(safe_attrs),
-                    );
+                    let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+                }
+                return (st, None, detail);
+            }
+        } else if keep_both_mode {
+            match move_unique_keep_both(&staging_ext, dest_dir, &name, false, Some(final_target)) {
+                Ok(committed) => {
+                    final_target = committed;
+                    final_target_ext = final_target.to_extended_wide_z();
+                }
+                Err(code) => {
+                    unsafe {
+                        let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+                    }
+                    return (ItemStatus::Failed(code), None, None);
+                }
+            }
+        } else {
+            match unsafe {
+                MoveFileExW(
+                    PCWSTR(staging_ext.as_ptr()),
+                    PCWSTR(final_target_ext.as_ptr()),
+                    MOVE_FILE_FLAGS(0),
+                )
+            } {
+                Ok(()) => {}
+                Err(e) => {
+                    let we = WIN32_ERROR((e.code().0 as u32) & 0xFFFF);
+                    if we == ERROR_ALREADY_EXISTS || we == ERROR_FILE_EXISTS {
+                        let tgt_attrs =
+                            unsafe { GetFileAttributesW(PCWSTR(final_target_ext.as_ptr())) };
+                        let tgt_is_dir = tgt_attrs != INVALID_FILE_ATTRIBUTES
+                            && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                        let dst_id_at_prompt = if !tgt_is_dir {
+                            capture_file_identity(&final_target)
+                        } else {
+                            None
+                        };
+                        match self.resolve_conflict_with_meta(
+                            src,
+                            &final_target,
+                            file_size,
+                            src_mtime_u64,
+                        ) {
+                            ConflictResolution::Skip => {
+                                unsafe {
+                                    let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+                                }
+                                self.files_done += 1;
+                                self.publish_progress(
+                                    TransferPhase::Transferring,
+                                    &name,
+                                    file_size,
+                                    file_size,
+                                    true,
+                                );
+                                return (ItemStatus::Skipped, None, None);
+                            }
+                            ConflictResolution::Cancel => {
+                                unsafe {
+                                    let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+                                }
+                                return (ItemStatus::Cancelled, None, None);
+                            }
+                            ConflictResolution::KeepBoth => {
+                                match move_unique_keep_both(
+                                    &staging_ext,
+                                    dest_dir,
+                                    &name,
+                                    false,
+                                    None,
+                                ) {
+                                    Ok(committed) => {
+                                        final_target = committed;
+                                        final_target_ext = final_target.to_extended_wide_z();
+                                    }
+                                    Err(code) => {
+                                        unsafe {
+                                            let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+                                        }
+                                        return (ItemStatus::Failed(code), None, None);
+                                    }
+                                }
+                            }
+                            ConflictResolution::Replace => {
+                                if let Err((st, detail)) = commit_replace_file(
+                                    &staging_ext,
+                                    &final_target,
+                                    &final_target_ext,
+                                    dst_id_at_prompt,
+                                ) {
+                                    unsafe {
+                                        let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+                                    }
+                                    return (st, None, detail);
+                                }
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+                        }
+                        return (ItemStatus::Failed(e.code().0), None, None);
+                    }
                 }
             }
         }
+
+        apply_preserved_attrs(&final_target_ext, src_attrs);
 
         self.files_done += 1;
         self.publish_progress(
@@ -869,7 +1189,7 @@ impl<'a> TransferCtx<'a> {
             file_size,
             true,
         );
-        ItemStatus::Completed
+        (ItemStatus::Completed, Some(final_target), None)
     }
 
     fn copy_entry_recursive(
@@ -878,54 +1198,137 @@ impl<'a> TransferCtx<'a> {
         dest_dir: &WidePath,
         is_top_level: bool,
         move_cleanup: bool,
-    ) -> ItemStatus {
+        top_level_replace_approved: bool,
+    ) -> (ItemStatus, Option<WidePath>, Option<String>) {
         if self.wait_pause_or_cancel() {
-            return ItemStatus::Cancelled;
+            return (ItemStatus::Cancelled, None, None);
         }
         let src_ext = src.to_extended_wide_z();
         let attrs = unsafe { GetFileAttributesW(PCWSTR(src_ext.as_ptr())) };
         if attrs == INVALID_FILE_ATTRIBUTES {
-            return ItemStatus::Failed(2);
+            let code = unsafe { GetLastError() }.0.max(2) as i32;
+            return (ItemStatus::Failed(code), None, None);
         }
 
         let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
         let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+        if is_reparse {
+            return (
+                ItemStatus::Failed(5),
+                None,
+                Some(format!(
+                    "Refused to {} reparse point '{}' without native move.",
+                    if move_cleanup { "move" } else { "copy" },
+                    src.display_name()
+                )),
+            );
+        }
+
         let leaf_u16 = src.file_name_u16();
         let default_dst = dest_dir.join_child(leaf_u16);
 
-        if !is_dir || is_reparse {
-            let status = self.copy_single_file(src, dest_dir, &default_dst);
+        if !is_dir {
+            let (status, dst_opt, detail) = self.copy_single_file(src, dest_dir, &default_dst);
             if move_cleanup && status == ItemStatus::Completed {
                 strip_readonly(src);
-                let _ = unsafe {
-                    if is_dir {
-                        RemoveDirectoryW(PCWSTR(src_ext.as_ptr()))
-                    } else {
-                        DeleteFileW(PCWSTR(src_ext.as_ptr()))
-                    }
-                };
+                if let Err(e) = unsafe { DeleteFileW(PCWSTR(src_ext.as_ptr())) } {
+                    let code = e.code().0;
+                    return (
+                        ItemStatus::Failed(code),
+                        None,
+                        Some(format!(
+                            "Copied to destination, but could not remove source '{}' (error code {code}).",
+                            src.display_name()
+                        )),
+                    );
+                }
             }
-            return status;
+            return (status, dst_opt, detail);
         }
 
         let name = src.display_name();
-        let target_dir = if is_top_level && self.rename_on_collision {
+        let mut target_dir = if is_top_level && self.rename_on_collision {
             suggest_unique_copy_name(dest_dir, &name, true)
         } else {
             default_dst
         };
-        let target_ext = target_dir.to_extended_wide_z();
+        let mut target_ext = target_dir.to_extended_wide_z();
         let mut created_ok = unsafe { CreateDirectoryW(PCWSTR(target_ext.as_ptr()), None) }.is_ok();
         if !created_ok {
+            let code = unsafe { GetLastError() }.0 as i32;
             let tgt_attrs = unsafe { GetFileAttributesW(PCWSTR(target_ext.as_ptr())) };
-            if tgt_attrs != INVALID_FILE_ATTRIBUTES && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+            let tgt_exists = tgt_attrs != INVALID_FILE_ATTRIBUTES;
+            let tgt_is_dir = tgt_exists && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let tgt_is_reparse = tgt_exists && (tgt_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+            if tgt_exists && !tgt_is_dir {
+                return (
+                    ItemStatus::Failed(ERROR_ALREADY_EXISTS.0 as i32),
+                    None,
+                    Some(format!(
+                        "Cannot replace file '{}' with a directory.",
+                        target_dir.display_name()
+                    )),
+                );
+            }
+            if tgt_is_dir && tgt_is_reparse {
+                return (
+                    ItemStatus::Failed(5),
+                    None,
+                    Some(format!(
+                        "Destination '{}' is a reparse point.",
+                        target_dir.display_name()
+                    )),
+                );
+            }
+            if tgt_is_dir && is_top_level && self.rename_on_collision {
+                for _ in 0..64 {
+                    target_dir = suggest_unique_copy_name(dest_dir, &name, true);
+                    target_ext = target_dir.to_extended_wide_z();
+                    if unsafe { CreateDirectoryW(PCWSTR(target_ext.as_ptr()), None) }.is_ok() {
+                        created_ok = true;
+                        break;
+                    }
+                }
+            } else if tgt_is_dir
+                && !self.rename_on_collision
+                && is_top_level
+                && !top_level_replace_approved
             {
+                match self.resolve_conflict(src, &target_dir) {
+                    ConflictResolution::Replace => {
+                        // Merge children with per-file conflict handling without deleting existing dir.
+                        created_ok = true;
+                    }
+                    ConflictResolution::KeepBoth => {
+                        for _ in 0..64 {
+                            target_dir = suggest_unique_copy_name(dest_dir, &name, true);
+                            target_ext = target_dir.to_extended_wide_z();
+                            if unsafe { CreateDirectoryW(PCWSTR(target_ext.as_ptr()), None) }
+                                .is_ok()
+                            {
+                                created_ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    ConflictResolution::Skip => {
+                        self.files_done += 1;
+                        self.publish_progress(TransferPhase::Transferring, &name, 0, 0, true);
+                        return (ItemStatus::Skipped, None, None);
+                    }
+                    ConflictResolution::Cancel => {
+                        return (ItemStatus::Cancelled, None, None);
+                    }
+                }
+            } else if tgt_is_dir {
                 created_ok = true;
             }
-        }
-        if !created_ok {
-            let code = unsafe { windows::Win32::Foundation::GetLastError() }.0 as i32;
-            return ItemStatus::Failed(code);
+
+            if !created_ok {
+                return (ItemStatus::Failed(code), None, None);
+            }
         }
 
         let star = [b'*' as u16];
@@ -942,12 +1345,29 @@ impl<'a> TransferCtx<'a> {
             )
         } {
             Ok(h) if !h.is_invalid() => h,
-            Ok(_) => return ItemStatus::Completed,
-            Err(e) => return ItemStatus::Failed(e.code().0),
+            Ok(_) => {
+                if move_cleanup {
+                    strip_readonly(src);
+                    if let Err(e) = unsafe { RemoveDirectoryW(PCWSTR(src_ext.as_ptr())) } {
+                        let code = e.code().0;
+                        return (
+                            ItemStatus::Failed(code),
+                            None,
+                            Some(format!(
+                                "Copied to destination, but could not remove source '{}' (error code {code}).",
+                                src.display_name()
+                            )),
+                        );
+                    }
+                }
+                return (ItemStatus::Completed, Some(target_dir), None);
+            }
+            Err(e) => return (ItemStatus::Failed(e.code().0), None, None),
         };
 
         let mut all_children_completed = true;
         let mut first_failure: Option<ItemStatus> = None;
+        let mut first_detail: Option<String> = None;
 
         {
             let _fg = FindGuard(handle);
@@ -960,8 +1380,13 @@ impl<'a> TransferCtx<'a> {
                 let child_u16 = find_entry_name(&find);
                 if !is_dot_or_dotdot(&child_u16) {
                     let child_src = src.join_child(&child_u16);
-                    let st =
-                        self.copy_entry_recursive(&child_src, &target_dir, false, move_cleanup);
+                    let (st, _child_dst, child_detail) = self.copy_entry_recursive(
+                        &child_src,
+                        &target_dir,
+                        false,
+                        move_cleanup,
+                        false,
+                    );
                     match st {
                         ItemStatus::Completed => {}
                         ItemStatus::Skipped => {
@@ -977,10 +1402,27 @@ impl<'a> TransferCtx<'a> {
                             if first_failure.is_none() {
                                 first_failure = Some(other);
                             }
+                            if first_detail.is_none() {
+                                first_detail = child_detail;
+                            }
                         }
                     }
                 }
                 if unsafe { FindNextFileW(handle, &mut find) }.is_err() {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_FILES {
+                        all_children_completed = false;
+                        if first_failure.is_none() {
+                            first_failure = Some(ItemStatus::Failed(err.0 as i32));
+                        }
+                        if first_detail.is_none() {
+                            first_detail = Some(format!(
+                                "Directory enumeration failed in '{}' (error code {}).",
+                                src.display_name(),
+                                err.0
+                            ));
+                        }
+                    }
                     break;
                 }
             }
@@ -1022,18 +1464,26 @@ impl<'a> TransferCtx<'a> {
 
         self.files_done += 1;
         if let Some(fail) = first_failure {
-            return fail;
+            return (fail, None, first_detail);
         }
         if !all_children_completed {
-            return ItemStatus::Skipped;
+            return (ItemStatus::Skipped, None, first_detail);
         }
         if move_cleanup {
             strip_readonly(src);
             if let Err(e) = unsafe { RemoveDirectoryW(PCWSTR(src_ext.as_ptr())) } {
-                return ItemStatus::Failed(e.code().0);
+                let code = e.code().0;
+                return (
+                    ItemStatus::Failed(code),
+                    None,
+                    Some(format!(
+                        "Copied to destination, but could not remove source '{}' (error code {code}).",
+                        src.display_name()
+                    )),
+                );
             }
         }
-        ItemStatus::Completed
+        (ItemStatus::Completed, Some(target_dir), None)
     }
 }
 
@@ -1058,6 +1508,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             .iter()
             .map(|s| ItemOutcome {
                 source: s.to_string_lossy(),
+                destination: None,
                 status: ItemStatus::Cancelled,
             })
             .collect();
@@ -1082,6 +1533,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 .iter()
                 .map(|s| ItemOutcome {
                     source: s.to_string_lossy(),
+                    destination: None,
                     status: ItemStatus::Failed(-1),
                 })
                 .collect(),
@@ -1103,6 +1555,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 .iter()
                 .map(|s| ItemOutcome {
                     source: s.to_string_lossy(),
+                    destination: None,
                     status: ItemStatus::Failed(3),
                 })
                 .collect(),
@@ -1115,13 +1568,14 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
     let owner = HWND(req.owner_hwnd as *mut _);
     let mut ctx = TransferCtx::new(control, owner, req.rename_on_collision);
     let mut outcomes: Vec<ItemOutcome> = Vec::with_capacity(req.sources.len());
-    let mut cross_or_copy_sources: Vec<(WidePath, u32)> = Vec::new();
+    let mut cross_or_copy_sources: Vec<(WidePath, u32, bool)> = Vec::new();
     let mut first_error: Option<String> = None;
 
     for src in &req.sources {
         if ctx.wait_pause_or_cancel() {
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
+                destination: None,
                 status: ItemStatus::Cancelled,
             });
             continue;
@@ -1129,12 +1583,13 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         let src_ext = src.to_extended_wide_z();
         let src_attrs = unsafe { GetFileAttributesW(PCWSTR(src_ext.as_ptr())) };
         if src_attrs == INVALID_FILE_ATTRIBUTES {
-            let err_code = unsafe { windows::Win32::Foundation::GetLastError() }.0 as i32;
+            let err_code = unsafe { GetLastError() }.0 as i32;
             if first_error.is_none() {
                 first_error = Some(format!("Source item not found: {}", src.display_name()));
             }
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
+                destination: None,
                 status: ItemStatus::Failed(err_code.max(2)),
             });
             continue;
@@ -1142,9 +1597,10 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
 
         if req.verb == WriteVerb::Move && !req.rename_on_collision {
             let leaf_u16 = src.file_name_u16();
-            let mut dst_path = dest_dir.join_child(leaf_u16);
-            let mut dst_ext = dst_path.to_extended_wide_z();
+            let dst_path = dest_dir.join_child(leaf_u16);
+            let dst_ext = dst_path.to_extended_wide_z();
             let is_dir = (src_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_reparse = (src_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
 
             match unsafe {
                 MoveFileExW(
@@ -1156,6 +1612,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 Ok(()) => {
                     outcomes.push(ItemOutcome {
                         source: src.to_string_lossy(),
+                        destination: Some(dst_path.to_string_lossy()),
                         status: ItemStatus::Completed,
                     });
                     continue;
@@ -1163,58 +1620,139 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 Err(e) => {
                     let win_err = WIN32_ERROR((e.code().0 as u32) & 0xFFFF);
                     if win_err == ERROR_ALREADY_EXISTS || win_err == ERROR_FILE_EXISTS {
+                        let tgt_attrs = unsafe { GetFileAttributesW(PCWSTR(dst_ext.as_ptr())) };
+                        let tgt_is_dir = tgt_attrs != INVALID_FILE_ATTRIBUTES
+                            && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                        let expected_dst_id = if !is_dir && !tgt_is_dir {
+                            capture_file_identity(&dst_path)
+                        } else {
+                            None
+                        };
+
                         match ctx.resolve_conflict(src, &dst_path) {
                             ConflictResolution::Replace => {
-                                let tgt_attrs =
+                                let cur_tgt_attrs =
                                     unsafe { GetFileAttributesW(PCWSTR(dst_ext.as_ptr())) };
-                                if !is_dir
-                                    && tgt_attrs != INVALID_FILE_ATTRIBUTES
-                                    && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
-                                {
-                                    clear_readonly_hidden_system(&dst_path);
-                                    if unsafe {
-                                        MoveFileExW(
-                                            PCWSTR(src_ext.as_ptr()),
-                                            PCWSTR(dst_ext.as_ptr()),
-                                            MOVEFILE_REPLACE_EXISTING,
-                                        )
+                                let cur_tgt_exists = cur_tgt_attrs != INVALID_FILE_ATTRIBUTES;
+                                let cur_tgt_is_dir = cur_tgt_exists
+                                    && (cur_tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                                let cur_tgt_is_reparse = cur_tgt_exists
+                                    && (cur_tgt_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+                                if cur_tgt_exists && is_dir != cur_tgt_is_dir {
+                                    if first_error.is_none() {
+                                        first_error = Some(format!(
+                                            "Cannot replace {} '{}' with a {}.",
+                                            if cur_tgt_is_dir { "directory" } else { "file" },
+                                            dst_path.display_name(),
+                                            if is_dir { "directory" } else { "file" }
+                                        ));
                                     }
-                                    .is_ok()
-                                    {
+                                    outcomes.push(ItemOutcome {
+                                        source: src.to_string_lossy(),
+                                        destination: None,
+                                        status: ItemStatus::Failed(5),
+                                    });
+                                    continue;
+                                }
+
+                                if !is_dir && !cur_tgt_is_dir {
+                                    if is_reparse || cur_tgt_is_reparse {
+                                        if first_error.is_none() {
+                                            first_error = Some(format!(
+                                                "Cannot replace reparse point '{}'.",
+                                                dst_path.display_name()
+                                            ));
+                                        }
                                         outcomes.push(ItemOutcome {
                                             source: src.to_string_lossy(),
-                                            status: ItemStatus::Completed,
+                                            destination: None,
+                                            status: ItemStatus::Failed(5),
                                         });
                                         continue;
                                     }
+                                    match commit_replace_file(
+                                        &src_ext,
+                                        &dst_path,
+                                        &dst_ext,
+                                        expected_dst_id,
+                                    ) {
+                                        Ok(()) => {
+                                            outcomes.push(ItemOutcome {
+                                                source: src.to_string_lossy(),
+                                                destination: Some(dst_path.to_string_lossy()),
+                                                status: ItemStatus::Completed,
+                                            });
+                                        }
+                                        Err((st, detail)) => {
+                                            if first_error.is_none() {
+                                                first_error = detail.or_else(|| {
+                                                    Some(format!(
+                                                        "Failed to replace '{}'.",
+                                                        dst_path.display_name()
+                                                    ))
+                                                });
+                                            }
+                                            outcomes.push(ItemOutcome {
+                                                source: src.to_string_lossy(),
+                                                destination: None,
+                                                status: st,
+                                            });
+                                        }
+                                    }
+                                    continue;
                                 }
+
+                                if is_reparse || cur_tgt_is_reparse {
+                                    if first_error.is_none() {
+                                        first_error = Some(format!(
+                                            "Cannot merge reparse point '{}'.",
+                                            src.display_name()
+                                        ));
+                                    }
+                                    outcomes.push(ItemOutcome {
+                                        source: src.to_string_lossy(),
+                                        destination: None,
+                                        status: ItemStatus::Failed(5),
+                                    });
+                                    continue;
+                                }
+
                                 // Directory merge/replace falls through to recursive merge-move.
-                                cross_or_copy_sources.push((src.clone(), src_attrs));
+                                cross_or_copy_sources.push((src.clone(), src_attrs, true));
                                 continue;
                             }
                             ConflictResolution::KeepBoth => {
                                 let name = src.display_name();
-                                dst_path = suggest_unique_copy_name(dest_dir, &name, is_dir);
-                                dst_ext = dst_path.to_extended_wide_z();
-                                if unsafe {
-                                    MoveFileExW(
-                                        PCWSTR(src_ext.as_ptr()),
-                                        PCWSTR(dst_ext.as_ptr()),
-                                        MOVE_FILE_FLAGS(0),
-                                    )
-                                }
-                                .is_ok()
+                                match move_unique_keep_both(&src_ext, dest_dir, &name, is_dir, None)
                                 {
-                                    outcomes.push(ItemOutcome {
-                                        source: src.to_string_lossy(),
-                                        status: ItemStatus::Completed,
-                                    });
-                                    continue;
+                                    Ok(committed) => {
+                                        outcomes.push(ItemOutcome {
+                                            source: src.to_string_lossy(),
+                                            destination: Some(committed.to_string_lossy()),
+                                            status: ItemStatus::Completed,
+                                        });
+                                    }
+                                    Err(code) => {
+                                        if first_error.is_none() {
+                                            first_error = Some(format!(
+                                                "Failed to move '{}' (error code {code}).",
+                                                src.display_name()
+                                            ));
+                                        }
+                                        outcomes.push(ItemOutcome {
+                                            source: src.to_string_lossy(),
+                                            destination: None,
+                                            status: ItemStatus::Failed(code),
+                                        });
+                                    }
                                 }
+                                continue;
                             }
                             ConflictResolution::Skip => {
                                 outcomes.push(ItemOutcome {
                                     source: src.to_string_lossy(),
+                                    destination: None,
                                     status: ItemStatus::Skipped,
                                 });
                                 continue;
@@ -1222,32 +1760,33 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                             ConflictResolution::Cancel => {
                                 outcomes.push(ItemOutcome {
                                     source: src.to_string_lossy(),
+                                    destination: None,
                                     status: ItemStatus::Cancelled,
                                 });
                                 continue;
                             }
                         }
                     } else if win_err.0 == ERROR_NOT_SAME_DEVICE_CODE {
-                        cross_or_copy_sources.push((src.clone(), src_attrs));
+                        cross_or_copy_sources.push((src.clone(), src_attrs, false));
                         continue;
                     }
-                    // Other error -> fall back to recursive copy/move or report failure
                     if first_error.is_none() {
                         first_error = Some(e.message());
                     }
                     outcomes.push(ItemOutcome {
                         source: src.to_string_lossy(),
+                        destination: None,
                         status: ItemStatus::Failed(e.code().0),
                     });
                 }
             }
         } else {
-            cross_or_copy_sources.push((src.clone(), src_attrs));
+            cross_or_copy_sources.push((src.clone(), src_attrs, false));
         }
     }
 
     if !cross_or_copy_sources.is_empty() && !control.is_cancelled() {
-        for (src, attrs) in &cross_or_copy_sources {
+        for (src, attrs, _) in &cross_or_copy_sources {
             if let Err(code) = ctx.scan_entry(src, *attrs) {
                 if control.is_cancelled() {
                     break;
@@ -1263,16 +1802,22 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         ctx.publish_progress(TransferPhase::Transferring, "", 0, 0, true);
 
         let is_move = req.verb == WriteVerb::Move;
-        for (src, _) in &cross_or_copy_sources {
+        for (src, _, top_level_replace) in &cross_or_copy_sources {
             if control.is_cancelled() {
                 outcomes.push(ItemOutcome {
                     source: src.to_string_lossy(),
+                    destination: None,
                     status: ItemStatus::Cancelled,
                 });
                 continue;
             }
-            let st = ctx.copy_entry_recursive(src, dest_dir, true, is_move);
-            if matches!(st, ItemStatus::Failed(c) if first_error.is_none() && c != 0)
+            let (st, dst_opt, detail) =
+                ctx.copy_entry_recursive(src, dest_dir, true, is_move, *top_level_replace);
+            if let Some(d) = detail {
+                if first_error.is_none() {
+                    first_error = Some(d);
+                }
+            } else if matches!(st, ItemStatus::Failed(c) if first_error.is_none() && c != 0)
                 && let ItemStatus::Failed(code) = st
             {
                 first_error = Some(format!(
@@ -1283,13 +1828,19 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             }
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
+                destination: if st == ItemStatus::Completed {
+                    dst_opt.map(|p| p.to_string_lossy())
+                } else {
+                    None
+                },
                 status: st,
             });
         }
     } else if !cross_or_copy_sources.is_empty() && control.is_cancelled() {
-        for (src, _) in &cross_or_copy_sources {
+        for (src, _, _) in &cross_or_copy_sources {
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
+                destination: None,
                 status: ItemStatus::Cancelled,
             });
         }
@@ -1299,6 +1850,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         for s in req.sources.iter().skip(outcomes.len()) {
             outcomes.push(ItemOutcome {
                 source: s.to_string_lossy(),
+                destination: None,
                 status: if control.is_cancelled() {
                     ItemStatus::Cancelled
                 } else {
@@ -1306,6 +1858,303 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 },
             });
         }
+    }
+
+    let aborted = control.is_cancelled();
+    if aborted && first_error.is_none() {
+        first_error = Some("Operation cancelled.".to_string());
+    }
+    ctx.publish_progress(TransferPhase::Done, "", 0, 0, true);
+
+    WriteResult {
+        operation_id: req.operation_id,
+        verb: req.verb,
+        outcomes,
+        aborted,
+        affected_locations: affected,
+        error_message: first_error,
+    }
+}
+
+fn count_delete_items(ctx: &mut TransferCtx<'_>, path: &WidePath) -> std::result::Result<(), i32> {
+    if ctx.wait_pause_or_cancel() {
+        return Err(0x800704C7u32 as i32);
+    }
+    let ext = path.to_extended_wide_z();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        ctx.files_total += 1;
+        return Ok(());
+    }
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+    ctx.files_total += 1;
+    if is_dir && !is_reparse {
+        let star = [b'*' as u16];
+        let pat = path.join_child(&star).to_extended_wide_z();
+        let mut find = WIN32_FIND_DATAW::default();
+        let h = unsafe {
+            FindFirstFileExW(
+                PCWSTR(pat.as_ptr()),
+                FindExInfoBasic,
+                &mut find as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        let handle = match h {
+            Ok(h) if !h.is_invalid() => h,
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e.code().0),
+        };
+        let _fg = FindGuard(handle);
+        loop {
+            if ctx.wait_pause_or_cancel() {
+                return Err(0x800704C7u32 as i32);
+            }
+            let name = find_entry_name(&find);
+            if !is_dot_or_dotdot(&name) {
+                let child = path.join_child(&name);
+                if (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+                    && (find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+                {
+                    count_delete_items(ctx, &child)?;
+                } else {
+                    ctx.files_total += 1;
+                }
+            }
+            if ctx.last_publish.elapsed() >= PROGRESS_PUBLISH_INTERVAL {
+                let disp = path.display_name();
+                ctx.publish_progress(TransferPhase::Scanning, &disp, 0, 0, false);
+            }
+            if unsafe { FindNextFileW(handle, &mut find) }.is_err() {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_NO_MORE_FILES {
+                    return Err(err.0 as i32);
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn delete_entry_no_follow(
+    ctx: &mut TransferCtx<'_>,
+    path: &WidePath,
+) -> (ItemStatus, Option<String>) {
+    if ctx.wait_pause_or_cancel() {
+        return (ItemStatus::Cancelled, None);
+    }
+    let ext = path.to_extended_wide_z();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        let code = unsafe { GetLastError() }.0.max(2) as i32;
+        return (
+            ItemStatus::Failed(code),
+            Some(format!("Item not found: {}", path.display_name())),
+        );
+    }
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+    if is_dir && !is_reparse {
+        let star = [b'*' as u16];
+        let pat = path.join_child(&star).to_extended_wide_z();
+        let mut find = WIN32_FIND_DATAW::default();
+        let handle = match unsafe {
+            FindFirstFileExW(
+                PCWSTR(pat.as_ptr()),
+                FindExInfoBasic,
+                &mut find as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        } {
+            Ok(h) if !h.is_invalid() => h,
+            Ok(_) => {
+                // Empty / no handle -> fall through to RemoveDirectoryW
+                return remove_leaf_no_follow(ctx, path, &ext, attrs, is_dir);
+            }
+            Err(e) => {
+                return (
+                    ItemStatus::Failed(e.code().0),
+                    Some(format!(
+                        "Could not inspect '{}': {}",
+                        path.display_name(),
+                        e.message()
+                    )),
+                );
+            }
+        };
+
+        let mut first_failure: Option<(ItemStatus, Option<String>)> = None;
+        {
+            let _fg = FindGuard(handle);
+            loop {
+                if ctx.wait_pause_or_cancel() {
+                    return (ItemStatus::Cancelled, None);
+                }
+                let child_u16 = find_entry_name(&find);
+                if !is_dot_or_dotdot(&child_u16) {
+                    let child = path.join_child(&child_u16);
+                    let (st, detail) = delete_entry_no_follow(ctx, &child);
+                    if st == ItemStatus::Cancelled {
+                        return (ItemStatus::Cancelled, None);
+                    }
+                    if st != ItemStatus::Completed && first_failure.is_none() {
+                        first_failure = Some((st, detail));
+                    }
+                }
+                if unsafe { FindNextFileW(handle, &mut find) }.is_err() {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_FILES && first_failure.is_none() {
+                        first_failure = Some((
+                            ItemStatus::Failed(err.0 as i32),
+                            Some(format!(
+                                "Could not finish enumerating '{}' (error code {}).",
+                                path.display_name(),
+                                err.0
+                            )),
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(fail) = first_failure {
+            ctx.files_done += 1;
+            ctx.publish_progress(
+                TransferPhase::Transferring,
+                &path.display_name(),
+                0,
+                0,
+                false,
+            );
+            return fail;
+        }
+    }
+
+    remove_leaf_no_follow(ctx, path, &ext, attrs, is_dir)
+}
+
+fn remove_leaf_no_follow(
+    ctx: &mut TransferCtx<'_>,
+    path: &WidePath,
+    ext: &[u16],
+    attrs: u32,
+    is_dir: bool,
+) -> (ItemStatus, Option<String>) {
+    if ctx.wait_pause_or_cancel() {
+        return (ItemStatus::Cancelled, None);
+    }
+    if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+        let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+        let _ =
+            unsafe { SetFileAttributesW(PCWSTR(ext.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared)) };
+    }
+    let res = unsafe {
+        if is_dir {
+            RemoveDirectoryW(PCWSTR(ext.as_ptr()))
+        } else {
+            DeleteFileW(PCWSTR(ext.as_ptr()))
+        }
+    };
+    ctx.files_done += 1;
+    ctx.publish_progress(
+        TransferPhase::Transferring,
+        &path.display_name(),
+        0,
+        0,
+        false,
+    );
+    match res {
+        Ok(()) => (ItemStatus::Completed, None),
+        Err(e) => (
+            ItemStatus::Failed(e.code().0),
+            Some(format!(
+                "Could not delete '{}': {}",
+                path.display_name(),
+                e.message()
+            )),
+        ),
+    }
+}
+
+pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferControl>) -> WriteResult {
+    let mut affected = Vec::new();
+    for s in &req.sources {
+        if let Some(p) = s.parent()
+            && !affected.contains(&p)
+        {
+            affected.push(p);
+        }
+    }
+
+    if control.is_cancelled() {
+        let outcomes = req
+            .sources
+            .iter()
+            .map(|s| ItemOutcome {
+                source: s.to_string_lossy(),
+                destination: None,
+                status: ItemStatus::Cancelled,
+            })
+            .collect();
+        control.update_state(|s| s.phase = TransferPhase::Done);
+        return WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes,
+            aborted: true,
+            affected_locations: affected,
+            error_message: Some("Cancelled".to_string()),
+        };
+    }
+
+    let owner = HWND(req.owner_hwnd as *mut _);
+    let mut ctx = TransferCtx::new(control, owner, false);
+    let mut first_error: Option<String> = None;
+
+    for src in &req.sources {
+        if let Err(code) = count_delete_items(&mut ctx, src) {
+            if control.is_cancelled() {
+                break;
+            }
+            if first_error.is_none() {
+                first_error = Some(format!(
+                    "Failed scanning '{}' (code {code})",
+                    src.display_name()
+                ));
+            }
+        }
+    }
+    ctx.publish_progress(TransferPhase::Transferring, "", 0, 0, true);
+
+    let mut outcomes = Vec::with_capacity(req.sources.len());
+    for src in &req.sources {
+        if ctx.wait_pause_or_cancel() {
+            outcomes.push(ItemOutcome {
+                source: src.to_string_lossy(),
+                destination: None,
+                status: ItemStatus::Cancelled,
+            });
+            continue;
+        }
+        let (st, detail) = delete_entry_no_follow(&mut ctx, src);
+        if st != ItemStatus::Completed
+            && first_error.is_none()
+            && let Some(d) = detail
+        {
+            first_error = Some(d);
+        }
+        outcomes.push(ItemOutcome {
+            source: src.to_string_lossy(),
+            destination: None,
+            status: st,
+        });
     }
 
     let aborted = control.is_cancelled();
@@ -1577,6 +2426,458 @@ mod tests {
         assert!(r_can.aborted);
         assert_eq!(r_can.outcomes[0].status, ItemStatus::Cancelled);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn aud001_replace_cancel_preserves_destination_content_attrs_mtime_and_cleans_stage() {
+        let root = std::env::temp_dir().join(format!("lc-aud001-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("payload.bin");
+        let dst_file = dst_dir.join("payload.bin");
+        std::fs::write(&src_file, vec![0xABu8; 8 * 1024 * 1024]).unwrap();
+        std::fs::write(&dst_file, b"precious-existing-destination").unwrap();
+
+        // Mark destination readonly + hidden and set an explicit old mtime
+        let dst_wp = WidePath::from_os_str(dst_file.as_os_str());
+        let dst_ext = dst_wp.to_extended_wide_z();
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(dst_ext.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0),
+            )
+            .unwrap();
+        }
+        let before_meta = std::fs::metadata(&dst_file).unwrap();
+        let before_mtime = before_meta.modified().unwrap();
+        let before_attrs = unsafe { GetFileAttributesW(PCWSTR(dst_ext.as_ptr())) };
+
+        let ctrl = TransferControl::new(WriteVerb::Copy, String::new(), String::new());
+        let mut req = make_req(
+            WriteVerb::Copy,
+            vec![WidePath::from_os_str(src_file.as_os_str())],
+            &dst_dir,
+            false,
+        );
+        req.owner_hwnd = 1;
+        let ctrl_w = Arc::clone(&ctrl);
+        let h = std::thread::spawn(move || execute_native_transfer(&req, &ctrl_w));
+
+        while ctrl.take_pending_conflict().is_none() && !h.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Pause before resolving Replace so we reliably cancel during staging
+        ctrl.set_paused(true);
+        ctrl.resolve_conflict(ConflictDecision {
+            resolution: ConflictResolution::Replace,
+            apply_all: false,
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        ctrl.request_cancel();
+        let res = h.join().unwrap();
+
+        assert!(res.aborted);
+        assert_eq!(res.outcomes[0].status, ItemStatus::Cancelled);
+        assert!(res.outcomes[0].destination.is_none());
+        assert_eq!(
+            std::fs::read(&dst_file).unwrap(),
+            b"precious-existing-destination"
+        );
+        assert_eq!(
+            unsafe { GetFileAttributesW(PCWSTR(dst_ext.as_ptr())) },
+            before_attrs
+        );
+        assert_eq!(
+            std::fs::metadata(&dst_file).unwrap().modified().unwrap(),
+            before_mtime
+        );
+
+        let leftover_stage: Vec<_> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".lc-stage-"))
+            .collect();
+        assert!(
+            leftover_stage.is_empty(),
+            "leftover staging files: {leftover_stage:?}"
+        );
+
+        unsafe {
+            let _ = SetFileAttributesW(
+                PCWSTR(dst_ext.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_NORMAL.0),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn aud001_replace_refuses_file_dir_mismatch_and_identity_change() {
+        let root = std::env::temp_dir().join(format!("lc-aud001-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        // 1. File -> existing directory Replace must fail cleanly without deleting dir or sentinel
+        let src_file = src_dir.join("collide");
+        let dst_sub = dst_dir.join("collide");
+        let sentinel = dst_sub.join("keep.txt");
+        std::fs::write(&src_file, b"file-bytes").unwrap();
+        std::fs::create_dir_all(&dst_sub).unwrap();
+        std::fs::write(&sentinel, b"dir-sentinel").unwrap();
+
+        let ctrl = TransferControl::new(WriteVerb::Copy, String::new(), String::new());
+        let res = execute_native_transfer(
+            &make_req(
+                WriteVerb::Copy,
+                vec![WidePath::from_os_str(src_file.as_os_str())],
+                &dst_dir,
+                false,
+            ),
+            &ctrl,
+        );
+        assert!(matches!(res.outcomes[0].status, ItemStatus::Failed(_)));
+        assert!(dst_sub.is_dir());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"dir-sentinel");
+
+        // Same-volume Move file -> existing directory Replace must also refuse cleanly
+        let ctrl_mv = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+        let res_mv = execute_native_transfer(
+            &make_req(
+                WriteVerb::Move,
+                vec![WidePath::from_os_str(src_file.as_os_str())],
+                &dst_dir,
+                false,
+            ),
+            &ctrl_mv,
+        );
+        assert!(matches!(res_mv.outcomes[0].status, ItemStatus::Failed(_)));
+        assert!(src_file.exists());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"dir-sentinel");
+
+        // 2. Destination identity changed after conflict prompt -> refuse commit (Copy & Move)
+        let f_src = src_dir.join("id_test.txt");
+        let f_dst = dst_dir.join("id_test.txt");
+        std::fs::write(&f_src, b"new-payload").unwrap();
+        std::fs::write(&f_dst, b"v1").unwrap();
+
+        let ctrl2 = TransferControl::new(WriteVerb::Copy, String::new(), String::new());
+        let mut req2 = make_req(
+            WriteVerb::Copy,
+            vec![WidePath::from_os_str(f_src.as_os_str())],
+            &dst_dir,
+            false,
+        );
+        req2.owner_hwnd = 1;
+        let ctrl2_w = Arc::clone(&ctrl2);
+        let h2 = std::thread::spawn(move || execute_native_transfer(&req2, &ctrl2_w));
+        while ctrl2.take_pending_conflict().is_none() && !h2.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Replace target concurrently before confirmation resolves
+        std::fs::remove_file(&f_dst).unwrap();
+        std::fs::write(&f_dst, b"v2-concurrent").unwrap();
+        ctrl2.resolve_conflict(ConflictDecision {
+            resolution: ConflictResolution::Replace,
+            apply_all: false,
+        });
+        let res2 = h2.join().unwrap();
+        assert!(matches!(res2.outcomes[0].status, ItemStatus::Failed(_)));
+        assert_eq!(std::fs::read(&f_dst).unwrap(), b"v2-concurrent");
+
+        // Same-volume Move with identity change during prompt
+        let ctrl3 = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+        let mut req3 = make_req(
+            WriteVerb::Move,
+            vec![WidePath::from_os_str(f_src.as_os_str())],
+            &dst_dir,
+            false,
+        );
+        req3.owner_hwnd = 1;
+        let ctrl3_w = Arc::clone(&ctrl3);
+        let h3 = std::thread::spawn(move || execute_native_transfer(&req3, &ctrl3_w));
+        while ctrl3.take_pending_conflict().is_none() && !h3.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_file(&f_dst).unwrap();
+        std::fs::write(&f_dst, b"v3-concurrent").unwrap();
+        ctrl3.resolve_conflict(ConflictDecision {
+            resolution: ConflictResolution::Replace,
+            apply_all: false,
+        });
+        let res3 = h3.join().unwrap();
+        assert!(matches!(res3.outcomes[0].status, ItemStatus::Failed(_)));
+        assert_eq!(std::fs::read(&f_dst).unwrap(), b"v3-concurrent");
+        assert!(f_src.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn aud001_concurrent_target_creation_does_not_clobber() {
+        let root = std::env::temp_dir().join(format!("lc-aud001-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("race.bin");
+        let dst_file = dst_dir.join("race.bin");
+        std::fs::write(&src_file, vec![0x55u8; 6 * 1024 * 1024]).unwrap();
+
+        let ctrl = TransferControl::new(WriteVerb::Copy, String::new(), String::new());
+        ctrl.pause_before_commit.store(true, Ordering::Release);
+        let mut req = make_req(
+            WriteVerb::Copy,
+            vec![WidePath::from_os_str(src_file.as_os_str())],
+            &dst_dir,
+            false,
+        );
+        req.owner_hwnd = 1;
+        let ctrl_w = Arc::clone(&ctrl);
+        let h = std::thread::spawn(move || execute_native_transfer(&req, &ctrl_w));
+
+        while !ctrl.is_paused() && !h.is_finished() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ctrl.is_paused(), "expected pause_before_commit to trigger");
+        std::fs::write(&dst_file, b"appeared-concurrently").unwrap();
+        ctrl.set_paused(false);
+
+        while ctrl.take_pending_conflict().is_none() && !h.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ctrl.resolve_conflict(ConflictDecision {
+            resolution: ConflictResolution::KeepBoth,
+            apply_all: false,
+        });
+        let res = h.join().unwrap();
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"appeared-concurrently");
+        let renamed_dst = dst_dir.join("race - Copy.bin");
+        assert!(renamed_dst.exists());
+        assert_eq!(
+            res.outcomes[0].destination.as_deref(),
+            Some(renamed_dst.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn aud002_move_cleanup_failure_reparse_refusal_and_dir_conflicts() {
+        let root = std::env::temp_dir().join(format!("lc-aud002-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        let sentinel_dir = root.join("sentinel");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::create_dir_all(&sentinel_dir).unwrap();
+        std::fs::write(sentinel_dir.join("keep.txt"), b"sentinel").unwrap();
+
+        // 1. Reparse point copy must be refused (never dereferenced/copied)
+        let junction = src_dir.join("link_to_sentinel");
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &sentinel_dir.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(mk.status.success(), "mklink /J failed");
+
+        let ctrl_rep = TransferControl::new(WriteVerb::Copy, String::new(), String::new());
+        let res_rep = execute_native_transfer(
+            &make_req(
+                WriteVerb::Copy,
+                vec![WidePath::from_os_str(junction.as_os_str())],
+                &dst_dir,
+                false,
+            ),
+            &ctrl_rep,
+        );
+        assert!(matches!(res_rep.outcomes[0].status, ItemStatus::Failed(_)));
+        assert!(!dst_dir.join("link_to_sentinel").exists());
+        assert_eq!(
+            std::fs::read(sentinel_dir.join("keep.txt")).unwrap(),
+            b"sentinel"
+        );
+
+        // 2. Existing destination dir conflict in copy_entry_recursive (Skip / KeepBoth / Replace merge)
+        let tree_src = src_dir.join("tree");
+        let tree_dst = dst_dir.join("tree");
+        std::fs::create_dir_all(&tree_src).unwrap();
+        std::fs::create_dir_all(&tree_dst).unwrap();
+        std::fs::write(tree_src.join("new.txt"), b"new").unwrap();
+        std::fs::write(tree_dst.join("existing.txt"), b"existing").unwrap();
+
+        let run_dir_copy = |choice: ConflictResolution| -> WriteResult {
+            let ctrl = TransferControl::new(WriteVerb::Copy, String::new(), String::new());
+            let mut req = make_req(
+                WriteVerb::Copy,
+                vec![WidePath::from_os_str(tree_src.as_os_str())],
+                &dst_dir,
+                false,
+            );
+            req.owner_hwnd = 1;
+            let ctrl_w = Arc::clone(&ctrl);
+            let h = std::thread::spawn(move || execute_native_transfer(&req, &ctrl_w));
+            while ctrl.take_pending_conflict().is_none() && !h.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ctrl.resolve_conflict(ConflictDecision {
+                resolution: choice,
+                apply_all: false,
+            });
+            h.join().unwrap()
+        };
+
+        let r_skip = run_dir_copy(ConflictResolution::Skip);
+        assert_eq!(r_skip.outcomes[0].status, ItemStatus::Skipped);
+        assert!(!tree_dst.join("new.txt").exists());
+        assert!(tree_dst.join("existing.txt").exists());
+
+        let r_keep = run_dir_copy(ConflictResolution::KeepBoth);
+        assert_eq!(r_keep.outcomes[0].status, ItemStatus::Completed);
+        let tree_copy = dst_dir.join("tree - Copy");
+        assert_eq!(
+            r_keep.outcomes[0].destination.as_deref(),
+            Some(tree_copy.to_string_lossy().as_ref())
+        );
+        assert_eq!(std::fs::read(tree_copy.join("new.txt")).unwrap(), b"new");
+        assert!(tree_dst.join("existing.txt").exists());
+
+        let r_merge = run_dir_copy(ConflictResolution::Replace);
+        assert_eq!(r_merge.outcomes[0].status, ItemStatus::Completed);
+        assert_eq!(
+            std::fs::read(tree_dst.join("existing.txt")).unwrap(),
+            b"existing"
+        );
+        assert_eq!(std::fs::read(tree_dst.join("new.txt")).unwrap(), b"new");
+
+        // 3. Move cleanup failure when leaf source DeleteFileW fails (locked without FILE_SHARE_DELETE)
+        let mv_src = src_dir.join("locked_tree");
+        let mv_dst = dst_dir.join("locked_tree");
+        std::fs::create_dir_all(&mv_src).unwrap();
+        std::fs::create_dir_all(&mv_dst).unwrap();
+        let locked_file = mv_src.join("locked.txt");
+        std::fs::write(&locked_file, b"cannot-delete-me").unwrap();
+
+        let locked_wp = WidePath::from_os_str(locked_file.as_os_str());
+        let locked_ext = locked_wp.to_extended_wide_z();
+        let lock_handle = unsafe {
+            CreateFileW(
+                PCWSTR(locked_ext.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ, // no FILE_SHARE_DELETE!
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .unwrap()
+        };
+        let _lock_guard = HandleGuard(lock_handle);
+
+        let ctrl_fail = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+        let mut ctx_fail = TransferCtx::new(&ctrl_fail, HWND::default(), false);
+        let (st_fail, dst_fail, detail_fail) = ctx_fail.copy_entry_recursive(
+            &WidePath::from_os_str(mv_src.as_os_str()),
+            &WidePath::from_os_str(dst_dir.as_os_str()),
+            true,
+            true,
+            true,
+        );
+        assert!(
+            matches!(st_fail, ItemStatus::Failed(_)),
+            "expected Failed when DeleteFileW failed, got {st_fail:?}"
+        );
+        assert!(dst_fail.is_none());
+        assert!(
+            detail_fail
+                .as_deref()
+                .is_some_and(|m| m.contains("Copied to destination, but could not remove source")),
+            "unexpected detail: {detail_fail:?}"
+        );
+        assert!(locked_file.exists());
+        assert!(mv_dst.join("locked.txt").exists());
+
+        drop(_lock_guard);
+
+        // Also verify full execute_native_transfer directory merge-move when source locks mid-transfer
+        let mv_src2 = src_dir.join("locked_tree2");
+        let mv_dst2 = dst_dir.join("locked_tree2");
+        std::fs::create_dir_all(&mv_src2).unwrap();
+        std::fs::create_dir_all(&mv_dst2).unwrap();
+        let locked_file2 = mv_src2.join("locked2.txt");
+        std::fs::write(&locked_file2, b"lock-mid-transfer").unwrap();
+
+        let ctrl_fail2 = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+        ctrl_fail2
+            .pause_before_commit
+            .store(true, Ordering::Release);
+        let req_fail2 = make_req(
+            WriteVerb::Move,
+            vec![WidePath::from_os_str(mv_src2.as_os_str())],
+            &dst_dir,
+            false,
+        );
+        let ctrl_fail2_w = Arc::clone(&ctrl_fail2);
+        let h_fail2 =
+            std::thread::spawn(move || execute_native_transfer(&req_fail2, &ctrl_fail2_w));
+        while !ctrl_fail2.is_paused() && !h_fail2.is_finished() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let locked_wp2 = WidePath::from_os_str(locked_file2.as_os_str());
+        let locked_ext2 = locked_wp2.to_extended_wide_z();
+        let lock_handle2 = unsafe {
+            CreateFileW(
+                PCWSTR(locked_ext2.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ, // no FILE_SHARE_DELETE!
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .unwrap()
+        };
+        let _lock_guard2 = HandleGuard(lock_handle2);
+        ctrl_fail2.set_paused(false);
+        let res_fail = h_fail2.join().unwrap();
+
+        assert!(
+            matches!(res_fail.outcomes[0].status, ItemStatus::Failed(_)),
+            "expected Failed when DeleteFileW failed, got {:?}",
+            res_fail.outcomes[0].status
+        );
+        assert!(res_fail.outcomes[0].destination.is_none());
+        assert!(
+            res_fail
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Copied to destination, but could not remove source")),
+            "unexpected error_message: {:?}",
+            res_fail.error_message
+        );
+        assert!(locked_file2.exists());
+        assert!(!crate::shell::ops_sta::should_acknowledge_ole_move(
+            &res_fail
+        ));
+
+        drop(_lock_guard2);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

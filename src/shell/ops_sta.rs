@@ -1,9 +1,9 @@
 use crate::model::location::WidePath;
-use crate::shell::transfer::execute_native_transfer;
 pub use crate::shell::transfer::{ConflictPrompt, TransferControl, WM_APP_OPS_CONFLICT};
+use crate::shell::transfer::{execute_native_transfer, execute_permanent_delete};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{E_ABORT, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
@@ -30,6 +30,7 @@ pub enum WriteVerb {
     Copy,
     Move,
     Recycle,
+    PermanentDelete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +45,7 @@ pub enum ItemStatus {
 #[derive(Clone, Debug)]
 pub struct ItemOutcome {
     pub source: String,
+    pub destination: Option<String>,
     pub status: ItemStatus,
 }
 
@@ -81,6 +83,16 @@ impl WriteResult {
         }
         (ok, skip, cancel, fail, unk)
     }
+}
+
+pub fn should_acknowledge_ole_move(res: &WriteResult) -> bool {
+    res.verb == WriteVerb::Move
+        && !res.aborted
+        && !res.outcomes.is_empty()
+        && res
+            .outcomes
+            .iter()
+            .all(|o| o.status == ItemStatus::Completed)
 }
 
 #[implement(IFileOperationProgressSink)]
@@ -125,6 +137,7 @@ impl OpProgressSink {
         if let Ok(mut g) = self.outcomes.lock() {
             g.push(ItemOutcome {
                 source: name,
+                destination: None,
                 status,
             });
         }
@@ -305,10 +318,22 @@ pub struct OpsStaHost {
     pending_request: Arc<Mutex<Option<WriteRequest>>>,
     active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>>,
     results_queue: Arc<Mutex<VecDeque<WriteResult>>>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 const WM_STA_WORK: u32 = WM_APP + 10;
+
+struct StaExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for StaExitSignal {
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.0.0.lock() {
+            *done = true;
+            self.0.1.notify_all();
+        }
+    }
+}
 
 impl OpsStaHost {
     pub fn start() -> Arc<Self> {
@@ -317,6 +342,7 @@ impl OpsStaHost {
         let pending_request = Arc::new(Mutex::new(None));
         let active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>> = Arc::new(Mutex::new(None));
         let results_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
 
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let b_c = Arc::clone(&busy);
@@ -324,10 +350,12 @@ impl OpsStaHost {
         let p_c = Arc::clone(&pending_request);
         let t_c = Arc::clone(&active_transfer);
         let r_c = Arc::clone(&results_queue);
+        let e_c = Arc::clone(&exited);
 
         let handle = thread::Builder::new()
             .name("lc-ops-sta".into())
             .spawn(move || unsafe {
+                let _exit_signal = StaExitSignal(e_c);
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
                 let tid = GetCurrentThreadId();
                 // Ensure message queue is created before sending thread id
@@ -395,6 +423,7 @@ impl OpsStaHost {
             pending_request,
             active_transfer,
             results_queue,
+            exited,
             thread: Mutex::new(Some(handle)),
         })
     }
@@ -430,7 +459,7 @@ impl OpsStaHost {
         }
         self.cancel_requested.store(false, Ordering::Release);
         let ctrl_opt = match verb {
-            WriteVerb::Copy | WriteVerb::Move => {
+            WriteVerb::Copy | WriteVerb::Move | WriteVerb::PermanentDelete => {
                 let src_dir = sources
                     .first()
                     .and_then(|p| p.parent())
@@ -477,10 +506,28 @@ impl OpsStaHost {
         unsafe {
             let _ = PostThreadMessageW(self.sta_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
-        if let Ok(mut g) = self.thread.lock()
-            && let Some(h) = g.take()
-        {
-            let _ = h.join();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        if let Ok(mut done) = self.exited.0.lock() {
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                let (guard, wait_res) = self
+                    .exited
+                    .1
+                    .wait_timeout(done, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                done = guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            if *done
+                && let Ok(mut g) = self.thread.lock()
+                && let Some(h) = g.take()
+            {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -514,6 +561,22 @@ fn execute_on_sta_with_control(
             ctrl.request_cancel();
         }
         return execute_native_transfer(req, &ctrl);
+    }
+
+    if req.verb == WriteVerb::PermanentDelete {
+        let ctrl = transfer_control.unwrap_or_else(|| {
+            let src_dir = req
+                .sources
+                .first()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_string_lossy())
+                .unwrap_or_default();
+            TransferControl::new(req.verb, src_dir, String::new())
+        });
+        if cancel_requested.load(Ordering::Acquire) {
+            ctrl.request_cancel();
+        }
+        return execute_permanent_delete(req, &ctrl);
     }
 
     let mut affected = Vec::new();
@@ -555,6 +618,7 @@ fn execute_on_sta_with_control(
         for s in req.sources.iter().skip(outcomes.len()) {
             outcomes.push(ItemOutcome {
                 source: s.to_string_lossy(),
+                destination: None,
                 status: if aborted {
                     ItemStatus::Cancelled
                 } else if error_message.is_some() {
@@ -598,7 +662,7 @@ unsafe fn run_ifileop(req: &WriteRequest, sink: &IFileOperationProgressSink) -> 
                 flags |= FOF_RENAMEONCOLLISION;
             }
         }
-        WriteVerb::Move => {}
+        WriteVerb::Move | WriteVerb::PermanentDelete => {}
     }
     unsafe {
         op.SetOperationFlags(flags)?;
@@ -658,6 +722,7 @@ unsafe fn queue_items(op: &IFileOperation, req: &WriteRequest) -> Result<()> {
             WriteVerb::Recycle => unsafe {
                 op.DeleteItem(&src_item, None)?;
             },
+            WriteVerb::PermanentDelete => {}
         }
     }
     Ok(())
@@ -847,6 +912,123 @@ mod tests {
         assert!(!junction.exists());
         assert!(sentinel_dir.exists());
         assert_eq!(std::fs::read(&sentinel_file).unwrap(), b"sentinel-intact");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn aud002_should_acknowledge_ole_move_contract() {
+        let mk = |verb: WriteVerb, aborted: bool, statuses: &[ItemStatus]| WriteResult {
+            operation_id: 1,
+            verb,
+            outcomes: statuses
+                .iter()
+                .enumerate()
+                .map(|(i, &st)| ItemOutcome {
+                    source: format!("C:\\src\\f{i}.txt"),
+                    destination: (st == ItemStatus::Completed)
+                        .then(|| format!("C:\\dst\\f{i}.txt")),
+                    status: st,
+                })
+                .collect(),
+            aborted,
+            affected_locations: Vec::new(),
+            error_message: None,
+        };
+
+        assert!(should_acknowledge_ole_move(&mk(
+            WriteVerb::Move,
+            false,
+            &[ItemStatus::Completed, ItemStatus::Completed]
+        )));
+        assert!(!should_acknowledge_ole_move(&mk(
+            WriteVerb::Copy,
+            false,
+            &[ItemStatus::Completed]
+        )));
+        assert!(!should_acknowledge_ole_move(&mk(
+            WriteVerb::Move,
+            true,
+            &[ItemStatus::Completed]
+        )));
+        assert!(!should_acknowledge_ole_move(&mk(
+            WriteVerb::Move,
+            false,
+            &[]
+        )));
+        assert!(!should_acknowledge_ole_move(&mk(
+            WriteVerb::Move,
+            false,
+            &[ItemStatus::Completed, ItemStatus::Skipped]
+        )));
+        assert!(!should_acknowledge_ole_move(&mk(
+            WriteVerb::Move,
+            false,
+            &[ItemStatus::Completed, ItemStatus::Failed(5)]
+        )));
+    }
+
+    #[test]
+    fn aud007_async_permanent_delete_per_item_outcomes_and_no_follow() {
+        let root = std::env::temp_dir().join(format!("lc-aud007-pdel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work_dir = root.join("work");
+        let sentinel_dir = root.join("sentinel");
+        let nested = work_dir.join("folder").join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&sentinel_dir).unwrap();
+
+        let f_ok = work_dir.join("ok.txt");
+        let f_nested = nested.join("inner.txt");
+        let f_missing = work_dir.join("missing.txt");
+        let sentinel_file = sentinel_dir.join("keep.txt");
+        std::fs::write(&f_ok, b"1").unwrap();
+        std::fs::write(&f_nested, b"2").unwrap();
+        std::fs::write(&sentinel_file, b"safe").unwrap();
+
+        let junction = work_dir.join("junc");
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &sentinel_dir.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(mk.status.success(), "mklink /J failed");
+
+        let host = OpsStaHost::start();
+        host.submit(
+            WriteVerb::PermanentDelete,
+            vec![
+                WidePath::from_os_str(f_missing.as_os_str()),
+                WidePath::from_os_str(f_ok.as_os_str()),
+                WidePath::from_os_str(work_dir.join("folder").as_os_str()),
+                WidePath::from_os_str(junction.as_os_str()),
+            ],
+            None,
+            false,
+            HWND::default(),
+        )
+        .unwrap();
+        let res = wait_for_result(&host);
+        let shutdown_start = Instant::now();
+        host.shutdown();
+        assert!(shutdown_start.elapsed() < Duration::from_millis(800));
+
+        assert!(!res.aborted);
+        assert_eq!(res.verb, WriteVerb::PermanentDelete);
+        assert_eq!(res.outcomes.len(), 4);
+        assert!(matches!(res.outcomes[0].status, ItemStatus::Failed(_)));
+        assert_eq!(res.outcomes[1].status, ItemStatus::Completed);
+        assert_eq!(res.outcomes[2].status, ItemStatus::Completed);
+        assert_eq!(res.outcomes[3].status, ItemStatus::Completed);
+        assert!(!f_ok.exists());
+        assert!(!work_dir.join("folder").exists());
+        assert!(!junction.exists());
+        assert_eq!(std::fs::read(&sentinel_file).unwrap(), b"safe");
 
         let _ = std::fs::remove_dir_all(&root);
     }

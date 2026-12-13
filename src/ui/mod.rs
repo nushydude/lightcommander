@@ -1,6 +1,7 @@
 pub mod chrome;
 pub mod dpi;
 pub mod listview;
+pub mod picker_dialog;
 pub mod popup_menu;
 pub mod properties_dialog;
 pub mod theme;

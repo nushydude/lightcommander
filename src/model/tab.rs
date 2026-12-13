@@ -1,12 +1,13 @@
 use crate::model::entry::{DirSnapshot, EntryKey, INACTIVE_CACHE_MAX_BYTES};
 use crate::model::filter::ProjectionStats;
-use crate::model::location::Location;
+use crate::model::location::{Location, WidePath, eq_ignore_ascii_case_u16};
 use crate::model::sort::SortSpec;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 pub const MAX_HISTORY_PER_TAB: usize = 64;
 pub const MAX_HISTORY_SELECTION_KEYS: usize = 256;
+pub const MAX_CLOSED_TABS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusRegion {
@@ -22,6 +23,26 @@ pub struct HistoryEntry {
     pub focused_key: Option<EntryKey>,
     pub top_anchor_key: Option<EntryKey>,
     pub selection_sample: Vec<EntryKey>,
+    pub selection_truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct InPlaceRefreshState {
+    pub history_cursor: Option<usize>,
+    pub filter_text: String,
+    pub sort: SortSpec,
+    pub selected_keys: HashSet<EntryKey>,
+    pub focused_key: Option<EntryKey>,
+    pub top_anchor_key: Option<EntryKey>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosedTabRecord {
+    pub location: Location,
+    pub sort: SortSpec,
+    pub filter_text: String,
+    pub show_hidden: bool,
+    pub focused_key: Option<EntryKey>,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +99,29 @@ impl CommittedView {
     pub fn entry_index_at_row(&self, row: usize) -> Option<usize> {
         self.ordered_indices.get(row).map(|&i| i as usize)
     }
+
+    pub fn memory_bytes(&self) -> usize {
+        let snap_bytes = self.snapshot.memory_bytes();
+        let ordered_bytes = self.ordered_indices.capacity().saturating_mul(4);
+        let base_sorted_bytes = self
+            .base_sorted
+            .as_ref()
+            .map_or(0, |(_, _, v)| v.capacity().saturating_mul(4));
+        let selected_bytes = self
+            .selected_keys
+            .capacity()
+            .saturating_mul(std::mem::size_of::<EntryKey>())
+            .saturating_add(
+                self.selected_keys
+                    .iter()
+                    .map(|k| k.as_slice().len().saturating_mul(2))
+                    .sum::<usize>(),
+            );
+        snap_bytes
+            .saturating_add(ordered_bytes)
+            .saturating_add(base_sorted_bytes)
+            .saturating_add(selected_bytes)
+    }
 }
 
 pub struct TabState {
@@ -95,6 +139,13 @@ pub struct TabState {
     pub history_cursor: Option<usize>,
     pub last_focused_region: FocusRegion,
     pub last_dirty: bool,
+    pub pending_refresh: Option<InPlaceRefreshState>,
+    pub dirty_during_pending: bool,
+    pub needs_reconcile: bool,
+    pub saved_focused_key: Option<EntryKey>,
+    pub saved_top_anchor_key: Option<EntryKey>,
+    pub saved_selection_sample: Vec<EntryKey>,
+    pub saved_selection_truncated: bool,
 }
 
 impl TabState {
@@ -119,6 +170,13 @@ impl TabState {
             history_cursor: None,
             last_focused_region: FocusRegion::List,
             last_dirty: false,
+            pending_refresh: None,
+            dirty_during_pending: false,
+            needs_reconcile: false,
+            saved_focused_key: None,
+            saved_top_anchor_key: None,
+            saved_selection_sample: Vec::new(),
+            saved_selection_truncated: false,
         }
     }
 
@@ -154,6 +212,7 @@ impl TabState {
 
     pub fn snapshot_for_history(&self) -> Option<HistoryEntry> {
         let c = self.committed.as_ref()?;
+        let selection_truncated = c.selected_keys.len() > MAX_HISTORY_SELECTION_KEYS;
         let selection_sample: Vec<EntryKey> = c
             .selected_keys
             .iter()
@@ -167,6 +226,7 @@ impl TabState {
             focused_key: c.focused_key.clone(),
             top_anchor_key: c.top_anchor_key.clone(),
             selection_sample,
+            selection_truncated,
         })
     }
 
@@ -266,10 +326,91 @@ impl Default for InactiveCache {
     }
 }
 
+/// Shared 16 MiB LRU cache owning inactive `CommittedView` instances directly (AUD-005).
+pub struct InactiveViewCache {
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: VecDeque<(u64, CommittedView, usize)>,
+}
+
+impl InactiveViewCache {
+    pub fn new() -> Self {
+        Self::with_max_bytes(INACTIVE_CACHE_MAX_BYTES)
+    }
+
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    pub fn put_view(&mut self, tab_id: u64, view: CommittedView) {
+        self.remove(tab_id);
+        let bytes = view.memory_bytes();
+        if bytes > self.max_bytes {
+            return;
+        }
+        while self.total_bytes.saturating_add(bytes) > self.max_bytes {
+            if let Some((_, _, evicted_bytes)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back((tab_id, view, bytes));
+    }
+
+    pub fn take_view(&mut self, tab_id: u64) -> Option<CommittedView> {
+        if let Some(pos) = self.entries.iter().position(|(id, _, _)| *id == tab_id) {
+            let (_, view, bytes) = self.entries.remove(pos)?;
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            Some(view)
+        } else {
+            None
+        }
+    }
+
+    pub fn remove(&mut self, tab_id: u64) {
+        if let Some(pos) = self.entries.iter().position(|(id, _, _)| *id == tab_id)
+            && let Some((_, _, bytes)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn contains(&self, tab_id: u64) -> bool {
+        self.entries.iter().any(|(id, _, _)| *id == tab_id)
+    }
+
+    pub fn mark_dirty_for_path(&mut self, path: &WidePath) {
+        for (_, view, _) in &mut self.entries {
+            if let Location::FsPath(ref wp) = view.location
+                && eq_ignore_ascii_case_u16(wp.as_slice(), path.as_slice())
+            {
+                view.is_dirty = true;
+            }
+        }
+    }
+}
+
+impl Default for InactiveViewCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::entry::{EntryRecord, compute_ext_offset};
+    use crate::model::filter::build_projection;
     use crate::model::location::WidePath;
 
     fn make_history_entry(path: &str) -> HistoryEntry {
@@ -280,6 +421,44 @@ mod tests {
             focused_key: None,
             top_anchor_key: None,
             selection_sample: Vec::new(),
+            selection_truncated: false,
+        }
+    }
+
+    fn make_large_committed_view(path: &str, count: usize) -> CommittedView {
+        let wp = WidePath::from_str_lossless(path);
+        let mut snap = DirSnapshot::new(Arc::new(wp.clone()));
+        for i in 0..count {
+            let name: Vec<u16> = format!("entry_{i:06}.txt").encode_utf16().collect();
+            let off = snap.name_arena.len() as u32;
+            snap.name_arena.extend_from_slice(&name);
+            snap.entries.push(EntryRecord {
+                name_offset: off,
+                name_len: name.len() as u16,
+                ext_offset: compute_ext_offset(&name, false),
+                attrs: 0x80,
+                reparse_tag: 0,
+                size: 10,
+                modified_ft: 1,
+            });
+        }
+        snap.is_complete = true;
+        let snap = Arc::new(snap);
+        let (ordered_indices, stats) = build_projection(&snap, "", true, SortSpec::default());
+        CommittedView {
+            location: Location::FsPath(wp),
+            snapshot: snap,
+            ordered_indices,
+            base_sorted: None,
+            stats,
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: HashSet::new(),
+            focused_key: None,
+            top_anchor_key: None,
+            is_streaming: false,
+            is_dirty: false,
         }
     }
 
@@ -324,6 +503,78 @@ mod tests {
         }
         assert!(cache.take(1).is_none());
         assert!(cache.take(20).is_some());
+    }
+
+    #[test]
+    fn inactive_view_cache_owns_views_evicts_drops_snapshots_and_marks_dirty() {
+        let mut cache = InactiveViewCache::new();
+        let mut weak_snaps = Vec::new();
+        for tab_id in 1..=20u64 {
+            let mut view = make_large_committed_view(&format!(r"C:\Big_{tab_id}"), 25_000);
+            view.base_sorted = Some((SortSpec::default(), true, vec![0; 1024]));
+            let expected_bytes = view.memory_bytes();
+            assert!(expected_bytes > view.snapshot.memory_bytes());
+            weak_snaps.push((tab_id, Arc::downgrade(&view.snapshot)));
+            cache.put_view(tab_id, view);
+            assert!(cache.total_bytes() <= INACTIVE_CACHE_MAX_BYTES);
+        }
+        // Evicted tab 1 actually dropped its snapshot (no extra Arc retained)
+        assert!(!cache.contains(1));
+        assert!(weak_snaps[0].1.strong_count() == 0);
+        // Tab 20 is retained and owned
+        assert!(cache.contains(20));
+        assert_eq!(weak_snaps[19].1.strong_count(), 1);
+
+        // Case-insensitive mark_dirty_for_path sets is_dirty on matching cached view
+        cache.mark_dirty_for_path(&WidePath::from_str_lossless(r"c:\big_20"));
+        let before_take = cache.total_bytes();
+        let taken = cache.take_view(20).expect("tab 20 should be cached");
+        assert!(taken.is_dirty);
+        assert!(!cache.contains(20));
+        assert_eq!(cache.total_bytes(), before_take - taken.memory_bytes());
+
+        for tab_id in 1..20u64 {
+            cache.remove(tab_id);
+        }
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn selection_truncated_and_in_place_refresh_state() {
+        let mut tab = TabState::new(
+            1,
+            Location::FsPath(WidePath::from_str_lossless(r"C:\Many")),
+            SortSpec::default(),
+            true,
+        );
+        assert!(tab.pending_refresh.is_none());
+        assert!(!tab.dirty_during_pending);
+        assert!(!tab.needs_reconcile);
+        assert!(!tab.saved_selection_truncated);
+
+        let mut view = make_large_committed_view(r"C:\Many", 300);
+        for i in 0..260 {
+            let k = view.snapshot.entry_key(i);
+            view.selected_keys.insert(k);
+        }
+        let first_key = view.snapshot.entry_key(0);
+        view.focused_key = Some(first_key.clone());
+        tab.committed = Some(view);
+
+        let he = tab.snapshot_for_history().expect("history snapshot");
+        assert!(he.selection_truncated);
+        assert_eq!(he.selection_sample.len(), MAX_HISTORY_SELECTION_KEYS);
+
+        let refresh = InPlaceRefreshState {
+            history_cursor: Some(0),
+            filter_text: "entry".to_string(),
+            sort: SortSpec::default(),
+            selected_keys: HashSet::from([first_key.clone()]),
+            focused_key: Some(first_key),
+            top_anchor_key: None,
+        };
+        tab.pending_refresh = Some(refresh);
+        assert_eq!(tab.pending_refresh.as_ref().unwrap().filter_text, "entry");
     }
 
     #[test]

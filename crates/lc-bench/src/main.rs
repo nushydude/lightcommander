@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -797,6 +797,8 @@ struct ChurnSnapshot {
 #[derive(Serialize)]
 struct FullBenchReport {
     exe: String,
+    binary_metadata: BinaryMetadata,
+    machine: MachineInfo,
     latencies: Vec<StatsSummary>,
     s_settled_private_ws_mib: f64,
     s_settled_private_bytes_mib: f64,
@@ -1623,8 +1625,13 @@ fn run_full_bench_inner(exe: &Path, root: &Path, out_dir: &Path) -> Result<(), S
         ),
     ];
 
+    let binary_metadata = collect_binary_metadata(exe)?;
+    let machine = collect_machine_info();
+
     let report = FullBenchReport {
-        exe: exe.display().to_string(),
+        exe: binary_metadata.path.clone(),
+        binary_metadata,
+        machine,
         latencies,
         s_settled_private_ws_mib: to_mib(s_mem.settled_private_ws),
         s_settled_private_bytes_mib: to_mib(s_mem.settled_private_bytes),
@@ -1648,31 +1655,657 @@ fn run_full_bench_inner(exe: &Path, root: &Path, out_dir: &Path) -> Result<(), S
     Ok(())
 }
 
-#[derive(Serialize)]
+const MIN_VALID_LC_HANDLES: u32 = 100;
+const EXPLORER_SETTLE_WINDOW_MS: u64 = 1800;
+const EXPLORER_SAMPLE_INTERVAL_MS: u64 = 100;
+const MIN_PAIRED_TRIALS: usize = 10;
+
+#[derive(Clone, Debug, Serialize)]
+struct BinaryMetadata {
+    path: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MachineInfo {
+    os_caption: String,
+    os_version: String,
+    os_build: String,
+    arch: String,
+    cpu_name: String,
+    logical_cpus: usize,
+    total_ram_bytes: Option<u64>,
+    total_ram_gib: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum QualificationStatus {
+    Pass,
+    Fail,
+    Inconclusive,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExplorerTrialResult {
+    delta_settled_pws_mib: f64,
+    delta_settled_pb_mib: f64,
+    delta_peak_pws_mib: f64,
+    delta_peak_pb_mib: f64,
+    usable_ms: f64,
+    sample_count: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LcTrialResult {
+    settled_pws_mib: f64,
+    settled_pb_mib: f64,
+    peak_pws_mib: f64,
+    peak_pb_mib: f64,
+    usable_ms: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct ExplorerTrial {
     scenario: String,
     trial: usize,
-    lc_delta_pws_mib: f64,
-    lc_delta_pb_mib: f64,
-    lc_usable_ms: f64,
-    ex_delta_pws_mib: f64,
-    ex_delta_pb_mib: f64,
-    ex_usable_ms: f64,
+    order: String,
+    status: String,
+    error: Option<String>,
+    lc_settled_pws_mib: Option<f64>,
+    lc_settled_pb_mib: Option<f64>,
+    lc_peak_pws_mib: Option<f64>,
+    lc_peak_pb_mib: Option<f64>,
+    lc_usable_ms: Option<f64>,
+    ex_delta_settled_pws_mib: Option<f64>,
+    ex_delta_settled_pb_mib: Option<f64>,
+    ex_delta_peak_pws_mib: Option<f64>,
+    ex_delta_peak_pb_mib: Option<f64>,
+    ex_usable_ms: Option<f64>,
+    ex_sample_count: Option<usize>,
+    paired_delta_settled_pws_mib: Option<f64>,
+    paired_delta_settled_pb_mib: Option<f64>,
+    paired_delta_peak_pws_mib: Option<f64>,
+    paired_delta_peak_pb_mib: Option<f64>,
+    paired_delta_usable_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MetricDistribution {
+    n: usize,
+    median: f64,
+    iqr: f64,
+    min: f64,
+    max: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ScenarioComparisonSummary {
+    scenario: String,
+    valid_trials: usize,
+    failed_trials: usize,
+    classification: QualificationStatus,
+    classification_reasons: Vec<String>,
+    pws_reduction_pct: Option<f64>,
+    lc_settled_pws_mib: Option<MetricDistribution>,
+    lc_settled_pb_mib: Option<MetricDistribution>,
+    lc_peak_pws_mib: Option<MetricDistribution>,
+    lc_peak_pb_mib: Option<MetricDistribution>,
+    lc_usable_ms: Option<MetricDistribution>,
+    ex_delta_settled_pws_mib: Option<MetricDistribution>,
+    ex_delta_settled_pb_mib: Option<MetricDistribution>,
+    ex_delta_peak_pws_mib: Option<MetricDistribution>,
+    ex_delta_peak_pb_mib: Option<MetricDistribution>,
+    ex_usable_ms: Option<MetricDistribution>,
+    paired_delta_settled_pws_mib: Option<MetricDistribution>,
+    paired_delta_settled_pb_mib: Option<MetricDistribution>,
+    paired_delta_peak_pws_mib: Option<MetricDistribution>,
+    paired_delta_peak_pb_mib: Option<MetricDistribution>,
+    paired_delta_usable_ms: Option<MetricDistribution>,
+    lc_settled_pws_mib_raw: Vec<f64>,
+    lc_settled_pb_mib_raw: Vec<f64>,
+    lc_peak_pws_mib_raw: Vec<f64>,
+    lc_peak_pb_mib_raw: Vec<f64>,
+    lc_usable_ms_raw: Vec<f64>,
+    ex_delta_settled_pws_mib_raw: Vec<f64>,
+    ex_delta_settled_pb_mib_raw: Vec<f64>,
+    ex_delta_peak_pws_mib_raw: Vec<f64>,
+    ex_delta_peak_pb_mib_raw: Vec<f64>,
+    ex_usable_ms_raw: Vec<f64>,
+    paired_delta_settled_pws_mib_raw: Vec<f64>,
+    paired_delta_settled_pb_mib_raw: Vec<f64>,
+    paired_delta_peak_pws_mib_raw: Vec<f64>,
+    paired_delta_peak_pb_mib_raw: Vec<f64>,
+    paired_delta_usable_ms_raw: Vec<f64>,
 }
 
 #[derive(Serialize)]
 struct ExplorerCompareReport {
+    binary_metadata: BinaryMetadata,
+    machine: MachineInfo,
+    generated_unix_secs: u64,
+    overall_status: QualificationStatus,
+    overall_reasons: Vec<String>,
+    scenarios: Vec<ScenarioComparisonSummary>,
     trials: Vec<ExplorerTrial>,
     summary: Vec<String>,
 }
 
-fn sum_explorer_memory() -> (u64, u64) {
+/// Pure-Rust FIPS 180-4 SHA-256 implementation for release binary digest capture.
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const H0: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H0,
+            buffer: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buffer[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buffer[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buffer[self.buf_len..64].fill(0);
+            let block = self.buffer;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buffer[self.buf_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&wi, &ki) in w.iter().zip(Self::K.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(ki)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        let vals = [a, b, c, d, e, f, g, h];
+        for (dst, v) in self.state.iter_mut().zip(vals) {
+            *dst = dst.wrapping_add(v);
+        }
+    }
+}
+
+#[cfg(test)]
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+fn format_sha256_hex(digest: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{byte:02X}");
+    }
+    s
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("failed to open {} for SHA-256: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read {} for SHA-256: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format_sha256_hex(&hasher.finalize()))
+}
+
+fn collect_binary_metadata(exe: &Path) -> Result<BinaryMetadata, String> {
+    let canon = fs::canonicalize(exe)
+        .map(|p| strip_extended_prefix(&p))
+        .unwrap_or_else(|_| exe.to_path_buf());
+    let meta = fs::metadata(&canon)
+        .map_err(|e| format!("failed to stat binary {}: {e}", canon.display()))?;
+    let sha256 = sha256_file_hex(&canon)?;
+    Ok(BinaryMetadata {
+        path: canon.display().to_string(),
+        size_bytes: meta.len(),
+        sha256,
+    })
+}
+
+fn collect_machine_info() -> MachineInfo {
+    let arch = std::env::consts::ARCH.to_string();
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    let mut info = MachineInfo {
+        os_caption: std::env::consts::OS.to_string(),
+        os_version: String::new(),
+        os_build: String::new(),
+        arch,
+        cpu_name: std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default(),
+        logical_cpus,
+        total_ram_bytes: None,
+        total_ram_gib: None,
+    };
+
+    let ps = r#"
+$os = Get-CimInstance Win32_OperatingSystem
+$cs = Get-CimInstance Win32_ComputerSystem
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+@{
+    os_caption = [string]$os.Caption
+    os_version = [string]$os.Version
+    os_build = [string]$os.BuildNumber
+    cpu_name = [string]$cpu.Name
+    total_ram_bytes = [uint64]$cs.TotalPhysicalMemory
+} | ConvertTo-Json -Compress
+"#;
+    if let Ok(out) = Command::new("powershell")
+        .args(["-NoProfile", "-Command", ps])
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+            if let Some(s) = v.get("os_caption").and_then(|x| x.as_str()) {
+                info.os_caption = s.trim().to_string();
+            }
+            if let Some(s) = v.get("os_version").and_then(|x| x.as_str()) {
+                info.os_version = s.trim().to_string();
+            }
+            if let Some(s) = v.get("os_build").and_then(|x| x.as_str()) {
+                info.os_build = s.trim().to_string();
+            }
+            if let Some(s) = v.get("cpu_name").and_then(|x| x.as_str()) {
+                info.cpu_name = s.trim().to_string();
+            }
+            if let Some(bytes) = v.get("total_ram_bytes").and_then(|x| x.as_u64()) {
+                info.total_ram_bytes = Some(bytes);
+                info.total_ram_gib = Some(bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    }
+    info
+}
+
+fn signed_delta_mib(after_bytes: u64, baseline_bytes: u64) -> f64 {
+    (after_bytes as f64 - baseline_bytes as f64) / (1024.0 * 1024.0)
+}
+
+fn signed_paired_delta(lc_val: f64, explorer_val: f64) -> f64 {
+    lc_val - explorer_val
+}
+
+fn strip_extended_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn normalize_windows_path(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('/', "\\");
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    Some(s.to_lowercase())
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn url_to_windows_path(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let after_scheme = &trimmed[7..];
+    let decoded = percent_decode_utf8(after_scheme)?;
+    let raw_path = if let Some(no_leading) = decoded.strip_prefix('/') {
+        let b = no_leading.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            no_leading.to_string()
+        } else {
+            format!("\\\\{}", decoded.trim_start_matches('/'))
+        }
+    } else {
+        format!("\\\\{decoded}")
+    };
+    normalize_windows_path(&raw_path)
+}
+
+fn canonicalize_fixture_targets(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    if paths.is_empty() {
+        return Err("fixture target paths cannot be empty".to_string());
+    }
+    paths
+        .iter()
+        .map(|p| {
+            let canon = fs::canonicalize(p)
+                .map_err(|e| format!("failed to canonicalize fixture path {}: {e}", p.display()))?;
+            Ok(strip_extended_prefix(&canon))
+        })
+        .collect()
+}
+
+fn matches_fixture_target(
+    location_url: Option<&str>,
+    folder_path: Option<&str>,
+    canonical_targets: &[PathBuf],
+) -> bool {
+    let normalized_targets: Vec<String> = canonical_targets
+        .iter()
+        .filter_map(|p| normalize_windows_path(&p.to_string_lossy()))
+        .collect();
+    if normalized_targets.is_empty() {
+        return false;
+    }
+    if let Some(url) = location_url
+        && let Some(np) = url_to_windows_path(url)
+        && normalized_targets.iter().any(|t| t == &np)
+    {
+        return true;
+    }
+    if let Some(fp) = folder_path
+        && let Some(np) = normalize_windows_path(fp)
+        && normalized_targets.iter().any(|t| t == &np)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_valid_mem_sample(sample: &MemSample) -> bool {
+    sample.handles >= MIN_VALID_LC_HANDLES
+        && sample.private_ws_bytes > 0
+        && sample.private_bytes > 0
+}
+
+fn median_u64(vals: &[u64]) -> Option<u64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_unstable();
+    Some(sorted[sorted.len() / 2])
+}
+
+fn summarize_lc_memory_samples(
+    all_samples: &[MemSample],
+    settled_samples: &[MemSample],
+) -> Result<(u64, u64, u64, u64), String> {
+    let valid_all: Vec<&MemSample> = all_samples
+        .iter()
+        .filter(|s| is_valid_mem_sample(s))
+        .collect();
+    let valid_settled: Vec<&MemSample> = settled_samples
+        .iter()
+        .filter(|s| is_valid_mem_sample(s))
+        .collect();
+    if valid_all.is_empty() || valid_settled.is_empty() {
+        return Err("missing valid memory sample".to_string());
+    }
+
+    let settled_pws_vals: Vec<u64> = valid_settled.iter().map(|s| s.private_ws_bytes).collect();
+    let settled_pb_vals: Vec<u64> = valid_settled.iter().map(|s| s.private_bytes).collect();
+    let settled_pws =
+        median_u64(&settled_pws_vals).ok_or_else(|| "missing valid memory sample".to_string())?;
+    let settled_pb =
+        median_u64(&settled_pb_vals).ok_or_else(|| "missing valid memory sample".to_string())?;
+    let peak_pws = valid_all
+        .iter()
+        .map(|s| s.private_ws_bytes)
+        .max()
+        .ok_or_else(|| "missing valid memory sample".to_string())?;
+    let peak_pb = valid_all
+        .iter()
+        .map(|s| s.private_bytes)
+        .max()
+        .ok_or_else(|| "missing valid memory sample".to_string())?;
+    Ok((settled_pws, settled_pb, peak_pws, peak_pb))
+}
+
+fn summarize_explorer_memory_samples(
+    samples: &[(u64, u64)],
+) -> Result<(u64, u64, u64, u64), String> {
+    let valid: Vec<(u64, u64)> = samples
+        .iter()
+        .copied()
+        .filter(|&(pws, pb)| pws > 0 && pb > 0)
+        .collect();
+    if valid.is_empty() {
+        return Err("missing valid memory sample".to_string());
+    }
+    let pws_vals: Vec<u64> = valid.iter().map(|s| s.0).collect();
+    let pb_vals: Vec<u64> = valid.iter().map(|s| s.1).collect();
+    let settled_pws =
+        median_u64(&pws_vals).ok_or_else(|| "missing valid memory sample".to_string())?;
+    let settled_pb =
+        median_u64(&pb_vals).ok_or_else(|| "missing valid memory sample".to_string())?;
+    let peak_pws = pws_vals
+        .into_iter()
+        .max()
+        .ok_or_else(|| "missing valid memory sample".to_string())?;
+    let peak_pb = pb_vals
+        .into_iter()
+        .max()
+        .ok_or_else(|| "missing valid memory sample".to_string())?;
+    Ok((settled_pws, settled_pb, peak_pws, peak_pb))
+}
+
+fn verify_opened_windows_match_targets(
+    stdout: &str,
+    canonical_targets: &[PathBuf],
+) -> Result<usize, String> {
+    let mut verified = 0usize;
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("OWNED_WINDOW=") {
+            let mut parts = rest.splitn(2, '\t');
+            let url = parts.next().filter(|s| !s.is_empty());
+            let folder_path = parts.next().filter(|s| !s.is_empty());
+            if !matches_fixture_target(url, folder_path, canonical_targets) {
+                return Err(format!(
+                    "Explorer reported non-fixture window ownership: url={url:?}, path={folder_path:?}"
+                ));
+            }
+            verified += 1;
+        }
+    }
+    if verified != canonical_targets.len() {
+        return Err(format!(
+            "verified {verified} fixture-owned Explorer windows, expected {}",
+            canonical_targets.len()
+        ));
+    }
+    Ok(verified)
+}
+
+fn parse_explorer_launch_output(
+    stdout: &str,
+    expected_count: usize,
+) -> Result<(f64, usize), String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("USABLE_MS=") {
+            continue;
+        }
+        let mut usable_ms: Option<f64> = None;
+        let mut opened: Option<usize> = None;
+        let mut timed_out: Option<u32> = None;
+        for part in trimmed.split(';') {
+            if let Some(val) = part.strip_prefix("USABLE_MS=") {
+                usable_ms = val.trim().parse::<f64>().ok();
+            } else if let Some(val) = part.strip_prefix("OPENED=") {
+                opened = val.trim().parse::<usize>().ok();
+            } else if let Some(val) = part.strip_prefix("TIMED_OUT=") {
+                timed_out = val.trim().parse::<u32>().ok();
+            }
+        }
+        if timed_out == Some(1) {
+            return Err(format!(
+                "Explorer launch timed out (opened {} of {expected_count} expected fixture windows)",
+                opened.unwrap_or(0)
+            ));
+        }
+        let opened_count = opened
+            .ok_or_else(|| format!("Explorer output missing valid OPENED= count: {trimmed}"))?;
+        if opened_count != expected_count {
+            return Err(format!(
+                "Explorer opened {opened_count} windows, expected {expected_count}"
+            ));
+        }
+        let ms = usable_ms
+            .ok_or_else(|| format!("Explorer output missing valid USABLE_MS=: {trimmed}"))?;
+        if !ms.is_finite() || ms <= 0.0 {
+            return Err(format!("Explorer reported invalid USABLE_MS={ms}"));
+        }
+        return Ok((ms, opened_count));
+    }
+    Err(format!(
+        "Explorer PowerShell output missing USABLE_MS/OPENED status line: {}",
+        stdout.trim()
+    ))
+}
+
+fn sum_explorer_memory() -> Result<(u64, u64), String> {
     let mut total_pws = 0u64;
     let mut total_pb = 0u64;
+    let mut count = 0usize;
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return (0, 0);
-        };
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            .map_err(|e| format!("CreateToolhelp32Snapshot failed: {e}"))?;
         let mut pe = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
@@ -1704,6 +2337,7 @@ fn sum_explorer_memory() -> (u64, u64) {
                         {
                             total_pws = total_pws.saturating_add(pmc.PrivateWorkingSetSize as u64);
                             total_pb = total_pb.saturating_add(pmc.PrivateUsage as u64);
+                            count += 1;
                         }
                         let _ = CloseHandle(hp);
                     }
@@ -1715,55 +2349,148 @@ fn sum_explorer_memory() -> (u64, u64) {
         }
         let _ = CloseHandle(snap);
     }
-    (total_pws, total_pb)
+    if count == 0 {
+        return Err("no readable explorer.exe process found".to_string());
+    }
+    Ok((total_pws, total_pb))
 }
 
-fn list_explorer_window_hwnds() -> Vec<i64> {
+fn list_explorer_window_hwnds() -> Result<Vec<i64>, String> {
     let out = Command::new("powershell")
         .args([
             "-NoProfile",
             "-Command",
             "(New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.HWND }",
         ])
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
+        .output()
+        .map_err(|e| format!("failed to enumerate baseline Explorer windows: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "baseline Explorer enumeration exited with {}: {}",
+            out.status,
+            stderr.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.trim().parse::<i64>().ok())
-        .collect()
+        .collect())
 }
 
-fn run_explorer_trial(paths: &[PathBuf]) -> Result<(f64, f64, f64), String> {
-    let baseline_hwnds = list_explorer_window_hwnds();
-    let (base_pws, base_pb) = sum_explorer_memory();
-
-    let paths_arg = paths
-        .iter()
-        .map(|p| format!("'{}'", p.display().to_string().replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(",");
+fn build_ps_ownership_helpers(baseline_hwnds: &[i64], targets: &[PathBuf]) -> String {
     let baseline_ps = baseline_hwnds
         .iter()
         .map(|h| h.to_string())
         .collect::<Vec<_>>()
         .join(",");
-
-    let script = format!(
+    let targets_ps = targets
+        .iter()
+        .map(|p| format!("'{}'", p.display().to_string().replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
         r#"
 $base = @({baseline_ps})
-$targets = @({paths_arg})
+$targets = @({targets_ps})
+function Normalize-FixturePath([string]$p) {{
+    if ([string]::IsNullOrWhiteSpace($p)) {{ return $null }}
+    $s = $p.Trim().Replace('/', [char]92)
+    if ($s.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {{
+        $s = '\\' + $s.Substring(8)
+    }} elseif ($s.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {{
+        $s = $s.Substring(4)
+    }}
+    try {{
+        $full = [System.IO.Path]::GetFullPath($s)
+        if ($full.Length -gt 3) {{ $full = $full.TrimEnd([char]92) }}
+        return $full.ToLowerInvariant()
+    }} catch {{
+        return $null
+    }}
+}}
+$normTargets = @($targets | ForEach-Object {{ Normalize-FixturePath $_ }} | Where-Object {{ $null -ne $_ }})
+function Test-FixtureWindow($w) {{
+    try {{
+        if ($base -contains [int64]$w.HWND) {{ return $false }}
+    }} catch {{
+        return $false
+    }}
+    try {{
+        $locUrl = [string]$w.LocationURL
+        if (-not [string]::IsNullOrWhiteSpace($locUrl)) {{
+            $uri = $null
+            if ([System.Uri]::TryCreate($locUrl, [System.UriKind]::Absolute, [ref]$uri) -and $uri.IsFile) {{
+                $np = Normalize-FixturePath $uri.LocalPath
+                if ($null -ne $np -and ($normTargets -contains $np)) {{ return $true }}
+            }}
+        }}
+    }} catch {{}}
+    try {{
+        $docPath = [string]$w.Document.Folder.Self.Path
+        $np = Normalize-FixturePath $docPath
+        if ($null -ne $np -and ($normTargets -contains $np)) {{ return $true }}
+    }} catch {{}}
+    return $false
+}}
+"#
+    )
+}
+
+fn cleanup_explorer_fixture_windows(baseline_hwnds: &[i64], canonical_targets: &[PathBuf]) {
+    let helpers = build_ps_ownership_helpers(baseline_hwnds, canonical_targets);
+    // Safely close ONLY windows opened during this trial whose LocationURL or
+    // Document.Folder.Self.Path matches one of this trial's canonicalized fixture targets.
+    let cleanup_script = format!(
+        r#"
+{helpers}
+$shell = New-Object -ComObject Shell.Application
+foreach ($w in @($shell.Windows() | Where-Object {{ ($base -notcontains [int64]$_.HWND) -and (Test-FixtureWindow $_) }})) {{
+    try {{ $w.Quit() }} catch {{}}
+}}
+Start-Sleep -Milliseconds 800
+"#
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &cleanup_script])
+        .output();
+}
+
+fn run_explorer_trial(paths: &[PathBuf]) -> Result<ExplorerTrialResult, String> {
+    let canonical_targets = canonicalize_fixture_targets(paths)?;
+    let baseline_hwnds = list_explorer_window_hwnds()?;
+
+    // Measure baseline Explorer memory across 3 quick samples and take the median.
+    let mut base_pws_samples = Vec::with_capacity(3);
+    let mut base_pb_samples = Vec::with_capacity(3);
+    for idx in 0..3 {
+        let (pws, pb) = sum_explorer_memory()?;
+        base_pws_samples.push(pws);
+        base_pb_samples.push(pb);
+        if idx < 2 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let base_pws = median_u64(&base_pws_samples)
+        .ok_or_else(|| "missing valid Explorer baseline memory sample".to_string())?;
+    let base_pb = median_u64(&base_pb_samples)
+        .ok_or_else(|| "missing valid Explorer baseline memory sample".to_string())?;
+
+    let helpers = build_ps_ownership_helpers(&baseline_hwnds, &canonical_targets);
+    let script = format!(
+        r#"
+{helpers}
 $shell = New-Object -ComObject Shell.Application
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 foreach ($t in $targets) {{
     Start-Process explorer.exe -ArgumentList "`"$t`""
 }}
-$newWin = $null
 $deadline = (Get-Date).AddSeconds(20)
 $openedCount = 0
+$timedOut = 1
 while ((Get-Date) -lt $deadline) {{
-    $wins = @($shell.Windows() | Where-Object {{ $base -notcontains [int64]$_.HWND }})
+    $wins = @($shell.Windows() | Where-Object {{ ($base -notcontains [int64]$_.HWND) -and (Test-FixtureWindow $_) }})
+    $openedCount = $wins.Count
     if ($wins.Count -ge $targets.Count) {{
         $ready = $true
         foreach ($w in $wins) {{
@@ -1772,72 +2499,105 @@ while ((Get-Date) -lt $deadline) {{
             }} catch {{ $ready = $false; break }}
         }}
         if ($ready) {{
-            $openedCount = $wins.Count
+            $timedOut = 0
             break
         }}
     }}
     Start-Sleep -Milliseconds 25
 }}
 $sw.Stop()
-Write-Output ("USABLE_MS=" + [math]::Round($sw.Elapsed.TotalMilliseconds, 2) + ";OPENED=" + $openedCount)
-Start-Sleep -Milliseconds 1500
+foreach ($w in $wins) {{
+    $u = ""
+    $fp = ""
+    try {{ $u = [string]$w.LocationURL }} catch {{}}
+    try {{ $fp = [string]$w.Document.Folder.Self.Path }} catch {{}}
+    Write-Output ("OWNED_WINDOW=" + $u + "`t" + $fp)
+}}
+Write-Output ("USABLE_MS=" + [math]::Round($sw.Elapsed.TotalMilliseconds, 2) + ";OPENED=" + $openedCount + ";TIMED_OUT=" + $timedOut)
 "#
     );
 
     let out = Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let usable_ms = stdout
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("USABLE_MS=")
-                .and_then(|rest| rest.split(';').next())
-                .and_then(|n| n.parse::<f64>().ok())
-        })
-        .unwrap_or(0.0);
-
-    let (peak_pws, peak_pb) = sum_explorer_memory();
-
-    // Safely close ONLY windows opened during this trial; never touch pre-existing Explorer windows!
-    let cleanup_script = format!(
-        r#"
-$base = @({baseline_ps})
-$shell = New-Object -ComObject Shell.Application
-foreach ($w in @($shell.Windows())) {{
-    if ($base -notcontains [int64]$w.HWND) {{
-        try {{ $w.Quit() }} catch {{}}
-    }}
-}}
-Start-Sleep -Milliseconds 800
-"#
-    );
-    let _ = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &cleanup_script])
         .output();
 
-    let delta_pws = peak_pws.saturating_sub(base_pws) as f64 / (1024.0 * 1024.0);
-    let delta_pb = peak_pb.saturating_sub(base_pb) as f64 / (1024.0 * 1024.0);
-    Ok((delta_pws, delta_pb, usable_ms))
+    let result = match out {
+        Err(e) => Err(format!("failed to invoke Explorer launch script: {e}")),
+        Ok(out) => {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                Err(format!(
+                    "Explorer launch PowerShell exited with {}: {}",
+                    out.status,
+                    stderr.trim()
+                ))
+            } else {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let (usable_ms, _opened) = parse_explorer_launch_output(&stdout, paths.len())?;
+                verify_opened_windows_match_targets(&stdout, &canonical_targets)?;
+
+                // Sample Explorer memory across a 1800ms settled window (multiple samples at 100ms).
+                let mut mem_samples = Vec::new();
+                let sample_start = Instant::now();
+                let window_dur = Duration::from_millis(EXPLORER_SETTLE_WINDOW_MS);
+                loop {
+                    if let Ok(sample) = sum_explorer_memory() {
+                        mem_samples.push(sample);
+                    }
+                    if sample_start.elapsed() >= window_dur {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(EXPLORER_SAMPLE_INTERVAL_MS));
+                }
+                let (settled_pws, settled_pb, peak_pws, peak_pb) =
+                    summarize_explorer_memory_samples(&mem_samples)?;
+                Ok(ExplorerTrialResult {
+                    delta_settled_pws_mib: signed_delta_mib(settled_pws, base_pws),
+                    delta_settled_pb_mib: signed_delta_mib(settled_pb, base_pb),
+                    delta_peak_pws_mib: signed_delta_mib(peak_pws, base_pws),
+                    delta_peak_pb_mib: signed_delta_mib(peak_pb, base_pb),
+                    usable_ms,
+                    sample_count: mem_samples.len(),
+                })
+            }
+        }
+    };
+
+    cleanup_explorer_fixture_windows(&baseline_hwnds, &canonical_targets);
+    result
 }
 
 fn run_lc_paired_trial(
     exe: &Path,
     root: &Path,
     paths: &[PathBuf],
-) -> Result<(f64, f64, f64), String> {
-    let mfile = root.join("paired_lc.jsonl");
-    let _ = fs::remove_file(&mfile);
-    let mut cmd = Command::new(exe);
-    cmd.arg(&paths[0]).arg("--metrics-out").arg(&mfile);
-    for p in paths.iter().skip(1) {
-        cmd.arg("--bench-action")
-            .arg(format!("newtab:{}", p.display()))
-            .arg("--bench-action")
-            .arg("wait_settled");
+) -> Result<LcTrialResult, String> {
+    if paths.is_empty() {
+        return Err("lc paired trial requires at least one path".to_string());
     }
-    cmd.arg("--bench-exit-after-settled-ms").arg("2000");
+    let mfile = root.join("paired_lc.jsonl");
+    let afile = root.join("paired_lc.actions");
+    let _ = fs::remove_file(&mfile);
+    let _ = fs::remove_file(&afile);
+
+    let mut actions = String::from("wait_settled\n");
+    for p in paths.iter().skip(1) {
+        actions.push_str(&format!("newtab:{}\nwait_settled\n", p.display()));
+    }
+    actions.push_str("mark:final_tab_settled\n");
+    // Hold open ~1800ms (36 * 50ms bench timer ticks) so settled memory is sampled over a full window.
+    for _ in 0..36 {
+        actions.push_str("noop\n");
+    }
+    actions.push_str("quit\n");
+    fs::write(&afile, &actions).map_err(|e| e.to_string())?;
+
+    let mut cmd = Command::new(exe);
+    cmd.arg(&paths[0])
+        .arg("--metrics-out")
+        .arg(&mfile)
+        .arg("--bench-actions-file")
+        .arg(&afile);
 
     let t0 = Instant::now();
     let mut child = cmd
@@ -1845,50 +2605,228 @@ fn run_lc_paired_trial(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
+    let pid = child.id();
 
-    let mut settled_pws = 0u64;
-    let mut settled_pb = 0u64;
-    let mut usable_ms = 0.0;
+    let mut all_samples = Vec::new();
+    let mut settled_samples = Vec::new();
+    let mut final_tab_painted = false;
+    let mut usable_ms: Option<f64> = None;
     let expected_tab = paths.len() as u64;
 
     loop {
         if let Some(s) = sample_child_memory(&child)
-            && s.handles >= 100
+            && is_valid_mem_sample(&s)
         {
-            settled_pws = s.private_ws_bytes;
-            settled_pb = s.private_bytes;
-        }
-        if usable_ms == 0.0
-            && let Ok(events) = parse_metrics_file(&mfile)
-        {
-            if let Some(ev) = events
-                .iter()
-                .find(|e| e.event == "first_page_painted" && e.tab_id == Some(expected_tab))
-            {
-                usable_ms = ev.since_start_us as f64 / 1000.0;
+            all_samples.push(s);
+            if final_tab_painted && usable_ms.is_some() {
+                settled_samples.push(s);
             }
         }
+
+        if usable_ms.is_none()
+            && let Ok(events) = parse_metrics_file(&mfile)
+        {
+            if !final_tab_painted
+                && events
+                    .iter()
+                    .any(|e| e.event == "final_sorted_paint" && e.tab_id == Some(expected_tab))
+            {
+                final_tab_painted = true;
+            }
+            if final_tab_painted && let Some(hwnd) = find_visible_hwnd_for_pid(pid) {
+                let mut res_ptr = 0usize;
+                let ok = unsafe {
+                    SendMessageTimeoutW(
+                        hwnd,
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        5000,
+                        Some(&mut res_ptr),
+                    )
+                };
+                if ok.0 != 0 {
+                    usable_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    if let Some(s) = sample_child_memory(&child)
+                        && is_valid_mem_sample(&s)
+                    {
+                        all_samples.push(s);
+                        settled_samples.push(s);
+                    }
+                }
+            }
+        }
+
         if let Ok(Some(st)) = child.try_wait() {
             if !st.success() {
+                let _ = fs::remove_file(&mfile);
+                let _ = fs::remove_file(&afile);
                 return Err(format!("lc paired trial exited {st}"));
             }
             break;
         }
-        if t0.elapsed() > Duration::from_secs(20) {
+        if t0.elapsed() > Duration::from_secs(30) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = fs::remove_file(&mfile);
+            let _ = fs::remove_file(&afile);
             return Err("lc paired trial timed out".to_string());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let poll_ms = if usable_ms.is_some() { 50 } else { 20 };
+        std::thread::sleep(Duration::from_millis(poll_ms));
     }
     let _ = fs::remove_file(&mfile);
-    Ok((to_mib(settled_pws), to_mib(settled_pb), usable_ms))
+    let _ = fs::remove_file(&afile);
+
+    let usable_ms = usable_ms.ok_or_else(|| {
+        "final tab did not reach settled UI/paint readiness (missing final_sorted_paint or responsive window)".to_string()
+    })?;
+    let (settled_pws, settled_pb, peak_pws, peak_pb) =
+        summarize_lc_memory_samples(&all_samples, &settled_samples)?;
+
+    Ok(LcTrialResult {
+        settled_pws_mib: to_mib(settled_pws),
+        settled_pb_mib: to_mib(settled_pb),
+        peak_pws_mib: to_mib(peak_pws),
+        peak_pb_mib: to_mib(peak_pb),
+        usable_ms,
+    })
 }
 
 fn median_of(vals: &[f64]) -> f64 {
     let mut v = vals.to_vec();
     v.sort_by(|a, b| a.total_cmp(b));
     if v.is_empty() { 0.0 } else { v[v.len() / 2] }
+}
+
+fn summarize_distribution(vals: &[f64]) -> Option<MetricDistribution> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let median = sorted[n / 2];
+    let q25_idx = ((0.25 * n as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let q75_idx = ((0.75 * n as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let iqr = sorted[q75_idx] - sorted[q25_idx];
+    Some(MetricDistribution {
+        n,
+        median,
+        iqr,
+        min: sorted[0],
+        max: sorted[n - 1],
+    })
+}
+
+fn classify_scenario_comparison(
+    scenario: &str,
+    valid_trials: usize,
+    failed_trials: usize,
+    lc_pws: &[f64],
+    ex_pws: &[f64],
+    paired_pws: &[f64],
+    paired_ms: &[f64],
+) -> (QualificationStatus, Vec<String>) {
+    let mut inconclusive_reasons = Vec::new();
+    if failed_trials > 0 || valid_trials < MIN_PAIRED_TRIALS {
+        inconclusive_reasons.push(format!(
+            "incomplete paired sample: {valid_trials} valid, {failed_trials} failed (requires {MIN_PAIRED_TRIALS} valid paired trials)"
+        ));
+    }
+
+    let Some(lc_pws_dist) = summarize_distribution(lc_pws) else {
+        inconclusive_reasons.push("missing LightCommander PrivateWS trials".to_string());
+        return (QualificationStatus::Inconclusive, inconclusive_reasons);
+    };
+    let Some(ex_pws_dist) = summarize_distribution(ex_pws) else {
+        inconclusive_reasons.push("missing Explorer PrivateWS trials".to_string());
+        return (QualificationStatus::Inconclusive, inconclusive_reasons);
+    };
+    let Some(paired_pws_dist) = summarize_distribution(paired_pws) else {
+        inconclusive_reasons.push("missing paired PrivateWS deltas".to_string());
+        return (QualificationStatus::Inconclusive, inconclusive_reasons);
+    };
+    let Some(paired_ms_dist) = summarize_distribution(paired_ms) else {
+        inconclusive_reasons.push("missing paired usable latency deltas".to_string());
+        return (QualificationStatus::Inconclusive, inconclusive_reasons);
+    };
+
+    if ex_pws_dist.min <= 0.0 || ex_pws_dist.median <= 0.5 {
+        inconclusive_reasons.push(format!(
+            "Explorer memory reuse or non-positive baseline delta (min={:.2} MiB, median={:.2} MiB)",
+            ex_pws_dist.min, ex_pws_dist.median
+        ));
+    }
+    if paired_pws_dist.min < 0.0 && paired_pws_dist.max > 0.0 {
+        inconclusive_reasons.push(format!(
+            "paired PrivateWS deltas (LC - Explorer) changed sign across trials (min={:+.2} MiB, max={:+.2} MiB)",
+            paired_pws_dist.min, paired_pws_dist.max
+        ));
+    }
+    if paired_ms_dist.min < 0.0 && paired_ms_dist.max > 0.0 {
+        inconclusive_reasons.push(format!(
+            "paired usable latency deltas (LC - Explorer) changed sign across trials (min={:+.1} ms, max={:+.1} ms)",
+            paired_ms_dist.min, paired_ms_dist.max
+        ));
+    }
+    if paired_pws_dist.iqr >= paired_pws_dist.median.abs() {
+        inconclusive_reasons.push(format!(
+            "PrivateWS dispersion (IQR={:.2} MiB) is comparable to or exceeds |median delta| ({:.2} MiB)",
+            paired_pws_dist.iqr,
+            paired_pws_dist.median.abs()
+        ));
+    }
+    if paired_ms_dist.iqr >= paired_ms_dist.median.abs() {
+        inconclusive_reasons.push(format!(
+            "latency dispersion (IQR={:.1} ms) is comparable to or exceeds |median delta| ({:.1} ms)",
+            paired_ms_dist.iqr,
+            paired_ms_dist.median.abs()
+        ));
+    }
+
+    if !inconclusive_reasons.is_empty() {
+        return (QualificationStatus::Inconclusive, inconclusive_reasons);
+    }
+
+    let mut fail_reasons = Vec::new();
+    let reduction_pct = ((ex_pws_dist.median - lc_pws_dist.median) / ex_pws_dist.median) * 100.0;
+    if scenario == "S" {
+        if reduction_pct < 25.0 {
+            fail_reasons.push(format!(
+                "S median PrivateWS reduction {reduction_pct:.1}% is below spec >=25.0% target"
+            ));
+        }
+    } else if paired_pws_dist.median >= 0.0 {
+        fail_reasons.push(format!(
+            "{scenario} median paired PrivateWS delta (LC - Explorer) is {:+.2} MiB (expected < 0)",
+            paired_pws_dist.median
+        ));
+    }
+
+    if paired_ms_dist.median > 0.0 {
+        fail_reasons.push(format!(
+            "{scenario} median paired usable latency delta (LC - Explorer) is {:+.1} ms (LC slower than Explorer)",
+            paired_ms_dist.median
+        ));
+    }
+
+    if !fail_reasons.is_empty() {
+        return (QualificationStatus::Fail, fail_reasons);
+    }
+
+    (
+        QualificationStatus::Pass,
+        vec![format!(
+            "{scenario} met criteria: PrivateWS reduction {reduction_pct:.1}%, paired PrivateWS median {:+.2} MiB, paired latency median {:+.1} ms",
+            paired_pws_dist.median, paired_ms_dist.median
+        )],
+    )
 }
 
 fn run_explorer_compare(
@@ -1900,6 +2838,8 @@ fn run_explorer_compare(
         return Err(format!("Executable not found: {}", exe.display()));
     }
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let binary_metadata = collect_binary_metadata(exe)?;
+    let machine = collect_machine_info();
     let (root, own_root) = match existing_root {
         Some(r) => {
             ensure_s_multi_in_root(&r)?;
@@ -1922,88 +2862,508 @@ fn run_explorer_compare(
     let scenarios: Vec<(&str, Vec<PathBuf>)> =
         vec![("S", s_paths), ("L", l_paths), ("10Tabs", ten_paths)];
     let mut trials = Vec::new();
+    let mut scenario_summaries = Vec::new();
     let mut summary = Vec::new();
 
     for (name, paths) in scenarios {
-        let mut lc_pws_list = Vec::new();
-        let mut ex_pws_list = Vec::new();
-        let mut lc_pb_list = Vec::new();
-        let mut ex_pb_list = Vec::new();
-        let mut lc_ms_list = Vec::new();
-        let mut ex_ms_list = Vec::new();
+        let mut lc_settled_pws_raw = Vec::new();
+        let mut lc_settled_pb_raw = Vec::new();
+        let mut lc_peak_pws_raw = Vec::new();
+        let mut lc_peak_pb_raw = Vec::new();
+        let mut lc_ms_raw = Vec::new();
+        let mut ex_settled_pws_raw = Vec::new();
+        let mut ex_settled_pb_raw = Vec::new();
+        let mut ex_peak_pws_raw = Vec::new();
+        let mut ex_peak_pb_raw = Vec::new();
+        let mut ex_ms_raw = Vec::new();
+        let mut paired_settled_pws_raw = Vec::new();
+        let mut paired_settled_pb_raw = Vec::new();
+        let mut paired_peak_pws_raw = Vec::new();
+        let mut paired_peak_pb_raw = Vec::new();
+        let mut paired_ms_raw = Vec::new();
+        let mut failed_trials = 0usize;
 
-        for t in 1..=10 {
-            let (lc_pws, lc_pb, lc_ms, ex_pws, ex_pb, ex_ms) = if t % 2 == 1 {
-                let lc = run_lc_paired_trial(exe, &root, &paths)?;
-                let ex = run_explorer_trial(&paths)?;
-                (lc.0, lc.1, lc.2, ex.0, ex.1, ex.2)
+        for t in 1..=MIN_PAIRED_TRIALS {
+            let order = if t % 2 == 1 {
+                "LC_FIRST"
             } else {
-                let ex = run_explorer_trial(&paths)?;
-                let lc = run_lc_paired_trial(exe, &root, &paths)?;
-                (lc.0, lc.1, lc.2, ex.0, ex.1, ex.2)
+                "EXPLORER_FIRST"
             };
-            lc_pws_list.push(lc_pws);
-            lc_pb_list.push(lc_pb);
-            lc_ms_list.push(lc_ms);
-            ex_pws_list.push(ex_pws);
-            ex_pb_list.push(ex_pb);
-            ex_ms_list.push(ex_ms);
-            trials.push(ExplorerTrial {
-                scenario: name.to_string(),
-                trial: t,
-                lc_delta_pws_mib: lc_pws,
-                lc_delta_pb_mib: lc_pb,
-                lc_usable_ms: lc_ms,
-                ex_delta_pws_mib: ex_pws,
-                ex_delta_pb_mib: ex_pb,
-                ex_usable_ms: ex_ms,
-            });
+            let pair_res: Result<(LcTrialResult, ExplorerTrialResult), String> = if t % 2 == 1 {
+                run_lc_paired_trial(exe, &root, &paths)
+                    .and_then(|lc| run_explorer_trial(&paths).map(|ex| (lc, ex)))
+            } else {
+                run_explorer_trial(&paths)
+                    .and_then(|ex| run_lc_paired_trial(exe, &root, &paths).map(|lc| (lc, ex)))
+            };
+
+            match pair_res {
+                Ok((lc, ex)) => {
+                    let pd_settled_pws =
+                        signed_paired_delta(lc.settled_pws_mib, ex.delta_settled_pws_mib);
+                    let pd_settled_pb =
+                        signed_paired_delta(lc.settled_pb_mib, ex.delta_settled_pb_mib);
+                    let pd_peak_pws = signed_paired_delta(lc.peak_pws_mib, ex.delta_peak_pws_mib);
+                    let pd_peak_pb = signed_paired_delta(lc.peak_pb_mib, ex.delta_peak_pb_mib);
+                    let pd_ms = signed_paired_delta(lc.usable_ms, ex.usable_ms);
+
+                    lc_settled_pws_raw.push(lc.settled_pws_mib);
+                    lc_settled_pb_raw.push(lc.settled_pb_mib);
+                    lc_peak_pws_raw.push(lc.peak_pws_mib);
+                    lc_peak_pb_raw.push(lc.peak_pb_mib);
+                    lc_ms_raw.push(lc.usable_ms);
+
+                    ex_settled_pws_raw.push(ex.delta_settled_pws_mib);
+                    ex_settled_pb_raw.push(ex.delta_settled_pb_mib);
+                    ex_peak_pws_raw.push(ex.delta_peak_pws_mib);
+                    ex_peak_pb_raw.push(ex.delta_peak_pb_mib);
+                    ex_ms_raw.push(ex.usable_ms);
+
+                    paired_settled_pws_raw.push(pd_settled_pws);
+                    paired_settled_pb_raw.push(pd_settled_pb);
+                    paired_peak_pws_raw.push(pd_peak_pws);
+                    paired_peak_pb_raw.push(pd_peak_pb);
+                    paired_ms_raw.push(pd_ms);
+
+                    trials.push(ExplorerTrial {
+                        scenario: name.to_string(),
+                        trial: t,
+                        order: order.to_string(),
+                        status: "OK".to_string(),
+                        error: None,
+                        lc_settled_pws_mib: Some(lc.settled_pws_mib),
+                        lc_settled_pb_mib: Some(lc.settled_pb_mib),
+                        lc_peak_pws_mib: Some(lc.peak_pws_mib),
+                        lc_peak_pb_mib: Some(lc.peak_pb_mib),
+                        lc_usable_ms: Some(lc.usable_ms),
+                        ex_delta_settled_pws_mib: Some(ex.delta_settled_pws_mib),
+                        ex_delta_settled_pb_mib: Some(ex.delta_settled_pb_mib),
+                        ex_delta_peak_pws_mib: Some(ex.delta_peak_pws_mib),
+                        ex_delta_peak_pb_mib: Some(ex.delta_peak_pb_mib),
+                        ex_usable_ms: Some(ex.usable_ms),
+                        ex_sample_count: Some(ex.sample_count),
+                        paired_delta_settled_pws_mib: Some(pd_settled_pws),
+                        paired_delta_settled_pb_mib: Some(pd_settled_pb),
+                        paired_delta_peak_pws_mib: Some(pd_peak_pws),
+                        paired_delta_peak_pb_mib: Some(pd_peak_pb),
+                        paired_delta_usable_ms: Some(pd_ms),
+                    });
+                }
+                Err(err) => {
+                    failed_trials += 1;
+                    eprintln!("[{name} trial {t}] FAILED: {err}");
+                    trials.push(ExplorerTrial {
+                        scenario: name.to_string(),
+                        trial: t,
+                        order: order.to_string(),
+                        status: "FAILED".to_string(),
+                        error: Some(err),
+                        lc_settled_pws_mib: None,
+                        lc_settled_pb_mib: None,
+                        lc_peak_pws_mib: None,
+                        lc_peak_pb_mib: None,
+                        lc_usable_ms: None,
+                        ex_delta_settled_pws_mib: None,
+                        ex_delta_settled_pb_mib: None,
+                        ex_delta_peak_pws_mib: None,
+                        ex_delta_peak_pb_mib: None,
+                        ex_usable_ms: None,
+                        ex_sample_count: None,
+                        paired_delta_settled_pws_mib: None,
+                        paired_delta_settled_pb_mib: None,
+                        paired_delta_peak_pws_mib: None,
+                        paired_delta_peak_pb_mib: None,
+                        paired_delta_usable_ms: None,
+                    });
+                }
+            }
         }
 
-        let lc_med_pws = median_of(&lc_pws_list);
-        let ex_med_pws = median_of(&ex_pws_list);
-        let pct_lower = if ex_med_pws > 0.001 {
-            ((ex_med_pws - lc_med_pws) / ex_med_pws) * 100.0
+        let valid_trials = lc_settled_pws_raw.len();
+        let (classification, classification_reasons) = classify_scenario_comparison(
+            name,
+            valid_trials,
+            failed_trials,
+            &lc_settled_pws_raw,
+            &ex_settled_pws_raw,
+            &paired_settled_pws_raw,
+            &paired_ms_raw,
+        );
+        let lc_med_pws = median_of(&lc_settled_pws_raw);
+        let ex_med_pws = median_of(&ex_settled_pws_raw);
+        let pws_reduction_pct = if valid_trials > 0 && ex_med_pws > 0.001 {
+            Some(((ex_med_pws - lc_med_pws) / ex_med_pws) * 100.0)
         } else {
-            0.0
+            None
         };
+
         let line = format!(
-            "{name}: LC median PrivateWS={lc_med_pws:.2} MiB (PrivateBytes={:.2} MiB, usable={:.1} ms) vs Explorer incremental PrivateWS={ex_med_pws:.2} MiB (PrivateBytes={:.2} MiB, usable={:.1} ms) | PrivateWS delta={pct_lower:+.1}%",
-            median_of(&lc_pb_list),
-            median_of(&lc_ms_list),
-            median_of(&ex_pb_list),
-            median_of(&ex_ms_list),
+            "{name} [{classification:?}] (valid={valid_trials}, failed={failed_trials}): LC settled PrivateWS={lc_med_pws:.2} MiB (peak={:.2}, PrivateBytes={:.2}/{:.2}, usable={:.1} ms) vs Explorer delta PrivateWS={ex_med_pws:+.2} MiB (peak={:+.2}, PrivateBytes={:+.2}/{:+.2}, usable={:.1} ms) | Paired (LC-Ex) PrivateWS={:+.2} MiB | {}",
+            median_of(&lc_peak_pws_raw),
+            median_of(&lc_settled_pb_raw),
+            median_of(&lc_peak_pb_raw),
+            median_of(&lc_ms_raw),
+            median_of(&ex_peak_pws_raw),
+            median_of(&ex_settled_pb_raw),
+            median_of(&ex_peak_pb_raw),
+            median_of(&ex_ms_raw),
+            median_of(&paired_settled_pws_raw),
+            classification_reasons.join("; ")
         );
         println!("{line}");
         summary.push(line);
+
+        scenario_summaries.push(ScenarioComparisonSummary {
+            scenario: name.to_string(),
+            valid_trials,
+            failed_trials,
+            classification,
+            classification_reasons,
+            pws_reduction_pct,
+            lc_settled_pws_mib: summarize_distribution(&lc_settled_pws_raw),
+            lc_settled_pb_mib: summarize_distribution(&lc_settled_pb_raw),
+            lc_peak_pws_mib: summarize_distribution(&lc_peak_pws_raw),
+            lc_peak_pb_mib: summarize_distribution(&lc_peak_pb_raw),
+            lc_usable_ms: summarize_distribution(&lc_ms_raw),
+            ex_delta_settled_pws_mib: summarize_distribution(&ex_settled_pws_raw),
+            ex_delta_settled_pb_mib: summarize_distribution(&ex_settled_pb_raw),
+            ex_delta_peak_pws_mib: summarize_distribution(&ex_peak_pws_raw),
+            ex_delta_peak_pb_mib: summarize_distribution(&ex_peak_pb_raw),
+            ex_usable_ms: summarize_distribution(&ex_ms_raw),
+            paired_delta_settled_pws_mib: summarize_distribution(&paired_settled_pws_raw),
+            paired_delta_settled_pb_mib: summarize_distribution(&paired_settled_pb_raw),
+            paired_delta_peak_pws_mib: summarize_distribution(&paired_peak_pws_raw),
+            paired_delta_peak_pb_mib: summarize_distribution(&paired_peak_pb_raw),
+            paired_delta_usable_ms: summarize_distribution(&paired_ms_raw),
+            lc_settled_pws_mib_raw: lc_settled_pws_raw,
+            lc_settled_pb_mib_raw: lc_settled_pb_raw,
+            lc_peak_pws_mib_raw: lc_peak_pws_raw,
+            lc_peak_pb_mib_raw: lc_peak_pb_raw,
+            lc_usable_ms_raw: lc_ms_raw,
+            ex_delta_settled_pws_mib_raw: ex_settled_pws_raw,
+            ex_delta_settled_pb_mib_raw: ex_settled_pb_raw,
+            ex_delta_peak_pws_mib_raw: ex_peak_pws_raw,
+            ex_delta_peak_pb_mib_raw: ex_peak_pb_raw,
+            ex_usable_ms_raw: ex_ms_raw,
+            paired_delta_settled_pws_mib_raw: paired_settled_pws_raw,
+            paired_delta_settled_pb_mib_raw: paired_settled_pb_raw,
+            paired_delta_peak_pws_mib_raw: paired_peak_pws_raw,
+            paired_delta_peak_pb_mib_raw: paired_peak_pb_raw,
+            paired_delta_usable_ms_raw: paired_ms_raw,
+        });
     }
 
-    let report = ExplorerCompareReport { trials, summary };
+    let overall_status = if scenario_summaries
+        .iter()
+        .any(|s| s.classification == QualificationStatus::Fail)
+    {
+        QualificationStatus::Fail
+    } else if scenario_summaries
+        .iter()
+        .any(|s| s.classification == QualificationStatus::Inconclusive)
+    {
+        QualificationStatus::Inconclusive
+    } else {
+        QualificationStatus::Pass
+    };
+    let overall_reasons: Vec<String> = scenario_summaries
+        .iter()
+        .map(|s| {
+            format!(
+                "{}: {:?} ({})",
+                s.scenario,
+                s.classification,
+                s.classification_reasons.join("; ")
+            )
+        })
+        .collect();
+
+    let generated_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let report = ExplorerCompareReport {
+        binary_metadata,
+        machine,
+        generated_unix_secs,
+        overall_status,
+        overall_reasons,
+        scenarios: scenario_summaries,
+        trials,
+        summary,
+    };
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     let json_path = out_dir.join("explorer_compare.json");
     fs::write(&json_path, &json).map_err(|e| e.to_string())?;
 
     let mut csv = String::from(
-        "scenario,trial,lc_delta_pws_mib,lc_delta_pb_mib,lc_usable_ms,ex_delta_pws_mib,ex_delta_pb_mib,ex_usable_ms\n",
+        "scenario,trial,order,status,error,lc_settled_pws_mib,lc_settled_pb_mib,lc_peak_pws_mib,lc_peak_pb_mib,lc_usable_ms,ex_delta_settled_pws_mib,ex_delta_settled_pb_mib,ex_delta_peak_pws_mib,ex_delta_peak_pb_mib,ex_usable_ms,paired_delta_settled_pws_mib,paired_delta_settled_pb_mib,paired_delta_peak_pws_mib,paired_delta_peak_pb_mib,paired_delta_usable_ms\n",
     );
+    let fmt_opt = |v: Option<f64>, prec: usize| -> String {
+        v.map(|x| format!("{x:.prec$}")).unwrap_or_default()
+    };
     for tr in &report.trials {
+        let err_escaped = tr.error.as_deref().unwrap_or("").replace('"', "\"\"");
         csv.push_str(&format!(
-            "{},{},{:.3},{:.3},{:.2},{:.3},{:.3},{:.2}\n",
+            "{},{},{},{},\"{}\",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             tr.scenario,
             tr.trial,
-            tr.lc_delta_pws_mib,
-            tr.lc_delta_pb_mib,
-            tr.lc_usable_ms,
-            tr.ex_delta_pws_mib,
-            tr.ex_delta_pb_mib,
-            tr.ex_usable_ms,
+            tr.order,
+            tr.status,
+            err_escaped,
+            fmt_opt(tr.lc_settled_pws_mib, 3),
+            fmt_opt(tr.lc_settled_pb_mib, 3),
+            fmt_opt(tr.lc_peak_pws_mib, 3),
+            fmt_opt(tr.lc_peak_pb_mib, 3),
+            fmt_opt(tr.lc_usable_ms, 2),
+            fmt_opt(tr.ex_delta_settled_pws_mib, 3),
+            fmt_opt(tr.ex_delta_settled_pb_mib, 3),
+            fmt_opt(tr.ex_delta_peak_pws_mib, 3),
+            fmt_opt(tr.ex_delta_peak_pb_mib, 3),
+            fmt_opt(tr.ex_usable_ms, 2),
+            fmt_opt(tr.paired_delta_settled_pws_mib, 3),
+            fmt_opt(tr.paired_delta_settled_pb_mib, 3),
+            fmt_opt(tr.paired_delta_peak_pws_mib, 3),
+            fmt_opt(tr.paired_delta_peak_pb_mib, 3),
+            fmt_opt(tr.paired_delta_usable_ms, 2),
         ));
     }
     fs::write(out_dir.join("explorer_compare.csv"), csv).map_err(|e| e.to_string())?;
-    println!("Saved {}", json_path.display());
+    println!(
+        "Overall qualification classification: {:?} | Saved {}",
+        overall_status,
+        json_path.display()
+    );
 
     if own_root {
         let _ = cleanup_fixtures(&root);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_delta_preserves_negative_values() {
+        let neg = signed_delta_mib(10 * 1024 * 1024, 15 * 1024 * 1024);
+        assert!((neg - (-5.0)).abs() < 1e-9, "expected -5.0 MiB, got {neg}");
+
+        let pos = signed_delta_mib(18 * 1024 * 1024, 12 * 1024 * 1024);
+        assert!((pos - 6.0).abs() < 1e-9, "expected +6.0 MiB, got {pos}");
+
+        let paired_lc_lower = signed_paired_delta(4.5, 68.5);
+        assert!((paired_lc_lower - (-64.0)).abs() < 1e-9);
+
+        let paired_lc_higher = signed_paired_delta(72.0, 68.5);
+        assert!((paired_lc_higher - 3.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fixture_url_and_path_ownership_matching() {
+        let targets = vec![
+            PathBuf::from(r"C:\Users\Tester\AppData\Local\Temp\lc-fixtures-1\S"),
+            PathBuf::from(r"C:\Users\Tester\AppData\Local\Temp\lc-fixtures-1\my folder\café"),
+        ];
+
+        // Exact LocationURL match (case-insensitive, trailing slash, percent-encoded)
+        assert!(matches_fixture_target(
+            Some("file:///c:/users/tester/appdata/local/temp/lc-fixtures-1/S/"),
+            None,
+            &targets
+        ));
+        assert!(matches_fixture_target(
+            Some("file:///C:/Users/Tester/AppData/Local/Temp/lc-fixtures-1/my%20folder/caf%C3%A9"),
+            None,
+            &targets
+        ));
+
+        // Extended path prefix via Document.Folder.Self.Path
+        assert!(matches_fixture_target(
+            None,
+            Some(r"\\?\C:\Users\Tester\AppData\Local\Temp\lc-fixtures-1\S"),
+            &targets
+        ));
+
+        // Reject sibling prefix collisions, child paths, non-file URLs, and unrelated folders
+        assert!(!matches_fixture_target(
+            Some("file:///C:/Users/Tester/AppData/Local/Temp/lc-fixtures-1/S10"),
+            Some(r"C:\Users\Tester\AppData\Local\Temp\lc-fixtures-1\S10"),
+            &targets
+        ));
+        assert!(!matches_fixture_target(
+            Some("file:///C:/Users/Tester/AppData/Local/Temp/lc-fixtures-1/S/nested"),
+            None,
+            &targets
+        ));
+        assert!(!matches_fixture_target(
+            Some("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+            Some(r"C:\Users\Tester\Documents"),
+            &targets
+        ));
+        assert!(!matches_fixture_target(None, None, &targets));
+
+        // Verify OWNED_WINDOW stdout validation rejects non-fixture windows and count mismatches
+        assert_eq!(
+            verify_opened_windows_match_targets(
+                "OWNED_WINDOW=file:///C:/Users/Tester/AppData/Local/Temp/lc-fixtures-1/S\t\nOWNED_WINDOW=\tC:\\Users\\Tester\\AppData\\Local\\Temp\\lc-fixtures-1\\my folder\\café\nUSABLE_MS=200.0;OPENED=2;TIMED_OUT=0",
+                &targets
+            )
+            .unwrap(),
+            2
+        );
+        assert!(
+            verify_opened_windows_match_targets(
+                "OWNED_WINDOW=file:///C:/Users/Tester/Documents\t\nUSABLE_MS=200.0;OPENED=1;TIMED_OUT=0",
+                &targets
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_and_missing_samples_are_rejected_never_zero_clamped() {
+        // Empty sample slices
+        let empty_err = summarize_lc_memory_samples(&[], &[]).unwrap_err();
+        assert_eq!(empty_err, "missing valid memory sample");
+
+        // Post-exit / pre-init handle count < 100 must be rejected, never 0-clamped
+        let low_handles = [MemSample {
+            private_ws_bytes: 32_768,
+            private_bytes: 65_536,
+            working_set_bytes: 65_536,
+            handles: 12,
+            gdi: 0,
+            user: 0,
+        }];
+        let err = summarize_lc_memory_samples(&low_handles, &low_handles).unwrap_err();
+        assert_eq!(err, "missing valid memory sample");
+
+        // Valid startup sample but no valid settled sample
+        let valid_sample = MemSample {
+            private_ws_bytes: 4 * 1024 * 1024,
+            private_bytes: 8 * 1024 * 1024,
+            working_set_bytes: 10 * 1024 * 1024,
+            handles: 140,
+            gdi: 12,
+            user: 10,
+        };
+        assert_eq!(
+            summarize_lc_memory_samples(&[valid_sample], &low_handles).unwrap_err(),
+            "missing valid memory sample"
+        );
+
+        // Valid startup + settled samples return median settled and max peak
+        let valid_s2 = MemSample {
+            private_ws_bytes: 6 * 1024 * 1024,
+            private_bytes: 10 * 1024 * 1024,
+            working_set_bytes: 12 * 1024 * 1024,
+            handles: 150,
+            gdi: 14,
+            user: 12,
+        };
+        let valid_s3 = MemSample {
+            private_ws_bytes: 5 * 1024 * 1024,
+            private_bytes: 9 * 1024 * 1024,
+            working_set_bytes: 11 * 1024 * 1024,
+            handles: 145,
+            gdi: 13,
+            user: 11,
+        };
+        let (spws, spb, ppws, ppb) = summarize_lc_memory_samples(
+            &[valid_sample, valid_s2, valid_s3],
+            &[valid_sample, valid_s2, valid_s3],
+        )
+        .unwrap();
+        assert_eq!(spws, 5 * 1024 * 1024);
+        assert_eq!(spb, 9 * 1024 * 1024);
+        assert_eq!(ppws, 6 * 1024 * 1024);
+        assert_eq!(ppb, 10 * 1024 * 1024);
+
+        // Explorer sample rejection on empty or zero bytes
+        assert_eq!(
+            summarize_explorer_memory_samples(&[]).unwrap_err(),
+            "missing valid memory sample"
+        );
+        assert_eq!(
+            summarize_explorer_memory_samples(&[(0, 1024)]).unwrap_err(),
+            "missing valid memory sample"
+        );
+
+        // PowerShell launch output validation rejects timeout, mismatch, and missing lines
+        assert!(parse_explorer_launch_output("USABLE_MS=120.5;OPENED=0;TIMED_OUT=1", 1).is_err());
+        assert!(parse_explorer_launch_output("USABLE_MS=120.5;OPENED=1;TIMED_OUT=0", 10).is_err());
+        assert!(parse_explorer_launch_output("USABLE_MS=0.0;OPENED=1;TIMED_OUT=0", 1).is_err());
+        assert!(parse_explorer_launch_output("", 1).is_err());
+        assert_eq!(
+            parse_explorer_launch_output("USABLE_MS=412.35;OPENED=1;TIMED_OUT=0", 1).unwrap(),
+            (412.35, 1)
+        );
+    }
+
+    #[test]
+    fn sha256_digest_and_hex_formatting_match_nist_vectors() {
+        assert_eq!(
+            format_sha256_hex(&sha256_bytes(b"")),
+            "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+        );
+        assert_eq!(
+            format_sha256_hex(&sha256_bytes(b"abc")),
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        );
+        assert_eq!(
+            format_sha256_hex(&sha256_bytes(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248D6A61D20638B8E5C026930C3E6039A33CE45964FF2167F6ECEDD419DB06C1"
+        );
+
+        // Verify zero-padded two-digit hex formatting across all 32 bytes
+        let mut leading_zero_digest = [0u8; 32];
+        leading_zero_digest[0] = 0x00;
+        leading_zero_digest[1] = 0x0A;
+        leading_zero_digest[31] = 0xFF;
+        let hex = format_sha256_hex(&leading_zero_digest);
+        assert_eq!(hex.len(), 64);
+        assert!(hex.starts_with("000A"));
+        assert!(hex.ends_with("FF"));
+    }
+
+    #[test]
+    fn qualification_classification_follows_spec_criteria() {
+        // Clear PASS on S (>25% lower PrivateWS and faster usable navigation)
+        let lc_pws = [3.0; 10];
+        let lc_ms = [200.0; 10];
+        let ex_pws = [70.0; 10];
+        let ex_ms = [1500.0; 10];
+        let paired_pws: Vec<f64> = lc_pws.iter().zip(&ex_pws).map(|(l, e)| l - e).collect();
+        let paired_ms: Vec<f64> = lc_ms.iter().zip(&ex_ms).map(|(l, e)| l - e).collect();
+        let (status, _) =
+            classify_scenario_comparison("S", 10, 0, &lc_pws, &ex_pws, &paired_pws, &paired_ms);
+        assert_eq!(status, QualificationStatus::Pass);
+
+        // FAIL when reduction < 25% on S
+        let lc_high = [60.0; 10];
+        let paired_high: Vec<f64> = lc_high.iter().zip(&ex_pws).map(|(l, e)| l - e).collect();
+        let (status_fail, _) =
+            classify_scenario_comparison("S", 10, 0, &lc_high, &ex_pws, &paired_high, &paired_ms);
+        assert_eq!(status_fail, QualificationStatus::Fail);
+
+        // INCONCLUSIVE when Explorer reuses memory (non-positive incremental PWS) or paired deltas flip sign
+        let mut ex_reused = vec![70.0; 9];
+        ex_reused.push(-5.0);
+        let paired_reused: Vec<f64> = lc_pws.iter().zip(&ex_reused).map(|(l, e)| l - e).collect();
+        let (status_inc, _) = classify_scenario_comparison(
+            "S",
+            10,
+            0,
+            &lc_pws,
+            &ex_reused,
+            &paired_reused,
+            &paired_ms,
+        );
+        assert_eq!(status_inc, QualificationStatus::Inconclusive);
+    }
 }

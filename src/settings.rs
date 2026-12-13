@@ -2,6 +2,7 @@ use crate::model::location::WidePath;
 use crate::model::sort::{SortColumn, SortDirection, SortSpec};
 use crate::update::UpdateChannel;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use windows::core::PCWSTR;
 
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 const SETTINGS_MUTEX_NAME: &str = "Local\\LightCommander.SettingsLock\0";
+pub const MAX_FOLDER_SORTS: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,6 +72,8 @@ pub struct Settings {
     pub show_hidden: bool,
     pub col_widths_dip: [i32; 4],
     pub default_sort: SortSpec,
+    #[serde(default)]
+    pub folder_sorts: BTreeMap<String, SortSpec>,
     pub everything_mode: EverythingMode,
     pub everything_custom_path: String,
     pub lightpad_mode: EverythingMode,
@@ -95,6 +99,7 @@ impl Default for Settings {
                 column: SortColumn::Name,
                 direction: SortDirection::Ascending,
             },
+            folder_sorts: BTreeMap::new(),
             everything_mode: EverythingMode::Auto,
             everything_custom_path: String::new(),
             lightpad_mode: EverythingMode::Auto,
@@ -116,6 +121,7 @@ pub struct DirtyFields {
     pub show_hidden: bool,
     pub col_widths_dip: bool,
     pub default_sort: bool,
+    pub folder_sorts: bool,
     pub everything: bool,
     pub companions: bool,
     pub update_channel: bool,
@@ -131,6 +137,7 @@ impl DirtyFields {
             || self.show_hidden
             || self.col_widths_dip
             || self.default_sort
+            || self.folder_sorts
             || self.everything
             || self.companions
             || self.update_channel
@@ -303,6 +310,9 @@ pub fn save_settings_merged(
     if dirty.default_sort {
         base.default_sort = local.default_sort;
     }
+    if dirty.folder_sorts {
+        base.folder_sorts = local.folder_sorts.clone();
+    }
     if dirty.everything {
         base.everything_mode = local.everything_mode;
         base.everything_custom_path = local.everything_custom_path.clone();
@@ -342,6 +352,39 @@ pub fn save_settings_merged(
         return Err(format!("Atomic replace settings failed: {e}"));
     }
     Ok(())
+}
+
+pub fn folder_sort_key(path: &WidePath) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+pub fn get_folder_sort(settings: &Settings, path: &WidePath) -> Option<SortSpec> {
+    settings.folder_sorts.get(&folder_sort_key(path)).copied()
+}
+
+pub fn set_folder_sort(settings: &mut Settings, path: &WidePath, sort: SortSpec) {
+    let key = folder_sort_key(path);
+    if !settings.folder_sorts.contains_key(&key)
+        && settings.folder_sorts.len() >= MAX_FOLDER_SORTS
+        && let Some(victim) = settings.folder_sorts.keys().next().cloned()
+    {
+        settings.folder_sorts.remove(&victim);
+    }
+    settings.folder_sorts.insert(key.clone(), sort);
+    while settings.folder_sorts.len() > MAX_FOLDER_SORTS {
+        if let Some(victim) = settings.folder_sorts.keys().find(|k| *k != &key).cloned() {
+            settings.folder_sorts.remove(&victim);
+        } else {
+            break;
+        }
+    }
+}
+
+pub fn clear_folder_sort(settings: &mut Settings, path: &WidePath) -> bool {
+    settings
+        .folder_sorts
+        .remove(&folder_sort_key(path))
+        .is_some()
 }
 
 /// Clamp restored window bounds to the nearest monitor work area.
@@ -434,6 +477,68 @@ mod tests {
             after.settings.lightpad_custom_path,
             r"C:\apps\Lightpad\Lightpad.exe"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_sorts_key_normalization_cap_and_merge() {
+        let mut settings = Settings::default();
+        let downloads = WidePath::from_str_lossless(r"C:\Users\Alex\Downloads\");
+        let downloads_alt_case = WidePath::from_str_lossless(r"c:/users/alex/downloads");
+        assert_eq!(
+            folder_sort_key(&downloads),
+            folder_sort_key(&downloads_alt_case)
+        );
+
+        let newest_first = SortSpec {
+            column: SortColumn::DateModified,
+            direction: SortDirection::Descending,
+        };
+        set_folder_sort(&mut settings, &downloads, newest_first);
+        assert_eq!(
+            get_folder_sort(&settings, &downloads_alt_case),
+            Some(newest_first)
+        );
+
+        // Cap at 64 entries
+        for i in 0..80 {
+            let p = WidePath::from_str_lossless(&format!(r"C:\Folders\Dir_{i:03}"));
+            set_folder_sort(
+                &mut settings,
+                &p,
+                SortSpec {
+                    column: SortColumn::Size,
+                    direction: SortDirection::Descending,
+                },
+            );
+        }
+        assert_eq!(settings.folder_sorts.len(), MAX_FOLDER_SORTS);
+        let newest_path = WidePath::from_str_lossless(r"C:\Folders\Dir_079");
+        assert!(get_folder_sort(&settings, &newest_path).is_some());
+        assert!(clear_folder_sort(&mut settings, &newest_path));
+        assert!(get_folder_sort(&settings, &newest_path).is_none());
+
+        // Merge persistence
+        let dir = std::env::temp_dir().join(format!(
+            "lc-fsort-test-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+
+        save_settings_merged(
+            &p,
+            &settings,
+            DirtyFields {
+                folder_sorts: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reloaded = load_settings(Some(p));
+        assert_eq!(reloaded.settings.folder_sorts, settings.folder_sorts);
 
         let _ = fs::remove_dir_all(&dir);
     }

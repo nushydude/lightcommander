@@ -1,6 +1,9 @@
 use crate::fs::drives::{DRIVE_FIXED, is_likely_local_fixed};
 use crate::model::location::WidePath;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, WIN32_ERROR};
+use std::os::windows::process::CommandExt;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_FILES, GetLastError, HANDLE, HWND, WIN32_ERROR,
+};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DeleteFileW,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -13,6 +16,8 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE,
     RRF_RT_REG_DWORD, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +315,14 @@ fn delete_dir_children_no_follow(dir: &WidePath) -> Result<(), String> {
             }
             let ok = unsafe { FindNextFileW(handle, &mut find) };
             if ok.is_err() {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_NO_MORE_FILES {
+                    return Err(format!(
+                        "Could not finish enumerating '{}': Win32 error {}",
+                        dir.display_name(),
+                        err.0
+                    ));
+                }
                 break;
             }
         }
@@ -416,6 +429,163 @@ fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
         let _ = RegCloseKey(hkey);
         if res.is_ok() { Some(data) } else { None }
     }
+}
+
+fn strip_extended_prefix_string(path: &WidePath) -> String {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    }
+}
+
+fn split_win_root_and_segments(s: &str) -> Option<(String, Vec<&str>)> {
+    let trimmed = s.trim_end_matches('\\');
+    if let Some(unc_rest) = trimmed.strip_prefix(r"\\") {
+        let mut parts = unc_rest.split('\\').filter(|p| !p.is_empty());
+        let server = parts.next()?;
+        let share = parts.next()?;
+        let root = format!(r"\\{server}\{share}");
+        return Some((root, parts.collect()));
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let root = s[..2].to_string();
+        let rest = s[2..].trim_matches('\\');
+        let segs: Vec<&str> = if rest.is_empty() {
+            Vec::new()
+        } else {
+            rest.split('\\').filter(|p| !p.is_empty()).collect()
+        };
+        return Some((root, segs));
+    }
+    None
+}
+
+fn relative_windows_path(target: &WidePath, base: &WidePath) -> String {
+    let target_s = strip_extended_prefix_string(target);
+    let base_s = strip_extended_prefix_string(base);
+    let Some((t_root, t_segs)) = split_win_root_and_segments(&target_s) else {
+        return target_s;
+    };
+    let Some((b_root, b_segs)) = split_win_root_and_segments(&base_s) else {
+        return target_s;
+    };
+    if !t_root.eq_ignore_ascii_case(&b_root) {
+        return target_s;
+    }
+    let common = t_segs
+        .iter()
+        .zip(b_segs.iter())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    let mut parts: Vec<&str> =
+        Vec::with_capacity((b_segs.len() - common) + (t_segs.len() - common));
+    for _ in common..b_segs.len() {
+        parts.push("..");
+    }
+    for seg in &t_segs[common..] {
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("\\")
+    }
+}
+
+fn find_git_repo_root(start: &WidePath) -> Option<WidePath> {
+    let git_u16: Vec<u16> = ".git".encode_utf16().collect();
+    let mut cur = Some(start.clone());
+    while let Some(dir) = cur {
+        if path_exists_no_follow(&dir.join_child(&git_u16)) {
+            return Some(dir);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+pub fn compute_relative_path(path: &WidePath, base_dir: &WidePath) -> String {
+    let repo_root =
+        find_git_repo_root(base_dir).or_else(|| path.parent().and_then(|p| find_git_repo_root(&p)));
+    let anchor = repo_root.as_ref().unwrap_or(base_dir);
+    relative_windows_path(path, anchor)
+}
+
+pub fn open_terminal_at(dir: &WidePath) -> Result<(), String> {
+    let ext = dir.to_extended_wide_z();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+        return Err(format!("Folder not found: {}", dir.to_string_lossy()));
+    }
+    let dir_str = strip_extended_prefix_string(dir);
+    if std::process::Command::new("wt.exe")
+        .arg("-d")
+        .arg(&dir_str)
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    if std::process::Command::new("powershell.exe")
+        .arg("-NoExit")
+        .current_dir(&dir_str)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    std::process::Command::new("cmd.exe")
+        .arg("/K")
+        .current_dir(&dir_str)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open terminal in '{dir_str}': {e}"))
+}
+
+pub fn open_with_dialog(path: &WidePath, owner: HWND) -> Result<(), String> {
+    let clean = strip_extended_prefix_string(path);
+    let verb: Vec<u16> = "openas\0".encode_utf16().collect();
+    let file: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
+    let hinst = unsafe {
+        ShellExecuteW(
+            Some(owner),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        Err(format!(
+            "Open With failed for '{}' (code {}).",
+            path.display_name(),
+            hinst.0 as isize
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn show_in_file_explorer(path: &WidePath, select_item: bool) -> Result<(), String> {
+    let clean = strip_extended_prefix_string(path);
+    let mut cmd = std::process::Command::new("explorer.exe");
+    if select_item {
+        cmd.raw_arg(format!("/select,\"{clean}\""));
+    } else {
+        cmd.raw_arg(format!("\"{clean}\""));
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open File Explorer for '{clean}': {e}"))
 }
 
 #[cfg(test)]
@@ -561,6 +731,62 @@ mod tests {
         assert!(!nested_dir.exists());
         assert!(!junction.exists());
         assert!(sentinel.exists(), "junction target sentinel was touched!");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compute_relative_path_git_and_plain() {
+        let base = std::env::temp_dir().join(format!("lc-relpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Inside a git repo (with .git directory)
+        let repo = base.join("repo");
+        let sub = repo.join("src").join("shell");
+        let target = sub.join("file_ops.rs");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&target, b"").unwrap();
+
+        assert_eq!(
+            compute_relative_path(
+                &WidePath::from_os_str(target.as_os_str()),
+                &WidePath::from_os_str(sub.as_os_str()),
+            ),
+            r"src\shell\file_ops.rs"
+        );
+        assert_eq!(
+            compute_relative_path(
+                &WidePath::from_os_str(repo.as_os_str()),
+                &WidePath::from_os_str(sub.as_os_str()),
+            ),
+            "."
+        );
+
+        // 2. Outside any git repo -> relative to base_dir
+        let plain = base.join("plain");
+        let plain_sub = plain.join("a").join("b");
+        let plain_file = plain_sub.join("notes.txt");
+        let plain_sibling = plain.join("other").join("x.txt");
+        std::fs::create_dir_all(&plain_sub).unwrap();
+        std::fs::create_dir_all(plain.join("other")).unwrap();
+        std::fs::write(&plain_file, b"").unwrap();
+        std::fs::write(&plain_sibling, b"").unwrap();
+
+        assert_eq!(
+            compute_relative_path(
+                &WidePath::from_os_str(plain_file.as_os_str()),
+                &WidePath::from_os_str(plain.as_os_str()),
+            ),
+            r"a\b\notes.txt"
+        );
+        assert_eq!(
+            compute_relative_path(
+                &WidePath::from_os_str(plain_sibling.as_os_str()),
+                &WidePath::from_os_str(plain_sub.as_os_str()),
+            ),
+            r"..\..\other\x.txt"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -188,6 +188,7 @@ impl TransferProgressWindow {
         let snap = control.snapshot();
         let init_title = match snap.verb {
             WriteVerb::Move => "Moving… — LightCommander",
+            WriteVerb::PermanentDelete => "Deleting… — LightCommander",
             _ => "Copying… — LightCommander",
         };
         let title_w = wide_z(init_title);
@@ -352,16 +353,24 @@ unsafe extern "system" fn transfer_wnd_proc(
                     let _ = SetWindowTextW(st.btn_pause, PCWSTR(lbl.as_ptr()));
                 }
             }
-            let verb_noun = if snap.verb == WriteVerb::Move {
-                "Moving"
+            let verb_noun = match snap.verb {
+                WriteVerb::Move => "Moving",
+                WriteVerb::PermanentDelete => "Deleting",
+                _ => "Copying",
+            };
+            let pct_opt = if snap.verb == WriteVerb::PermanentDelete
+                && snap.phase != TransferPhase::Scanning
+                && snap.files_total > 0
+            {
+                compute_pct(snap.files_done, snap.files_total)
             } else {
-                "Copying"
+                compute_pct(snap.bytes_done, snap.bytes_total)
             };
             let next_title = if snap.is_cancelled {
                 "Cancelling… — LightCommander".to_string()
             } else if snap.is_paused {
                 "Paused — LightCommander".to_string()
-            } else if let Some(pct) = compute_pct(snap.bytes_done, snap.bytes_total) {
+            } else if let Some(pct) = pct_opt {
                 format!("{pct}% — {verb_noun} — LightCommander")
             } else {
                 format!("{verb_noun}… — LightCommander")
@@ -488,15 +497,17 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
     } else if snap.is_paused {
         "Paused"
     } else if snap.phase == TransferPhase::Scanning {
-        if snap.verb == WriteVerb::Move {
-            "Scanning items to move…"
-        } else {
-            "Scanning items to copy…"
+        match snap.verb {
+            WriteVerb::Move => "Scanning items to move…",
+            WriteVerb::PermanentDelete => "Scanning items to delete…",
+            _ => "Scanning items to copy…",
         }
-    } else if snap.verb == WriteVerb::Move {
-        "Moving items…"
     } else {
-        "Copying items…"
+        match snap.verb {
+            WriteVerb::Move => "Moving items…",
+            WriteVerb::PermanentDelete => "Deleting items…",
+            _ => "Copying items…",
+        }
     };
 
     let y_title = pad;
@@ -515,7 +526,15 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
         DT_LEFT | DT_END_ELLIPSIS,
     );
 
-    if let Some(pct) = compute_pct(snap.bytes_done, snap.bytes_total) {
+    let header_pct = if snap.verb == WriteVerb::PermanentDelete
+        && snap.phase != TransferPhase::Scanning
+        && snap.files_total > 0
+    {
+        compute_pct(snap.files_done, snap.files_total)
+    } else {
+        compute_pct(snap.bytes_done, snap.bytes_total)
+    };
+    if let Some(pct) = header_pct {
         draw_text_line(
             hdc,
             st.font_title,
@@ -536,6 +555,8 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
         format!("From {}  →  {}", snap.source_dir, snap.dest_dir)
     } else if !snap.dest_dir.is_empty() {
         format!("To {}", snap.dest_dir)
+    } else if !snap.source_dir.is_empty() {
+        format!("From {}", snap.source_dir)
     } else {
         String::new()
     };
@@ -607,9 +628,17 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
     } else {
         st.brush_accent
     };
+    let (bar_done, bar_total) = if snap.verb == WriteVerb::PermanentDelete
+        && snap.phase != TransferPhase::Scanning
+        && snap.files_total > 0
+    {
+        (snap.files_done, snap.files_total)
+    } else {
+        (snap.bytes_done, snap.bytes_total)
+    };
     if let Some(filled) = (track_w as u64)
-        .saturating_mul(snap.bytes_done.min(snap.bytes_total))
-        .checked_div(snap.bytes_total)
+        .saturating_mul(bar_done.min(bar_total))
+        .checked_div(bar_total)
     {
         let filled = filled as i32;
         if filled > 0 {
@@ -640,7 +669,15 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
 
     // Telemetry line (bytes, speed, ETA) & items counter
     let y_stats = bar_rc.bottom + scale_px(10, dpi);
-    let stats_left = if snap.bytes_total > 0 {
+    let stats_left = if snap.verb == WriteVerb::PermanentDelete {
+        if snap.is_paused {
+            "Paused".to_string()
+        } else if snap.phase == TransferPhase::Scanning {
+            format!("Discovered {} items…", snap.files_total)
+        } else {
+            "Deleting permanently…".to_string()
+        }
+    } else if snap.bytes_total > 0 {
         format!(
             "{} of {}  •  {}  •  {}",
             format_transfer_bytes(snap.bytes_done),
