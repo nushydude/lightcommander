@@ -4894,7 +4894,11 @@ impl Drop for ModalPromptGuard<'_> {
 
 fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
     flush_win_sync(state);
-    while let Some(action) = state.borrow_mut().deferred_ui.take() {
+    loop {
+        let action = state.borrow_mut().deferred_ui.take();
+        let Some(action) = action else {
+            break;
+        };
         let hwnd = state.borrow().hwnd;
         match action {
             DeferredUiAction::PopupMenu {
@@ -4922,6 +4926,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 };
                 unsafe {
                     let _ = DestroyMenu(hmenu);
+                    let _ = PostMessageW(Some(hwnd), 0, WPARAM(0), LPARAM(0));
                 }
                 drop(_guard);
                 state
@@ -6527,5 +6532,22 @@ mod window_helper_tests {
         assert_eq!(command_for_xbutton(2), Some(Command::Forward));
         assert_eq!(command_for_xbutton(0), None);
         assert_eq!(command_for_xbutton(5), None);
+    }
+
+    #[test]
+    fn take_loop_drops_refmut_before_body_borrows() {
+        let cell = RefCell::new((Some(10usize), 0usize));
+        loop {
+            let item = cell.borrow_mut().0.take();
+            let Some(v) = item else {
+                break;
+            };
+            let current_sum = cell.borrow().1;
+            cell.borrow_mut().1 = current_sum + v;
+            if v == 10 {
+                cell.borrow_mut().0 = Some(5);
+            }
+        }
+        assert_eq!(cell.borrow().1, 15);
     }
 }
