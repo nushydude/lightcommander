@@ -191,7 +191,7 @@ impl TreeViewController {
 
     pub fn set_pins(&mut self, pins: &[PinEntry]) {
         self.suppressing_sel = true;
-        let old_pins: Vec<isize> = self.pin_hitems.drain(..).collect();
+        let old_pins: Vec<isize> = std::mem::take(&mut self.pin_hitems);
         for h in old_pins {
             self.remove_subtree_records(h);
             unsafe {
@@ -222,7 +222,7 @@ impl TreeViewController {
 
     pub fn set_drives(&mut self, drives: &[DriveInfo]) {
         self.suppressing_sel = true;
-        let old_drives: Vec<isize> = self.drive_hitems.drain(..).collect();
+        let old_drives: Vec<isize> = std::mem::take(&mut self.drive_hitems);
         for h in old_drives {
             self.remove_subtree_records(h);
             unsafe {

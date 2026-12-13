@@ -106,12 +106,14 @@ jobs:
       - name: Verify version consistency
         run: node scripts/bump-version.mjs --check
 
-      - name: Verify formatting, clippy, and tests
-        shell: pwsh
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace -- --test-threads=1
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust with Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --locked --workspace -- --test-threads=1
 
       - name: Build release binary
         run: cargo build --release --workspace --locked
