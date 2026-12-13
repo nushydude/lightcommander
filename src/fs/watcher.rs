@@ -55,19 +55,48 @@ impl Drop for StopEventHandle {
     }
 }
 
+fn signal_flag(flag: &(Mutex<bool>, Condvar)) {
+    if let Ok(mut state) = flag.0.lock() {
+        *state = true;
+        flag.1.notify_all();
+    }
+}
+
+fn wait_flag(flag: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    if let Ok(mut g) = flag.0.lock() {
+        while !*g {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (ng, res) = flag
+                .1
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+            if res.timed_out() && !*g {
+                break;
+            }
+        }
+        *g
+    } else {
+        false
+    }
+}
+
 struct CompletionGuard(Arc<(Mutex<bool>, Condvar)>);
 impl Drop for CompletionGuard {
     fn drop(&mut self) {
-        if let Ok(mut done) = self.0.0.lock() {
-            *done = true;
-            self.0.1.notify_all();
-        }
+        signal_flag(&self.0);
     }
 }
 
 pub struct DirWatcher {
     stop_flag: Arc<AtomicBool>,
     stop_event: Option<Arc<StopEventHandle>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    armed: Arc<(Mutex<bool>, Condvar)>,
     completed: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -77,27 +106,36 @@ impl DirWatcher {
         let raw_ev = unsafe { CreateEventW(None, true, false, None).ok()? };
         let stop_event = Arc::new(StopEventHandle(raw_ev));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let armed = Arc::new((Mutex::new(false), Condvar::new()));
         let completed = Arc::new((Mutex::new(false), Condvar::new()));
 
         let stop_flag_c = Arc::clone(&stop_flag);
         let stop_ev_c = Arc::clone(&stop_event);
+        let armed_c = Arc::clone(&armed);
         let completed_c = Arc::clone(&completed);
         let dir_c = dir;
 
         let thread = thread::Builder::new()
             .name("lc-dir-watcher".into())
             .spawn(move || {
-                let _guard = CompletionGuard(completed_c);
-                watch_loop(dir_c, stop_flag_c, &stop_ev_c, sink);
+                let _completed_guard = CompletionGuard(completed_c);
+                let _armed_guard = CompletionGuard(Arc::clone(&armed_c));
+                watch_loop(dir_c, stop_flag_c, &stop_ev_c, &armed_c, sink);
             })
             .ok()?;
 
         Some(Self {
             stop_flag,
             stop_event: Some(stop_event),
+            armed,
             completed,
             thread: Some(thread),
         })
+    }
+
+    #[cfg(test)]
+    pub fn wait_armed(&self, timeout: Duration) -> bool {
+        wait_flag(&self.armed, timeout)
     }
 
     pub fn stop_with_timeout(&mut self, timeout: Duration) -> bool {
@@ -110,27 +148,7 @@ impl DirWatcher {
             }
         }
 
-        let deadline = Instant::now() + timeout;
-        let finished = if let Ok(mut g) = self.completed.0.lock() {
-            while !*g {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                let (ng, res) = self
-                    .completed
-                    .1
-                    .wait_timeout(g, rem)
-                    .unwrap_or_else(|e| e.into_inner());
-                g = ng;
-                if res.timed_out() && !*g {
-                    break;
-                }
-            }
-            *g
-        } else {
-            false
-        };
+        let finished = wait_flag(&self.completed, timeout);
 
         if let Some(h) = self.thread.take()
             && finished
@@ -157,6 +175,7 @@ fn watch_loop(
     dir: WidePath,
     stop_flag: Arc<AtomicBool>,
     stop_event: &StopEventHandle,
+    armed: &(Mutex<bool>, Condvar),
     sink: Arc<dyn WatcherSink>,
 ) {
     let dir_z = dir.to_extended_wide_z();
@@ -195,6 +214,7 @@ fn watch_loop(
 
     let mut pending_since: Option<Instant> = None;
     let mut pending_rescan = false;
+    let mut armed_signaled = false;
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
@@ -226,6 +246,10 @@ fn watch_loop(
                 sink.on_unavailable(dir);
             }
             break;
+        }
+        if !armed_signaled {
+            signal_flag(armed);
+            armed_signaled = true;
         }
 
         // Wait for either I/O completion, stop_event, or coalesce deadline
@@ -379,6 +403,7 @@ mod tests {
         let mut watcher = DirWatcher {
             stop_flag,
             stop_event: Some(stop_event),
+            armed: Arc::new((Mutex::new(false), Condvar::new())),
             completed,
             thread: Some(thread),
         };
@@ -393,5 +418,20 @@ mod tests {
         let _ = release_tx.send(());
         std::thread::sleep(Duration::from_millis(40));
         assert!(weak_ev.upgrade().is_none());
+    }
+
+    #[test]
+    fn wait_armed_unblocks_promptly_on_missing_directory() {
+        let missing = std::env::temp_dir().join(format!(
+            "lc-watcher-missing-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let wp = WidePath::from_os_str(missing.as_os_str());
+        let mut watcher = DirWatcher::start(wp, Arc::new(NoopSink)).expect("start watcher");
+        let t0 = Instant::now();
+        assert!(watcher.wait_armed(Duration::from_millis(500)));
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        watcher.stop();
     }
 }

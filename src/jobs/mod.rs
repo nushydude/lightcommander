@@ -1141,6 +1141,7 @@ mod tests {
         let wp = WidePath::from_os_str(dir.as_os_str());
 
         let mut watcher = rt.start_watcher(wp.clone()).expect("start watcher");
+        assert!(watcher.wait_armed(Duration::from_millis(1000)));
         // Trigger file creation inside watched directory (coalesce is 150ms)
         std::fs::write(dir.join("one.txt"), b"1").unwrap();
         std::fs::write(dir.join("two.txt"), b"2").unwrap();
