@@ -2429,12 +2429,8 @@ impl WindowInner {
     fn open_tab(&mut self, loc: Location, switch_immediately: bool) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let tab = TabState::new(
-            id,
-            loc.clone(),
-            self.settings.default_sort,
-            self.settings.show_hidden,
-        );
+        let sort = resolve_folder_sort_for_target(&self.settings, &loc);
+        let tab = TabState::new(id, loc.clone(), sort, self.settings.show_hidden);
         self.tabs.push(tab);
         let new_idx = self.tabs.len() - 1;
         if switch_immediately {
@@ -8557,10 +8553,11 @@ mod window_helper_tests {
         };
         set_folder_sort(&mut settings, &custom_dir, custom_sort);
 
-        assert_eq!(
-            resolve_folder_sort_for_target(&settings, &Location::FsPath(custom_dir)),
-            custom_sort
-        );
+        let custom_loc = Location::FsPath(custom_dir);
+        let resolved_sort = resolve_folder_sort_for_target(&settings, &custom_loc);
+        assert_eq!(resolved_sort, custom_sort);
+        let new_tab = TabState::new(9, custom_loc, resolved_sort, settings.show_hidden);
+        assert_eq!(new_tab.saved_sort, custom_sort);
         assert_eq!(
             resolve_folder_sort_for_target(&settings, &Location::FsPath(other_dir)),
             settings.default_sort
