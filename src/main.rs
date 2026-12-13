@@ -13,6 +13,12 @@ use crate::fs::fake_provider::FakeMode;
 use crate::metrics::{MetricsSink, qpc_now};
 use crate::model::entry::{EntryKey, StorageLimits};
 use crate::model::location::{Location, resolve_cli_path};
+use crate::settings::load_settings;
+use crate::shell::default_explorer::{
+    DefaultExplorerOptions, ShellOpenDecision, classify_shell_open_target,
+    register_default_explorer, restore_default_explorer, spawn_windows_explorer_raw,
+    try_handoff_to_existing_window,
+};
 use crate::ui::theme::ThemeKind;
 use crate::ui::window::{AppWindow, LaunchOptions, try_handle_listview_middle_click};
 use std::path::PathBuf;
@@ -42,7 +48,8 @@ fn main() {
     update::cleanup_old_binary();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opts = match parse_args(&args, start_qpc) {
-        Ok(o) => o,
+        Ok(CliAction::Launch(o)) => o,
+        Ok(CliAction::ExitOk) => std::process::exit(0),
         Err(msg) => {
             show_cli_error(&msg);
             std::process::exit(2);
@@ -106,7 +113,12 @@ fn main() {
     window.shutdown();
 }
 
-fn parse_args(args: &[String], start_qpc: u64) -> Result<LaunchOptions, String> {
+enum CliAction {
+    Launch(LaunchOptions),
+    ExitOk,
+}
+
+fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
     let mut initial_location: Option<Location> = None;
     let mut select_entry: Option<EntryKey> = None;
     let mut limits = StorageLimits::default();
@@ -119,6 +131,12 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<LaunchOptions, String> 
     let mut size_override: Option<(i32, i32)> = None;
     let mut relaunch = false;
     let mut positional: Option<String> = None;
+    let mut register_default = false;
+    let mut restore_default = false;
+    let mut no_win_e = false;
+    let mut force_restore = false;
+    let mut force_new_window = false;
+    let mut shell_open_arg: Option<Option<String>> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -126,6 +144,31 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<LaunchOptions, String> 
         match a.as_str() {
             "--relaunch" => {
                 relaunch = true;
+            }
+            "--register-default-explorer" => {
+                register_default = true;
+            }
+            "--restore-default-explorer" => {
+                restore_default = true;
+            }
+            "--no-win-e" => {
+                no_win_e = true;
+            }
+            "--force" => {
+                force_restore = true;
+            }
+            "--new-window" => {
+                force_new_window = true;
+            }
+            "--shell-open" => {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with("--")
+                {
+                    i += 1;
+                    shell_open_arg = Some(Some(next.clone()));
+                } else {
+                    shell_open_arg = Some(None);
+                }
             }
             "--select" => {
                 i += 1;
@@ -229,7 +272,56 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<LaunchOptions, String> 
         i += 1;
     }
 
-    if let Some(pos) = positional {
+    if register_default && restore_default {
+        return Err(
+            "Cannot combine --register-default-explorer and --restore-default-explorer."
+                .to_string(),
+        );
+    }
+    if register_default {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        register_default_explorer(
+            &exe,
+            DefaultExplorerOptions {
+                include_win_e: !no_win_e,
+            },
+        )?;
+        return Ok(CliAction::ExitOk);
+    }
+    if restore_default {
+        restore_default_explorer(force_restore)?;
+        return Ok(CliAction::ExitOk);
+    }
+
+    if let Some(opt_raw) = shell_open_arg {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        match classify_shell_open_target(opt_raw.as_deref(), &cwd) {
+            ShellOpenDecision::FallbackToExplorer { raw_arg } => {
+                spawn_windows_explorer_raw(&raw_arg)?;
+                return Ok(CliAction::ExitOk);
+            }
+            ShellOpenDecision::OpenInLightCommander {
+                location,
+                select_entry: sel,
+            } => {
+                let is_bench_or_test = !bench_actions.is_empty()
+                    || bench_exit_after_settled_ms.is_some()
+                    || metrics_path.is_some()
+                    || settings_override.is_some()
+                    || fake_mode.is_some();
+                if !force_new_window && !is_bench_or_test {
+                    let loaded = load_settings(None);
+                    if loaded.settings.open_external_in_existing_window
+                        && try_handoff_to_existing_window(location.as_ref(), sel.as_ref())
+                    {
+                        return Ok(CliAction::ExitOk);
+                    }
+                }
+                initial_location = location;
+                select_entry = sel;
+            }
+        }
+    } else if let Some(pos) = positional {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         let wp = resolve_cli_path(&pos, &cwd).map_err(|e| e.user_message().to_string())?;
         let ext = wp.to_extended_wide_z();
@@ -254,7 +346,7 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<LaunchOptions, String> 
         None => None,
     };
 
-    Ok(LaunchOptions {
+    Ok(CliAction::Launch(LaunchOptions {
         initial_location,
         select_entry,
         limits,
@@ -266,7 +358,7 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<LaunchOptions, String> 
         theme_override,
         size_override,
         relaunch,
-    })
+    }))
 }
 
 fn show_cli_error(msg: &str) {

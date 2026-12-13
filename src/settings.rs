@@ -59,6 +59,10 @@ pub enum EverythingMode {
     Disabled,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -81,6 +85,8 @@ pub struct Settings {
     pub lightframe_mode: EverythingMode,
     pub lightframe_custom_path: String,
     pub update_channel: UpdateChannel,
+    #[serde(default = "default_true")]
+    pub open_external_in_existing_window: bool,
 }
 
 impl Default for Settings {
@@ -107,6 +113,7 @@ impl Default for Settings {
             lightframe_mode: EverythingMode::Auto,
             lightframe_custom_path: String::new(),
             update_channel: UpdateChannel::Stable,
+            open_external_in_existing_window: true,
         }
     }
 }
@@ -125,6 +132,7 @@ pub struct DirtyFields {
     pub everything: bool,
     pub companions: bool,
     pub update_channel: bool,
+    pub default_explorer: bool,
 }
 
 impl DirtyFields {
@@ -141,6 +149,7 @@ impl DirtyFields {
             || self.everything
             || self.companions
             || self.update_channel
+            || self.default_explorer
     }
 }
 
@@ -326,6 +335,9 @@ pub fn save_settings_merged(
     if dirty.update_channel {
         base.update_channel = local.update_channel;
     }
+    if dirty.default_explorer {
+        base.open_external_in_existing_window = local.open_external_in_existing_window;
+    }
 
     let json = serde_json::to_string_pretty(&base).map_err(|e| e.to_string())?;
     let tmp_path = path.with_file_name(format!("settings.json.tmp.{}", std::process::id()));
@@ -447,6 +459,7 @@ mod tests {
         assert!(loaded2.notice.is_none());
         assert_eq!(loaded2.settings.nav_pane_width_dip, 260);
         assert!(loaded2.settings.show_hidden);
+        assert!(loaded2.settings.open_external_in_existing_window);
 
         // 3. Concurrent field-level merge preserves untouched fields on disk
         let local_a = Settings {
@@ -454,6 +467,7 @@ mod tests {
             update_channel: UpdateChannel::Preview,
             lightpad_mode: EverythingMode::Custom,
             lightpad_custom_path: r"C:\apps\Lightpad\Lightpad.exe".to_string(),
+            open_external_in_existing_window: false,
             ..Default::default()
         };
         save_settings_merged(
@@ -463,6 +477,7 @@ mod tests {
                 compact_rows: true,
                 update_channel: true,
                 companions: true,
+                default_explorer: true,
                 ..Default::default()
             },
         )
@@ -477,6 +492,7 @@ mod tests {
             after.settings.lightpad_custom_path,
             r"C:\apps\Lightpad\Lightpad.exe"
         );
+        assert!(!after.settings.open_external_in_existing_window);
 
         let _ = fs::remove_dir_all(&dir);
     }

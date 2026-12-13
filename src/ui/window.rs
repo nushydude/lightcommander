@@ -30,6 +30,10 @@ use crate::shell::companions::{
     CompanionApp, file_ext_lower, is_lightframe_image_ext, is_lightpad_text_ext, launch_companion,
     resolve_companion_exe,
 };
+use crate::shell::default_explorer::{
+    MAIN_WND_CLASS_NAME, PROP_IS_BENCH_OR_TEST, decode_external_open_copydata,
+    inspect_default_explorer_status,
+};
 use crate::shell::dnd::{LcDropTarget, start_shell_drag};
 use crate::shell::everything::{launch_everything_for_dir, resolve_everything_exe};
 use crate::shell::file_ops::{
@@ -44,6 +48,7 @@ use crate::shell::ops_sta::{
 use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, filter_cue_for_location, middle_click_folder_location,
 };
+use crate::ui::default_explorer_dialog::show_default_explorer_dialog;
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{
     IDC_LISTVIEW, ListViewController, SelectionSyncPlan, apply_column_widths, apply_sort_header,
@@ -67,7 +72,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_END_ELLIPSIS, DT_LEFT,
     DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, HGDIOBJ, InvalidateRect,
@@ -79,7 +84,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IDataObject};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, RemoveClipboardFormatListener,
+    AddClipboardFormatListener, COPYDATASTRUCT, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{DROPEFFECT_MOVE, RegisterDragDrop, RevokeDragDrop};
@@ -108,16 +113,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, HWND_TOP,
     IDC_ARROW, IDC_SIZEWE, IDOK, IDYES, IsIconic, IsWindow, IsZoomed, KillTimer, LoadCursorW,
     MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MAXIMIZED, SIZE_RESTORED,
-    SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED,
-    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW, SIZE_MAXIMIZED,
+    SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -198,6 +204,7 @@ const IDM_CMD_OPEN_WITH: u32 = 12_252;
 const IDM_CMD_COPY_REL_PATH: u32 = 12_253;
 const IDM_CMD_OPEN_TERMINAL: u32 = 12_254;
 const IDM_CMD_SHOW_EXPLORER: u32 = 12_255;
+const IDM_CMD_DEFAULT_EXPLORER: u32 = 12_256;
 const IDM_PIN_OPEN: u32 = 12_301;
 const IDM_PIN_OPEN_TAB: u32 = 12_302;
 const IDM_PIN_REMOVE: u32 = 12_303;
@@ -390,6 +397,7 @@ enum DeferredUiAction {
         path: WidePath,
         select_item: bool,
     },
+    ConfigureDefaultExplorer,
 }
 
 struct WindowInner {
@@ -481,7 +489,7 @@ pub struct AppWindow {
 impl AppWindow {
     pub fn create_and_show(opts: LaunchOptions) -> Result<Self, String> {
         let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map_err(|e| e.to_string())?.into() };
-        let class_name: Vec<u16> = "LightCommanderMainWnd\0".encode_utf16().collect();
+        let class_name: Vec<u16> = format!("{MAIN_WND_CLASS_NAME}\0").encode_utf16().collect();
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -611,6 +619,18 @@ impl AppWindow {
             || opts.metrics.is_some()
             || opts.settings_override.is_some()
             || opts.fake_mode.is_some();
+        if is_bench_or_test_session {
+            let prop_w: Vec<u16> = format!("{PROP_IS_BENCH_OR_TEST}\0")
+                .encode_utf16()
+                .collect();
+            unsafe {
+                let _ = SetPropW(
+                    hwnd,
+                    PCWSTR(prop_w.as_ptr()),
+                    Some(HANDLE(std::ptr::dangling_mut())),
+                );
+            }
+        }
         let initial_channel = settings.update_channel;
         let _relaunch = opts.relaunch;
 
@@ -2427,13 +2447,29 @@ impl WindowInner {
     }
 
     fn open_tab(&mut self, loc: Location, switch_immediately: bool) {
+        self.open_tab_with_reveal(loc, None, switch_immediately);
+    }
+
+    fn open_tab_with_reveal(
+        &mut self,
+        loc: Location,
+        reveal_key: Option<EntryKey>,
+        switch_immediately: bool,
+    ) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let sort = resolve_folder_sort_for_target(&self.settings, &loc);
         let tab = TabState::new(id, loc.clone(), sort, self.settings.show_hidden);
         self.tabs.push(tab);
         let new_idx = self.tabs.len() - 1;
-        if switch_immediately {
+        if reveal_key.is_some() {
+            self.start_navigation(new_idx, loc, reveal_key, None);
+            if switch_immediately {
+                self.switch_to_tab(new_idx);
+            } else {
+                self.refresh_chrome_and_overlays();
+            }
+        } else if switch_immediately {
             self.switch_to_tab(new_idx);
         } else {
             self.refresh_chrome_and_overlays();
@@ -2735,6 +2771,9 @@ impl WindowInner {
             Command::OpenInLightFrame => self.open_selection_in_companion(CompanionApp::LightFrame),
             Command::ConfigureLightPad => self.prepare_companion_menu(CompanionApp::LightPad),
             Command::ConfigureLightFrame => self.prepare_companion_menu(CompanionApp::LightFrame),
+            Command::ConfigureDefaultExplorer => {
+                self.deferred_ui = Some(DeferredUiAction::ConfigureDefaultExplorer);
+            }
             Command::Properties => self.open_properties(),
             Command::CopyAsPath => self.copy_as_path_text(),
             Command::TogglePinCurrentOrFocused => self.toggle_pin(),
@@ -4840,6 +4879,16 @@ impl WindowInner {
                 .into(),
         );
         items.push(PopupMenuEntry::separator());
+        let is_default_explorer = std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| inspect_default_explorer_status(&exe).is_fully_registered());
+        items.push(
+            PopupMenuItem::new(IDM_CMD_DEFAULT_EXPLORER, "Default File Explorer…")
+                .glyph(0xE8F4)
+                .checked(is_default_explorer)
+                .into(),
+        );
+        items.push(PopupMenuEntry::separator());
         if let Some(ref info) = self.available_update {
             items.push(
                 PopupMenuItem::new(
@@ -5518,6 +5567,7 @@ impl WindowInner {
             IDM_CMD_LIGHTFRAME => self.execute_command(Command::OpenInLightFrame),
             IDM_CMD_LP_CONFIG => self.execute_command(Command::ConfigureLightPad),
             IDM_CMD_LF_CONFIG => self.execute_command(Command::ConfigureLightFrame),
+            IDM_CMD_DEFAULT_EXPLORER => self.execute_command(Command::ConfigureDefaultExplorer),
             IDM_CMD_EVERYTHING => self.execute_command(Command::OpenInEverything),
             IDM_CMD_EV_CHOOSE => self.execute_command(Command::ConfigureEverything),
             IDM_CMD_UPDATE_CHECK => self.execute_command(Command::CheckForUpdates),
@@ -6702,6 +6752,36 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     });
                 }
             }
+            DeferredUiAction::ConfigureDefaultExplorer => {
+                let _guard = ModalPromptGuard::enter(state);
+                let (palette, open_in_tab) = {
+                    let inner = state.borrow();
+                    (
+                        inner.theme.palette,
+                        inner.settings.open_external_in_existing_window,
+                    )
+                };
+                let res = show_default_explorer_dialog(hwnd, &palette, open_in_tab);
+                drop(_guard);
+                let mut inner = state.borrow_mut();
+                if res.open_external_in_existing_window
+                    != inner.settings.open_external_in_existing_window
+                {
+                    inner.settings.open_external_in_existing_window =
+                        res.open_external_in_existing_window;
+                    inner.dirty_settings.default_explorer = true;
+                    let _ = save_settings_merged(
+                        &inner.settings_path,
+                        &inner.settings,
+                        inner.dirty_settings,
+                    );
+                }
+                if let Some(msg) = res.status_notice {
+                    inner.status_banner_notice = Some(msg);
+                    inner.layout_children();
+                    inner.pending_sync.repaint_main = true;
+                }
+            }
         }
         flush_win_sync(state);
     }
@@ -6758,6 +6838,33 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 }
             }
             return LRESULT(0);
+        }
+        WM_COPYDATA => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            let Some((opt_loc, select_key)) = decode_external_open_copydata(cds) else {
+                return LRESULT(0);
+            };
+            {
+                let Ok(mut inner) = state.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                if inner.in_modal_prompt {
+                    return LRESULT(0);
+                }
+                let loc = resolve_startup_location(opt_loc);
+                inner.open_tab_with_reveal(loc, select_key, true);
+            }
+            flush_win_sync(&state);
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return LRESULT(1);
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0;
@@ -7584,6 +7691,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 let _ = KillTimer(Some(hwnd), IDT_BENCH_EXIT);
                 let _ = KillTimer(Some(hwnd), IDT_DEFER_INIT);
                 let _ = KillTimer(Some(hwnd), IDT_TRANSFER_SHOW);
+                let prop_w: Vec<u16> = format!("{PROP_IS_BENCH_OR_TEST}\0")
+                    .encode_utf16()
+                    .collect();
+                let _ = RemovePropW(hwnd, PCWSTR(prop_w.as_ptr()));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let _ = Rc::from_raw(ptr);
                 PostQuitMessage(0);

@@ -45,6 +45,7 @@ pub enum Command {
     OpenInLightFrame,
     ConfigureLightPad,
     ConfigureLightFrame,
+    ConfigureDefaultExplorer,
     Properties,
     CopyAsPath,
     TogglePinCurrentOrFocused,
