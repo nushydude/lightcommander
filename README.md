@@ -14,7 +14,7 @@ Portable, self-contained Windows 11 x64 native Win32 file browser written in Rus
 
 ## Download
 
-Download the latest portable Windows x64 executable from the [Releases page](https://github.com/nushydude/lightcommander/releases). No installer is required; LightCommander checks for updates automatically in the background and upgrades in place via SHA-256 verified WinHTTP downloads.
+Download the latest portable Windows x64 executable from the [Releases page](https://github.com/nushydude/lightcommander/releases) and place it in any folder. No installer is required; LightCommander checks for updates automatically in the background and upgrades in place via SHA-256 verified WinHTTP downloads. Settings persist under `%LocalAppData%\LightCommander\settings.json` with `Local\LightCommander.SettingsLock` field-level merge, a 256 KiB cap, and automatic `.corrupt` backup recovery.
 
 ## Build & Verify
 
@@ -30,10 +30,6 @@ Output binaries:
 - `target\release\lightcommander.exe` (`AsInvoker`, `PerMonitorV2`, `longPathAware`)
 - `target\release\lc-bench.exe` (fixture generator & performance benchmark harness)
 
-## Deployment (`C:\apps\LightCommander`)
-
-Copy `target\release\lightcommander.exe` to `C:\apps\LightCommander\LightCommander.exe`. Settings persist under `%LocalAppData%\LightCommander\settings.json` with `Local\LightCommander.SettingsLock` field-level merge, a 256 KiB cap, and automatic `.corrupt` backup recovery.
-
 ## Usage
 
 ```powershell
@@ -47,8 +43,8 @@ LightCommander.exe --select <path_to_file>
 
 ## Companion App Integrations (Self-Contained, No Explorer Dependency)
 
-- **LightPad** (`More -> LightPad settings…`): Automatically detected in sibling `C:\apps\Lightpad`, `%LocalAppData%\Lightpad`, or per-user registry (or manually located/disabled). Text, Markdown, JSON, source code, and configuration files open directly in LightPad on `Enter`/double-click or via the context menu (`Open in LightPad`).
-- **LightFrame** (`More -> LightFrame settings…`): Automatically detected in sibling `C:\apps\LightFrame`, `%LocalAppData%\LightFrame`, `%ProgramFiles%\LightFrame`, or uninstall metadata (or manually located/disabled). Image formats (JPEG, PNG, WebP, GIF, BMP, TIFF, HEIC/HEIF, AVIF, JXL, SVG, RAW) and folders open directly in LightFrame via `Enter`/double-click or context menu (`Open in LightFrame` / `Open folder in LightFrame`).
+- **LightPad** (`More -> LightPad settings…`): Automatically detected in sibling folders, `%LocalAppData%\Lightpad`, or per-user registry (or manually located/disabled). Text, Markdown, JSON, source code, and configuration files open directly in LightPad on `Enter`/double-click or via the context menu (`Open in LightPad`).
+- **LightFrame** (`More -> LightFrame settings…`): Automatically detected in sibling folders, `%LocalAppData%\LightFrame`, `%ProgramFiles%\LightFrame`, or uninstall metadata (or manually located/disabled). Image formats (JPEG, PNG, WebP, GIF, BMP, TIFF, HEIC/HEIF, AVIF, JXL, SVG, RAW) and folders open directly in LightFrame via `Enter`/double-click or context menu (`Open in LightFrame` / `Open folder in LightFrame`).
 - **Everything** (`More -> Everything settings…`, `Ctrl+Shift+F`): Lazy-discovered on demand (zero work at launch) and configurable between Auto, Custom executable, or Disabled.
 - **Native Properties (`Alt+Enter`)**: Self-contained themed Properties dialog showing metadata, timestamps, attributes, reparse status, non-following folder size calculation, clipboard path copy, and quick launch into LightPad/LightFrame—never opening Windows File Explorer.
 
