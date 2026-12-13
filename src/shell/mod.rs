@@ -3,6 +3,7 @@ pub mod companions;
 pub mod default_explorer;
 pub mod dnd;
 pub mod everything;
+pub mod everything_ipc;
 pub mod file_ops;
 pub mod ops_sta;
 pub mod transfer;

@@ -4,13 +4,21 @@ use crate::fs::drives::{
 };
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::{FakeMode, run_fake_enumeration};
+use crate::fs::search_dir::search_dir_recursive;
 use crate::fs::tree_loader::{TREE_PAGE_SIZE, TreeChildrenResult, enumerate_tree_children};
 use crate::fs::watcher::{DirWatcher, WatcherSink};
 use crate::metrics::MetricsSink;
-use crate::model::entry::{DirSnapshot, EntryKey};
-use crate::model::filter::{ProjectionStats, build_projection};
+use crate::model::entry::{DirSnapshot, EntryKey, FILE_ATTR_DIRECTORY, StorageLimits};
+use crate::model::filter::{
+    CompiledQuery, ProjectionStats, SearchMatchMode, build_projection_query,
+};
 use crate::model::location::{Location, WidePath, eq_ignore_ascii_case_u16};
 use crate::model::sort::SortSpec;
+use crate::model::tab::SearchBackend;
+use crate::settings::EverythingMode;
+use crate::shell::everything_ipc::{
+    EverythingIpcClient, EverythingIpcError, EverythingMatchMode, EverythingQuery,
+};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,9 +69,68 @@ pub struct AddressProbeResult {
 }
 
 #[derive(Clone, Debug)]
+pub struct SearchTask {
+    pub tab_id: u64,
+    pub nav_gen: u64,
+    pub search_gen: u64,
+    pub root_dir: WidePath,
+    pub query: CompiledQuery,
+    pub show_hidden: bool,
+    pub use_everything: bool,
+    pub everything_mode: EverythingMode,
+    pub limits: StorageLimits,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchResultEntry {
+    pub name: Vec<u16>,
+    pub rel_dir: Vec<u16>,
+    pub attrs: u32,
+    pub reparse_tag: u32,
+    pub size: u64,
+    pub modified_ft: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum SearchEvent {
+    Started {
+        tab_id: u64,
+        nav_gen: u64,
+        search_gen: u64,
+        backend: SearchBackend,
+    },
+    Batch {
+        tab_id: u64,
+        nav_gen: u64,
+        search_gen: u64,
+        backend: SearchBackend,
+        items: Vec<SearchResultEntry>,
+        total_matches: Option<u32>,
+        dirs_scanned: Option<u64>,
+    },
+    End {
+        tab_id: u64,
+        nav_gen: u64,
+        search_gen: u64,
+        backend: SearchBackend,
+        total_matches: Option<u32>,
+        truncated: bool,
+        dirs_scanned: Option<u64>,
+        access_denied_dirs: u64,
+    },
+    Error {
+        tab_id: u64,
+        nav_gen: u64,
+        search_gen: u64,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub enum JobEvent {
     Read(ReadEvent),
     Projection(ProjectionResult),
+    Search(SearchEvent),
     KnownFolders(Vec<KnownFolderSeed>),
     DrivesLoaded(Vec<DriveInfo>),
     TreeChildren(TreeChildrenResult),
@@ -87,9 +154,14 @@ struct ProjectionTask {
     nav_gen: u64,
     view_rev: u64,
     snapshot: Arc<DirSnapshot>,
-    filter_text: String,
+    query: CompiledQuery,
     show_hidden: bool,
     sort: SortSpec,
+    cancel: Arc<AtomicBool>,
+}
+
+struct QueuedSearchTask {
+    task: SearchTask,
     cancel: Arc<AtomicBool>,
 }
 
@@ -269,9 +341,11 @@ pub struct JobRuntime {
     local_slot: Arc<LatestSlot<ReadTask>>,
     remote_queue: Arc<BlockingQueue<ReadTask>>,
     proj_slot: Arc<LatestSlot<ProjectionTask>>,
+    search_slot: Arc<LatestSlot<QueuedSearchTask>>,
     icon_queue: Arc<BlockingQueue<IconRequest>>,
     active_read_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_proj_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    active_search_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_probe_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     probe_results: Arc<Mutex<VecDeque<AddressProbeResult>>>,
     sticky_dirty_paths: Arc<Mutex<Vec<WidePath>>>,
@@ -291,6 +365,7 @@ impl JobRuntime {
         let local_slot = Arc::new(LatestSlot::<ReadTask>::new());
         let remote_queue = Arc::new(BlockingQueue::<ReadTask>::new(16));
         let proj_slot = Arc::new(LatestSlot::<ProjectionTask>::new());
+        let search_slot = Arc::new(LatestSlot::<QueuedSearchTask>::new());
         let icon_queue = Arc::new(BlockingQueue::<IconRequest>::new(256));
         let active_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
 
@@ -392,9 +467,9 @@ impl JobRuntime {
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
                                 }
-                                let (ordered_indices, stats) = build_projection(
+                                let (ordered_indices, stats) = build_projection_query(
                                     &t.snapshot,
-                                    &t.filter_text,
+                                    &t.query,
                                     t.show_hidden,
                                     t.sort,
                                 );
@@ -419,6 +494,40 @@ impl JobRuntime {
                         }
                     })
                     .expect("spawn projection worker"),
+            );
+        }
+
+        // Dedicated recursive search worker (1 thread; owns reusable EverythingIpcClient)
+        {
+            let slot = Arc::clone(&search_slot);
+            let sd = Arc::clone(&shutdown);
+            let tx = ui_tx.clone();
+            let hw = Arc::clone(&ui_hwnd);
+            let wp = Arc::clone(&wake_pending);
+            let wg = WorkerGuard::enter(&active_workers);
+            threads.push(
+                thread::Builder::new()
+                    .name("lc-search".into())
+                    .spawn(move || {
+                        let _wg = wg;
+                        let mut ev_client = EverythingIpcClient::new();
+                        loop {
+                            let task = {
+                                let mut g = slot.state.lock().unwrap();
+                                while g.is_none() && !sd.load(Ordering::Acquire) {
+                                    g = slot.cv.wait(g).unwrap();
+                                }
+                                if sd.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                g.take()
+                            };
+                            if let Some(t) = task {
+                                execute_search_task(&t, &mut ev_client, &tx, &hw, &wp, &sd);
+                            }
+                        }
+                    })
+                    .expect("spawn search worker"),
             );
         }
 
@@ -476,9 +585,11 @@ impl JobRuntime {
             local_slot,
             remote_queue,
             proj_slot,
+            search_slot,
             icon_queue,
             active_read_cancels: Mutex::new(HashMap::new()),
             active_proj_cancels: Mutex::new(HashMap::new()),
+            active_search_cancels: Mutex::new(HashMap::new()),
             active_probe_cancels: Mutex::new(HashMap::new()),
             probe_results: Arc::new(Mutex::new(VecDeque::new())),
             sticky_dirty_paths: Arc::new(Mutex::new(Vec::new())),
@@ -677,6 +788,7 @@ impl JobRuntime {
         {
             flag.store(true, Ordering::Release);
         }
+        self.cancel_search(tab_id);
         self.cancel_address_probe(tab_id);
         if let Ok(mut g) = self.local_slot.state.lock()
             && g.as_ref().is_some_and(|t| t.tab_id == tab_id)
@@ -724,6 +836,29 @@ impl JobRuntime {
         }
     }
 
+    pub fn request_search(&self, task: SearchTask) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active_search_cancels.lock()
+            && let Some(prev) = map.insert(task.tab_id, Arc::clone(&cancel))
+        {
+            prev.store(true, Ordering::Release);
+        }
+        self.search_slot.replace(QueuedSearchTask { task, cancel });
+    }
+
+    pub fn cancel_search(&self, tab_id: u64) {
+        if let Ok(mut map) = self.active_search_cancels.lock()
+            && let Some(flag) = map.remove(&tab_id)
+        {
+            flag.store(true, Ordering::Release);
+        }
+        if let Ok(mut g) = self.search_slot.state.lock()
+            && g.as_ref().is_some_and(|t| t.task.tab_id == tab_id)
+        {
+            *g = None;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn request_projection(
         &self,
@@ -731,7 +866,7 @@ impl JobRuntime {
         nav_gen: u64,
         view_rev: u64,
         snapshot: Arc<DirSnapshot>,
-        filter_text: String,
+        query: CompiledQuery,
         show_hidden: bool,
         sort: SortSpec,
     ) {
@@ -746,7 +881,7 @@ impl JobRuntime {
             nav_gen,
             view_rev,
             snapshot,
-            filter_text,
+            query,
             show_hidden,
             sort,
             cancel,
@@ -826,6 +961,11 @@ impl JobRuntime {
                 f.store(true, Ordering::Release);
             }
         }
+        if let Ok(mut map) = self.active_search_cancels.lock() {
+            for (_, f) in map.drain() {
+                f.store(true, Ordering::Release);
+            }
+        }
         if let Ok(mut map) = self.active_probe_cancels.lock() {
             for (_, f) in map.drain() {
                 f.store(true, Ordering::Release);
@@ -834,6 +974,7 @@ impl JobRuntime {
         self.local_slot.wake_all();
         self.remote_queue.wake_all();
         self.proj_slot.wake_all();
+        self.search_slot.wake_all();
         self.icon_queue.wake_all();
 
         let deadline = Instant::now() + Duration::from_millis(800);
@@ -918,6 +1059,278 @@ fn wake_ui(hwnd_raw: &AtomicU64, wake_pending: &AtomicBool) {
         if !h.is_null() {
             unsafe {
                 let _ = PostMessageW(Some(HWND(h)), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+fn execute_search_task(
+    queued: &QueuedSearchTask,
+    ev_client: &mut EverythingIpcClient,
+    tx: &SyncSender<JobEvent>,
+    hwnd_raw: &AtomicU64,
+    wake_pending: &AtomicBool,
+    shutdown: &AtomicBool,
+) {
+    let cancel = &queued.cancel;
+    if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+        return;
+    }
+
+    let task = &queued.task;
+    let tab_id = task.tab_id;
+    let nav_gen = task.nav_gen;
+    let search_gen = task.search_gen;
+
+    // Path A: Everything IPC index query (instant on indexed NTFS/ReFS volumes).
+    if task.use_everything && task.everything_mode != EverythingMode::Disabled {
+        let ev_mode = match task.query.mode() {
+            SearchMatchMode::Literal => EverythingMatchMode::Literal,
+            SearchMatchMode::Wildcard => EverythingMatchMode::Wildcard,
+            SearchMatchMode::Regex => EverythingMatchMode::Regex,
+        };
+        let ev_query = EverythingQuery {
+            root_dir: task.root_dir.clone(),
+            pattern: task.query.raw_pattern().to_string(),
+            mode: ev_mode,
+            max_results: task.limits.max_entries.min(25_000),
+            page_size: 2_000,
+        };
+
+        let mut emitted_started = false;
+        let mut last_total_matches: Option<u32> = None;
+        let mut send_aborted = false;
+
+        let ev_res = ev_client.search_streaming(task.everything_mode, &ev_query, cancel, |batch| {
+            if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                send_aborted = true;
+                return false;
+            }
+            if !emitted_started {
+                if !send_cancellable(
+                    tx,
+                    JobEvent::Search(SearchEvent::Started {
+                        tab_id,
+                        nav_gen,
+                        search_gen,
+                        backend: SearchBackend::Everything,
+                    }),
+                    cancel,
+                    shutdown,
+                ) {
+                    send_aborted = true;
+                    return false;
+                }
+                wake_ui(hwnd_raw, wake_pending);
+                emitted_started = true;
+            }
+            last_total_matches = Some(batch.total_matches);
+            let items: Vec<SearchResultEntry> = batch
+                .items
+                .into_iter()
+                .map(|it| SearchResultEntry {
+                    name: it.name,
+                    rel_dir: it.rel_dir,
+                    attrs: if it.is_dir { FILE_ATTR_DIRECTORY } else { 0 },
+                    reparse_tag: 0,
+                    size: it.size,
+                    modified_ft: it.modified_ft,
+                })
+                .collect();
+            let ok = send_cancellable(
+                tx,
+                JobEvent::Search(SearchEvent::Batch {
+                    tab_id,
+                    nav_gen,
+                    search_gen,
+                    backend: SearchBackend::Everything,
+                    items,
+                    total_matches: Some(batch.total_matches),
+                    dirs_scanned: None,
+                }),
+                cancel,
+                shutdown,
+            );
+            if ok {
+                wake_ui(hwnd_raw, wake_pending);
+            } else {
+                send_aborted = true;
+            }
+            ok
+        });
+
+        if send_aborted || cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        match ev_res {
+            Ok(summary) => {
+                if !emitted_started
+                    && !send_cancellable(
+                        tx,
+                        JobEvent::Search(SearchEvent::Started {
+                            tab_id,
+                            nav_gen,
+                            search_gen,
+                            backend: SearchBackend::Everything,
+                        }),
+                        cancel,
+                        shutdown,
+                    )
+                {
+                    return;
+                }
+                if send_cancellable(
+                    tx,
+                    JobEvent::Search(SearchEvent::End {
+                        tab_id,
+                        nav_gen,
+                        search_gen,
+                        backend: SearchBackend::Everything,
+                        total_matches: Some(summary.total_matches),
+                        truncated: summary.truncated,
+                        dirs_scanned: None,
+                        access_denied_dirs: 0,
+                    }),
+                    cancel,
+                    shutdown,
+                ) {
+                    wake_ui(hwnd_raw, wake_pending);
+                }
+                return;
+            }
+            Err(EverythingIpcError::Cancelled) => return,
+            Err(_) => {
+                if emitted_started {
+                    // Partial Everything results already streamed; finish cleanly without mixing backends.
+                    if send_cancellable(
+                        tx,
+                        JobEvent::Search(SearchEvent::End {
+                            tab_id,
+                            nav_gen,
+                            search_gen,
+                            backend: SearchBackend::Everything,
+                            total_matches: last_total_matches,
+                            truncated: true,
+                            dirs_scanned: None,
+                            access_denied_dirs: 0,
+                        }),
+                        cancel,
+                        shutdown,
+                    ) {
+                        wake_ui(hwnd_raw, wake_pending);
+                    }
+                    return;
+                }
+                // Otherwise fall through cleanly to Path B (recursive filesystem search).
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+        return;
+    }
+
+    // Path B: Iterative BFS recursive filesystem search fallback.
+    if !send_cancellable(
+        tx,
+        JobEvent::Search(SearchEvent::Started {
+            tab_id,
+            nav_gen,
+            search_gen,
+            backend: SearchBackend::Filesystem,
+        }),
+        cancel,
+        shutdown,
+    ) {
+        return;
+    }
+    wake_ui(hwnd_raw, wake_pending);
+
+    let mut send_aborted = false;
+    let fs_res = search_dir_recursive(
+        &task.root_dir,
+        |name| task.query.matches(name),
+        task.show_hidden,
+        task.limits,
+        cancel,
+        |batch| {
+            if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                send_aborted = true;
+                return false;
+            }
+            let items: Vec<SearchResultEntry> = batch
+                .items
+                .into_iter()
+                .map(|it| SearchResultEntry {
+                    name: it.name,
+                    rel_dir: it.rel_dir,
+                    attrs: it.attrs,
+                    reparse_tag: it.reparse_tag,
+                    size: it.size,
+                    modified_ft: it.modified_ft,
+                })
+                .collect();
+            let ok = send_cancellable(
+                tx,
+                JobEvent::Search(SearchEvent::Batch {
+                    tab_id,
+                    nav_gen,
+                    search_gen,
+                    backend: SearchBackend::Filesystem,
+                    items,
+                    total_matches: None,
+                    dirs_scanned: Some(batch.dirs_scanned),
+                }),
+                cancel,
+                shutdown,
+            );
+            if ok {
+                wake_ui(hwnd_raw, wake_pending);
+            } else {
+                send_aborted = true;
+            }
+            ok
+        },
+    );
+
+    if send_aborted || cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+        return;
+    }
+
+    match fs_res {
+        Ok(summary) => {
+            if send_cancellable(
+                tx,
+                JobEvent::Search(SearchEvent::End {
+                    tab_id,
+                    nav_gen,
+                    search_gen,
+                    backend: SearchBackend::Filesystem,
+                    total_matches: None,
+                    truncated: summary.truncated,
+                    dirs_scanned: Some(summary.dirs_scanned),
+                    access_denied_dirs: summary.access_denied_dirs,
+                }),
+                cancel,
+                shutdown,
+            ) {
+                wake_ui(hwnd_raw, wake_pending);
+            }
+        }
+        Err(message) => {
+            if send_cancellable(
+                tx,
+                JobEvent::Search(SearchEvent::Error {
+                    tab_id,
+                    nav_gen,
+                    search_gen,
+                    message,
+                }),
+                cancel,
+                shutdown,
+            ) {
+                wake_ui(hwnd_raw, wake_pending);
             }
         }
     }
@@ -1308,5 +1721,149 @@ mod tests {
             "expected bounded ~800ms shutdown, took {elapsed:?}"
         );
         let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn search_lane_streams_filesystem_matches_and_falls_back_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-job-search-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(dir.join("sub").join("deep")).unwrap();
+        std::fs::write(dir.join("root.txt"), b"a").unwrap();
+        std::fs::write(dir.join("sub").join("match_a.txt"), b"bb").unwrap();
+        std::fs::write(dir.join("sub").join("deep").join("match_b.txt"), b"ccc").unwrap();
+        std::fs::write(dir.join("sub").join("ignore.log"), b"d").unwrap();
+
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+
+        // 1. Direct filesystem search with wildcard query
+        rt.request_search(SearchTask {
+            tab_id: 7,
+            nav_gen: 2,
+            search_gen: 1,
+            root_dir: WidePath::from_os_str(dir.as_os_str()),
+            query: CompiledQuery::compile("*.txt", false).unwrap(),
+            show_hidden: false,
+            use_everything: false,
+            everything_mode: EverythingMode::Disabled,
+            limits: StorageLimits::default(),
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        let mut saw_started = false;
+        let mut saw_end = false;
+        let mut names: Vec<(String, String)> = Vec::new();
+        while Instant::now() < deadline && !saw_end {
+            while let Some(ev) = rt.try_recv() {
+                if let JobEvent::Search(sev) = ev {
+                    match sev {
+                        SearchEvent::Started {
+                            tab_id,
+                            nav_gen,
+                            search_gen,
+                            backend,
+                        } => {
+                            assert_eq!((tab_id, nav_gen, search_gen), (7, 2, 1));
+                            assert_eq!(backend, SearchBackend::Filesystem);
+                            saw_started = true;
+                        }
+                        SearchEvent::Batch {
+                            backend,
+                            items,
+                            dirs_scanned,
+                            ..
+                        } => {
+                            assert!(saw_started);
+                            assert_eq!(backend, SearchBackend::Filesystem);
+                            assert!(dirs_scanned.unwrap_or(0) >= 1);
+                            for it in items {
+                                names.push((
+                                    String::from_utf16_lossy(&it.rel_dir),
+                                    String::from_utf16_lossy(&it.name),
+                                ));
+                            }
+                        }
+                        SearchEvent::End {
+                            backend,
+                            truncated,
+                            dirs_scanned,
+                            access_denied_dirs,
+                            ..
+                        } => {
+                            assert!(saw_started);
+                            assert_eq!(backend, SearchBackend::Filesystem);
+                            assert!(!truncated);
+                            assert_eq!(dirs_scanned, Some(3));
+                            assert_eq!(access_denied_dirs, 0);
+                            saw_end = true;
+                        }
+                        SearchEvent::Error { message, .. } => {
+                            panic!("unexpected search error: {message}");
+                        }
+                    }
+                }
+            }
+            if !saw_end {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(saw_started && saw_end);
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                ("".to_string(), "root.txt".to_string()),
+                ("sub".to_string(), "match_a.txt".to_string()),
+                (r"sub\deep".to_string(), "match_b.txt".to_string()),
+            ]
+        );
+
+        // 2. Fallback from Everything IPC to Filesystem on a nonexistent root yields SearchEvent::Error
+        let missing = dir.join("does_not_exist");
+        rt.request_search(SearchTask {
+            tab_id: 7,
+            nav_gen: 2,
+            search_gen: 2,
+            root_dir: WidePath::from_os_str(missing.as_os_str()),
+            query: CompiledQuery::compile("foo", false).unwrap(),
+            show_hidden: false,
+            use_everything: true,
+            everything_mode: EverythingMode::Auto,
+            limits: StorageLimits::default(),
+        });
+
+        let deadline2 = Instant::now() + Duration::from_millis(2000);
+        let mut saw_fallback_start = false;
+        let mut saw_error = false;
+        while Instant::now() < deadline2 && !saw_error {
+            while let Some(ev) = rt.try_recv() {
+                if let JobEvent::Search(sev) = ev {
+                    match sev {
+                        SearchEvent::Started {
+                            search_gen: 2,
+                            backend,
+                            ..
+                        } => {
+                            assert_eq!(backend, SearchBackend::Filesystem);
+                            saw_fallback_start = true;
+                        }
+                        SearchEvent::Error { search_gen: 2, .. } => {
+                            saw_error = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !saw_error {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(saw_fallback_start && saw_error);
+
+        rt.cancel_search(7);
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

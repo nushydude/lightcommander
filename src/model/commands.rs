@@ -50,6 +50,10 @@ pub enum Command {
     CopyAsPath,
     TogglePinCurrentOrFocused,
     ClearFilter,
+    ToggleSearchRegex,
+    ToggleSearchSubfolders,
+    ToggleSearchEverything,
+    OpenFileLocation,
     CycleRegion(bool), // forward = true
     CheckForUpdates,
     InstallUpdate,
@@ -163,9 +167,10 @@ pub fn capture_selection(tab: &TabState) -> Option<CapturedSelection> {
     };
     let mut sources = Vec::new();
     for &entry_idx in &c.ordered_indices {
-        let key = c.snapshot.entry_key(entry_idx as usize);
+        let idx = entry_idx as usize;
+        let key = c.snapshot.entry_key(idx);
         if c.selected_keys.contains(&key) {
-            sources.push(dir.join_child(key.as_slice()));
+            sources.push(c.snapshot.entry_full_path(idx));
         }
     }
     Some(CapturedSelection {
@@ -371,5 +376,44 @@ mod tests {
         let pend = CommandEligibility::compute(&tab, false, false);
         assert!(!pend.can_drop);
         assert!(capture_eligible_selection(&tab, false).is_none());
+    }
+
+    #[test]
+    fn capture_selection_resolves_subfolder_full_paths() {
+        let root = WidePath::from_str_lossless(r"D:\");
+        let loc = Location::FsPath(root.clone());
+        let mut snap = DirSnapshot::new_recursive(Arc::new(root));
+        let u16s = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert!(snap.push_search_entry(&u16s(r"Photos\2026"), &u16s("img.png"), 0x20, 0, 10, 1));
+        assert!(snap.push_search_entry(&u16s("Archive"), &u16s("img.png"), 0x20, 0, 10, 1));
+        snap.is_complete = true;
+        let snap = Arc::new(snap);
+        let (ordered_indices, stats) = build_projection(&snap, "", true, SortSpec::default());
+        let k0 = snap.entry_key(0);
+        let k1 = snap.entry_key(1);
+        let mut tab = TabState::new(1, loc.clone(), SortSpec::default(), true);
+        tab.committed = Some(CommittedView {
+            location: loc,
+            snapshot: Arc::clone(&snap),
+            ordered_indices,
+            base_sorted: None,
+            stats,
+            sort: SortSpec::default(),
+            filter_text: "*.png".to_string(),
+            show_hidden: true,
+            selected_keys: HashSet::from([k0, k1]),
+            focused_key: None,
+            top_anchor_key: None,
+            is_streaming: false,
+            is_dirty: false,
+        });
+
+        let cap = capture_selection(&tab).expect("capture");
+        let mut paths: Vec<String> = cap.sources.iter().map(|p| p.to_string_lossy()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![r"D:\Archive\img.png", r"D:\Photos\2026\img.png"]
+        );
     }
 }

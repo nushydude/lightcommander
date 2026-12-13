@@ -9,6 +9,7 @@ pub enum SortColumn {
     DateModified,
     Type,
     Size,
+    Folder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -80,6 +81,11 @@ pub fn compare_entries(snap: &DirSnapshot, a_idx: usize, b_idx: usize, spec: Sor
                     natural_cmp_u16(ext_a, ext_b)
                 }
             }
+        }
+        SortColumn::Folder => {
+            let dir_a = snap.entry_rel_dir(a_idx);
+            let dir_b = snap.entry_rel_dir(b_idx);
+            natural_cmp_u16(dir_a, dir_b)
         }
     };
 
@@ -268,5 +274,63 @@ mod tests {
             .map(|&i| String::from_utf16_lossy(snap.name_slice(i as usize)))
             .collect();
         assert_eq!(names_dt, vec!["a_dir", "z_dir", "file2.txt", "file10.txt"]);
+    }
+
+    #[test]
+    fn sort_by_folder_groups_folders_first_and_orders_rel_dirs_naturally() {
+        let mut snap = DirSnapshot::new_recursive(Arc::new(WidePath::from_str_lossless(r"D:\")));
+        let u16s = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert!(snap.push_search_entry(&u16s("dir10"), &u16s("a.png"), 0x20, 0, 10, 1));
+        assert!(snap.push_search_entry(&u16s("dir2"), &u16s("z.png"), 0x20, 0, 10, 1));
+        assert!(snap.push_search_entry(&u16s("dir2"), &u16s("b.png"), 0x20, 0, 10, 1));
+        assert!(snap.push_search_entry(&[], &u16s("root.png"), 0x20, 0, 10, 1));
+        assert!(snap.push_search_entry(&u16s("dir9"), &u16s("sub"), FILE_ATTR_DIRECTORY, 0, 0, 1));
+
+        let mut idx: Vec<u32> = (0..5).collect();
+        sort_indices(
+            &snap,
+            &mut idx,
+            SortSpec {
+                column: SortColumn::Folder,
+                direction: SortDirection::Ascending,
+            },
+        );
+        let keys: Vec<String> = idx
+            .iter()
+            .map(|&i| String::from_utf16_lossy(snap.entry_key(i as usize).as_slice()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                r"dir9\sub",
+                "root.png",
+                r"dir2\b.png",
+                r"dir2\z.png",
+                r"dir10\a.png",
+            ]
+        );
+
+        sort_indices(
+            &snap,
+            &mut idx,
+            SortSpec {
+                column: SortColumn::Folder,
+                direction: SortDirection::Descending,
+            },
+        );
+        let keys_desc: Vec<String> = idx
+            .iter()
+            .map(|&i| String::from_utf16_lossy(snap.entry_key(i as usize).as_slice()))
+            .collect();
+        assert_eq!(
+            keys_desc,
+            vec![
+                r"dir9\sub",
+                r"dir10\a.png",
+                r"dir2\b.png",
+                r"dir2\z.png",
+                "root.png",
+            ]
+        );
     }
 }

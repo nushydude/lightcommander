@@ -15,6 +15,12 @@ pub enum FocusRegion {
     List,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchBackend {
+    Everything,
+    Filesystem,
+}
+
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
     pub location: Location,
@@ -146,6 +152,17 @@ pub struct TabState {
     pub saved_top_anchor_key: Option<EntryKey>,
     pub saved_selection_sample: Vec<EntryKey>,
     pub saved_selection_truncated: bool,
+    pub search_regex: bool,
+    pub search_subfolders: bool,
+    pub search_gen: u64,
+    pub search_in_progress: bool,
+    pub search_backend: Option<SearchBackend>,
+    pub search_total_matches: Option<u32>,
+    pub search_dirs_scanned: Option<u64>,
+    pub search_truncated: bool,
+    pub search_error: Option<String>,
+    pub search_error_is_regex: bool,
+    pub saved_base_view: Option<CommittedView>,
 }
 
 impl TabState {
@@ -177,11 +194,44 @@ impl TabState {
             saved_top_anchor_key: None,
             saved_selection_sample: Vec::new(),
             saved_selection_truncated: false,
+            search_regex: false,
+            search_subfolders: false,
+            search_gen: 0,
+            search_in_progress: false,
+            search_backend: None,
+            search_total_matches: None,
+            search_dirs_scanned: None,
+            search_truncated: false,
+            search_error: None,
+            search_error_is_regex: false,
+            saved_base_view: None,
         }
     }
 
     pub fn matches_generation(&self, tab_id: u64, nav_gen: u64) -> bool {
         self.tab_id == tab_id && self.nav_gen == nav_gen
+    }
+
+    pub fn matches_search_generation(&self, tab_id: u64, nav_gen: u64, search_gen: u64) -> bool {
+        self.tab_id == tab_id && self.nav_gen == nav_gen && self.search_gen == search_gen
+    }
+
+    pub fn clear_search_runtime_state(&mut self) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.search_in_progress = false;
+        self.search_backend = None;
+        self.search_total_matches = None;
+        self.search_dirs_scanned = None;
+        self.search_truncated = false;
+        self.search_error = None;
+        self.search_error_is_regex = false;
+        self.saved_base_view = None;
+    }
+
+    pub fn is_showing_search_results(&self) -> bool {
+        self.committed
+            .as_ref()
+            .is_some_and(|c| c.snapshot.is_recursive_search())
     }
 
     pub fn visible_location(&self) -> &Location {
@@ -211,7 +261,24 @@ impl TabState {
     }
 
     pub fn snapshot_for_history(&self) -> Option<HistoryEntry> {
-        let c = self.committed.as_ref()?;
+        let c = if self
+            .committed
+            .as_ref()
+            .is_some_and(|v| v.snapshot.is_recursive_search())
+        {
+            self.saved_base_view.as_ref()?
+        } else {
+            self.committed.as_ref()?
+        };
+        let sort = if c.sort.column == crate::model::sort::SortColumn::Folder {
+            if self.saved_sort.column == crate::model::sort::SortColumn::Folder {
+                SortSpec::default()
+            } else {
+                self.saved_sort
+            }
+        } else {
+            c.sort
+        };
         let selection_truncated = c.selected_keys.len() > MAX_HISTORY_SELECTION_KEYS;
         let selection_sample: Vec<EntryKey> = c
             .selected_keys
@@ -222,7 +289,7 @@ impl TabState {
         Some(HistoryEntry {
             location: c.location.clone(),
             filter_text: c.filter_text.clone(),
-            sort: c.sort,
+            sort,
             focused_key: c.focused_key.clone(),
             top_anchor_key: c.top_anchor_key.clone(),
             selection_sample,
@@ -497,5 +564,65 @@ mod tests {
         assert!(tab.matches_generation(7, 3));
         assert!(!tab.matches_generation(7, 2));
         assert!(!tab.matches_generation(8, 3));
+
+        assert!(!tab.search_regex);
+        assert!(!tab.search_subfolders);
+        assert!(!tab.search_in_progress);
+        assert!(!tab.is_showing_search_results());
+        tab.search_gen = 5;
+        tab.search_in_progress = true;
+        tab.search_backend = Some(SearchBackend::Everything);
+        tab.search_total_matches = Some(42);
+        tab.search_truncated = true;
+        tab.search_error = Some("err".to_string());
+        tab.search_error_is_regex = true;
+        assert!(tab.matches_search_generation(7, 3, 5));
+        assert!(!tab.matches_search_generation(7, 3, 4));
+        tab.clear_search_runtime_state();
+        assert_eq!(tab.search_gen, 6);
+        assert!(!tab.search_in_progress);
+        assert_eq!(tab.search_backend, None);
+        assert_eq!(tab.search_total_matches, None);
+        assert!(!tab.search_truncated);
+        assert_eq!(tab.search_error, None);
+        assert!(!tab.search_error_is_regex);
+        assert!(tab.saved_base_view.is_none());
+    }
+
+    #[test]
+    fn history_snapshot_uses_saved_base_view_during_recursive_search() {
+        let root = WidePath::from_str_lossless(r"D:\");
+        let loc = Location::FsPath(root.clone());
+        let base_view = make_large_committed_view(r"D:\", 3);
+        let mut rec_snap = DirSnapshot::new_recursive(Arc::new(root));
+        let u16s = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert!(rec_snap.push_search_entry(&u16s("Sub"), &u16s("a.png"), 0x20, 0, 10, 1));
+        rec_snap.is_complete = true;
+        let rec_snap = Arc::new(rec_snap);
+        let (ordered_indices, stats) = build_projection(&rec_snap, "", true, SortSpec::default());
+        let mut tab = TabState::new(1, loc.clone(), SortSpec::default(), true);
+        tab.saved_base_view = Some(base_view);
+        tab.committed = Some(CommittedView {
+            location: loc,
+            snapshot: rec_snap,
+            ordered_indices,
+            base_sorted: None,
+            stats,
+            sort: SortSpec {
+                column: crate::model::sort::SortColumn::Folder,
+                direction: crate::model::sort::SortDirection::Ascending,
+            },
+            filter_text: "*.png".to_string(),
+            show_hidden: true,
+            selected_keys: HashSet::new(),
+            focused_key: None,
+            top_anchor_key: None,
+            is_streaming: false,
+            is_dirty: false,
+        });
+
+        let he = tab.snapshot_for_history().expect("history from base view");
+        assert_eq!(he.filter_text, "");
+        assert_eq!(he.sort.column, crate::model::sort::SortColumn::Name);
     }
 }

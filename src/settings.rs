@@ -87,6 +87,8 @@ pub struct Settings {
     pub update_channel: UpdateChannel,
     #[serde(default = "default_true")]
     pub open_external_in_existing_window: bool,
+    #[serde(default = "default_true")]
+    pub search_use_everything_index: bool,
 }
 
 impl Default for Settings {
@@ -114,6 +116,7 @@ impl Default for Settings {
             lightframe_custom_path: String::new(),
             update_channel: UpdateChannel::Stable,
             open_external_in_existing_window: true,
+            search_use_everything_index: true,
         }
     }
 }
@@ -133,6 +136,7 @@ pub struct DirtyFields {
     pub companions: bool,
     pub update_channel: bool,
     pub default_explorer: bool,
+    pub search_use_everything_index: bool,
 }
 
 impl DirtyFields {
@@ -150,6 +154,7 @@ impl DirtyFields {
             || self.companions
             || self.update_channel
             || self.default_explorer
+            || self.search_use_everything_index
     }
 }
 
@@ -338,6 +343,9 @@ pub fn save_settings_merged(
     if dirty.default_explorer {
         base.open_external_in_existing_window = local.open_external_in_existing_window;
     }
+    if dirty.search_use_everything_index {
+        base.search_use_everything_index = local.search_use_everything_index;
+    }
 
     let json = serde_json::to_string_pretty(&base).map_err(|e| e.to_string())?;
     let tmp_path = path.with_file_name(format!("settings.json.tmp.{}", std::process::id()));
@@ -460,6 +468,7 @@ mod tests {
         assert_eq!(loaded2.settings.nav_pane_width_dip, 260);
         assert!(loaded2.settings.show_hidden);
         assert!(loaded2.settings.open_external_in_existing_window);
+        assert!(loaded2.settings.search_use_everything_index);
 
         // 3. Concurrent field-level merge preserves untouched fields on disk
         let local_a = Settings {
@@ -468,6 +477,7 @@ mod tests {
             lightpad_mode: EverythingMode::Custom,
             lightpad_custom_path: r"C:\apps\Lightpad\Lightpad.exe".to_string(),
             open_external_in_existing_window: false,
+            search_use_everything_index: false,
             ..Default::default()
         };
         save_settings_merged(
@@ -478,6 +488,7 @@ mod tests {
                 update_channel: true,
                 companions: true,
                 default_explorer: true,
+                search_use_everything_index: true,
                 ..Default::default()
             },
         )
@@ -493,6 +504,7 @@ mod tests {
             r"C:\apps\Lightpad\Lightpad.exe"
         );
         assert!(!after.settings.open_external_in_existing_window);
+        assert!(!after.settings.search_use_everything_index);
 
         let _ = fs::remove_dir_all(&dir);
     }

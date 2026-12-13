@@ -4,19 +4,24 @@ use crate::fs::drives::{
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::FakeMode;
 use crate::fs::watcher::DirWatcher;
-use crate::jobs::{AddressProbeResult, IconCache, JobEvent, JobRuntime, WM_APP_WAKE};
+use crate::jobs::{
+    AddressProbeResult, IconCache, JobEvent, JobRuntime, SearchEvent, SearchTask, WM_APP_WAKE,
+};
 use crate::metrics::{MetricsSink, qpc_now};
 use crate::model::commands::{
     Command, CommandEligibility, capture_eligible_selection, capture_selection,
 };
 use crate::model::entry::{DirSnapshot, EntryKey, StorageLimits};
-use crate::model::filter::{build_projection, filter_sorted_indices};
+use crate::model::filter::{
+    CompiledQuery, build_projection, build_projection_query, build_projection_range_query,
+    filter_sorted_indices_query,
+};
 use crate::model::location::{Location, WidePath, eq_ignore_ascii_case_u16, parse_address_input};
 use crate::model::picker::{PickerCandidate, PickerSourceKind, build_candidates, filter_and_rank};
-use crate::model::sort::{SortColumn, SortDirection, SortSpec};
+use crate::model::sort::{SortColumn, SortDirection, SortSpec, sort_indices};
 use crate::model::tab::{
     ClosedTabRecord, CommittedView, FocusRegion, InPlaceRefreshState, InactiveViewCache,
-    MAX_CLOSED_TABS, MAX_HISTORY_SELECTION_KEYS, NavError, PendingNav, TabState,
+    MAX_CLOSED_TABS, MAX_HISTORY_SELECTION_KEYS, NavError, PendingNav, SearchBackend, TabState,
 };
 use crate::settings::{
     DirtyFields, EverythingMode, PinEntry, Settings, clamp_rect_to_monitor, clear_folder_sort,
@@ -160,6 +165,7 @@ const IDM_SORT_ASC: u32 = 12_005;
 const IDM_SORT_DESC: u32 = 12_006;
 const IDM_SORT_REMEMBER: u32 = 12_007;
 const IDM_SORT_RESET: u32 = 12_008;
+const IDM_SORT_FOLDER: u32 = 12_009;
 const IDM_VIEW_NAVPANE: u32 = 12_101;
 const IDM_VIEW_HIDDEN: u32 = 12_102;
 const IDM_VIEW_COMPACT: u32 = 12_103;
@@ -205,6 +211,10 @@ const IDM_CMD_COPY_REL_PATH: u32 = 12_253;
 const IDM_CMD_OPEN_TERMINAL: u32 = 12_254;
 const IDM_CMD_SHOW_EXPLORER: u32 = 12_255;
 const IDM_CMD_DEFAULT_EXPLORER: u32 = 12_256;
+const IDM_FILTER_SUBFOLDERS: u32 = 12_260;
+const IDM_FILTER_REGEX: u32 = 12_261;
+const IDM_FILTER_EVERYTHING_IDX: u32 = 12_262;
+const IDM_CMD_OPEN_FILE_LOCATION: u32 = 12_263;
 const IDM_PIN_OPEN: u32 = 12_301;
 const IDM_PIN_OPEN_TAB: u32 = 12_302;
 const IDM_PIN_REMOVE: u32 = 12_303;
@@ -294,7 +304,7 @@ struct PendingLvSync {
 
 #[derive(Clone)]
 struct PendingChildLayout {
-    col_widths: [i32; 4],
+    col_widths: [i32; 5],
     lv_rect: RECT,
     tree_rect: Option<RECT>,
     addr_rect: Option<RECT>,
@@ -861,6 +871,14 @@ impl AppWindow {
             self.dispatch_command(Command::OpenMoreMenu);
             return true;
         }
+        if alt && !ctrl && !shift && vk == b'S' as u16 {
+            self.dispatch_command(Command::ToggleSearchSubfolders);
+            return true;
+        }
+        if alt && !ctrl && !shift && vk == b'R' as u16 {
+            self.dispatch_command(Command::ToggleSearchRegex);
+            return true;
+        }
         if vk == VK_F5.0 {
             self.dispatch_command(Command::Refresh);
             return true;
@@ -1198,7 +1216,22 @@ impl AppWindow {
     }
 
     fn focus_list_from_filter(&self) {
-        let lv = self.state.borrow().listview.hwnd;
+        let (hwnd, edit_filter, lv) = {
+            let s = self.state.borrow();
+            (s.hwnd, s.edit_filter, s.listview.hwnd)
+        };
+        unsafe {
+            let _ = KillTimer(Some(hwnd), IDT_FILTER_DEBOUNCE);
+        }
+        let text = get_window_text_string(edit_filter);
+        let needs_apply = {
+            let s = self.state.borrow();
+            s.active_tab().saved_filter != text
+        };
+        if needs_apply {
+            self.state.borrow_mut().apply_filter_text(text);
+            flush_win_sync(&self.state);
+        }
         unsafe {
             let _ = SetFocus(Some(lv));
         }
@@ -1350,6 +1383,9 @@ impl WindowInner {
             self.ops_is_busy(),
         );
         let filter_txt = self.active_tab().saved_filter.clone();
+        let search_subfolders = self.active_tab().search_subfolders;
+        let search_regex = self.active_tab().search_regex;
+        let filter_error = self.active_tab().search_error.is_some();
         let update_label = self.current_update_pill_label();
 
         self.chrome = ChromeLayout::compute(
@@ -1362,6 +1398,9 @@ impl WindowInner {
             self.address_editing,
             self.narrow_filter_swapped,
             &filter_txt,
+            search_subfolders,
+            search_regex,
+            filter_error,
             can_ev,
             update_label.as_deref(),
         );
@@ -1398,7 +1437,13 @@ impl WindowInner {
 
         self.compute_chrome_and_tips(w, h);
 
-        let filter_cue = filter_cue_for_location(self.active_tab().visible_location());
+        let tab_ref = self.active_tab();
+        let filter_cue = filter_cue_for_location(
+            tab_ref.visible_location(),
+            tab_ref.search_subfolders,
+            tab_ref.search_regex,
+        );
+        let show_folder_col = tab_ref.is_showing_search_results();
         let addr_rect = if self.address_editing
             && self.chrome.address_edit_rect.right > self.chrome.address_edit_rect.left
         {
@@ -1482,21 +1527,36 @@ impl WindowInner {
         };
 
         let list_w = (self.list_rect.right - self.list_rect.left).max(120);
-        let col_widths = self
-            .listview
-            .compute_column_layout(list_w, d.dip_width(list_w), d.dpi);
+        let col_widths = self.listview.compute_column_layout(
+            list_w,
+            d.dip_width(list_w),
+            d.dpi,
+            show_folder_col,
+        );
 
         let ob_x = self.list_rect.left + d.scale(24);
         let ob_y = top + d.scale(92);
-        let ob_w = d.scale(116);
+        let ob_w = d.scale(136);
         let ob_h = d.scale(33).max(d.btn_h);
 
-        let buttons_for_tips = self
+        let mut buttons_for_tips: Vec<(RECT, &'static str)> = self
             .chrome
             .buttons
             .iter()
             .map(|b| (b.rect, b.tooltip))
             .collect();
+        if let Some(r) = self.chrome.filter_subfolders_rect {
+            buttons_for_tips.push((r, "Include subfolders (Alt+S)"));
+        }
+        if let Some(r) = self.chrome.filter_regex_rect {
+            buttons_for_tips.push((r, "Use regular expressions (Alt+R)"));
+        }
+        if let Some(r) = self.chrome.filter_clear_rect {
+            buttons_for_tips.push((r, "Clear filter (Esc)"));
+        }
+        if let Some(r) = self.chrome.filter_menu_rect {
+            buttons_for_tips.push((r, "Search options (Alt+Down)"));
+        }
 
         self.pending_sync.layout = Some(PendingChildLayout {
             col_widths,
@@ -1557,22 +1617,49 @@ impl WindowInner {
         if tab_idx >= self.tabs.len() {
             return;
         }
+        if self.tabs[tab_idx].is_showing_search_results()
+            || (self.tabs[tab_idx].search_subfolders
+                && !self.tabs[tab_idx].saved_filter.trim().is_empty())
+        {
+            self.tabs[tab_idx].last_dirty = false;
+            self.tabs[tab_idx].needs_reconcile = false;
+            if let Some(ref mut base) = self.tabs[tab_idx].saved_base_view {
+                base.is_dirty = true;
+            }
+            if tab_idx == self.active_tab {
+                let text = self.tabs[tab_idx].saved_filter.clone();
+                self.apply_filter_text(text);
+            } else {
+                self.tabs[tab_idx].last_dirty = true;
+            }
+            return;
+        }
         let existing_pending_refresh = if self.tabs[tab_idx].pending.is_some() {
             self.tabs[tab_idx].pending_refresh.clone()
         } else {
             None
         };
         let history_cursor = self.tabs[tab_idx].history_cursor;
+        let tab_saved_sort = self.tabs[tab_idx].saved_sort;
         let refresh = if let Some(prev) = existing_pending_refresh {
             prev
         } else if let Some(ref mut view) = self.tabs[tab_idx].committed {
             if tab_idx == self.active_tab {
                 self.listview.read_selected_rows_into_model(view);
             }
+            let safe_sort = if view.sort.column == SortColumn::Folder {
+                if tab_saved_sort.column == SortColumn::Folder {
+                    SortSpec::default()
+                } else {
+                    tab_saved_sort
+                }
+            } else {
+                view.sort
+            };
             let r = InPlaceRefreshState {
                 history_cursor,
                 filter_text: view.filter_text.clone(),
-                sort: view.sort,
+                sort: safe_sort,
                 selected_keys: view.selected_keys.clone(),
                 focused_key: view.focused_key.clone(),
                 top_anchor_key: view.top_anchor_key.clone(),
@@ -1581,10 +1668,15 @@ impl WindowInner {
             r
         } else {
             let tab = &self.tabs[tab_idx];
+            let safe_sort = if tab.saved_sort.column == SortColumn::Folder {
+                SortSpec::default()
+            } else {
+                tab.saved_sort
+            };
             InPlaceRefreshState {
                 history_cursor: tab.history_cursor,
                 filter_text: tab.saved_filter.clone(),
-                sort: tab.saved_sort,
+                sort: safe_sort,
                 selected_keys: tab.saved_selection_sample.iter().cloned().collect(),
                 focused_key: tab.saved_focused_key.clone(),
                 top_anchor_key: tab.saved_top_anchor_key.clone(),
@@ -1620,6 +1712,9 @@ impl WindowInner {
         tab.error = None;
         tab.dirty_during_pending = false;
         tab.pending_refresh = pending_refresh;
+        if tab.pending_refresh.is_none() {
+            tab.clear_search_runtime_state();
+        }
         if history_move.is_none() && tab.pending_refresh.is_none() {
             tab.saved_sort = resolve_folder_sort_for_target(&self.settings, &target);
         }
@@ -1679,6 +1774,7 @@ impl WindowInner {
         match ev {
             JobEvent::Read(rev) => self.handle_read_event(rev),
             JobEvent::Projection(pres) => self.handle_projection_result(pres),
+            JobEvent::Search(sev) => self.handle_search_event(sev),
             JobEvent::IconResolved(info) => {
                 self.jobs.clear_pending_icon(&info.ext_key, info.dpi);
                 let hicon = windows::Win32::UI::WindowsAndMessaging::HICON(info.icon as *mut _);
@@ -1741,6 +1837,15 @@ impl WindowInner {
                 self.tabs[idx].last_dirty = true;
                 if let Some(ref mut c) = self.tabs[idx].committed {
                     c.is_dirty = true;
+                }
+                if let Some(ref mut b) = self.tabs[idx].saved_base_view {
+                    b.is_dirty = true;
+                }
+            } else if self.tabs[idx].is_showing_search_results()
+                || self.tabs[idx].search_in_progress
+            {
+                if let Some(ref mut b) = self.tabs[idx].saved_base_view {
+                    b.is_dirty = true;
                 }
             } else if self.tabs[idx].pending.is_some()
                 || self.tabs[idx]
@@ -1844,6 +1949,7 @@ impl WindowInner {
                     {
                         self.tabs[tab_idx].history_cursor = Some(h_idx);
                         self.tabs[tab_idx].saved_sort = he.sort;
+                        self.tabs[tab_idx].search_subfolders = false;
                         if tab_idx == self.active_tab
                             && let Some(notice) = history_truncation_notice(he.selection_truncated)
                         {
@@ -1877,8 +1983,11 @@ impl WindowInner {
                     };
 
                     let show_hidden = self.tabs[tab_idx].saved_show_hidden;
+                    let use_regex = self.tabs[tab_idx].search_regex;
+                    let query = CompiledQuery::compile(&filter_text, use_regex)
+                        .unwrap_or_else(|_| CompiledQuery::empty());
                     let (ordered_indices, stats) =
-                        build_projection(&snap, &filter_text, show_hidden, sort);
+                        build_projection_query(&snap, &query, show_hidden, sort);
 
                     let mut committed = CommittedView {
                         location: pending.target.clone(),
@@ -1950,36 +2059,41 @@ impl WindowInner {
                             }
                         }
                     }
-                } else if let Some(ref mut view) = self.tabs[tab_idx].committed {
-                    let snap_mut = Arc::make_mut(&mut view.snapshot);
-                    let old_len = snap_mut.entries.len();
-                    let cap_res = snap_mut.append_batch(&batch, self.limits);
-                    let new_len = snap_mut.entries.len();
-                    let (mut extra_indices, extra_stats) = build_projection_range(
-                        snap_mut,
-                        old_len..new_len,
-                        &view.filter_text,
-                        view.show_hidden,
-                    );
-                    view.ordered_indices.append(&mut extra_indices);
-                    view.stats.total_visible += extra_stats.total_visible;
-                    view.stats.hidden_only_count += extra_stats.hidden_only_count;
-                    view.stats.matched_count = view.ordered_indices.len();
+                } else {
+                    let use_regex = self.tabs[tab_idx].search_regex;
+                    if let Some(ref mut view) = self.tabs[tab_idx].committed {
+                        let query = CompiledQuery::compile(&view.filter_text, use_regex)
+                            .unwrap_or_else(|_| CompiledQuery::empty());
+                        let snap_mut = Arc::make_mut(&mut view.snapshot);
+                        let old_len = snap_mut.entries.len();
+                        let cap_res = snap_mut.append_batch(&batch, self.limits);
+                        let new_len = snap_mut.entries.len();
+                        let (mut extra_indices, extra_stats) = build_projection_range_query(
+                            snap_mut,
+                            old_len..new_len,
+                            &query,
+                            view.show_hidden,
+                        );
+                        view.ordered_indices.append(&mut extra_indices);
+                        view.stats.total_visible += extra_stats.total_visible;
+                        view.stats.hidden_only_count += extra_stats.hidden_only_count;
+                        view.stats.matched_count = view.ordered_indices.len();
 
-                    if cap_res.is_err() {
-                        view.is_streaming = false;
-                    }
-                    if tab_idx == self.active_tab {
-                        let count = view.ordered_indices.len();
-                        let need_inv = old_len < 64;
-                        self.pending_sync.lv_sync = Some(PendingLvSync {
-                            count,
-                            invalidate: need_inv,
-                            reset_scroll: false,
-                            sort: None,
-                            selection: None,
-                        });
-                        self.pending_sync.repaint_main = true;
+                        if cap_res.is_err() {
+                            view.is_streaming = false;
+                        }
+                        if tab_idx == self.active_tab {
+                            let count = view.ordered_indices.len();
+                            let need_inv = old_len < 64;
+                            self.pending_sync.lv_sync = Some(PendingLvSync {
+                                count,
+                                invalidate: need_inv,
+                                reset_scroll: false,
+                                sort: None,
+                                selection: None,
+                            });
+                            self.pending_sync.repaint_main = true;
+                        }
                     }
                 }
             }
@@ -2004,6 +2118,7 @@ impl WindowInner {
                     {
                         self.tabs[tab_idx].history_cursor = Some(h_idx);
                         self.tabs[tab_idx].saved_sort = he.sort;
+                        self.tabs[tab_idx].search_subfolders = false;
                         if tab_idx == self.active_tab
                             && let Some(notice) = history_truncation_notice(he.selection_truncated)
                         {
@@ -2170,6 +2285,9 @@ impl WindowInner {
                             self.arm_bench_exit_if_needed();
                         }
                     } else {
+                        let use_regex = self.tabs[tab_idx].search_regex;
+                        let query = CompiledQuery::compile(&filter_text, use_regex)
+                            .unwrap_or_else(|_| CompiledQuery::empty());
                         self.tabs[tab_idx].view_rev += 1;
                         let rev = self.tabs[tab_idx].view_rev;
                         self.proj_pending = true;
@@ -2178,7 +2296,7 @@ impl WindowInner {
                             nav_gen,
                             rev,
                             snap,
-                            filter_text,
+                            query,
                             show_hidden,
                             sort,
                         );
@@ -2273,6 +2391,225 @@ impl WindowInner {
         }
     }
 
+    fn handle_search_event(&mut self, ev: SearchEvent) {
+        let (tab_id, nav_gen, search_gen) = match &ev {
+            SearchEvent::Started {
+                tab_id,
+                nav_gen,
+                search_gen,
+                ..
+            }
+            | SearchEvent::Batch {
+                tab_id,
+                nav_gen,
+                search_gen,
+                ..
+            }
+            | SearchEvent::End {
+                tab_id,
+                nav_gen,
+                search_gen,
+                ..
+            }
+            | SearchEvent::Error {
+                tab_id,
+                nav_gen,
+                search_gen,
+                ..
+            } => (*tab_id, *nav_gen, *search_gen),
+        };
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == tab_id) else {
+            return;
+        };
+        if !self.tabs[tab_idx].matches_search_generation(tab_id, nav_gen, search_gen) {
+            return;
+        }
+
+        match ev {
+            SearchEvent::Started { backend, .. } => {
+                let root_dir = match self.tabs[tab_idx].visible_location().as_fs_path().cloned() {
+                    Some(wp) => wp,
+                    None => return,
+                };
+                let tab = &mut self.tabs[tab_idx];
+                tab.search_in_progress = true;
+                tab.search_backend = Some(backend);
+                tab.search_total_matches = None;
+                tab.search_dirs_scanned = None;
+                tab.search_truncated = false;
+                tab.search_error = None;
+                tab.search_error_is_regex = false;
+                let snap = DirSnapshot::new_recursive(Arc::new(root_dir.clone()));
+                let sort = tab.saved_sort;
+                let filter_text = tab.saved_filter.clone();
+                let show_hidden = tab.saved_show_hidden;
+                tab.committed = Some(CommittedView {
+                    location: Location::FsPath(root_dir),
+                    snapshot: Arc::new(snap),
+                    ordered_indices: Vec::new(),
+                    base_sorted: None,
+                    stats: Default::default(),
+                    sort,
+                    filter_text,
+                    show_hidden,
+                    selected_keys: HashSet::new(),
+                    focused_key: None,
+                    top_anchor_key: None,
+                    is_streaming: true,
+                    is_dirty: false,
+                });
+                tab.view_rev += 1;
+                if tab_idx == self.active_tab {
+                    self.sync_active_view_to_listview(true, true);
+                    self.refresh_chrome_and_overlays();
+                }
+            }
+            SearchEvent::Batch {
+                backend,
+                items,
+                total_matches,
+                dirs_scanned,
+                ..
+            } => {
+                let tab = &mut self.tabs[tab_idx];
+                tab.search_backend = Some(backend);
+                if total_matches.is_some() {
+                    tab.search_total_matches = total_matches;
+                }
+                if dirs_scanned.is_some() {
+                    tab.search_dirs_scanned = dirs_scanned;
+                }
+                let mut became_non_empty = false;
+                let mut new_count = 0usize;
+                if let Some(ref mut view) = tab.committed {
+                    let old_len = view.ordered_indices.len();
+                    let snap_mut = Arc::make_mut(&mut view.snapshot);
+                    for item in items {
+                        let idx = snap_mut.entries.len();
+                        if snap_mut.push_search_entry(
+                            &item.rel_dir,
+                            &item.name,
+                            item.attrs,
+                            item.reparse_tag,
+                            item.size,
+                            item.modified_ft,
+                        ) {
+                            view.ordered_indices.push(idx as u32);
+                        }
+                    }
+                    view.stats.total_visible = snap_mut.entries.len();
+                    view.stats.matched_count = view.ordered_indices.len();
+                    new_count = view.ordered_indices.len();
+                    if old_len == 0 && new_count > 0 {
+                        sort_indices(snap_mut, &mut view.ordered_indices, view.sort);
+                        let ei = view.ordered_indices[0] as usize;
+                        view.focused_key = Some(snap_mut.entry_key(ei));
+                        became_non_empty = true;
+                    }
+                }
+                if tab_idx == self.active_tab {
+                    if became_non_empty {
+                        self.sync_active_view_to_listview(true, true);
+                        self.refresh_chrome_and_overlays();
+                    } else {
+                        self.pending_sync.lv_sync = Some(PendingLvSync {
+                            count: new_count,
+                            invalidate: false,
+                            reset_scroll: false,
+                            sort: None,
+                            selection: None,
+                        });
+                        self.pending_sync.repaint_main = true;
+                    }
+                }
+            }
+            SearchEvent::End {
+                backend,
+                total_matches,
+                truncated,
+                dirs_scanned,
+                access_denied_dirs,
+                ..
+            } => {
+                if tab_idx == self.active_tab && access_denied_dirs > 0 {
+                    let noun = if access_denied_dirs == 1 {
+                        "folder"
+                    } else {
+                        "folders"
+                    };
+                    self.status_banner_notice =
+                        Some(format!("Skipped {access_denied_dirs} restricted {noun}"));
+                }
+                let end_proj = {
+                    let tab = &mut self.tabs[tab_idx];
+                    tab.search_in_progress = false;
+                    tab.search_backend = Some(backend);
+                    if total_matches.is_some() {
+                        tab.search_total_matches = total_matches;
+                    }
+                    if dirs_scanned.is_some() {
+                        tab.search_dirs_scanned = dirs_scanned;
+                    }
+                    tab.search_truncated = truncated;
+                    if let Some(ref mut view) = tab.committed {
+                        let snap_mut = Arc::make_mut(&mut view.snapshot);
+                        snap_mut.is_complete = true;
+                        view.is_streaming = false;
+                        let count = view.ordered_indices.len();
+                        if count <= 2_048 {
+                            sort_indices(snap_mut, &mut view.ordered_indices, view.sort);
+                            if view.focused_key.is_none() && !view.ordered_indices.is_empty() {
+                                let ei = view.ordered_indices[0] as usize;
+                                view.focused_key = Some(snap_mut.entry_key(ei));
+                            }
+                            None
+                        } else {
+                            tab.view_rev += 1;
+                            Some((
+                                tab.view_rev,
+                                Arc::clone(&view.snapshot),
+                                view.show_hidden,
+                                view.sort,
+                            ))
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((rev, snap, show_hidden, sort)) = end_proj {
+                    self.proj_pending = true;
+                    // Entries in a recursive search snapshot are already matched; pass empty query to sort only.
+                    self.jobs.request_projection(
+                        tab_id,
+                        nav_gen,
+                        rev,
+                        snap,
+                        CompiledQuery::empty(),
+                        show_hidden,
+                        sort,
+                    );
+                }
+                if tab_idx == self.active_tab {
+                    self.sync_active_view_to_listview(true, false);
+                    self.refresh_chrome_and_overlays();
+                    announce_accessibility(self.hwnd);
+                }
+            }
+            SearchEvent::Error { message, .. } => {
+                let tab = &mut self.tabs[tab_idx];
+                tab.search_in_progress = false;
+                tab.search_error = Some(message);
+                tab.search_error_is_regex = false;
+                if let Some(ref mut view) = tab.committed {
+                    view.is_streaming = false;
+                }
+                if tab_idx == self.active_tab {
+                    self.refresh_chrome_and_overlays();
+                }
+            }
+        }
+    }
+
     fn arm_bench_exit_if_needed(&self) {
         if let Some(ms) = self.bench_exit_after_settled_ms {
             if ms == 0 {
@@ -2311,22 +2648,56 @@ impl WindowInner {
     }
 
     fn refresh_chrome_and_overlays(&mut self) {
-        let (vis_loc, show_pending, show_error, show_empty_or_zero, err_back, zero_filtered) = {
+        let (
+            vis_loc,
+            show_pending,
+            show_error,
+            show_search_error,
+            show_searching_empty,
+            show_empty_or_zero,
+            err_back,
+            zero_filtered,
+            can_suggest_subfolders,
+        ) = {
             let tab = self.active_tab();
             let sp = tab.pending.as_ref().is_some_and(|p| p.show_overlay);
             let se = tab.error.is_some();
+            let sse = !sp && !se && tab.search_error.is_some();
+            let sse_empty = !sp
+                && !se
+                && !sse
+                && tab.search_in_progress
+                && tab
+                    .committed
+                    .as_ref()
+                    .is_none_or(|c| c.ordered_indices.is_empty());
             let sez = !sp
                 && !se
+                && !sse
+                && !sse_empty
                 && tab
                     .committed
                     .as_ref()
                     .is_some_and(|c| c.ordered_indices.is_empty() && !c.is_streaming);
             let eb = tab.error.as_ref().is_some_and(|e| e.can_go_back);
-            let zf = tab
-                .committed
-                .as_ref()
-                .is_some_and(|c| c.ordered_indices.is_empty() && !c.filter_text.is_empty());
-            (tab.visible_location().clone(), sp, se, sez, eb, zf)
+            let zf = sez
+                && tab
+                    .committed
+                    .as_ref()
+                    .is_some_and(|c| !c.filter_text.is_empty());
+            let suggest_sub =
+                zf && !tab.search_subfolders && tab.visible_location().as_fs_path().is_some();
+            (
+                tab.visible_location().clone(),
+                sp,
+                se,
+                sse,
+                sse_empty,
+                sez,
+                eb,
+                zf,
+                suggest_sub,
+            )
         };
         let title = format_window_title(&vis_loc);
         self.pending_sync.title = Some(title);
@@ -2337,19 +2708,27 @@ impl WindowInner {
             self.pending_sync.address_edit_text = Some(vis_loc.edit_string());
         }
 
-        let show_overlay = show_pending || show_error || show_empty_or_zero;
+        let show_overlay = show_pending
+            || show_error
+            || show_search_error
+            || show_searching_empty
+            || show_empty_or_zero;
         self.list_view_intended_visible = !show_overlay;
         self.pending_sync.lv_visible = Some(!show_overlay);
 
-        if show_pending {
+        if show_pending || show_searching_empty {
             self.pending_sync.overlay_primary = Some(("Cancel".to_string(), true));
             self.pending_sync.overlay_secondary = Some(("Retry".to_string(), false));
         } else if show_error {
             self.pending_sync.overlay_primary = Some(("Back".to_string(), err_back));
             self.pending_sync.overlay_secondary = Some(("Retry".to_string(), true));
-        } else if zero_filtered {
+        } else if show_search_error {
             self.pending_sync.overlay_primary = Some(("Clear filter".to_string(), true));
             self.pending_sync.overlay_secondary = Some(("Retry".to_string(), false));
+        } else if zero_filtered {
+            self.pending_sync.overlay_primary = Some(("Clear filter".to_string(), true));
+            self.pending_sync.overlay_secondary =
+                Some(("Search subfolders".to_string(), can_suggest_subfolders));
         } else {
             self.pending_sync.overlay_primary = Some(("Cancel".to_string(), false));
             self.pending_sync.overlay_secondary = Some(("Retry".to_string(), false));
@@ -2371,7 +2750,9 @@ impl WindowInner {
         }
         let tab = &mut self.tabs[old_idx];
         if let Some(ref view) = tab.committed {
-            tab.saved_sort = view.sort;
+            if view.sort.column != SortColumn::Folder {
+                tab.saved_sort = view.sort;
+            }
             tab.saved_filter = view.filter_text.clone();
             tab.saved_show_hidden = view.show_hidden;
             tab.saved_focused_key = view.focused_key.clone();
@@ -2385,7 +2766,9 @@ impl WindowInner {
                 .collect();
         }
         tab.update_current_history_snapshot();
-        if let Some(view) = tab.committed.take() {
+        if !tab.search_in_progress
+            && let Some(view) = tab.committed.take()
+        {
             let tid = tab.tab_id;
             self.inactive_cache.put_view(tid, view);
         }
@@ -2415,16 +2798,32 @@ impl WindowInner {
             self.attach_watcher_for_active_tab();
             if (self.tabs[new_idx].last_dirty || self.tabs[new_idx].needs_reconcile)
                 && self.tabs[new_idx].pending.is_none()
+                && !self.tabs[new_idx].is_showing_search_results()
+                && !self.tabs[new_idx].search_in_progress
             {
                 self.start_in_place_refresh(new_idx, true);
+            } else if self.tabs[new_idx].last_dirty
+                && self.tabs[new_idx].is_showing_search_results()
+                && !self.tabs[new_idx].search_in_progress
+            {
+                self.tabs[new_idx].last_dirty = false;
+                let text = self.tabs[new_idx].saved_filter.clone();
+                self.apply_filter_text(text);
             }
         } else if self.tabs[new_idx].pending.is_none() {
-            if let Some(notice) =
-                history_truncation_notice(self.tabs[new_idx].saved_selection_truncated)
+            if self.tabs[new_idx].search_subfolders
+                && !self.tabs[new_idx].saved_filter.trim().is_empty()
             {
-                self.status_banner_notice = Some(notice.to_string());
+                let text = self.tabs[new_idx].saved_filter.clone();
+                self.apply_filter_text(text);
+            } else {
+                if let Some(notice) =
+                    history_truncation_notice(self.tabs[new_idx].saved_selection_truncated)
+                {
+                    self.status_banner_notice = Some(notice.to_string());
+                }
+                self.start_in_place_refresh(new_idx, false);
             }
-            self.start_in_place_refresh(new_idx, false);
         } else {
             self.sync_active_view_to_listview(true, false);
             self.refresh_chrome_and_overlays();
@@ -2634,6 +3033,9 @@ impl WindowInner {
                 self.pending_sync.focus_target = Some(self.edit_filter);
             }
             Command::ClearFilter => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), IDT_FILTER_DEBOUNCE);
+                }
                 self.suppress_edit_change = true;
                 set_window_text_str(self.edit_filter, "");
                 self.suppress_edit_change = false;
@@ -2643,6 +3045,87 @@ impl WindowInner {
                 }
                 self.apply_filter_text(String::new());
                 self.pending_sync.focus_target = Some(self.listview.hwnd);
+            }
+            Command::ToggleSearchSubfolders => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), IDT_FILTER_DEBOUNCE);
+                }
+                let text = get_window_text_string(self.edit_filter);
+                {
+                    let tab = self.active_tab_mut();
+                    tab.search_subfolders = !tab.search_subfolders;
+                }
+                self.apply_filter_text(text);
+                self.refresh_chrome_and_overlays();
+            }
+            Command::ToggleSearchRegex => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), IDT_FILTER_DEBOUNCE);
+                }
+                let text = get_window_text_string(self.edit_filter);
+                {
+                    let tab = self.active_tab_mut();
+                    tab.search_regex = !tab.search_regex;
+                }
+                self.apply_filter_text(text);
+                self.refresh_chrome_and_overlays();
+            }
+            Command::ToggleSearchEverything => {
+                self.settings.search_use_everything_index =
+                    !self.settings.search_use_everything_index;
+                self.dirty_settings.search_use_everything_index = true;
+                let _ = save_settings_merged(
+                    &self.settings_path,
+                    &self.settings,
+                    DirtyFields {
+                        search_use_everything_index: true,
+                        ..Default::default()
+                    },
+                );
+                let should_rerun = self.active_tab().search_subfolders
+                    && !self.active_tab().saved_filter.trim().is_empty();
+                if should_rerun {
+                    let text = self.active_tab().saved_filter.clone();
+                    self.apply_filter_text(text);
+                } else {
+                    self.refresh_chrome_only();
+                }
+            }
+            Command::OpenFileLocation => {
+                let target = {
+                    let tab = self.active_tab();
+                    tab.committed.as_ref().and_then(|view| {
+                        let row = self
+                            .listview
+                            .focused_row()
+                            .or_else(|| view.selected_row_indices().first().copied())?;
+                        let ei = view.entry_index_at_row(row)?;
+                        let parent = view.snapshot.entry_parent_dir(ei);
+                        let key = EntryKey::from_slice(view.snapshot.name_slice(ei));
+                        Some((parent, key))
+                    })
+                };
+                if let Some((parent, reveal_key)) = target {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), IDT_FILTER_DEBOUNCE);
+                    }
+                    self.suppress_edit_change = true;
+                    set_window_text_str(self.edit_filter, "");
+                    self.suppress_edit_change = false;
+                    {
+                        let tab = self.active_tab_mut();
+                        tab.update_current_history_snapshot();
+                        tab.search_subfolders = false;
+                        tab.saved_filter.clear();
+                        tab.clear_search_runtime_state();
+                    }
+                    self.start_navigation(
+                        self.active_tab,
+                        Location::FsPath(parent),
+                        Some(reveal_key),
+                        None,
+                    );
+                }
             }
             Command::OpenFilterMenu => self.prepare_filter_menu(),
             Command::OpenInEverything => self.launch_everything_current(),
@@ -2676,19 +3159,34 @@ impl WindowInner {
                 self.settings.show_hidden = !self.settings.show_hidden;
                 self.dirty_settings.show_hidden = true;
                 let sh = self.settings.show_hidden;
-                let tab = self.active_tab_mut();
-                tab.saved_show_hidden = sh;
-                if let Some(ref mut view) = tab.committed {
-                    view.show_hidden = sh;
-                    tab.view_rev += 1;
-                    let rev = tab.view_rev;
-                    let nav_gen = tab.nav_gen;
-                    let tid = tab.tab_id;
-                    let snap = Arc::clone(&view.snapshot);
-                    let f = view.filter_text.clone();
-                    let sort = view.sort;
-                    self.jobs
-                        .request_projection(tid, nav_gen, rev, snap, f, sh, sort);
+                let rerun_search = {
+                    let tab = self.active_tab_mut();
+                    tab.saved_show_hidden = sh;
+                    if tab.search_subfolders && !tab.saved_filter.trim().is_empty() {
+                        Some(tab.saved_filter.clone())
+                    } else {
+                        if let Some(ref mut view) = tab.committed {
+                            view.show_hidden = sh;
+                            tab.view_rev += 1;
+                            let rev = tab.view_rev;
+                            let nav_gen = tab.nav_gen;
+                            let tid = tab.tab_id;
+                            let snap = Arc::clone(&view.snapshot);
+                            let query = if snap.is_recursive_search() {
+                                CompiledQuery::empty()
+                            } else {
+                                CompiledQuery::compile(&view.filter_text, tab.search_regex)
+                                    .unwrap_or_else(|_| CompiledQuery::empty())
+                            };
+                            let sort = view.sort;
+                            self.jobs
+                                .request_projection(tid, nav_gen, rev, snap, query, sh, sort);
+                        }
+                        None
+                    }
+                };
+                if let Some(text) = rerun_search {
+                    self.apply_filter_text(text);
                 }
             }
             Command::ToggleCompactRows => {
@@ -2714,20 +3212,29 @@ impl WindowInner {
                             view.sort.direction = SortDirection::Ascending;
                         }
                         let sort = view.sort;
-                        tab.saved_sort = sort;
+                        if sort.column != SortColumn::Folder {
+                            tab.saved_sort = sort;
+                        }
                         tab.view_rev += 1;
                         let rev = tab.view_rev;
                         let nav_gen = tab.nav_gen;
                         let tid = tab.tab_id;
                         let snap = Arc::clone(&view.snapshot);
-                        let f = view.filter_text.clone();
+                        let query = if snap.is_recursive_search() {
+                            CompiledQuery::empty()
+                        } else {
+                            CompiledQuery::compile(&view.filter_text, tab.search_regex)
+                                .unwrap_or_else(|_| CompiledQuery::empty())
+                        };
                         let sh = view.show_hidden;
                         applied_sort = Some(sort);
                         self.jobs
-                            .request_projection(tid, nav_gen, rev, snap, f, sh, sort);
+                            .request_projection(tid, nav_gen, rev, snap, query, sh, sort);
                     }
                 }
-                if let Some(sort) = applied_sort {
+                if let Some(sort) = applied_sort
+                    && sort.column != SortColumn::Folder
+                {
                     if let Some(ref wp) = fs_path
                         && get_folder_sort(&self.settings, wp).is_some()
                     {
@@ -2944,14 +3451,14 @@ impl WindowInner {
             let Some(view) = self.active_tab().committed.as_ref() else {
                 return;
             };
-            let Location::FsPath(ref d) = view.location else {
+            if !matches!(view.location, Location::FsPath(_)) {
                 return;
-            };
+            }
             let Some(ei) = view.entry_index_at_row(row_idx) else {
                 return;
             };
             (
-                d.clone(),
+                view.snapshot.entry_parent_dir(ei),
                 view.snapshot.name_slice(ei).to_vec(),
                 view.snapshot.entries[ei].is_dir(),
             )
@@ -3116,7 +3623,17 @@ impl WindowInner {
                 Ok(renamed) => {
                     let new_u16 = renamed.file_name_u16().to_vec();
                     if current_pos < ordered_keys.len() {
-                        ordered_keys[current_pos] = EntryKey::from_slice(&new_u16);
+                        let old_key = ordered_keys[current_pos].as_slice();
+                        let slash = b'\\' as u16;
+                        ordered_keys[current_pos] =
+                            if let Some(pos) = old_key.iter().rposition(|&c| c == slash) {
+                                let mut full_key = Vec::with_capacity(pos + 1 + new_u16.len());
+                                full_key.extend_from_slice(&old_key[..=pos]);
+                                full_key.extend_from_slice(&new_u16);
+                                EntryKey(full_key.into_boxed_slice())
+                            } else {
+                                EntryKey::from_slice(&new_u16)
+                            };
                     }
                     self.tabs[self.active_tab].needs_reconcile = true;
                     Some(new_u16)
@@ -3231,10 +3748,18 @@ impl WindowInner {
 
     fn reveal_created_or_renamed(&mut self, dir: &WidePath, child_u16: &[u16], reason: &str) {
         let idx = self.active_tab;
+        if self.tabs[idx].is_showing_search_results() {
+            let text = self.tabs[idx].saved_filter.clone();
+            self.status_banner_notice = Some(format!("{reason}."));
+            self.apply_filter_text(text);
+            self.pending_sync.focus_target = Some(self.listview.hwnd);
+            return;
+        }
         if !self.tabs[idx].saved_filter.is_empty() {
-            let child_lower = String::from_utf16_lossy(child_u16).to_lowercase();
-            let filter_lower = self.tabs[idx].saved_filter.trim().to_lowercase();
-            if !child_lower.contains(&filter_lower) {
+            let matches_now =
+                CompiledQuery::compile(&self.tabs[idx].saved_filter, self.tabs[idx].search_regex)
+                    .is_ok_and(|q| q.matches(child_u16));
+            if !matches_now {
                 self.suppress_edit_change = true;
                 set_window_text_str(self.edit_filter, "");
                 self.suppress_edit_change = false;
@@ -3506,21 +4031,28 @@ impl WindowInner {
 
             // Refresh all open tabs matching affected locations without stealing focus
             for idx in 0..self.tabs.len() {
+                let is_search_tab =
+                    self.tabs[idx].is_showing_search_results() || self.tabs[idx].search_in_progress;
                 let matches = self.tabs[idx]
                     .visible_location()
                     .as_fs_path()
                     .is_some_and(|p| {
-                        res.affected_locations
-                            .iter()
-                            .any(|ap| eq_ignore_ascii_case_u16(p.as_slice(), ap.as_slice()))
+                        res.affected_locations.iter().any(|ap| {
+                            if is_search_tab {
+                                ap.is_same_or_descendant_of(p)
+                            } else {
+                                eq_ignore_ascii_case_u16(p.as_slice(), ap.as_slice())
+                            }
+                        })
                     });
                 if matches {
                     if idx == self.active_tab {
                         if self.tabs[idx].pending.is_some()
-                            || self.tabs[idx]
-                                .committed
-                                .as_ref()
-                                .is_some_and(|c| c.is_streaming)
+                            || (!is_search_tab
+                                && self.tabs[idx]
+                                    .committed
+                                    .as_ref()
+                                    .is_some_and(|c| c.is_streaming))
                         {
                             self.tabs[idx].dirty_during_pending = true;
                         } else {
@@ -3530,6 +4062,9 @@ impl WindowInner {
                         self.tabs[idx].last_dirty = true;
                         if let Some(ref mut c) = self.tabs[idx].committed {
                             c.is_dirty = true;
+                        }
+                        if let Some(ref mut b) = self.tabs[idx].saved_base_view {
+                            b.is_dirty = true;
                         }
                     }
                 }
@@ -3590,7 +4125,7 @@ impl WindowInner {
         let name_u16 = view.snapshot.name_slice(ei);
         match &view.location {
             Location::ThisPc => Some((true, WidePath::from_slice(name_u16))),
-            Location::FsPath(dir) => Some((rec.is_dir(), dir.join_child(name_u16))),
+            Location::FsPath(_) => Some((rec.is_dir(), view.snapshot.entry_full_path(ei))),
         }
     }
 
@@ -4207,6 +4742,9 @@ impl WindowInner {
             .as_ref()
             .map(|c| c.sort)
             .unwrap_or(self.active_tab().saved_sort);
+        if sort.column == SortColumn::Folder {
+            return;
+        }
         if get_folder_sort(&self.settings, &wp) == Some(sort) {
             clear_folder_sort(&mut self.settings, &wp);
             self.status_banner_notice = Some(format!(
@@ -4242,10 +4780,15 @@ impl WindowInner {
             let nav_gen = tab.nav_gen;
             let tid = tab.tab_id;
             let snap = Arc::clone(&view.snapshot);
-            let f = view.filter_text.clone();
+            let query = if snap.is_recursive_search() {
+                CompiledQuery::empty()
+            } else {
+                CompiledQuery::compile(&view.filter_text, tab.search_regex)
+                    .unwrap_or_else(|_| CompiledQuery::empty())
+            };
             let sh = view.show_hidden;
             self.jobs
-                .request_projection(tid, nav_gen, rev, snap, f, sh, def_sort);
+                .request_projection(tid, nav_gen, rev, snap, query, sh, def_sort);
         }
         self.status_banner_notice = Some(format!(
             "Reset sort for \"{}\" to default.",
@@ -4449,7 +4992,14 @@ impl WindowInner {
             .map(|c| c.location.edit_string().to_lowercase())
             .collect();
         let mut child_dir_keys = HashSet::new();
-        if let Some(ref view) = self.active_tab().committed {
+        let base_view_for_picker = self
+            .active_tab()
+            .saved_base_view
+            .as_ref()
+            .or(self.active_tab().committed.as_ref());
+        if let Some(view) = base_view_for_picker
+            && !view.snapshot.is_recursive_search()
+        {
             for ei in 0..view.snapshot.entries.len() {
                 let rec = &view.snapshot.entries[ei];
                 if !rec.is_dir() {
@@ -4461,7 +5011,7 @@ impl WindowInner {
                 let name_u16 = view.snapshot.name_slice(ei);
                 let loc = match &view.location {
                     Location::ThisPc => Location::FsPath(WidePath::from_slice(name_u16)),
-                    Location::FsPath(dir) => Location::FsPath(dir.join_child(name_u16)),
+                    Location::FsPath(_) => Location::FsPath(view.snapshot.entry_full_path(ei)),
                 };
                 let key = loc.edit_string().to_lowercase();
                 child_dir_keys.insert(key.clone());
@@ -4575,7 +5125,8 @@ impl WindowInner {
         let is_remembered = fs_path
             .as_ref()
             .is_some_and(|wp| get_folder_sort(&self.settings, wp).is_some());
-        let items = vec![
+        let is_recursive = self.active_tab().is_showing_search_results();
+        let mut items = vec![
             PopupMenuItem::new(IDM_SORT_NAME, "Name")
                 .checked(sort.column == SortColumn::Name)
                 .into(),
@@ -4588,6 +5139,15 @@ impl WindowInner {
             PopupMenuItem::new(IDM_SORT_SIZE, "Size")
                 .checked(sort.column == SortColumn::Size)
                 .into(),
+        ];
+        if is_recursive {
+            items.push(
+                PopupMenuItem::new(IDM_SORT_FOLDER, "Folder")
+                    .checked(sort.column == SortColumn::Folder)
+                    .into(),
+            );
+        }
+        items.extend([
             PopupMenuEntry::separator(),
             PopupMenuItem::new(IDM_SORT_ASC, "Ascending")
                 .checked(sort.direction == SortDirection::Ascending)
@@ -4598,12 +5158,12 @@ impl WindowInner {
             PopupMenuEntry::separator(),
             PopupMenuItem::new(IDM_SORT_REMEMBER, "Remember sort for this folder")
                 .checked(is_remembered)
-                .enabled(has_fs)
+                .enabled(has_fs && sort.column != SortColumn::Folder)
                 .into(),
             PopupMenuItem::new(IDM_SORT_RESET, "Reset folder sort to default")
                 .enabled(has_fs && is_remembered)
                 .into(),
-        ];
+        ]);
         let pt = button_menu_pt(self.hwnd, &self.chrome, ChromeTarget::CmdSort);
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
             items,
@@ -4623,20 +5183,29 @@ impl WindowInner {
             {
                 view.sort.direction = dir;
                 let sort = view.sort;
-                tab.saved_sort = sort;
+                if sort.column != SortColumn::Folder {
+                    tab.saved_sort = sort;
+                }
                 tab.view_rev += 1;
                 let rev = tab.view_rev;
                 let nav_gen = tab.nav_gen;
                 let tid = tab.tab_id;
                 let snap = Arc::clone(&view.snapshot);
-                let f = view.filter_text.clone();
+                let query = if snap.is_recursive_search() {
+                    CompiledQuery::empty()
+                } else {
+                    CompiledQuery::compile(&view.filter_text, tab.search_regex)
+                        .unwrap_or_else(|_| CompiledQuery::empty())
+                };
                 let sh = view.show_hidden;
                 applied_sort = Some(sort);
                 self.jobs
-                    .request_projection(tid, nav_gen, rev, snap, f, sh, sort);
+                    .request_projection(tid, nav_gen, rev, snap, query, sh, sort);
             }
         }
-        if let Some(sort) = applied_sort {
+        if let Some(sort) = applied_sort
+            && sort.column != SortColumn::Folder
+        {
             if let Some(ref wp) = fs_path
                 && get_folder_sort(&self.settings, wp).is_some()
             {
@@ -4650,6 +5219,12 @@ impl WindowInner {
     }
 
     fn prepare_view_menu(&mut self) {
+        let sort = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .map(|c| c.sort)
+            .unwrap_or(self.settings.default_sort);
         let fs_path = self.active_tab().visible_location().as_fs_path().cloned();
         let has_fs = fs_path.is_some();
         let is_remembered = fs_path
@@ -4668,7 +5243,7 @@ impl WindowInner {
             PopupMenuEntry::separator(),
             PopupMenuItem::new(IDM_SORT_REMEMBER, "Remember sort for this folder")
                 .checked(is_remembered)
-                .enabled(has_fs)
+                .enabled(has_fs && sort.column != SortColumn::Folder)
                 .into(),
             PopupMenuItem::new(IDM_SORT_RESET, "Reset folder sort to default")
                 .enabled(has_fs && is_remembered)
@@ -4691,8 +5266,23 @@ impl WindowInner {
         );
         let can_ev = elig.can_open_in_everything;
         let has_filter = !self.active_tab().saved_filter.is_empty();
+        let search_subfolders = self.active_tab().search_subfolders;
+        let search_regex = self.active_tab().search_regex;
+        let ev_enabled = self.settings.everything_mode != EverythingMode::Disabled;
+        let use_ev_index = self.settings.search_use_everything_index && ev_enabled;
         let ev_icon = if can_ev { self.everything_icon() } else { None };
         let items = vec![
+            PopupMenuItem::new(IDM_FILTER_SUBFOLDERS, "Include subfolders\tAlt+S")
+                .checked(search_subfolders)
+                .into(),
+            PopupMenuItem::new(IDM_FILTER_REGEX, "Use regular expressions\tAlt+R")
+                .checked(search_regex)
+                .into(),
+            PopupMenuItem::new(IDM_FILTER_EVERYTHING_IDX, "Use Everything index")
+                .checked(use_ev_index)
+                .enabled(ev_enabled)
+                .into(),
+            PopupMenuEntry::separator(),
             PopupMenuItem::new(
                 IDM_CMD_EVERYTHING,
                 "Open this folder in Everything\tCtrl+Shift+F",
@@ -5089,6 +5679,13 @@ impl WindowInner {
                             .into(),
                     );
                 }
+                if sel_count == 1 && self.active_tab().is_showing_search_results() {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_OPEN_FILE_LOCATION, "Open file location")
+                            .glyph(0xED25)
+                            .into(),
+                    );
+                }
                 if sel_count == 1 {
                     items.push(
                         PopupMenuItem::new(IDM_CMD_SHOW_EXPLORER, "Show in File Explorer")
@@ -5394,6 +5991,7 @@ impl WindowInner {
                 IDM_SORT_DATE => self.execute_command(Command::SortBy(SortColumn::DateModified)),
                 IDM_SORT_TYPE => self.execute_command(Command::SortBy(SortColumn::Type)),
                 IDM_SORT_SIZE => self.execute_command(Command::SortBy(SortColumn::Size)),
+                IDM_SORT_FOLDER => self.execute_command(Command::SortBy(SortColumn::Folder)),
                 IDM_SORT_ASC => self.set_sort_direction(SortDirection::Ascending),
                 IDM_SORT_DESC => self.set_sort_direction(SortDirection::Descending),
                 IDM_SORT_REMEMBER => self.execute_command(Command::RememberFolderSort),
@@ -5409,6 +6007,9 @@ impl WindowInner {
                 _ => {}
             },
             PopupKind::Filter => match cmd {
+                IDM_FILTER_SUBFOLDERS => self.execute_command(Command::ToggleSearchSubfolders),
+                IDM_FILTER_REGEX => self.execute_command(Command::ToggleSearchRegex),
+                IDM_FILTER_EVERYTHING_IDX => self.execute_command(Command::ToggleSearchEverything),
                 IDM_CMD_EVERYTHING => self.execute_command(Command::OpenInEverything),
                 IDM_CMD_CLEAR_FILTER => self.execute_command(Command::ClearFilter),
                 _ => {}
@@ -5585,10 +6186,12 @@ impl WindowInner {
             IDM_CMD_COPY_REL_PATH => self.execute_command(Command::CopyRelativePath),
             IDM_CMD_OPEN_TERMINAL => self.execute_command(Command::OpenTerminalHere),
             IDM_CMD_SHOW_EXPLORER => self.execute_command(Command::ShowInExplorer),
+            IDM_CMD_OPEN_FILE_LOCATION => self.execute_command(Command::OpenFileLocation),
             IDM_SORT_NAME => self.execute_command(Command::SortBy(SortColumn::Name)),
             IDM_SORT_DATE => self.execute_command(Command::SortBy(SortColumn::DateModified)),
             IDM_SORT_TYPE => self.execute_command(Command::SortBy(SortColumn::Type)),
             IDM_SORT_SIZE => self.execute_command(Command::SortBy(SortColumn::Size)),
+            IDM_SORT_FOLDER => self.execute_command(Command::SortBy(SortColumn::Folder)),
             IDM_VIEW_HIDDEN => self.execute_command(Command::ToggleHidden),
             IDM_VIEW_COMPACT => self.execute_command(Command::ToggleCompactRows),
             _ => {}
@@ -5596,6 +6199,113 @@ impl WindowInner {
     }
 
     fn apply_filter_text(&mut self, text: String) {
+        let (use_regex, search_subfolders, tid, nav_gen) = {
+            let tab = self.active_tab();
+            (
+                tab.search_regex,
+                tab.search_subfolders,
+                tab.tab_id,
+                tab.nav_gen,
+            )
+        };
+
+        let query = match CompiledQuery::compile(&text, use_regex) {
+            Ok(q) => q,
+            Err(err) => {
+                self.jobs.cancel_search(tid);
+                let tab = self.active_tab_mut();
+                tab.saved_filter = text;
+                tab.search_gen = tab.search_gen.wrapping_add(1);
+                tab.search_in_progress = false;
+                tab.search_error = Some(err);
+                tab.search_error_is_regex = true;
+                self.refresh_chrome_and_overlays();
+                return;
+            }
+        };
+
+        // Subfolder search path (only for filesystem directories with a non-empty query).
+        if search_subfolders {
+            if !query.is_empty()
+                && let Some(root_dir) = self.active_tab().visible_location().as_fs_path().cloned()
+            {
+                let (search_gen, show_hidden) = {
+                    let tab = self.active_tab_mut();
+                    tab.saved_filter = text.clone();
+                    tab.search_error = None;
+                    tab.search_error_is_regex = false;
+                    if tab.saved_base_view.is_none()
+                        && let Some(ref view) = tab.committed
+                        && !view.snapshot.is_recursive_search()
+                    {
+                        tab.saved_base_view = Some(view.clone());
+                    }
+                    tab.search_gen = tab.search_gen.wrapping_add(1);
+                    tab.search_in_progress = true;
+                    tab.search_backend = None;
+                    tab.search_total_matches = None;
+                    tab.search_dirs_scanned = None;
+                    tab.search_truncated = false;
+                    (tab.search_gen, tab.saved_show_hidden)
+                };
+                self.jobs.request_search(SearchTask {
+                    tab_id: tid,
+                    nav_gen,
+                    search_gen,
+                    root_dir,
+                    query,
+                    show_hidden,
+                    use_everything: self.settings.search_use_everything_index,
+                    everything_mode: self.settings.everything_mode,
+                    limits: self.limits,
+                });
+                self.refresh_chrome_and_overlays();
+                return;
+            }
+
+            // Empty query in subfolder mode: cancel active search & restore base folder view cleanly.
+            self.jobs.cancel_search(tid);
+            let tab = self.active_tab_mut();
+            tab.search_gen = tab.search_gen.wrapping_add(1);
+            tab.search_in_progress = false;
+            tab.search_backend = None;
+            tab.search_total_matches = None;
+            tab.search_dirs_scanned = None;
+            tab.search_truncated = false;
+            tab.search_error = None;
+            tab.search_error_is_regex = false;
+            if let Some(mut base) = tab.saved_base_view.take() {
+                base.show_hidden = tab.saved_show_hidden;
+                base.sort = if tab.saved_sort.column == SortColumn::Folder {
+                    SortSpec::default()
+                } else {
+                    tab.saved_sort
+                };
+                tab.committed = Some(base);
+            }
+        } else {
+            // Current-folder mode: cancel any running subfolder search and restore base folder snapshot if active.
+            self.jobs.cancel_search(tid);
+            let tab = self.active_tab_mut();
+            tab.search_gen = tab.search_gen.wrapping_add(1);
+            tab.search_in_progress = false;
+            tab.search_backend = None;
+            tab.search_total_matches = None;
+            tab.search_dirs_scanned = None;
+            tab.search_truncated = false;
+            tab.search_error = None;
+            tab.search_error_is_regex = false;
+            if let Some(mut base) = tab.saved_base_view.take() {
+                base.show_hidden = tab.saved_show_hidden;
+                base.sort = if tab.saved_sort.column == SortColumn::Folder {
+                    SortSpec::default()
+                } else {
+                    tab.saved_sort
+                };
+                tab.committed = Some(base);
+            }
+        }
+
         let mut fast_painted: Option<(u64, u64, usize)> = None;
         {
             let WindowInner {
@@ -5608,8 +6318,9 @@ impl WindowInner {
             } = *self;
             let tab = &mut tabs[active_tab];
             tab.saved_filter = text.clone();
+            tab.search_error = None;
             if let Some(ref mut view) = tab.committed {
-                view.filter_text = text.clone();
+                view.filter_text = text;
                 tab.view_rev += 1;
                 let rev = tab.view_rev;
                 let nav_gen = tab.nav_gen;
@@ -5621,7 +6332,7 @@ impl WindowInner {
                     && cached_sort == view.sort
                     && cached_hidden == view.show_hidden
                 {
-                    let new_indices = filter_sorted_indices(&view.snapshot, base_idx, &text);
+                    let new_indices = filter_sorted_indices_query(&view.snapshot, base_idx, &query);
                     view.ordered_indices = new_indices;
                     view.stats.matched_count = view.ordered_indices.len();
                     if !view.selected_keys.is_empty() {
@@ -5646,7 +6357,7 @@ impl WindowInner {
                     let sh = view.show_hidden;
                     let sort = view.sort;
                     *proj_pending = true;
-                    jobs.request_projection(tid, nav_gen, rev, snap, text, sh, sort);
+                    jobs.request_projection(tid, nav_gen, rev, snap, query, sh, sort);
                 }
             }
         }
@@ -5667,7 +6378,7 @@ impl WindowInner {
             }
             self.arm_bench_exit_if_needed();
         } else {
-            self.pending_sync.repaint_main = true;
+            self.refresh_chrome_and_overlays();
         }
     }
 
@@ -5882,15 +6593,46 @@ impl WindowInner {
                     )
                 } else if let Some(ref err) = tab.error {
                     (err.title.clone(), err.detail.clone())
+                } else if let Some(ref serr) = tab.search_error {
+                    let heading = if tab.search_error_is_regex {
+                        "Invalid regular expression"
+                    } else {
+                        "Search failed"
+                    };
+                    (heading.to_string(), serr.clone())
+                } else if tab.search_in_progress
+                    && tab
+                        .committed
+                        .as_ref()
+                        .is_none_or(|c| c.ordered_indices.is_empty())
+                {
+                    let title = match tab.search_backend {
+                        Some(SearchBackend::Everything) => {
+                            "Searching subfolders (Everything)…".to_string()
+                        }
+                        _ => "Searching subfolders…".to_string(),
+                    };
+                    (
+                        title,
+                        "You can keep typing, switch tabs, or cancel at any time.".to_string(),
+                    )
                 } else if let Some(ref c) = tab.committed
                     && c.ordered_indices.is_empty()
                     && !c.is_streaming
                 {
-                    if !c.filter_text.is_empty() {
+                    if c.snapshot.is_recursive_search() {
+                        (
+                            format!(
+                                "No matching items in subfolders of {}.",
+                                c.location.title_name()
+                            ),
+                            "Try another query or clear the filter.".to_string(),
+                        )
+                    } else if !c.filter_text.is_empty() {
                         let ev_hint = if self.everything_available == Some(true) {
-                            "Open this folder in Everything (Ctrl+Shift+F)."
+                            "Search subfolders or open this folder in Everything (Ctrl+Shift+F)."
                         } else {
-                            "Try another name or clear the filter."
+                            "Try searching subfolders, another name, or clearing the filter."
                         };
                         (
                             format!("No matching names in {}.", c.location.title_name()),
@@ -5947,38 +6689,6 @@ impl WindowInner {
             }
         }
     }
-}
-
-fn build_projection_range(
-    snap: &DirSnapshot,
-    range: std::ops::Range<usize>,
-    filter_text: &str,
-    show_hidden: bool,
-) -> (Vec<u32>, crate::model::filter::ProjectionStats) {
-    let mut stats = crate::model::filter::ProjectionStats::default();
-    let needle = filter_text.trim().to_lowercase();
-    let mut out = Vec::new();
-    for idx in range {
-        let rec = &snap.entries[idx];
-        if rec.is_protected_system() {
-            continue;
-        }
-        if rec.is_hidden() && !show_hidden {
-            stats.hidden_only_count += 1;
-            continue;
-        }
-        stats.total_visible += 1;
-        if needle.is_empty() {
-            out.push(idx as u32);
-        } else {
-            let name = String::from_utf16_lossy(snap.name_slice(idx)).to_lowercase();
-            if name.contains(&needle) {
-                out.push(idx as u32);
-            }
-        }
-    }
-    stats.matched_count = out.len();
-    (out, stats)
 }
 
 fn resolve_startup_location(explicit: Option<Location>) -> Location {
@@ -7457,10 +8167,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                             Some(Command::CancelPending)
                         } else if tab.error.is_some() {
                             Some(Command::Back)
-                        } else if tab
-                            .committed
-                            .as_ref()
-                            .is_some_and(|c| !c.filter_text.is_empty())
+                        } else if tab.search_in_progress
+                            || tab.search_error.is_some()
+                            || !tab.saved_filter.is_empty()
                         {
                             Some(Command::ClearFilter)
                         } else {
@@ -7472,16 +8181,32 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         }
                     }
                     IDC_BTN_OVERLAY_SECONDARY => {
-                        state.borrow_mut().execute_command(Command::RetryNav);
+                        let is_err = state.borrow().active_tab().error.is_some();
+                        if is_err {
+                            state.borrow_mut().execute_command(Command::RetryNav);
+                        } else {
+                            state
+                                .borrow_mut()
+                                .execute_command(Command::ToggleSearchSubfolders);
+                        }
                     }
                     _ => {}
                 }
                 drain_deferred_ui(&state);
                 return LRESULT(0);
             } else if id == IDC_EDIT_FILTER && code == EN_CHANGE {
-                if !state.borrow().suppress_edit_change {
+                let (suppressed, debounce_ms) = {
+                    let s = state.borrow();
+                    let ms = if s.active_tab().search_subfolders {
+                        120
+                    } else {
+                        40
+                    };
+                    (s.suppress_edit_change, ms)
+                };
+                if !suppressed {
                     unsafe {
-                        SetTimer(Some(hwnd), IDT_FILTER_DEBOUNCE, 40, None);
+                        SetTimer(Some(hwnd), IDT_FILTER_DEBOUNCE, debounce_ms, None);
                     }
                 }
                 return LRESULT(0);
@@ -7585,7 +8310,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         && let Some(ei) = view.entry_index_at_row(row)
                         && view.snapshot.entries[ei].is_dir()
                     {
-                        return Some(cur_dir.join_child(view.snapshot.name_slice(ei)));
+                        return Some(view.snapshot.entry_full_path(ei));
                     }
                     Some(cur_dir.clone())
                 }),
@@ -7912,6 +8637,7 @@ unsafe fn handle_listview_notify(
                 1 => SortColumn::DateModified,
                 2 => SortColumn::Type,
                 3 => SortColumn::Size,
+                4 => SortColumn::Folder,
                 _ => return LRESULT(0),
             };
             state.borrow_mut().execute_command(Command::SortBy(col));
@@ -7994,7 +8720,11 @@ pub fn try_handle_listview_middle_click(app: &AppWindow, msg_hwnd: HWND, lparam:
         if !view.snapshot.entries[ei].is_dir() {
             return false;
         }
-        middle_click_folder_location(&view.location, view.snapshot.name_slice(ei))
+        if view.snapshot.is_recursive_search() {
+            Location::FsPath(view.snapshot.entry_full_path(ei))
+        } else {
+            middle_click_folder_location(&view.location, view.snapshot.name_slice(ei))
+        }
     };
     app.state.borrow_mut().open_tab(target, false);
     drain_deferred_ui(&app.state);
