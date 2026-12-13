@@ -33,7 +33,10 @@ use crate::shell::file_ops::{
     delete_paths_permanently_no_follow, extension_changed, rename_item_safe, rename_stem_selection,
     suggest_unique_folder_name, validate_entry_name,
 };
-use crate::shell::ops_sta::{ItemStatus, OpsStaHost, WM_APP_OPS_DONE, WriteVerb};
+use crate::shell::ops_sta::{
+    ConflictPrompt, ItemStatus, OpsStaHost, TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE,
+    WriteVerb,
+};
 use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, filter_cue_for_location, middle_click_folder_location,
 };
@@ -46,6 +49,7 @@ use crate::ui::properties_dialog::{PropertiesDialogAction, show_properties_dialo
 use crate::ui::theme::{
     Palette, ThemeKind, ThemeResources, apply_immersive_dark_titlebar, load_app_icon,
 };
+use crate::ui::transfer_dialog::{TransferProgressWindow, show_conflict_dialog};
 use crate::ui::treeview::{IDC_TREEVIEW, TreeNodeKind, TreeViewController};
 use crate::ui::update_dialog::show_update_dialog;
 use crate::update::{self, UpdateChannel, UpdateInfo};
@@ -126,6 +130,7 @@ const IDT_FILTER_DEBOUNCE: usize = 2;
 const IDT_BENCH_STEP: usize = 3;
 const IDT_BENCH_EXIT: usize = 4;
 const IDT_DEFER_INIT: usize = 5;
+const IDT_TRANSFER_SHOW: usize = 6;
 
 const IDM_BASE_ELIDED: u32 = 10_000;
 const IDM_BASE_TAB: u32 = 11_000;
@@ -339,6 +344,7 @@ enum DeferredUiAction {
     PickCompanionExe(CompanionApp),
     ShowProperties(WidePath),
     ConfirmUpdate(UpdateInfo),
+    ResolveTransferConflict(Arc<TransferControl>, ConflictPrompt),
 }
 
 struct WindowInner {
@@ -376,6 +382,7 @@ struct WindowInner {
     icon_cache: IconCache,
     jobs: Rc<JobRuntime>,
     ops_sta: Option<Arc<OpsStaHost>>,
+    transfer_win: Option<TransferProgressWindow>,
     pending_paste_ole: Option<(u64, IDataObject, u32)>,
     close_after_ops: bool,
     self_clipboard_write: bool,
@@ -588,6 +595,7 @@ impl AppWindow {
             icon_cache: IconCache::new(),
             jobs,
             ops_sta: None,
+            transfer_win: None,
             pending_paste_ole: None,
             close_after_ops: false,
             self_clipboard_write: false,
@@ -2709,9 +2717,9 @@ impl WindowInner {
                 if is_move && let Some(obj) = ole_obj {
                     self.pending_paste_ole = Some((op_id, obj, DROPEFFECT_MOVE.0));
                 }
-                self.layout_children();
+                self.refresh_chrome_only();
                 unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    SetTimer(Some(self.hwnd), IDT_TRANSFER_SHOW, 180, None);
                 }
             }
             Err(e) => {
@@ -2778,6 +2786,12 @@ impl WindowInner {
     }
 
     fn handle_ops_done(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), IDT_TRANSFER_SHOW);
+        }
+        if let Some(tw) = self.transfer_win.take() {
+            tw.close();
+        }
         let Some(ops) = self.ops_sta.as_ref().map(Arc::clone) else {
             return;
         };
@@ -5303,6 +5317,13 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     state.borrow_mut().start_update_install(info);
                 }
             }
+            DeferredUiAction::ResolveTransferConflict(ctrl, prompt) => {
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                let decision = show_conflict_dialog(hwnd, &prompt, &palette);
+                drop(_guard);
+                ctrl.resolve_conflict(decision);
+            }
         }
         flush_win_sync(state);
     }
@@ -5827,6 +5848,28 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     let _ = PostMessageW(Some(hwnd), WM_APP_DEFER_INIT, WPARAM(0), LPARAM(0));
                 }
                 return LRESULT(0);
+            } else if id == IDT_TRANSFER_SHOW {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_TRANSFER_SHOW);
+                }
+                let maybe_launch = {
+                    let inner = state.borrow();
+                    if inner.transfer_win.is_none()
+                        && inner.ops_is_busy()
+                        && let Some(ref ops) = inner.ops_sta
+                        && let Some(ctrl) = ops.active_transfer()
+                    {
+                        Some((ctrl, inner.theme.palette))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((ctrl, palette)) = maybe_launch
+                    && let Some(tw) = TransferProgressWindow::create(hwnd, ctrl, palette)
+                {
+                    state.borrow_mut().transfer_win = Some(tw);
+                }
+                return LRESULT(0);
             }
         }
         WM_COMMAND => {
@@ -5982,6 +6025,22 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             drain_deferred_ui(&state);
             return LRESULT(0);
         }
+        WM_APP_OPS_CONFLICT => {
+            let pending = {
+                let inner = state.borrow();
+                inner
+                    .ops_sta
+                    .as_ref()
+                    .and_then(|ops| ops.active_transfer())
+                    .and_then(|ctrl| ctrl.take_pending_conflict().map(|p| (ctrl, p)))
+            };
+            if let Some((ctrl, prompt)) = pending {
+                state.borrow_mut().deferred_ui =
+                    Some(DeferredUiAction::ResolveTransferConflict(ctrl, prompt));
+                drain_deferred_ui(&state);
+            }
+            return LRESULT(0);
+        }
         WM_APP_UPDATE_RESULT => {
             state.borrow_mut().handle_update_check_events();
             drain_deferred_ui(&state);
@@ -6001,7 +6060,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             state.borrow_mut().save_placement_and_settings();
         }
         WM_DESTROY => {
-            let (lv_hwnd, drop_reg, clip_reg) = {
+            let (lv_hwnd, drop_reg, clip_reg, transfer_win) = {
                 let mut inner = state.borrow_mut();
                 inner.watcher.take();
                 if let Some(ref m) = inner.metrics {
@@ -6011,8 +6070,12 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     inner.listview.hwnd,
                     inner.drop_registered,
                     inner.clipboard_listener_registered,
+                    inner.transfer_win.take(),
                 )
             };
+            if let Some(tw) = transfer_win {
+                tw.close();
+            }
             unsafe {
                 if drop_reg {
                     let _ = RevokeDragDrop(lv_hwnd);
@@ -6025,6 +6088,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 let _ = KillTimer(Some(hwnd), IDT_BENCH_STEP);
                 let _ = KillTimer(Some(hwnd), IDT_BENCH_EXIT);
                 let _ = KillTimer(Some(hwnd), IDT_DEFER_INIT);
+                let _ = KillTimer(Some(hwnd), IDT_TRANSFER_SHOW);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let _ = Rc::from_raw(ptr);
                 PostQuitMessage(0);

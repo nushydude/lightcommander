@@ -1,4 +1,6 @@
 use crate::model::location::WidePath;
+use crate::shell::transfer::execute_native_transfer;
+pub use crate::shell::transfer::{ConflictPrompt, TransferControl, WM_APP_OPS_CONFLICT};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -301,6 +303,7 @@ pub struct OpsStaHost {
     busy: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
     pending_request: Arc<Mutex<Option<WriteRequest>>>,
+    active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>>,
     results_queue: Arc<Mutex<VecDeque<WriteResult>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -312,12 +315,14 @@ impl OpsStaHost {
         let busy = Arc::new(AtomicBool::new(false));
         let cancel_requested = Arc::new(AtomicBool::new(false));
         let pending_request = Arc::new(Mutex::new(None));
+        let active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>> = Arc::new(Mutex::new(None));
         let results_queue = Arc::new(Mutex::new(VecDeque::new()));
 
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let b_c = Arc::clone(&busy);
         let c_c = Arc::clone(&cancel_requested);
         let p_c = Arc::clone(&pending_request);
+        let t_c = Arc::clone(&active_transfer);
         let r_c = Arc::clone(&results_queue);
 
         let handle = thread::Builder::new()
@@ -352,7 +357,11 @@ impl OpsStaHost {
                         if msg.message == WM_STA_WORK {
                             let req_opt = p_c.lock().ok().and_then(|mut g| g.take());
                             if let Some(req) = req_opt {
-                                let res = execute_on_sta(&req, &c_c);
+                                let ctrl_opt = t_c.lock().ok().and_then(|g| g.clone());
+                                let res = execute_on_sta_with_control(&req, &c_c, ctrl_opt);
+                                if let Ok(mut g) = t_c.lock() {
+                                    *g = None;
+                                }
                                 let owner = HWND(req.owner_hwnd as *mut _);
                                 if let Ok(mut q) = r_c.lock() {
                                     q.push_back(res);
@@ -384,6 +393,7 @@ impl OpsStaHost {
             busy,
             cancel_requested,
             pending_request,
+            active_transfer,
             results_queue,
             thread: Mutex::new(Some(handle)),
         })
@@ -393,8 +403,15 @@ impl OpsStaHost {
         self.busy.load(Ordering::Acquire)
     }
 
+    pub fn active_transfer(&self) -> Option<Arc<TransferControl>> {
+        self.active_transfer.lock().ok().and_then(|g| g.clone())
+    }
+
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::Release);
+        if let Some(ctrl) = self.active_transfer() {
+            ctrl.request_cancel();
+        }
     }
 
     pub fn submit(
@@ -412,6 +429,24 @@ impl OpsStaHost {
             ));
         }
         self.cancel_requested.store(false, Ordering::Release);
+        let ctrl_opt = match verb {
+            WriteVerb::Copy | WriteVerb::Move => {
+                let src_dir = sources
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or_default();
+                let dst_dir = destination
+                    .as_ref()
+                    .map(|d| d.to_string_lossy())
+                    .unwrap_or_default();
+                Some(TransferControl::new(verb, src_dir, dst_dir))
+            }
+            WriteVerb::Recycle => None,
+        };
+        if let Ok(mut g) = self.active_transfer.lock() {
+            *g = ctrl_opt;
+        }
         let op_id = self.next_op_id.fetch_add(1, Ordering::Relaxed);
         let req = WriteRequest {
             operation_id: op_id,
@@ -450,7 +485,37 @@ impl OpsStaHost {
     }
 }
 
+#[cfg(test)]
 pub fn execute_on_sta(req: &WriteRequest, cancel_requested: &Arc<AtomicBool>) -> WriteResult {
+    execute_on_sta_with_control(req, cancel_requested, None)
+}
+
+fn execute_on_sta_with_control(
+    req: &WriteRequest,
+    cancel_requested: &Arc<AtomicBool>,
+    transfer_control: Option<Arc<TransferControl>>,
+) -> WriteResult {
+    if matches!(req.verb, WriteVerb::Copy | WriteVerb::Move) {
+        let ctrl = transfer_control.unwrap_or_else(|| {
+            let src_dir = req
+                .sources
+                .first()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_string_lossy())
+                .unwrap_or_default();
+            let dst_dir = req
+                .destination
+                .as_ref()
+                .map(|d| d.to_string_lossy())
+                .unwrap_or_default();
+            TransferControl::new(req.verb, src_dir, dst_dir)
+        });
+        if cancel_requested.load(Ordering::Acquire) {
+            ctrl.request_cancel();
+        }
+        return execute_native_transfer(req, &ctrl);
+    }
+
     let mut affected = Vec::new();
     for s in &req.sources {
         if let Some(p) = s.parent()
@@ -526,7 +591,7 @@ unsafe fn run_ifileop(req: &WriteRequest, sink: &IFileOperationProgressSink) -> 
     }
     match req.verb {
         WriteVerb::Recycle => {
-            flags |= FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_NOCONFIRMATION;
+            flags |= FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_NOCONFIRMATION | FOF_SILENT;
         }
         WriteVerb::Copy => {
             if req.rename_on_collision {

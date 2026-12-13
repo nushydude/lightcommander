@@ -64,6 +64,7 @@ LightCommander.exe --select <path_to_file>
 
 ## File Safety
 
+- **Native High-Speed Copy/Move (`src/shell/transfer.rs`)**: Streams files directly over buffered `CreateFileW` / `ReadFile` / `WriteFile` I/O (`4 MiB` sequential buffer + extent pre-allocation + O(1) same-volume `MoveFileExW` renames) with a self-contained themed progress window featuring live throughput, ETA, **Pause/Resume**, **Cancel** (cleanly deleting partial targets), and interactive file conflict resolution (`Replace`, `Keep both`, `Skip`, `Cancel`, apply-to-all)—never opening Windows Explorer copy dialogs.
 - **No silent permanent delete**: `Delete` moves items to the Windows Recycle Bin via `IFileOperation` (`FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD`), checking `NoRecycleFiles` and volume `NukeOnDelete` policies before dispatch. If recycling is unavailable or `Shift+Delete` is pressed, LightCommander prompts explicitly (with `No` focused by default) before deleting directly.
 - **No recursive junction/symlink traversal**: Reparse points and junctions are removed as single links via `RemoveDirectoryW` without descending into targets.
 - **Inline safety**: `New folder` uses `CreateDirectoryW` atomic creation; `Rename` captures `FileIdentity` before opening the inline editor and rejects replaced targets or collisions before moving.

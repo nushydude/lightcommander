@@ -1,0 +1,1076 @@
+use crate::settings::clamp_rect_to_monitor;
+use crate::shell::ops_sta::WriteVerb;
+use crate::shell::transfer::{
+    ConflictDecision, ConflictPrompt, ConflictResolution, TransferControl, TransferPhase,
+    format_eta, format_transfer_bytes, format_transfer_speed,
+};
+use crate::ui::theme::{
+    Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
+};
+use std::cell::Cell;
+use std::sync::{Arc, Once};
+use windows::Win32::Foundation::{FILETIME, HINSTANCE, HWND, LPARAM, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT,
+    DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION,
+    FONT_OUTPUT_PRECISION, FillRect, HBRUSH, HDC, HFONT, HPEN, InvalidateRect, PAINTSTRUCT,
+    PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDCANCEL, IsDialogMessageW, IsWindow,
+    KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT,
+    WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+};
+use windows::core::PCWSTR;
+
+const IDC_PROGRESS_PAUSE: usize = 3101;
+const IDC_PROGRESS_CANCEL: usize = 3102;
+const IDT_PROGRESS_POLL: usize = 1;
+
+const ID_CONFLICT_REPLACE: i32 = 3201;
+const ID_CONFLICT_KEEPBOTH: i32 = 3202;
+const ID_CONFLICT_SKIP: i32 = 3203;
+const ID_CONFLICT_CHECK: usize = 3204;
+const IDC_CONFLICT_TITLE: i32 = 3210;
+const IDC_CONFLICT_SUB: i32 = 3211;
+const BM_GETCHECK_MSG: u32 = 0x00F0;
+const BST_CHECKED_VAL: isize = 1;
+const SS_NOPREFIX_STYLE: u32 = 0x0080;
+
+fn compute_pct(done: u64, total: u64) -> Option<u64> {
+    done.saturating_mul(100)
+        .checked_div(total)
+        .map(|v| v.min(100))
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn scale_px(dip: i32, dpi: u32) -> i32 {
+    (dip * dpi as i32 + 48) / 96
+}
+
+fn make_dialog_font(height: i32, weight: u32) -> HFONT {
+    let face = wide_z("Segoe UI");
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(1),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            CLEARTYPE_QUALITY,
+            0,
+            PCWSTR(face.as_ptr()),
+        )
+    }
+}
+
+fn format_ft_short(ft_u64: u64) -> String {
+    if ft_u64 == 0 {
+        return "Unknown date".to_string();
+    }
+    let ft = FILETIME {
+        dwLowDateTime: ft_u64 as u32,
+        dwHighDateTime: (ft_u64 >> 32) as u32,
+    };
+    let mut local = FILETIME::default();
+    let mut st = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToLocalFileTime(&ft, &mut local).is_ok()
+            && FileTimeToSystemTime(&local, &mut st).is_ok()
+        {
+            let (hour12, ampm) = match st.wHour {
+                0 => (12, "am"),
+                1..=11 => (st.wHour, "am"),
+                12 => (12, "pm"),
+                h => (h - 12, "pm"),
+            };
+            return format!(
+                "{:02}/{:02}/{:04} {}:{:02} {ampm}",
+                st.wDay, st.wMonth, st.wYear, hour12, st.wMinute
+            );
+        }
+    }
+    "Unknown date".to_string()
+}
+
+struct ProgressWndState {
+    control: Arc<TransferControl>,
+    palette: Palette,
+    dpi: u32,
+    brush_page: HBRUSH,
+    brush_track: HBRUSH,
+    brush_accent: HBRUSH,
+    brush_paused: HBRUSH,
+    pen_border: HPEN,
+    font_title: HFONT,
+    font_body: HFONT,
+    font_secondary: HFONT,
+    btn_pause: HWND,
+    btn_cancel: HWND,
+    last_paused: bool,
+    last_title: String,
+}
+
+impl Drop for ProgressWndState {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.brush_page.into());
+            let _ = DeleteObject(self.brush_track.into());
+            let _ = DeleteObject(self.brush_accent.into());
+            let _ = DeleteObject(self.brush_paused.into());
+            let _ = DeleteObject(self.pen_border.into());
+            let _ = DeleteObject(self.font_title.into());
+            let _ = DeleteObject(self.font_body.into());
+            let _ = DeleteObject(self.font_secondary.into());
+        }
+    }
+}
+
+pub struct TransferProgressWindow {
+    hwnd: HWND,
+}
+
+impl TransferProgressWindow {
+    pub fn create(owner: HWND, control: Arc<TransferControl>, palette: Palette) -> Option<Self> {
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).ok()?.into() };
+        let class_name = wide_z("LightCommanderTransferWnd");
+
+        static REG: Once = Once::new();
+        REG.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(transfer_wnd_proc),
+                hInstance: hinst,
+                hIcon: load_app_icon(false),
+                hIconSm: load_app_icon(true),
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                RegisterClassExW(&wc);
+            }
+        });
+
+        let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
+        let win_w = scale_px(470, dpi);
+        let win_h = scale_px(225, dpi);
+
+        let mut owner_rc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(owner, &mut owner_rc);
+        }
+        let raw_x = owner_rc.left + ((owner_rc.right - owner_rc.left) - win_w) / 2;
+        let raw_y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - win_h) / 2;
+        let (x, y, cw, ch) = clamp_rect_to_monitor(raw_x, raw_y, win_w, win_h);
+
+        let snap = control.snapshot();
+        let init_title = match snap.verb {
+            WriteVerb::Move => "Moving… — LightCommander",
+            _ => "Copying… — LightCommander",
+        };
+        let title_w = wide_z(init_title);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+                x,
+                y,
+                cw,
+                ch,
+                Some(owner),
+                None,
+                Some(hinst),
+                None,
+            )
+            .ok()?
+        };
+
+        apply_immersive_dark_titlebar(hwnd, &palette);
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client);
+        }
+        let client_w = client.right - client.left;
+        let client_h = client.bottom - client.top;
+
+        let font_title = make_dialog_font(-scale_px(16, dpi), 600);
+        let font_body = make_dialog_font(-scale_px(13, dpi), 400);
+        let font_secondary = make_dialog_font(-scale_px(12, dpi), 400);
+
+        let pad = scale_px(18, dpi);
+        let btn_w = scale_px(96, dpi);
+        let btn_h = scale_px(30, dpi);
+        let gap = scale_px(10, dpi);
+        let btn_y = client_h - pad - btn_h;
+        let cancel_x = client_w - pad - btn_w;
+        let pause_x = cancel_x - gap - btn_w;
+
+        let btn_cls = wide_z("BUTTON");
+        let pause_lbl = wide_z(if snap.is_paused { "Resume" } else { "Pause" });
+        let cancel_lbl = wide_z("Cancel");
+
+        let btn_pause = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(btn_cls.as_ptr()),
+                PCWSTR(pause_lbl.as_ptr()),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                pause_x,
+                btn_y,
+                btn_w,
+                btn_h,
+                Some(hwnd),
+                Some(HMENU(IDC_PROGRESS_PAUSE as *mut _)),
+                Some(hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        let btn_cancel = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(btn_cls.as_ptr()),
+                PCWSTR(cancel_lbl.as_ptr()),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                cancel_x,
+                btn_y,
+                btn_w,
+                btn_h,
+                Some(hwnd),
+                Some(HMENU(IDC_PROGRESS_CANCEL as *mut _)),
+                Some(hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+
+        let is_dark = palette.kind == ThemeKind::Dark;
+        for b in [btn_pause, btn_cancel] {
+            if !b.is_invalid() {
+                apply_control_theme(b, is_dark);
+                unsafe {
+                    SendMessageW(
+                        b,
+                        WM_SETFONT,
+                        Some(WPARAM(font_body.0 as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+            }
+        }
+
+        let is_paused = snap.is_paused;
+        let paused_rgb = windows::Win32::Foundation::COLORREF(0x002896D2);
+        let state = Box::new(ProgressWndState {
+            control,
+            palette,
+            dpi,
+            brush_page: unsafe { CreateSolidBrush(palette.page) },
+            brush_track: unsafe { CreateSolidBrush(palette.bar) },
+            brush_accent: unsafe { CreateSolidBrush(palette.focus) },
+            brush_paused: unsafe { CreateSolidBrush(paused_rgb) },
+            pen_border: unsafe { CreatePen(PS_SOLID, 1, palette.divider) },
+            font_title,
+            font_body,
+            font_secondary,
+            btn_pause,
+            btn_cancel,
+            last_paused: is_paused,
+            last_title: init_title.to_string(),
+        });
+        let raw_ptr = Box::into_raw(state) as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            SetTimer(Some(hwnd), IDT_PROGRESS_POLL, 65, None);
+        }
+        Some(Self { hwnd })
+    }
+
+    pub fn close(&self) {
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn transfer_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ProgressWndState;
+    match msg {
+        WM_ERASEBKGND => windows::Win32::Foundation::LRESULT(1),
+        WM_CTLCOLORBTN if !ptr.is_null() => {
+            let st = unsafe { &*ptr };
+            unsafe {
+                SetBkColor(HDC(w.0 as *mut _), st.palette.page);
+            }
+            windows::Win32::Foundation::LRESULT(st.brush_page.0 as isize)
+        }
+        WM_TIMER if !ptr.is_null() && w.0 == IDT_PROGRESS_POLL => {
+            let st = unsafe { &mut *ptr };
+            let snap = st.control.snapshot();
+            if snap.is_paused != st.last_paused {
+                st.last_paused = snap.is_paused;
+                let lbl = wide_z(if snap.is_paused { "Resume" } else { "Pause" });
+                unsafe {
+                    let _ = SetWindowTextW(st.btn_pause, PCWSTR(lbl.as_ptr()));
+                }
+            }
+            let verb_noun = if snap.verb == WriteVerb::Move {
+                "Moving"
+            } else {
+                "Copying"
+            };
+            let next_title = if snap.is_cancelled {
+                "Cancelling… — LightCommander".to_string()
+            } else if snap.is_paused {
+                "Paused — LightCommander".to_string()
+            } else if let Some(pct) = compute_pct(snap.bytes_done, snap.bytes_total) {
+                format!("{pct}% — {verb_noun} — LightCommander")
+            } else {
+                format!("{verb_noun}… — LightCommander")
+            };
+            if next_title != st.last_title {
+                st.last_title = next_title.clone();
+                let w_t = wide_z(&next_title);
+                unsafe {
+                    let _ = SetWindowTextW(hwnd, PCWSTR(w_t.as_ptr()));
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_COMMAND if !ptr.is_null() => {
+            let st = unsafe { &*ptr };
+            let id = w.0 & 0xFFFF;
+            if id == IDC_PROGRESS_PAUSE {
+                let paused = st.control.toggle_pause();
+                let lbl = wide_z(if paused { "Resume" } else { "Pause" });
+                unsafe {
+                    let _ = SetWindowTextW(st.btn_pause, PCWSTR(lbl.as_ptr()));
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            } else if id == IDC_PROGRESS_CANCEL {
+                st.control.request_cancel();
+                let lbl = wide_z("Cancelling…");
+                unsafe {
+                    let _ = EnableWindow(st.btn_pause, false);
+                    let _ = EnableWindow(st.btn_cancel, false);
+                    let _ = SetWindowTextW(st.btn_cancel, PCWSTR(lbl.as_ptr()));
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_PAINT if !ptr.is_null() => {
+            let st = unsafe { &*ptr };
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            let w_px = (rc.right - rc.left).max(1);
+            let h_px = (rc.bottom - rc.top).max(1);
+            let mem_dc = unsafe { CreateCompatibleDC(Some(hdc)) };
+            let mem_bmp = unsafe { CreateCompatibleBitmap(hdc, w_px, h_px) };
+            let old_bmp = unsafe { SelectObject(mem_dc, mem_bmp.into()) };
+
+            paint_progress_contents(mem_dc, &rc, st);
+
+            unsafe {
+                let _ = BitBlt(hdc, 0, 0, w_px, h_px, Some(mem_dc), 0, 0, SRCCOPY);
+                SelectObject(mem_dc, old_bmp);
+                let _ = DeleteObject(mem_bmp.into());
+                let _ = DeleteDC(mem_dc);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_CLOSE => {
+            if !ptr.is_null() {
+                let st = unsafe { &*ptr };
+                st.control.request_cancel();
+                unsafe {
+                    let _ = EnableWindow(st.btn_pause, false);
+                    let _ = EnableWindow(st.btn_cancel, false);
+                }
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), IDT_PROGRESS_POLL);
+            }
+            if !ptr.is_null() {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(ptr));
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+fn draw_text_line(
+    hdc: HDC,
+    font: HFONT,
+    color: windows::Win32::Foundation::COLORREF,
+    rect: RECT,
+    text: &str,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    let mut r = rect;
+    let mut w: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let old_f = SelectObject(hdc, font.into());
+        SetTextColor(hdc, color);
+        SetBkMode(hdc, TRANSPARENT);
+        DrawTextW(hdc, &mut w, &mut r, flags | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, old_f);
+    }
+}
+
+fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
+    let dpi = st.dpi;
+    let pad = scale_px(18, dpi);
+    let right = rc.right - pad;
+    let snap = st.control.snapshot();
+
+    unsafe {
+        FillRect(hdc, rc, st.brush_page);
+    }
+
+    let heading = if snap.is_cancelled {
+        "Cancelling…"
+    } else if snap.is_paused {
+        "Paused"
+    } else if snap.phase == TransferPhase::Scanning {
+        if snap.verb == WriteVerb::Move {
+            "Scanning items to move…"
+        } else {
+            "Scanning items to copy…"
+        }
+    } else if snap.verb == WriteVerb::Move {
+        "Moving items…"
+    } else {
+        "Copying items…"
+    };
+
+    let y_title = pad;
+    let pct_w = scale_px(58, dpi);
+    draw_text_line(
+        hdc,
+        st.font_title,
+        st.palette.text,
+        RECT {
+            left: pad,
+            top: y_title,
+            right: right - pct_w,
+            bottom: y_title + scale_px(24, dpi),
+        },
+        heading,
+        DT_LEFT | DT_END_ELLIPSIS,
+    );
+
+    if let Some(pct) = compute_pct(snap.bytes_done, snap.bytes_total) {
+        draw_text_line(
+            hdc,
+            st.font_title,
+            st.palette.focus,
+            RECT {
+                left: right - pct_w,
+                top: y_title,
+                right,
+                bottom: y_title + scale_px(24, dpi),
+            },
+            &format!("{pct}%"),
+            DT_RIGHT,
+        );
+    }
+
+    let y_route = y_title + scale_px(28, dpi);
+    let route = if !snap.source_dir.is_empty() && !snap.dest_dir.is_empty() {
+        format!("From {}  →  {}", snap.source_dir, snap.dest_dir)
+    } else if !snap.dest_dir.is_empty() {
+        format!("To {}", snap.dest_dir)
+    } else {
+        String::new()
+    };
+    if !route.is_empty() {
+        draw_text_line(
+            hdc,
+            st.font_secondary,
+            st.palette.secondary,
+            RECT {
+                left: pad,
+                top: y_route,
+                right,
+                bottom: y_route + scale_px(18, dpi),
+            },
+            &route,
+            DT_LEFT | DT_PATH_ELLIPSIS,
+        );
+    }
+
+    let y_item = y_route + scale_px(22, dpi);
+    let item_txt = if snap.current_item.is_empty() {
+        "Preparing…".to_string()
+    } else {
+        format!("Name: {}", snap.current_item)
+    };
+    draw_text_line(
+        hdc,
+        st.font_body,
+        st.palette.text,
+        RECT {
+            left: pad,
+            top: y_item,
+            right,
+            bottom: y_item + scale_px(20, dpi),
+        },
+        &item_txt,
+        DT_LEFT | DT_END_ELLIPSIS,
+    );
+
+    // Progress track & fill
+    let bar_top = y_item + scale_px(26, dpi);
+    let bar_h = scale_px(12, dpi).max(8);
+    let bar_rc = RECT {
+        left: pad,
+        top: bar_top,
+        right,
+        bottom: bar_top + bar_h,
+    };
+    let rad = scale_px(4, dpi).max(2);
+    unsafe {
+        let old_p = SelectObject(hdc, st.pen_border.into());
+        let old_b = SelectObject(hdc, st.brush_track.into());
+        let _ = RoundRect(
+            hdc,
+            bar_rc.left,
+            bar_rc.top,
+            bar_rc.right,
+            bar_rc.bottom,
+            rad,
+            rad,
+        );
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
+    }
+
+    let track_w = (bar_rc.right - bar_rc.left - 2).max(0);
+    let fill_brush = if snap.is_paused {
+        st.brush_paused
+    } else {
+        st.brush_accent
+    };
+    if let Some(filled) = (track_w as u64)
+        .saturating_mul(snap.bytes_done.min(snap.bytes_total))
+        .checked_div(snap.bytes_total)
+    {
+        let filled = filled as i32;
+        if filled > 0 {
+            let fill_rc = RECT {
+                left: bar_rc.left + 1,
+                top: bar_rc.top + 1,
+                right: (bar_rc.left + 1 + filled).min(bar_rc.right - 1),
+                bottom: bar_rc.bottom - 1,
+            };
+            unsafe {
+                let _ = FillRect(hdc, &fill_rc, fill_brush);
+            }
+        }
+    } else if snap.phase == TransferPhase::Scanning && track_w > 24 {
+        let seg_w = (track_w / 4).max(24);
+        let cycle = (track_w - seg_w).max(1) as u64;
+        let phase_px = ((unsafe { GetTickCount64() } / 25) % cycle) as i32;
+        let fill_rc = RECT {
+            left: bar_rc.left + 1 + phase_px,
+            top: bar_rc.top + 1,
+            right: (bar_rc.left + 1 + phase_px + seg_w).min(bar_rc.right - 1),
+            bottom: bar_rc.bottom - 1,
+        };
+        unsafe {
+            let _ = FillRect(hdc, &fill_rc, fill_brush);
+        }
+    }
+
+    // Telemetry line (bytes, speed, ETA) & items counter
+    let y_stats = bar_rc.bottom + scale_px(10, dpi);
+    let stats_left = if snap.bytes_total > 0 {
+        format!(
+            "{} of {}  •  {}  •  {}",
+            format_transfer_bytes(snap.bytes_done),
+            format_transfer_bytes(snap.bytes_total),
+            format_transfer_speed(snap.speed_bps),
+            if snap.is_paused {
+                "Paused".to_string()
+            } else {
+                format_eta(snap.eta_secs)
+            }
+        )
+    } else {
+        format!("Discovered {} items…", snap.files_total)
+    };
+    let items_w = scale_px(120, dpi);
+    draw_text_line(
+        hdc,
+        st.font_secondary,
+        st.palette.secondary,
+        RECT {
+            left: pad,
+            top: y_stats,
+            right: right - items_w,
+            bottom: y_stats + scale_px(18, dpi),
+        },
+        &stats_left,
+        DT_LEFT | DT_END_ELLIPSIS,
+    );
+    if snap.files_total > 0 {
+        draw_text_line(
+            hdc,
+            st.font_secondary,
+            st.palette.secondary,
+            RECT {
+                left: right - items_w,
+                top: y_stats,
+                right,
+                bottom: y_stats + scale_px(18, dpi),
+            },
+            &format!("{} / {} items", snap.files_done, snap.files_total),
+            DT_RIGHT,
+        );
+    }
+}
+
+struct ConflictDlgState {
+    palette: Palette,
+    brush_page: HBRUSH,
+    chk_all: HWND,
+    done: Cell<bool>,
+    resolution: Cell<ConflictResolution>,
+    apply_all: Cell<bool>,
+}
+
+unsafe extern "system" fn conflict_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ConflictDlgState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+    let st = unsafe { &*ptr };
+    match msg {
+        WM_ERASEBKGND => {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+                FillRect(HDC(w.0 as *mut _), &rc, st.brush_page);
+            }
+            return windows::Win32::Foundation::LRESULT(1);
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = HDC(w.0 as *mut _);
+            let ctrl = HWND(l.0 as *mut _);
+            let id = unsafe { GetDlgCtrlID(ctrl) };
+            let color = if id == IDC_CONFLICT_SUB {
+                st.palette.secondary
+            } else {
+                st.palette.text
+            };
+            unsafe {
+                SetTextColor(hdc, color);
+                SetBkColor(hdc, st.palette.page);
+            }
+            return windows::Win32::Foundation::LRESULT(st.brush_page.0 as isize);
+        }
+        WM_COMMAND => {
+            let id = (w.0 & 0xFFFF) as i32;
+            let checked = unsafe {
+                SendMessageW(st.chk_all, BM_GETCHECK_MSG, None, None).0 == BST_CHECKED_VAL
+            };
+            match id {
+                ID_CONFLICT_REPLACE => {
+                    st.resolution.set(ConflictResolution::Replace);
+                    st.apply_all.set(checked);
+                    st.done.set(true);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+                ID_CONFLICT_KEEPBOTH => {
+                    st.resolution.set(ConflictResolution::KeepBoth);
+                    st.apply_all.set(checked);
+                    st.done.set(true);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+                ID_CONFLICT_SKIP => {
+                    st.resolution.set(ConflictResolution::Skip);
+                    st.apply_all.set(checked);
+                    st.done.set(true);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+                _ if id == IDCANCEL.0 => {
+                    st.resolution.set(ConflictResolution::Cancel);
+                    st.apply_all.set(false);
+                    st.done.set(true);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        WM_CLOSE => {
+            st.resolution.set(ConflictResolution::Cancel);
+            st.apply_all.set(false);
+            st.done.set(true);
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+pub fn show_conflict_dialog(
+    owner: HWND,
+    prompt: &ConflictPrompt,
+    palette: &Palette,
+) -> ConflictDecision {
+    let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
+    let class_name = wide_z("LightCommanderConflictWnd");
+    static REG: Once = Once::new();
+    REG.call_once(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(conflict_dlg_proc),
+            hInstance: hinst,
+            hIcon: load_app_icon(false),
+            hIconSm: load_app_icon(true),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassExW(&wc);
+        }
+    });
+
+    let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
+    let dlg_w = scale_px(490, dpi);
+    let dlg_h = scale_px(268, dpi);
+    let mut owner_rc = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(owner, &mut owner_rc);
+    }
+    let raw_x = owner_rc.left + ((owner_rc.right - owner_rc.left) - dlg_w) / 2;
+    let raw_y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - dlg_h) / 2;
+    let (x, y, cw, ch) = clamp_rect_to_monitor(raw_x, raw_y, dlg_w, dlg_h);
+
+    let title_w = wide_z("File Already Exists — LightCommander");
+    let hwnd = match unsafe {
+        CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            x,
+            y,
+            cw,
+            ch,
+            Some(owner),
+            None,
+            Some(hinst),
+            None,
+        )
+    } {
+        Ok(h) => h,
+        Err(_) => {
+            return ConflictDecision {
+                resolution: ConflictResolution::Cancel,
+                apply_all: false,
+            };
+        }
+    };
+
+    apply_immersive_dark_titlebar(hwnd, palette);
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let client_w = client.right - client.left;
+    let client_h = client.bottom - client.top;
+
+    let brush_page = unsafe { CreateSolidBrush(palette.page) };
+    let font_title = make_dialog_font(-scale_px(15, dpi), 600);
+    let font_body = make_dialog_font(-scale_px(13, dpi), 400);
+    let font_sub = make_dialog_font(-scale_px(12, dpi), 400);
+    let is_dark = palette.kind == ThemeKind::Dark;
+
+    let pad = scale_px(18, dpi);
+    let inner_w = client_w - pad * 2;
+    let static_cls = wide_z("STATIC");
+    let btn_cls = wide_z("BUTTON");
+
+    let mk_static = |id: usize, y_pos: i32, h_px: i32, txt: &str, fnt: HFONT| {
+        let tw = wide_z(txt);
+        let h = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(static_cls.as_ptr()),
+                PCWSTR(tw.as_ptr()),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(SS_NOPREFIX_STYLE),
+                pad,
+                y_pos,
+                inner_w,
+                h_px,
+                Some(hwnd),
+                Some(HMENU(id as *mut _)),
+                Some(hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !h.is_invalid() {
+            unsafe {
+                SendMessageW(h, WM_SETFONT, Some(WPARAM(fnt.0 as usize)), Some(LPARAM(0)));
+            }
+        }
+    };
+
+    let head = format!("A file named \"{}\" already exists.", prompt.file_name);
+    let src_line = format!(
+        "Source: {}  ({})",
+        format_transfer_bytes(prompt.src_size),
+        format_ft_short(prompt.src_modified_ft)
+    );
+    let dst_line = format!(
+        "Destination: {}  ({})",
+        format_transfer_bytes(prompt.dst_size),
+        format_ft_short(prompt.dst_modified_ft)
+    );
+
+    mk_static(
+        IDC_CONFLICT_TITLE as usize,
+        pad,
+        scale_px(24, dpi),
+        &head,
+        font_title,
+    );
+    mk_static(
+        IDC_CONFLICT_SUB as usize,
+        pad + scale_px(28, dpi),
+        scale_px(20, dpi),
+        &prompt.dst_path,
+        font_sub,
+    );
+    mk_static(
+        3212,
+        pad + scale_px(56, dpi),
+        scale_px(20, dpi),
+        &src_line,
+        font_body,
+    );
+    mk_static(
+        3213,
+        pad + scale_px(80, dpi),
+        scale_px(20, dpi),
+        &dst_line,
+        font_body,
+    );
+
+    let chk_txt = wide_z("Do this for all remaining conflicts");
+    let chk_all = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(btn_cls.as_ptr()),
+            PCWSTR(chk_txt.as_ptr()),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            pad,
+            pad + scale_px(114, dpi),
+            inner_w,
+            scale_px(22, dpi),
+            Some(hwnd),
+            Some(HMENU(ID_CONFLICT_CHECK as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    if !chk_all.is_invalid() {
+        apply_control_theme(chk_all, is_dark);
+        unsafe {
+            SendMessageW(
+                chk_all,
+                WM_SETFONT,
+                Some(WPARAM(font_body.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
+    let btn_w = scale_px(100, dpi);
+    let btn_h = scale_px(30, dpi);
+    let gap = scale_px(8, dpi);
+    let btn_y = client_h - pad - btn_h;
+    let total_bw = btn_w * 4 + gap * 3;
+    let start_x = (client_w - pad - total_bw).max(pad);
+
+    let defs = [
+        (ID_CONFLICT_REPLACE, "Replace", true),
+        (ID_CONFLICT_KEEPBOTH, "Keep both", false),
+        (ID_CONFLICT_SKIP, "Skip", false),
+        (IDCANCEL.0, "Cancel", false),
+    ];
+    let mut first_btn = HWND::default();
+    for (i, (id, lbl, is_def)) in defs.iter().enumerate() {
+        let bx = start_x + (i as i32) * (btn_w + gap);
+        let lw = wide_z(lbl);
+        let style = WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(if *is_def {
+                BS_DEFPUSHBUTTON as u32
+            } else {
+                BS_PUSHBUTTON as u32
+            });
+        let b = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(btn_cls.as_ptr()),
+                PCWSTR(lw.as_ptr()),
+                style,
+                bx,
+                btn_y,
+                btn_w,
+                btn_h,
+                Some(hwnd),
+                Some(HMENU(*id as usize as *mut _)),
+                Some(hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !b.is_invalid() {
+            apply_control_theme(b, is_dark);
+            unsafe {
+                SendMessageW(
+                    b,
+                    WM_SETFONT,
+                    Some(WPARAM(font_body.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            if *is_def {
+                first_btn = b;
+            }
+        }
+    }
+
+    let dlg_state = ConflictDlgState {
+        palette: *palette,
+        brush_page,
+        chk_all,
+        done: Cell::new(false),
+        resolution: Cell::new(ConflictResolution::Cancel),
+        apply_all: Cell::new(false),
+    };
+    let owner_was_enabled = unsafe { IsWindowEnabled(owner).as_bool() };
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &dlg_state as *const _ as isize);
+        if owner_was_enabled {
+            let _ = EnableWindow(owner, false);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = SetForegroundWindow(hwnd);
+        if !first_btn.is_invalid() {
+            let _ = SetFocus(Some(first_btn));
+        }
+    }
+
+    let mut msg = MSG::default();
+    while !dlg_state.done.get() {
+        let gm = unsafe { GetMessageW(&mut msg, None, 0, 0).0 };
+        if gm == 0 {
+            unsafe {
+                PostQuitMessage(msg.wParam.0 as i32);
+            }
+            break;
+        }
+        if gm == -1 {
+            break;
+        }
+        if unsafe { IsDialogMessageW(hwnd, &msg).as_bool() } {
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if owner_was_enabled && IsWindow(Some(owner)).as_bool() {
+            let _ = EnableWindow(owner, true);
+            let _ = SetForegroundWindow(owner);
+        }
+        let _ = DestroyWindow(hwnd);
+        let _ = DeleteObject(brush_page.into());
+        let _ = DeleteObject(font_title.into());
+        let _ = DeleteObject(font_body.into());
+        let _ = DeleteObject(font_sub.into());
+    }
+
+    ConflictDecision {
+        resolution: dlg_state.resolution.get(),
+        apply_all: dlg_state.apply_all.get(),
+    }
+}
