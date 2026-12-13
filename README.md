@@ -2,6 +2,20 @@
 
 Portable, self-contained Windows 11 x64 native Win32 file browser written in Rust (`edition = "2024"`, `windows = "0.62"`). Designed for predictable low memory usage, sub-second large-folder usability, non-blocking I/O, first-class **LightPad** and **LightFrame** integration, and native self-updating without relying on Windows File Explorer.
 
+## Screenshots
+
+### Light Mode
+
+![LightCommander Light Mode](docs/screenshots/light-mode.png)
+
+### Dark Mode
+
+![LightCommander Dark Mode](docs/screenshots/dark-mode.png)
+
+## Download
+
+Download the latest portable Windows x64 executable from the [Releases page](https://github.com/nushydude/lightcommander/releases). No installer is required; LightCommander checks for updates automatically in the background and upgrades in place via SHA-256 verified WinHTTP downloads.
+
 ## Build & Verify
 
 ```powershell
