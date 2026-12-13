@@ -43,6 +43,7 @@ const EM_SETSEL_MSG: u32 = 0x00B1;
 const EM_SETCUEBANNER_MSG: u32 = 0x1501;
 const DEFAULT_VISIBLE_ROWS: usize = 8;
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerDialogMode {
     GoTo,
@@ -569,7 +570,7 @@ unsafe extern "system" fn picker_wnd_proc(
             LRESULT(state.gdi.brush_input.0 as isize)
         }
         WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as usize;
+            let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if id == IDC_PICKER_EDIT && code == EN_CHANGE {
                 let text = read_edit_text(state.edit_hwnd);

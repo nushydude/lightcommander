@@ -25,7 +25,6 @@ use windows::core::{BOOL, HRESULT, PCWSTR, Result, implement};
 
 const CF_HDROP_U16: u16 = 15;
 
-pub type DropDispatchFn = Box<dyn Fn(Vec<WidePath>, WidePath, bool)>;
 pub type ResolveDropFolderFn = Box<dyn Fn(Option<usize>) -> Option<WidePath>>;
 pub type DropEligibilityFn = Box<dyn Fn() -> bool>;
 pub type GatedDropDispatchFn =
@@ -53,7 +52,7 @@ impl IDropSource_Impl for LcDropSource_Impl {
 #[implement(IDropTarget)]
 pub struct LcDropTarget {
     listview_hwnd: HWND,
-    eligibility_fn: Option<DropEligibilityFn>,
+    eligibility_fn: DropEligibilityFn,
     resolve_dest: ResolveDropFolderFn,
     on_drop: GatedDropDispatchFn,
     drag_sources: RefCell<Vec<WidePath>>,
@@ -61,24 +60,6 @@ pub struct LcDropTarget {
 }
 
 impl LcDropTarget {
-    pub fn new(
-        listview_hwnd: HWND,
-        resolve_dest: ResolveDropFolderFn,
-        on_drop: DropDispatchFn,
-    ) -> Self {
-        Self {
-            listview_hwnd,
-            eligibility_fn: None,
-            resolve_dest,
-            on_drop: Box::new(move |sources, dest, is_move, _data_obj| {
-                on_drop(sources, dest, is_move);
-                true
-            }),
-            drag_sources: RefCell::new(Vec::new()),
-            highlighted_row: RefCell::new(None),
-        }
-    }
-
     pub fn new_gated(
         listview_hwnd: HWND,
         eligibility_fn: DropEligibilityFn,
@@ -87,7 +68,7 @@ impl LcDropTarget {
     ) -> Self {
         Self {
             listview_hwnd,
-            eligibility_fn: Some(eligibility_fn),
+            eligibility_fn,
             resolve_dest,
             on_drop,
             drag_sources: RefCell::new(Vec::new()),
@@ -128,9 +109,7 @@ impl LcDropTarget {
         pt: &POINTL,
         allowed: DROPEFFECT,
     ) -> (DROPEFFECT, Option<WidePath>) {
-        if let Some(ref elig) = self.eligibility_fn
-            && !elig()
-        {
+        if !(self.eligibility_fn)() {
             self.clear_highlight();
             return (DROPEFFECT_NONE, None);
         }

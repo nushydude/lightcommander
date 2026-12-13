@@ -54,6 +54,18 @@ pub enum Command {
     InstallUpdate,
     SetUpdateChannel(UpdateChannel),
     About,
+    OpenFolderPicker,
+    MoveSelectedTo,
+    CopySelectedTo,
+    ReopenClosedTab,
+    DuplicateTab,
+    RememberFolderSort,
+    ResetFolderSort,
+    OpenTerminalHere,
+    CopyRelativePath,
+    OpenWithDialog,
+    ShowInExplorer,
+    ShowLastTransferFiles,
 }
 
 /// Immutable captured target resolved before any dialog or worker dispatch (SPEC §4).

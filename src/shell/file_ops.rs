@@ -1,16 +1,19 @@
 use crate::fs::drives::{DRIVE_FIXED, is_likely_local_fixed};
 use crate::model::location::WidePath;
 use std::os::windows::process::CommandExt;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_FILES, GetLastError, HANDLE, HWND, WIN32_ERROR,
-};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, WIN32_ERROR};
+#[cfg(test)]
+use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError};
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DeleteFileW,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FindClose, FindFirstFileW, FindNextFileW, GetDriveTypeW, GetFileAttributesW,
-    GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, MoveFileExW, OPEN_EXISTING,
-    RemoveDirectoryW, SetFileAttributesW, WIN32_FIND_DATAW,
+    FILE_SHARE_WRITE, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandle,
+    INVALID_FILE_ATTRIBUTES, MoveFileExW, OPEN_EXISTING,
+};
+#[cfg(test)]
+use windows::Win32::Storage::FileSystem::{
+    DeleteFileW, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW,
+    FindNextFileW, RemoveDirectoryW, SetFileAttributesW, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE,
@@ -237,6 +240,7 @@ pub fn check_recycle_safety(paths: &[WidePath]) -> Result<(), String> {
 
 /// Permanently deletes files, normal directories, and junctions/symlinks using Win32 APIs
 /// without following reparse points into link targets.
+#[cfg(test)]
 pub fn delete_paths_permanently_no_follow(paths: &[WidePath]) -> Result<usize, String> {
     if paths.is_empty() {
         return Err("No items selected.".to_string());
@@ -249,6 +253,7 @@ pub fn delete_paths_permanently_no_follow(paths: &[WidePath]) -> Result<usize, S
     Ok(deleted)
 }
 
+#[cfg(test)]
 fn delete_single_no_follow(path: &WidePath) -> Result<(), String> {
     let ext = path.to_extended_wide_z();
     let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
@@ -288,6 +293,7 @@ fn delete_single_no_follow(path: &WidePath) -> Result<(), String> {
     })
 }
 
+#[cfg(test)]
 fn delete_dir_children_no_follow(dir: &WidePath) -> Result<(), String> {
     let star: [u16; 1] = [b'*' as u16];
     let pattern = dir.join_child(&star).to_extended_wide_z();
@@ -484,9 +490,7 @@ fn relative_windows_path(target: &WidePath, base: &WidePath) -> String {
         .count();
     let mut parts: Vec<&str> =
         Vec::with_capacity((b_segs.len() - common) + (t_segs.len() - common));
-    for _ in common..b_segs.len() {
-        parts.push("..");
-    }
+    parts.extend(std::iter::repeat_n("..", b_segs.len() - common));
     for seg in &t_segs[common..] {
         parts.push(seg);
     }

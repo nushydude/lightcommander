@@ -263,69 +263,6 @@ impl TabState {
     }
 }
 
-/// Shared 16 MiB LRU cache for inactive tab snapshots.
-pub struct InactiveCache {
-    max_bytes: usize,
-    total_bytes: usize,
-    entries: VecDeque<(u64, Arc<DirSnapshot>, usize)>,
-}
-
-impl InactiveCache {
-    pub fn new() -> Self {
-        Self {
-            max_bytes: INACTIVE_CACHE_MAX_BYTES,
-            total_bytes: 0,
-            entries: VecDeque::new(),
-        }
-    }
-
-    pub fn put(&mut self, tab_id: u64, snap: Arc<DirSnapshot>) {
-        self.remove(tab_id);
-        let bytes = snap.memory_bytes();
-        if bytes > self.max_bytes {
-            return;
-        }
-        while self.total_bytes + bytes > self.max_bytes {
-            if let Some((_, _, evicted_bytes)) = self.entries.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
-            } else {
-                break;
-            }
-        }
-        self.total_bytes += bytes;
-        self.entries.push_back((tab_id, snap, bytes));
-    }
-
-    pub fn take(&mut self, tab_id: u64) -> Option<Arc<DirSnapshot>> {
-        if let Some(pos) = self.entries.iter().position(|(id, _, _)| *id == tab_id) {
-            let (_, snap, bytes) = self.entries.remove(pos)?;
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-            Some(snap)
-        } else {
-            None
-        }
-    }
-
-    pub fn remove(&mut self, tab_id: u64) {
-        if let Some(pos) = self.entries.iter().position(|(id, _, _)| *id == tab_id)
-            && let Some((_, _, bytes)) = self.entries.remove(pos)
-        {
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn total_bytes(&self) -> usize {
-        self.total_bytes
-    }
-}
-
-impl Default for InactiveCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Shared 16 MiB LRU cache owning inactive `CommittedView` instances directly (AUD-005).
 pub struct InactiveViewCache {
     max_bytes: usize,
@@ -381,10 +318,12 @@ impl InactiveViewCache {
         }
     }
 
+    #[cfg(test)]
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
     }
 
+    #[cfg(test)]
     pub fn contains(&self, tab_id: u64) -> bool {
         self.entries.iter().any(|(id, _, _)| *id == tab_id)
     }
@@ -477,32 +416,6 @@ mod tests {
         assert_eq!(tab.history.len(), 12);
         assert_eq!(tab.history_cursor, Some(11));
         assert!(!tab.can_go_forward());
-    }
-
-    #[test]
-    fn inactive_cache_evicts_lru_within_16_mib() {
-        let mut cache = InactiveCache::new();
-        for tab_id in 1..=20u64 {
-            let mut snap = DirSnapshot::new(Arc::new(WidePath::from_str_lossless(r"C:\Big")));
-            for i in 0..25_000 {
-                let name: Vec<u16> = format!("entry_{i:06}.txt").encode_utf16().collect();
-                let off = snap.name_arena.len() as u32;
-                snap.name_arena.extend_from_slice(&name);
-                snap.entries.push(EntryRecord {
-                    name_offset: off,
-                    name_len: name.len() as u16,
-                    ext_offset: compute_ext_offset(&name, false),
-                    attrs: 0x80,
-                    reparse_tag: 0,
-                    size: 10,
-                    modified_ft: 1,
-                });
-            }
-            cache.put(tab_id, Arc::new(snap));
-            assert!(cache.total_bytes() <= INACTIVE_CACHE_MAX_BYTES);
-        }
-        assert!(cache.take(1).is_none());
-        assert!(cache.take(20).is_some());
     }
 
     #[test]
