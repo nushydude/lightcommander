@@ -48,6 +48,18 @@ LightCommander.exe --select <path_to_file>
 - **Everything** (`More -> Everything settings…`, `Ctrl+Shift+F`): Lazy-discovered on demand (zero work at launch) and configurable between Auto, Custom executable, or Disabled.
 - **Native Properties (`Alt+Enter`)**: Self-contained themed Properties dialog showing metadata, timestamps, attributes, reparse status, non-following folder size calculation, clipboard path copy, and quick launch into LightPad/LightFrame—never opening Windows File Explorer.
 
+## Default File Explorer (Per-User, Reversible)
+
+- **In-app dialog (`More -> Default File Explorer…`)**: Registers LightCommander per-user under `HKCU\Software\Classes` for folders (`Directory`), drives (`Drive`), and optionally `Win+E`, saves a pre-change rollback snapshot to `%LocalAppData%\LightCommander\default-explorer-backup.json`, and lets you choose whether external opens reuse an existing window as a new tab.
+- **CLI flags**:
+  - `LightCommander.exe --register-default-explorer` (add `--no-win-e` to keep Windows Explorer on `Win+E`)
+  - `LightCommander.exe --restore-default-explorer` (add `--force` to clean overrides even without a backup file)
+  - `LightCommander.exe --shell-open [target]` (handles shell invocations, falling back to `explorer.exe` for virtual shell folders such as Control Panel or Recycle Bin)
+- **Standalone PowerShell scripts** (work even if the executable was moved or deleted):
+  - Set default: `.\scripts\set-default-explorer.ps1` (supports `-ExePath`, `-SkipWinE`, `-Status`)
+  - Roll back: `.\scripts\restore-default-explorer.ps1` (supports `-Force`, `-Status`)
+- **Windows scope**: Virtual shell locations (Control Panel, Recycle Bin, Network), app Open/Save file dialogs, and apps that explicitly spawn `explorer.exe` remain handled by Windows.
+
 ## Automatic Updates
 
 - **Deferred startup check**: Checks GitHub Releases (`nushydude/lightcommander`) 8 seconds after launch in the background (zero startup cost; skipped during benchmark/test runs).
