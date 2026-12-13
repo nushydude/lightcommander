@@ -63,6 +63,16 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderViewMode {
+    #[default]
+    Detailed,
+    List,
+    SmallIcons,
+    Thumbnails,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -73,6 +83,7 @@ pub struct Settings {
     pub nav_pane_visible: bool,
     pub nav_pane_width_dip: i32,
     pub compact_rows: bool,
+    pub view_mode: FolderViewMode,
     pub show_hidden: bool,
     pub col_widths_dip: [i32; 4],
     pub default_sort: SortSpec,
@@ -101,6 +112,7 @@ impl Default for Settings {
             nav_pane_visible: true,
             nav_pane_width_dip: 212,
             compact_rows: false,
+            view_mode: FolderViewMode::Detailed,
             show_hidden: false,
             col_widths_dip: [320, 190, 175, 110],
             default_sort: SortSpec {
@@ -128,6 +140,7 @@ pub struct DirtyFields {
     pub nav_pane_visible: bool,
     pub nav_pane_width_dip: bool,
     pub compact_rows: bool,
+    pub view_mode: bool,
     pub show_hidden: bool,
     pub col_widths_dip: bool,
     pub default_sort: bool,
@@ -146,6 +159,7 @@ impl DirtyFields {
             || self.nav_pane_visible
             || self.nav_pane_width_dip
             || self.compact_rows
+            || self.view_mode
             || self.show_hidden
             || self.col_widths_dip
             || self.default_sort
@@ -314,6 +328,9 @@ pub fn save_settings_merged(
     }
     if dirty.compact_rows {
         base.compact_rows = local.compact_rows;
+    }
+    if dirty.view_mode {
+        base.view_mode = local.view_mode;
     }
     if dirty.show_hidden {
         base.show_hidden = local.show_hidden;
@@ -505,6 +522,25 @@ mod tests {
         );
         assert!(!after.settings.open_external_in_existing_window);
         assert!(!after.settings.search_use_everything_index);
+        assert_eq!(after.settings.view_mode, FolderViewMode::Detailed);
+
+        let local_view = Settings {
+            view_mode: FolderViewMode::Thumbnails,
+            ..Default::default()
+        };
+        save_settings_merged(
+            &p,
+            &local_view,
+            DirtyFields {
+                view_mode: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after_view = load_settings(Some(p.clone()));
+        assert_eq!(after_view.settings.view_mode, FolderViewMode::Thumbnails);
+        assert!(after_view.settings.compact_rows);
+        assert!(after_view.settings.show_hidden);
 
         let _ = fs::remove_dir_all(&dir);
     }

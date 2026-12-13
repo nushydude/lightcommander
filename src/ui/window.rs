@@ -1,8 +1,10 @@
 use crate::fs::drives::{
-    DriveInfo, KnownFolderSeed, default_startup_downloads, default_user_profile,
+    DriveInfo, KnownFolderSeed, default_startup_downloads, default_user_profile, eject_allowed,
+    merge_drive_lists, query_default_pinned_folders, same_drive_letter,
 };
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::FakeMode;
+use crate::fs::thumbs::{THUMB_EDGE, thumbnail_candidate};
 use crate::fs::watcher::DirWatcher;
 use crate::jobs::{
     AddressProbeResult, IconCache, JobEvent, JobRuntime, SearchEvent, SearchTask, WM_APP_WAKE,
@@ -24,8 +26,8 @@ use crate::model::tab::{
     MAX_CLOSED_TABS, MAX_HISTORY_SELECTION_KEYS, NavError, PendingNav, SearchBackend, TabState,
 };
 use crate::settings::{
-    DirtyFields, EverythingMode, PinEntry, Settings, clamp_rect_to_monitor, clear_folder_sort,
-    get_folder_sort, load_settings, save_settings_merged, set_folder_sort,
+    DirtyFields, EverythingMode, FolderViewMode, PinEntry, Settings, clamp_rect_to_monitor,
+    clear_folder_sort, get_folder_sort, load_settings, save_settings_merged, set_folder_sort,
 };
 use crate::shell::clipboard::{
     has_clipboard_files, notify_ole_paste_succeeded, read_clipboard_files,
@@ -37,7 +39,7 @@ use crate::shell::companions::{
 };
 use crate::shell::default_explorer::{
     MAIN_WND_CLASS_NAME, PROP_IS_BENCH_OR_TEST, decode_external_open_copydata,
-    inspect_default_explorer_status,
+    decode_unpin_copydata, inspect_default_explorer_status,
 };
 use crate::shell::dnd::{LcDropTarget, start_shell_drag};
 use crate::shell::everything::{launch_everything_for_dir, resolve_everything_exe};
@@ -77,6 +79,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_END_ELLIPSIS, DT_LEFT,
@@ -97,11 +100,11 @@ use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Controls::{
     LVHITTESTINFO, LVIR_LABEL, LVM_GETSUBITEMRECT, LVM_HITTEST, LVN_BEGINDRAG, LVN_COLUMNCLICK,
     LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ODCACHEHINT, LVN_ODFINDITEMW,
-    LVN_ODSTATECHANGED, NM_CUSTOMDRAW, NM_RCLICK, NMHDR, NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW,
-    NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, NMTREEVIEWW, NMTVCUSTOMDRAW, TOOLTIPS_CLASSW,
-    TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW, TTTOOLINFOW,
-    TVHITTESTINFO, TVHT_ONITEMBUTTON, TVM_HITTEST, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
-    TVN_SELCHANGEDW,
+    LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_RCLICK, NMHDR, NMLISTVIEW, NMLVCACHEHINT,
+    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, NMTREEVIEWW, NMTVCUSTOMDRAW,
+    TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW,
+    TTM_UPDATETIPTEXTW, TTTOOLINFOW, TVC_BYMOUSE, TVHITTESTINFO, TVHT_ONITEMBUTTON, TVM_HITTEST,
+    TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
@@ -145,6 +148,8 @@ const WM_APP_DEFER_INIT: u32 = WM_APP + 15;
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 16;
 const WM_APP_UPDATE_INSTALLED: u32 = WM_APP + 17;
 const WM_APP_DRAIN_DEFERRED: u32 = WM_APP + 18;
+const WM_APP_JUMPLIST: u32 = WM_APP + 19;
+const WM_APP_UNPIN: u32 = WM_APP + 20;
 
 const MAX_RECENT_DESTINATIONS: usize = 32;
 
@@ -169,6 +174,11 @@ const IDM_SORT_FOLDER: u32 = 12_009;
 const IDM_VIEW_NAVPANE: u32 = 12_101;
 const IDM_VIEW_HIDDEN: u32 = 12_102;
 const IDM_VIEW_COMPACT: u32 = 12_103;
+const IDM_VIEW_DETAILS: u32 = 12_104;
+const IDM_VIEW_LIST: u32 = 12_105;
+const IDM_VIEW_SMALL: u32 = 12_106;
+const IDM_VIEW_THUMBS: u32 = 12_107;
+const IDM_CMD_EJECT: u32 = 12_257;
 const IDM_CMD_NEWFOLDER: u32 = 12_201;
 const IDM_CMD_CUT: u32 = 12_202;
 const IDM_CMD_COPY: u32 = 12_203;
@@ -248,6 +258,7 @@ pub struct LaunchOptions {
     pub theme_override: Option<ThemeKind>,
     pub size_override: Option<(i32, i32)>,
     pub relaunch: bool,
+    pub shell_integrations: bool,
 }
 
 #[derive(Clone)]
@@ -408,6 +419,7 @@ enum DeferredUiAction {
         select_item: bool,
     },
     ConfigureDefaultExplorer,
+    ConfirmEject(WidePath),
 }
 
 struct WindowInner {
@@ -489,6 +501,15 @@ struct WindowInner {
     status_banner_notice: Option<String>,
     deferred_ui: Option<DeferredUiAction>,
     pending_sync: PendingWinSync,
+    drives: Vec<DriveInfo>,
+    shell_integrations: bool,
+    last_pin_click: Option<(usize, Instant)>,
+    jump_list_posted: bool,
+    jump_list_again: bool,
+    jump_list_at: Option<Instant>,
+    eject_busy: bool,
+    thumb_pending: HashSet<String>,
+    thumb_failed: HashSet<String>,
 }
 
 pub struct AppWindow {
@@ -587,7 +608,8 @@ impl AppWindow {
             settings.show_hidden,
         );
 
-        let listview = ListViewController::create(hwnd, hinst, dpi.row_h, dpi.dpi);
+        let mut listview = ListViewController::create(hwnd, hinst, dpi.row_h, dpi.dpi);
+        listview.set_view_mode(settings.view_mode, dpi.dpi);
         listview.apply_theme(&theme);
         let mut treeview = TreeViewController::create(hwnd, hinst, dpi.row_h);
         treeview.apply_theme(&theme, dpi.row_h);
@@ -723,6 +745,15 @@ impl AppWindow {
             status_banner_notice: loaded.notice,
             deferred_ui: None,
             pending_sync: PendingWinSync::default(),
+            drives: Vec::new(),
+            shell_integrations: opts.shell_integrations,
+            last_pin_click: None,
+            jump_list_posted: false,
+            jump_list_again: false,
+            jump_list_at: None,
+            eject_busy: false,
+            thumb_pending: HashSet::new(),
+            thumb_failed: HashSet::new(),
         }));
 
         let raw_ptr = Rc::into_raw(Rc::clone(&state)) as isize;
@@ -1703,6 +1734,8 @@ impl WindowInner {
         }
         tab.nav_gen += 1;
         let nav_gen = tab.nav_gen;
+        self.thumb_pending.clear();
+        self.thumb_failed.clear();
         let tab_id = tab.tab_id;
         let focus_was_in_list = unsafe { GetFocus() == self.listview.hwnd };
 
@@ -1791,6 +1824,26 @@ impl WindowInner {
             JobEvent::DrivesLoaded(drives) => {
                 self.handle_drives_loaded(drives);
             }
+            JobEvent::ThumbnailReady {
+                tab_id,
+                nav_gen,
+                key,
+                width,
+                height,
+                pixels,
+            } => {
+                self.handle_thumbnail_ready(
+                    tab_id,
+                    nav_gen,
+                    &key,
+                    width,
+                    height,
+                    pixels.as_deref(),
+                );
+            }
+            JobEvent::EjectFinished { root, message } => {
+                self.handle_eject_finished(&root, message.as_deref());
+            }
             JobEvent::TreeChildren(res) => {
                 self.treeview.handle_children_loaded(res);
             }
@@ -1816,10 +1869,197 @@ impl WindowInner {
         self.dirty_settings.pins = true;
         let pins = self.settings.pins.clone();
         self.treeview.set_pins(&pins);
+        self.schedule_jump_list(true);
     }
 
     fn handle_drives_loaded(&mut self, drives: Vec<DriveInfo>) {
-        self.treeview.set_drives(&drives);
+        self.drives = merge_drive_lists(&self.drives, &drives);
+        self.treeview.set_drives(&self.drives);
+        self.listview.set_drives(self.drives.clone());
+        if matches!(self.active_tab().visible_location(), Location::ThisPc) {
+            self.pending_sync.repaint_lv = true;
+        }
+        self.schedule_jump_list(true);
+    }
+
+    fn schedule_jump_list(&mut self, immediate: bool) {
+        if !self.shell_integrations {
+            return;
+        }
+        let now = Instant::now();
+        if !immediate
+            && self
+                .jump_list_at
+                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(2_000))
+        {
+            return;
+        }
+        if self.jump_list_posted {
+            self.jump_list_again = true;
+            return;
+        }
+        self.jump_list_posted = true;
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_APP_JUMPLIST, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn apply_jump_list_removals(&mut self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let before = self.settings.pins.len();
+        self.settings.pins.retain(|pin| {
+            !paths
+                .iter()
+                .any(|gone| crate::shell::jumplist::paths_equal_jump(&pin.path, gone))
+        });
+        if self.settings.pins.len() == before {
+            return;
+        }
+        self.settings.pins_seeded = true;
+        self.dirty_settings.pins = true;
+        let pins = self.settings.pins.clone();
+        self.treeview.set_pins(&pins);
+        self.pending_sync.repaint_tv = true;
+        let _ = save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings);
+    }
+
+    fn request_visible_thumbnails(&mut self) {
+        if self.settings.view_mode != FolderViewMode::Thumbnails {
+            return;
+        }
+        let total = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .map(|view| view.ordered_indices.len())
+            .unwrap_or(0);
+        let range = self.listview.visible_row_end(total);
+        let candidates = {
+            let Some(view) = self.active_tab().committed.as_ref() else {
+                return;
+            };
+            if !matches!(view.location, Location::FsPath(_)) {
+                return;
+            }
+            let mut found = Vec::new();
+            for row in range {
+                if found.len() >= 24 {
+                    break;
+                }
+                let Some(ei) = view.entry_index_at_row(row) else {
+                    continue;
+                };
+                let rec = &view.snapshot.entries[ei];
+                if rec.is_dir() {
+                    continue;
+                }
+                let ext = String::from_utf16_lossy(view.snapshot.ext_slice(ei));
+                if !thumbnail_candidate(&ext, rec.size) {
+                    continue;
+                }
+                let path = view.snapshot.entry_full_path(ei);
+                let key = path.to_string_lossy().to_ascii_lowercase();
+                found.push((key, path));
+            }
+            found
+        };
+        let mut want = Vec::new();
+        for (key, path) in candidates {
+            if want.len() >= 16 {
+                break;
+            }
+            if self.thumb_failed.contains(&key) || self.listview.has_thumbnail(&key) {
+                continue;
+            }
+            want.push((key, path));
+        }
+        let next: HashSet<String> = want.iter().map(|(key, _)| key.clone()).collect();
+        if next == self.thumb_pending {
+            return;
+        }
+        self.thumb_pending = next;
+        if want.is_empty() {
+            return;
+        }
+        let tab_id = self.active_tab().tab_id;
+        let nav_gen = self.active_tab().nav_gen;
+        self.jobs.request_thumbnails(tab_id, nav_gen, want);
+    }
+
+    fn handle_thumbnail_ready(
+        &mut self,
+        tab_id: u64,
+        nav_gen: u64,
+        key: &str,
+        width: u32,
+        height: u32,
+        pixels: Option<&[u8]>,
+    ) {
+        let current = self.active_tab().committed.as_ref().is_some_and(|_| {
+            self.active_tab().tab_id == tab_id && self.active_tab().nav_gen == nav_gen
+        });
+        if current {
+            self.thumb_pending.remove(key);
+        }
+        let installed = pixels.is_some_and(|px| {
+            width <= THUMB_EDGE
+                && height <= THUMB_EDGE
+                && self.listview.install_thumbnail(key, width, height, px)
+        });
+        if current && !installed {
+            self.thumb_failed.insert(key.to_string());
+        }
+        if installed {
+            self.pending_sync.repaint_lv = true;
+        }
+        if current {
+            self.request_visible_thumbnails();
+        }
+    }
+
+    fn handle_eject_finished(&mut self, root: &WidePath, message: Option<&str>) {
+        self.eject_busy = false;
+        if let Some(message) = message {
+            self.status_banner_notice = Some(message.to_string());
+        } else {
+            let letter = crate::fs::drives::drive_letter(root).unwrap_or('?');
+            self.status_banner_notice = Some(format!("Ejected {letter}:"));
+            self.jobs.spawn_drives_discovery();
+            let on_drive = self
+                .active_tab()
+                .visible_location()
+                .as_fs_path()
+                .is_some_and(|path| {
+                    path.is_same_or_descendant_of(root) || same_drive_letter(path, root)
+                });
+            if on_drive {
+                let active = self.active_tab;
+                self.start_navigation(active, Location::ThisPc, None, None);
+            }
+        }
+        self.layout_children();
+        self.pending_sync.repaint_main = true;
+    }
+
+    fn queue_eject(&mut self, root: WidePath) {
+        if self.eject_busy || self.deferred_ui.is_some() {
+            return;
+        }
+        self.deferred_ui = Some(DeferredUiAction::ConfirmEject(root));
+    }
+
+    fn note_pin_click(&mut self, index: usize) -> bool {
+        let now = Instant::now();
+        if let Some((prev, at)) = self.last_pin_click
+            && prev == index
+            && now.duration_since(at) < Duration::from_millis(400)
+        {
+            return false;
+        }
+        self.last_pin_click = Some((index, now));
+        true
     }
 
     fn handle_watcher_dirty(&mut self, path: &WidePath) {
@@ -3199,6 +3439,18 @@ impl WindowInner {
                 self.treeview.apply_theme(&self.theme, self.dpi.row_h);
                 self.layout_children();
             }
+            Command::SetFolderView(mode) => {
+                if self.settings.view_mode != mode {
+                    self.settings.view_mode = mode;
+                    self.dirty_settings.view_mode = true;
+                    let dpi = self.dpi.dpi;
+                    self.listview.set_view_mode(mode, dpi);
+                    self.pending_sync.repaint_lv = true;
+                    if mode == FolderViewMode::Thumbnails {
+                        self.request_visible_thumbnails();
+                    }
+                }
+            }
             Command::SortBy(col) => {
                 let fs_path = self.active_tab().visible_location().as_fs_path().cloned();
                 let mut applied_sort = None;
@@ -4244,6 +4496,7 @@ impl WindowInner {
         self.treeview.set_pins(&pins);
         self.pending_sync.repaint_tv = true;
         let _ = save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings);
+        self.schedule_jump_list(true);
     }
 
     fn toggle_pin_path(&mut self, target_path: &WidePath) {
@@ -5218,6 +5471,25 @@ impl WindowInner {
         }
     }
 
+    fn view_mode_menu_items(&self) -> Vec<PopupMenuEntry> {
+        let mode = self.settings.view_mode;
+        vec![
+            PopupMenuItem::new(IDM_VIEW_DETAILS, "Details")
+                .checked(mode == FolderViewMode::Detailed)
+                .into(),
+            PopupMenuItem::new(IDM_VIEW_LIST, "List")
+                .checked(mode == FolderViewMode::List)
+                .into(),
+            PopupMenuItem::new(IDM_VIEW_SMALL, "Small icons")
+                .checked(mode == FolderViewMode::SmallIcons)
+                .into(),
+            PopupMenuItem::new(IDM_VIEW_THUMBS, "Thumbnails")
+                .checked(mode == FolderViewMode::Thumbnails)
+                .into(),
+            PopupMenuEntry::separator(),
+        ]
+    }
+
     fn prepare_view_menu(&mut self) {
         let sort = self
             .active_tab()
@@ -5230,7 +5502,8 @@ impl WindowInner {
         let is_remembered = fs_path
             .as_ref()
             .is_some_and(|wp| get_folder_sort(&self.settings, wp).is_some());
-        let items = vec![
+        let mut items = self.view_mode_menu_items();
+        items.extend([
             PopupMenuItem::new(IDM_VIEW_NAVPANE, "Navigation pane\tAlt+N")
                 .checked(self.settings.nav_pane_visible)
                 .into(),
@@ -5248,7 +5521,7 @@ impl WindowInner {
             PopupMenuItem::new(IDM_SORT_RESET, "Reset folder sort to default")
                 .enabled(has_fs && is_remembered)
                 .into(),
-        ];
+        ]);
         let pt = button_menu_pt(self.hwnd, &self.chrome, ChromeTarget::CmdView);
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
             items,
@@ -5356,6 +5629,7 @@ impl WindowInner {
             );
         }
         if ov.view_in_more {
+            items.extend(self.view_mode_menu_items());
             items.push(
                 PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items")
                     .checked(self.settings.show_hidden)
@@ -5590,6 +5864,19 @@ impl WindowInner {
                         .into(),
                     );
                 }
+                if matches!(self.active_tab().visible_location(), Location::ThisPc)
+                    && let Some((true, ref fp)) = focused_target
+                    && self
+                        .drives
+                        .iter()
+                        .any(|drive| same_drive_letter(fp, &drive.root) && eject_allowed(drive))
+                {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_EJECT, "Eject")
+                            .glyph(0xE8FB)
+                            .into(),
+                    );
+                }
                 if lf_avail {
                     items.push(
                         PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open folder in LightFrame")
@@ -5748,6 +6035,7 @@ impl WindowInner {
                     .into(),
             );
             items.push(PopupMenuEntry::separator());
+            items.extend(self.view_mode_menu_items());
             items.push(
                 PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items")
                     .checked(self.settings.show_hidden)
@@ -5926,6 +6214,18 @@ impl WindowInner {
                     }
                     .into(),
                 ];
+                if path.as_slice().len() <= 3
+                    && self
+                        .drives
+                        .iter()
+                        .any(|drive| same_drive_letter(&path, &drive.root) && eject_allowed(drive))
+                {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_EJECT, "Eject")
+                            .glyph(0xE8FB)
+                            .into(),
+                    );
+                }
                 if lf_avail {
                     items.push(
                         PopupMenuItem::new(IDM_TREE_LIGHTFRAME, "Open folder in LightFrame")
@@ -6002,6 +6302,16 @@ impl WindowInner {
                 IDM_VIEW_NAVPANE => self.execute_command(Command::ToggleNavPane),
                 IDM_VIEW_HIDDEN => self.execute_command(Command::ToggleHidden),
                 IDM_VIEW_COMPACT => self.execute_command(Command::ToggleCompactRows),
+                IDM_VIEW_DETAILS => {
+                    self.execute_command(Command::SetFolderView(FolderViewMode::Detailed))
+                }
+                IDM_VIEW_LIST => self.execute_command(Command::SetFolderView(FolderViewMode::List)),
+                IDM_VIEW_SMALL => {
+                    self.execute_command(Command::SetFolderView(FolderViewMode::SmallIcons))
+                }
+                IDM_VIEW_THUMBS => {
+                    self.execute_command(Command::SetFolderView(FolderViewMode::Thumbnails))
+                }
                 IDM_SORT_REMEMBER => self.execute_command(Command::RememberFolderSort),
                 IDM_SORT_RESET => self.execute_command(Command::ResetFolderSort),
                 _ => {}
@@ -6142,6 +6452,11 @@ impl WindowInner {
                         self.deferred_ui = Some(DeferredUiAction::ShowProperties(p));
                     }
                 }
+                IDM_CMD_EJECT => {
+                    if let Some(p) = pin_path {
+                        self.queue_eject(p);
+                    }
+                }
                 _ => {}
             },
         }
@@ -6194,6 +6509,21 @@ impl WindowInner {
             IDM_SORT_FOLDER => self.execute_command(Command::SortBy(SortColumn::Folder)),
             IDM_VIEW_HIDDEN => self.execute_command(Command::ToggleHidden),
             IDM_VIEW_COMPACT => self.execute_command(Command::ToggleCompactRows),
+            IDM_VIEW_DETAILS => {
+                self.execute_command(Command::SetFolderView(FolderViewMode::Detailed))
+            }
+            IDM_VIEW_LIST => self.execute_command(Command::SetFolderView(FolderViewMode::List)),
+            IDM_VIEW_SMALL => {
+                self.execute_command(Command::SetFolderView(FolderViewMode::SmallIcons))
+            }
+            IDM_VIEW_THUMBS => {
+                self.execute_command(Command::SetFolderView(FolderViewMode::Thumbnails))
+            }
+            IDM_CMD_EJECT => {
+                if let Some((_, path)) = self.focused_row_target() {
+                    self.queue_eject(path);
+                }
+            }
             _ => {}
         }
     }
@@ -7492,6 +7822,37 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     inner.pending_sync.repaint_main = true;
                 }
             }
+            DeferredUiAction::ConfirmEject(root) => {
+                let _guard = ModalPromptGuard::enter(state);
+                let label = {
+                    let inner = state.borrow();
+                    inner
+                        .drives
+                        .iter()
+                        .find(|drive| same_drive_letter(&root, &drive.root))
+                        .map(|drive| drive.list_name())
+                        .unwrap_or_else(|| root.display_name())
+                };
+                let prompt = format!("Eject {label}?\n\nClose files on this drive first.");
+                let t: Vec<u16> = "Eject drive\0".encode_utf16().collect();
+                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
+                let res = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(m.as_ptr()),
+                        PCWSTR(t.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                drop(_guard);
+                if res == IDYES {
+                    let mut inner = state.borrow_mut();
+                    if !inner.eject_busy {
+                        inner.eject_busy = true;
+                        inner.jobs.spawn_eject(root);
+                    }
+                }
+            }
         }
         flush_win_sync(state);
     }
@@ -7554,6 +7915,13 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 return LRESULT(0);
             }
             let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            if let Some(path) = decode_unpin_copydata(cds) {
+                let Ok(mut inner) = state.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                inner.apply_jump_list_removals(&[path]);
+                return LRESULT(1);
+            }
             let Some((opt_loc, select_key)) = decode_external_open_copydata(cds) else {
                 return LRESULT(0);
             };
@@ -7583,6 +7951,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 inner.window_active = active;
                 inner.pending_sync.repaint_lv = true;
                 inner.pending_sync.repaint_main = true;
+                if active {
+                    inner.schedule_jump_list(false);
+                }
             }
             flush_win_sync(&state);
         }
@@ -8266,6 +8637,43 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             flush_win_sync(&state);
             return LRESULT(0);
         }
+        WM_APP_UNPIN => {
+            let index = wparam.0;
+            state.borrow_mut().remove_pin_at(index);
+            flush_win_sync(&state);
+            return LRESULT(0);
+        }
+        WM_APP_JUMPLIST => {
+            let (exe, pins, drives, again) = {
+                let mut inner = state.borrow_mut();
+                inner.jump_list_posted = false;
+                let again = inner.jump_list_again;
+                inner.jump_list_again = false;
+                inner.jump_list_at = Some(Instant::now());
+                let exe = std::env::current_exe().ok().map(|path| {
+                    crate::model::location::WidePath::from_os_str(path.as_os_str()).to_wide_z()
+                });
+                (
+                    exe,
+                    inner.settings.pins.clone(),
+                    inner.drives.clone(),
+                    again,
+                )
+            };
+            if let Some(exe) = exe {
+                let folders = query_default_pinned_folders();
+                if let Ok(removed) =
+                    crate::shell::jumplist::commit_jump_list(&exe, &pins, &drives, &folders)
+                {
+                    state.borrow_mut().apply_jump_list_removals(&removed);
+                }
+            }
+            if again {
+                state.borrow_mut().schedule_jump_list(true);
+            }
+            flush_win_sync(&state);
+            return LRESULT(0);
+        }
         WM_APP_DEFER_INIT => {
             let lv_hwnd = {
                 let mut inner = state.borrow_mut();
@@ -8477,6 +8885,17 @@ unsafe fn handle_treeview_notify(
             if (ht.flags & TVHT_ONITEMBUTTON) != Default::default() {
                 return LRESULT(0);
             }
+            if nmtv.action == TVC_BYMOUSE
+                && let Some(index) = inner.treeview.pin_index_at_point(pt.x, pt.y)
+            {
+                if inner.note_pin_click(index) {
+                    let hwnd = inner.hwnd;
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_APP_UNPIN, WPARAM(index), LPARAM(0));
+                    }
+                }
+                return LRESULT(0);
+            }
 
             let hitem = nmtv.itemNew.hItem.0;
             let Some(meta) = inner.treeview.node_by_hitem(hitem).cloned() else {
@@ -8500,6 +8919,25 @@ unsafe fn handle_treeview_notify(
                     offset,
                 } => {
                     inner.jobs.spawn_tree_children(parent_id, dir, offset);
+                }
+            }
+            LRESULT(0)
+        }
+        NM_CLICK => {
+            let Ok(mut inner) = state.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(inner.treeview.hwnd, &mut pt);
+            }
+            if let Some(index) = inner.treeview.pin_index_at_point(pt.x, pt.y)
+                && inner.note_pin_click(index)
+            {
+                let hwnd = inner.hwnd;
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_UNPIN, WPARAM(index), LPARAM(0));
                 }
             }
             LRESULT(0)
@@ -8550,16 +8988,19 @@ unsafe fn handle_listview_notify(
             };
             let dpi = inner.dpi.dpi;
             let jobs = Rc::clone(&inner.jobs);
-            let WindowInner {
-                ref mut listview,
-                ref tabs,
-                active_tab,
-                ref icon_cache,
-                ..
-            } = *inner;
-            if let Some(ref view) = tabs[active_tab].committed {
-                listview.handle_cache_hint(hint, view, icon_cache, &jobs, dpi);
+            {
+                let WindowInner {
+                    ref mut listview,
+                    ref tabs,
+                    active_tab,
+                    ref icon_cache,
+                    ..
+                } = *inner;
+                if let Some(ref view) = tabs[active_tab].committed {
+                    listview.handle_cache_hint(hint, view, icon_cache, &jobs, dpi);
+                }
             }
+            inner.request_visible_thumbnails();
             LRESULT(0)
         }
         LVN_ODFINDITEMW => {
@@ -8662,6 +9103,22 @@ unsafe fn handle_listview_notify(
             drop(inner);
             if !sources.is_empty() {
                 state.borrow_mut().deferred_ui = Some(DeferredUiAction::StartDrag(sources));
+            }
+            LRESULT(0)
+        }
+        NM_CLICK => {
+            let Ok(mut inner) = state.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(inner.listview.hwnd, &mut pt);
+            }
+            if let Some(root) = inner.listview.eject_root_at_point(pt.x, pt.y) {
+                inner.queue_eject(root);
+                drop(inner);
+                drain_deferred_ui(state);
             }
             LRESULT(0)
         }

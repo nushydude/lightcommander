@@ -1,10 +1,12 @@
 use crate::fs::drives::{
     DriveInfo, KnownFolderSeed, drives_to_raw_batch, enumerate_drives, is_likely_local_fixed,
-    query_default_pinned_folders,
+    probe_drive_details, query_default_pinned_folders,
 };
+use crate::fs::eject::eject_drive_root;
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::{FakeMode, run_fake_enumeration};
 use crate::fs::search_dir::search_dir_recursive;
+use crate::fs::thumbs::decode_thumbnail;
 use crate::fs::tree_loader::{TREE_PAGE_SIZE, TreeChildrenResult, enumerate_tree_children};
 use crate::fs::watcher::{DirWatcher, WatcherSink};
 use crate::metrics::MetricsSink;
@@ -32,7 +34,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
     INVALID_FILE_ATTRIBUTES,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME,
     SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
@@ -135,8 +139,24 @@ pub enum JobEvent {
     DrivesLoaded(Vec<DriveInfo>),
     TreeChildren(TreeChildrenResult),
     IconResolved(IconTypeInfo),
-    WatcherDirty { path: WidePath },
-    WatcherUnavailable { path: WidePath },
+    ThumbnailReady {
+        tab_id: u64,
+        nav_gen: u64,
+        key: String,
+        width: u32,
+        height: u32,
+        pixels: Option<Arc<[u8]>>,
+    },
+    EjectFinished {
+        root: WidePath,
+        message: Option<String>,
+    },
+    WatcherDirty {
+        path: WidePath,
+    },
+    WatcherUnavailable {
+        path: WidePath,
+    },
 }
 
 #[derive(Clone)]
@@ -292,6 +312,48 @@ struct IconRequest {
     dpi: u32,
 }
 
+struct ThumbBatch {
+    tab_id: u64,
+    nav_gen: u64,
+    paths: Vec<(String, WidePath)>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn decode_thumb_batch(
+    batch: &ThumbBatch,
+    tx: &SyncSender<JobEvent>,
+    hw: &AtomicU64,
+    wp: &AtomicBool,
+    shutdown: &AtomicBool,
+) {
+    for (key, path) in &batch.paths {
+        if batch.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let decoded = decode_thumbnail(path).ok().flatten();
+        let (width, height, pixels) = match decoded {
+            Some(bmp) => (bmp.width, bmp.height, Some(Arc::<[u8]>::from(bmp.bgra))),
+            None => (0, 0, None),
+        };
+        if !send_cancellable(
+            tx,
+            JobEvent::ThumbnailReady {
+                tab_id: batch.tab_id,
+                nav_gen: batch.nav_gen,
+                key: key.clone(),
+                width,
+                height,
+                pixels,
+            },
+            &batch.cancel,
+            shutdown,
+        ) {
+            return;
+        }
+        wake_ui(hw, wp);
+    }
+}
+
 struct ComAptGuard(bool);
 
 impl Drop for ComAptGuard {
@@ -343,6 +405,8 @@ pub struct JobRuntime {
     proj_slot: Arc<LatestSlot<ProjectionTask>>,
     search_slot: Arc<LatestSlot<QueuedSearchTask>>,
     icon_queue: Arc<BlockingQueue<IconRequest>>,
+    thumb_slot: Arc<LatestSlot<ThumbBatch>>,
+    thumb_cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
     active_read_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_proj_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_search_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
@@ -367,6 +431,7 @@ impl JobRuntime {
         let proj_slot = Arc::new(LatestSlot::<ProjectionTask>::new());
         let search_slot = Arc::new(LatestSlot::<QueuedSearchTask>::new());
         let icon_queue = Arc::new(BlockingQueue::<IconRequest>::new(256));
+        let thumb_slot = Arc::new(LatestSlot::<ThumbBatch>::new());
         let active_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
 
         let mut threads = Vec::new();
@@ -576,6 +641,41 @@ impl JobRuntime {
             );
         }
 
+        {
+            let slot = Arc::clone(&thumb_slot);
+            let sd = Arc::clone(&shutdown);
+            let tx = ui_tx.clone();
+            let hw = Arc::clone(&ui_hwnd);
+            let wp = Arc::clone(&wake_pending);
+            let wg = WorkerGuard::enter(&active_workers);
+            threads.push(
+                thread::Builder::new()
+                    .name("lc-thumb".into())
+                    .spawn(move || {
+                        let _wg = wg;
+                        let _com = ComAptGuard(
+                            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(),
+                        );
+                        loop {
+                            let batch = {
+                                let mut g = slot.state.lock().unwrap();
+                                while g.is_none() && !sd.load(Ordering::Acquire) {
+                                    g = slot.cv.wait(g).unwrap();
+                                }
+                                if sd.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                g.take()
+                            };
+                            if let Some(batch) = batch {
+                                decode_thumb_batch(&batch, &tx, &hw, &wp, &sd);
+                            }
+                        }
+                    })
+                    .expect("spawn thumbnail worker"),
+            );
+        }
+
         Rc::new(Self {
             shutdown,
             ui_hwnd,
@@ -587,6 +687,8 @@ impl JobRuntime {
             proj_slot,
             search_slot,
             icon_queue,
+            thumb_slot,
+            thumb_cancel: Mutex::new(None),
             active_read_cancels: Mutex::new(HashMap::new()),
             active_proj_cancels: Mutex::new(HashMap::new()),
             active_search_cancels: Mutex::new(HashMap::new()),
@@ -628,9 +730,73 @@ impl JobRuntime {
             .name("lc-drives".into())
             .spawn(move || {
                 let _wg = wg;
-                let drives = enumerate_drives();
+                let mut drives = enumerate_drives();
                 let never_cancel = AtomicBool::new(false);
-                if send_cancellable(&tx, JobEvent::DrivesLoaded(drives), &never_cancel, &sd) {
+                if !send_cancellable(
+                    &tx,
+                    JobEvent::DrivesLoaded(drives.clone()),
+                    &never_cancel,
+                    &sd,
+                ) {
+                    return;
+                }
+                wake_ui(&hw, &wp);
+                for index in 0..drives.len() {
+                    if sd.load(Ordering::Acquire) {
+                        return;
+                    }
+                    probe_drive_details(&mut drives[index]);
+                    if !send_cancellable(
+                        &tx,
+                        JobEvent::DrivesLoaded(drives.clone()),
+                        &never_cancel,
+                        &sd,
+                    ) {
+                        return;
+                    }
+                    wake_ui(&hw, &wp);
+                }
+            });
+    }
+
+    pub fn request_thumbnails(&self, tab_id: u64, nav_gen: u64, paths: Vec<(String, WidePath)>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.thumb_cancel.lock() {
+            if let Some((_, prev)) = guard.take() {
+                prev.store(true, Ordering::Release);
+            }
+            *guard = Some((tab_id, Arc::clone(&cancel)));
+        }
+        self.thumb_slot.replace(ThumbBatch {
+            tab_id,
+            nav_gen,
+            paths,
+            cancel,
+        });
+    }
+
+    pub fn spawn_eject(&self, root: WidePath) {
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        let wg = WorkerGuard::enter(&self.active_workers);
+        let _ = thread::Builder::new()
+            .name("lc-eject".into())
+            .spawn(move || {
+                let _wg = wg;
+                let message = if sd.load(Ordering::Acquire) {
+                    Some("LightCommander is closing.".to_string())
+                } else {
+                    eject_drive_root(&root).err()
+                };
+                let never_cancel = AtomicBool::new(false);
+                if send_cancellable(
+                    &tx,
+                    JobEvent::EjectFinished { root, message },
+                    &never_cancel,
+                    &sd,
+                ) {
                     wake_ui(&hw, &wp);
                 }
             });
@@ -790,6 +956,12 @@ impl JobRuntime {
         }
         self.cancel_search(tab_id);
         self.cancel_address_probe(tab_id);
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && guard.as_ref().is_some_and(|(id, _)| *id == tab_id)
+            && let Some((_, flag)) = guard.take()
+        {
+            flag.store(true, Ordering::Release);
+        }
         if let Ok(mut g) = self.local_slot.state.lock()
             && g.as_ref().is_some_and(|t| t.tab_id == tab_id)
         {
@@ -976,6 +1148,7 @@ impl JobRuntime {
         self.proj_slot.wake_all();
         self.search_slot.wake_all();
         self.icon_queue.wake_all();
+        self.thumb_slot.wake_all();
 
         let deadline = Instant::now() + Duration::from_millis(800);
         let all_exited = {

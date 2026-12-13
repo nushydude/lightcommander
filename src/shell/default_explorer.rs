@@ -32,6 +32,7 @@ use windows::core::{BOOL, PCWSTR};
 pub const MAIN_WND_CLASS_NAME: &str = "LightCommanderMainWnd";
 pub const PROP_IS_BENCH_OR_TEST: &str = "LightCommander.BenchOrTest";
 pub const LC_COPYDATA_OPEN_V1: usize = 0x4C43_4F50;
+pub const LC_COPYDATA_UNPIN_V1: usize = 0x4C43_554E;
 pub const WIN_E_CLSID: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 const MANAGED_VALUE_NAME: &str = "LightCommanderManaged";
 const MAX_BACKUP_BYTES: u64 = 256 * 1024;
@@ -1253,6 +1254,71 @@ pub fn try_handoff_to_existing_window(
 
     let cds = COPYDATASTRUCT {
         dwData: LC_COPYDATA_OPEN_V1,
+        cbData: bytes.len() as u32,
+        lpData: bytes.as_ptr() as *mut c_void,
+    };
+    let mut result: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            ctx.found_hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cds as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            2_000,
+            Some(&mut result),
+        )
+    };
+    ok.0 != 0 && result == 1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct UnpinPayload {
+    path: String,
+}
+
+pub fn decode_unpin_copydata(cds: &COPYDATASTRUCT) -> Option<String> {
+    if cds.dwData != LC_COPYDATA_UNPIN_V1
+        || cds.lpData.is_null()
+        || cds.cbData == 0
+        || cds.cbData as usize > MAX_COPYDATA_BYTES
+    {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+    let payload: UnpinPayload = serde_json::from_slice(slice).ok()?;
+    let path = crate::shell::jumplist::normalize_jump_path(&payload.path);
+    if path.is_empty() { None } else { Some(path) }
+}
+
+pub fn try_handoff_unpin(path: &WidePath) -> bool {
+    let payload = UnpinPayload {
+        path: path.to_string_lossy(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return false;
+    };
+    if bytes.len() > MAX_COPYDATA_BYTES {
+        return false;
+    }
+    let mut ctx = EnumTargetMatch {
+        self_pid: std::process::id(),
+        target_class: wide_z(MAIN_WND_CLASS_NAME),
+        bench_prop: wide_z(PROP_IS_BENCH_OR_TEST),
+        found_hwnd: HWND::default(),
+        found_pid: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_lightcommander_wnd),
+            LPARAM(&mut ctx as *mut EnumTargetMatch as isize),
+        );
+    }
+    if ctx.found_hwnd.0.is_null() {
+        return false;
+    }
+    let cds = COPYDATASTRUCT {
+        dwData: LC_COPYDATA_UNPIN_V1,
         cbData: bytes.len() as u32,
         lpData: bytes.as_ptr() as *mut c_void,
     };

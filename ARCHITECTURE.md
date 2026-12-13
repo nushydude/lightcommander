@@ -11,13 +11,17 @@ LightCommander separates the Win32 UI thread from all filesystem, projection, ic
 | **Lane 2: Remote / Slow Reader** (`src/jobs/mod.rs`) | 2-worker bounded queue (`BlockingQueue`, cap 16) for UNC/non-fixed/fake slow paths | Stalled 15 s paths never block parallel local tabs or `CancelPending`. |
 | **Projection Worker** (`src/jobs/mod.rs`) | Single-slot sort & filter (`src/model/sort.rs`, `src/model/filter.rs`) | Runs full sort/projection off UI thread when no base sort cache exists. |
 | **Icon / Type Worker** (`src/jobs/mod.rs`) | Background `SHGetFileInfoW` resolution keyed by normalized `(extension/DIR, dpi)` | Results cached once per type/DPI in `IconCache` + `HIMAGELIST`. |
+| **Drive catalog** (`lc-drives`, `src/fs/drives.rs`) | Fast logical-drive pass, then one capacity/USB probe per fixed or removable letter C–Z | Network, optical, and floppy letters stay on the fast pass. Results merge into the UI catalog so a later fast rescan keeps space that was already measured. Lane 2 This PC enumeration also uses the fast pass. |
+| **Thumbnail worker** (`lc-thumb`, `src/fs/thumbs.rs`) | Latest-slot WIC decode on an MTA thread, 96 px edge, at most 16 paths per batch | Raster candidates only. Failures are remembered until the next navigation. The image list holds at most 48 thumbnails. |
+| **Eject worker** (`lc-eject`, `src/fs/eject.rs`) | `CM_Request_Device_EjectW` on the removable devnode, with a lock/dismount/eject fallback only when no devnode exists and the volume lock succeeds | One eject at a time. The system drive returns before any device call. The UI confirms first, with No as the default button. |
+| **Jump list** (`src/shell/jumplist.rs`) | `ICustomDestinationList` commit posted to the UI thread and run after the `RefCell` is released | Categories stay separate and inside the shell slot budget. Test, benchmark, and metrics sessions do not write the user's jump list. |
 | **Directory Watcher** (`src/fs/watcher.rs`) | Overlapped `ReadDirectoryChangesW` with `CancelIoEx` + `GetOverlappedResult` drain | Coalesces bursts over 150 ms windows; exits cleanly on tab switch/close. |
 | **Shell Ops STA (`OpsStaHost`)** (`src/shell/ops_sta.rs`) | Dedicated lazy message-pumping COM STA (`COINIT_APARTMENTTHREADED`) for `IFileOperation` | Spawned on demand on first Copy/Move/Recycle; single active write batch enforced. |
 
 ## Core Data & Memory Design
 
 - **Compact Snapshot (`src/model/entry.rs`)**:
-  - Each `EntryRecord` is 32 bytes (`#[repr(C)]`, compile-time asserted), paired with one contiguous UTF-16 `name_arena` (`Vec<u16>`).
+  - Each `EntryRecord` is 32 bytes (`#[repr(C)]`, compile-time asserted), paired with one contiguous UTF-16 `name_arena` (`Vec<u16>`). This PC keeps the drive root (`C:\`) in that arena; volume labels and free space are display text only.
   - Enforces default caps (`DEFAULT_MAX_ENTRIES = 1,000,000`, `DEFAULT_MAX_STORAGE_BYTES = 96 MiB`).
 - **Inactive Tab Cache (`src/model/tab.rs`)**:
   - `InactiveCache` retains up to `16 MiB` of recently used inactive tab `Arc<DirSnapshot>`s via LRU eviction, keeping 10 open S tabs settled around ~4 MiB Private Working Set.

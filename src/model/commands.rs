@@ -1,6 +1,7 @@
 use crate::model::location::{Location, WidePath};
 use crate::model::sort::SortColumn;
 use crate::model::tab::TabState;
+use crate::settings::FolderViewMode;
 use crate::update::UpdateChannel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub enum Command {
     ToggleNavPane,
     ToggleHidden,
     ToggleCompactRows,
+    SetFolderView(FolderViewMode),
     SortBy(SortColumn),
     NewFolder,
     Rename,
