@@ -90,20 +90,21 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, EN_CHANGE, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
-    HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEWE, IDOK, IDYES, IsZoomed, KillTimer, LoadCursorW,
-    MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WINDOWPLACEMENT,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEWE, IDOK, IDYES, IsIconic, IsWindow,
+    IsZoomed, KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MAXIMIZED,
+    SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-    WS_TABSTOP, WS_VISIBLE,
+    WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED,
+    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -151,6 +152,7 @@ const IDM_CMD_OPEN_WIN: u32 = 12_211;
 const IDM_CMD_PIN: u32 = 12_212;
 const IDM_CMD_COPYPATH: u32 = 12_213;
 const IDM_CMD_PROPS: u32 = 12_214;
+const IDM_CMD_PIN_FOCUSED: u32 = 12_215;
 const IDM_CMD_EVERYTHING: u32 = 12_216;
 const IDM_CMD_EV_CHOOSE: u32 = 12_217;
 const IDM_CMD_EV_AUTO: u32 = 12_218;
@@ -174,6 +176,8 @@ const IDM_CMD_CHANNEL_PREVIEW: u32 = 12_243;
 const IDM_PIN_OPEN: u32 = 12_301;
 const IDM_PIN_OPEN_TAB: u32 = 12_302;
 const IDM_PIN_REMOVE: u32 = 12_303;
+const IDM_PIN_MOVE_UP: u32 = 12_304;
+const IDM_PIN_MOVE_DOWN: u32 = 12_305;
 const IDM_TREE_OPEN: u32 = 12_310;
 const IDM_TREE_OPEN_TAB: u32 = 12_311;
 const IDM_TREE_OPEN_WIN: u32 = 12_312;
@@ -394,6 +398,7 @@ struct WindowInner {
     bench_cursor: usize,
     bench_exit_after_settled_ms: Option<u32>,
     window_active: bool,
+    placement_ready: bool,
     everything_available: Option<bool>,
     lightpad_available: Option<bool>,
     lightframe_available: Option<bool>,
@@ -435,7 +440,9 @@ impl AppWindow {
         let loaded = load_settings(opts.settings_override.clone());
         let mut settings = loaded.settings;
 
-        let title_w: Vec<u16> = "LightCommander\0".encode_utf16().collect();
+        let title_w: Vec<u16> = format!("LightCommander v{}\0", env!("CARGO_PKG_VERSION"))
+            .encode_utf16()
+            .collect();
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_CONTROLPARENT,
@@ -603,6 +610,7 @@ impl AppWindow {
             bench_cursor: 0,
             bench_exit_after_settled_ms: opts.bench_exit_after_settled_ms,
             window_active: true,
+            placement_ready: false,
             everything_available: None,
             lightpad_available: None,
             lightframe_available: None,
@@ -642,6 +650,7 @@ impl AppWindow {
             let _ = ShowWindow(hwnd, show_cmd);
             SetTimer(Some(hwnd), IDT_DEFER_INIT, 200, None);
         }
+        state.borrow_mut().placement_ready = true;
         if let Some(ref m) = state.borrow().metrics {
             m.record("window_visible", Some(1), None, None, None);
         }
@@ -2972,14 +2981,24 @@ impl WindowInner {
         });
     }
 
-    fn toggle_pin(&mut self) {
-        let target_path = if let Some((true, p)) = self.focused_row_target() {
-            p
-        } else if let Some(p) = self.active_tab().visible_location().as_fs_path() {
-            p.clone()
-        } else {
-            return;
-        };
+    fn is_path_pinned(&self, path: &WidePath) -> bool {
+        let target_str = path.to_string_lossy();
+        self.settings
+            .pins
+            .iter()
+            .any(|pin| pin.path.eq_ignore_ascii_case(&target_str))
+    }
+
+    fn persist_pins(&mut self) {
+        self.settings.pins_seeded = true;
+        self.dirty_settings.pins = true;
+        let pins = self.settings.pins.clone();
+        self.treeview.set_pins(&pins);
+        self.pending_sync.repaint_tv = true;
+        let _ = save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings);
+    }
+
+    fn toggle_pin_path(&mut self, target_path: &WidePath) {
         let target_str = target_path.to_string_lossy();
         if let Some(pos) = self
             .settings
@@ -2994,10 +3013,41 @@ impl WindowInner {
                 path: target_str,
             });
         }
-        self.settings.pins_seeded = true;
-        self.dirty_settings.pins = true;
-        let pins = self.settings.pins.clone();
-        self.treeview.set_pins(&pins);
+        self.persist_pins();
+    }
+
+    fn remove_pin_at(&mut self, index: usize) {
+        if index < self.settings.pins.len() {
+            self.settings.pins.remove(index);
+            self.persist_pins();
+        }
+    }
+
+    fn move_pin(&mut self, index: usize, delta: isize) {
+        if index >= self.settings.pins.len() {
+            return;
+        }
+        let Some(target) = index.checked_add_signed(delta) else {
+            return;
+        };
+        if target >= self.settings.pins.len() {
+            return;
+        }
+        self.settings.pins.swap(index, target);
+        self.persist_pins();
+    }
+
+    fn toggle_pin(&mut self) {
+        let Some(target_path) = self.active_tab().visible_location().as_fs_path().cloned() else {
+            return;
+        };
+        self.toggle_pin_path(&target_path);
+    }
+
+    fn toggle_pin_focused_folder(&mut self) {
+        if let Some((true, path)) = self.focused_row_target() {
+            self.toggle_pin_path(&path);
+        }
     }
 
     fn open_file_smart(&mut self, target: &WidePath) {
@@ -3742,6 +3792,20 @@ impl WindowInner {
                         false,
                         true,
                     );
+                    if let Some((true, ref fp)) = focused_target {
+                        let focused_pinned = self.is_path_pinned(fp);
+                        append_menu_item(
+                            hmenu,
+                            IDM_CMD_PIN_FOCUSED,
+                            if focused_pinned {
+                                "Remove from Pinned"
+                            } else {
+                                "Pin to sidebar"
+                            },
+                            false,
+                            true,
+                        );
+                    }
                     if lf_avail {
                         append_menu_item(
                             hmenu,
@@ -3853,6 +3917,22 @@ impl WindowInner {
                 );
                 if has_fs {
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                    let cur_pinned = self
+                        .active_tab()
+                        .visible_location()
+                        .as_fs_path()
+                        .is_some_and(|p| self.is_path_pinned(p));
+                    append_menu_item(
+                        hmenu,
+                        IDM_CMD_PIN,
+                        if cur_pinned {
+                            "Unpin current folder"
+                        } else {
+                            "Pin current folder"
+                        },
+                        false,
+                        true,
+                    );
                     if lf_avail {
                         append_menu_item(
                             hmenu,
@@ -3923,6 +4003,15 @@ impl WindowInner {
                     }
                     append_menu_item(hmenu, IDM_TREE_PROPS, "Properties", false, true);
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                    let pin_count = self.settings.pins.len();
+                    append_menu_item(hmenu, IDM_PIN_MOVE_UP, "Move up", false, index > 0);
+                    append_menu_item(
+                        hmenu,
+                        IDM_PIN_MOVE_DOWN,
+                        "Move down",
+                        false,
+                        index + 1 < pin_count,
+                    );
                     append_menu_item(hmenu, IDM_PIN_REMOVE, "Remove from Pinned", false, true);
                 }
                 self.deferred_ui = Some(DeferredUiAction::PopupMenu {
@@ -4117,14 +4206,9 @@ impl WindowInner {
                         self.deferred_ui = Some(DeferredUiAction::ShowProperties(p));
                     }
                 }
-                IDM_PIN_REMOVE if index < self.settings.pins.len() => {
-                    self.settings.pins.remove(index);
-                    self.settings.pins_seeded = true;
-                    self.dirty_settings.pins = true;
-                    let pins = self.settings.pins.clone();
-                    self.treeview.set_pins(&pins);
-                    self.pending_sync.repaint_tv = true;
-                }
+                IDM_PIN_MOVE_UP => self.move_pin(index, -1),
+                IDM_PIN_MOVE_DOWN => self.move_pin(index, 1),
+                IDM_PIN_REMOVE => self.remove_pin_at(index),
                 _ => {}
             },
             PopupKind::TreeNode(loc) => match cmd {
@@ -4139,25 +4223,7 @@ impl WindowInner {
                 }
                 IDM_TREE_PIN_TOGGLE => {
                     if let Some(p) = pin_path {
-                        let target_str = p.to_string_lossy();
-                        if let Some(pos) = self
-                            .settings
-                            .pins
-                            .iter()
-                            .position(|pin| pin.path.eq_ignore_ascii_case(&target_str))
-                        {
-                            self.settings.pins.remove(pos);
-                        } else {
-                            self.settings.pins.push(PinEntry {
-                                label: p.display_name(),
-                                path: target_str,
-                            });
-                        }
-                        self.settings.pins_seeded = true;
-                        self.dirty_settings.pins = true;
-                        let pins = self.settings.pins.clone();
-                        self.treeview.set_pins(&pins);
-                        self.pending_sync.repaint_tv = true;
+                        self.toggle_pin_path(&p);
                     }
                 }
                 IDM_TREE_LIGHTFRAME => {
@@ -4194,6 +4260,7 @@ impl WindowInner {
             IDM_CMD_OPEN_TAB => self.execute_command(Command::OpenFocusedFolderInNewTab),
             IDM_CMD_OPEN_WIN => self.execute_command(Command::OpenFocusedFolderInNewWindow),
             IDM_CMD_PIN => self.execute_command(Command::TogglePinCurrentOrFocused),
+            IDM_CMD_PIN_FOCUSED => self.toggle_pin_focused_folder(),
             IDM_CMD_COPYPATH => self.execute_command(Command::CopyAsPath),
             IDM_CMD_PROPS => self.execute_command(Command::Properties),
             IDM_CMD_LIGHTPAD => self.execute_command(Command::OpenInLightPad),
@@ -4297,26 +4364,62 @@ impl WindowInner {
         }
     }
 
+    fn capture_window_placement(&mut self) {
+        if !self.placement_ready || self.bench_exit_after_settled_ms.is_some() {
+            return;
+        }
+        if !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+        let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
+        if !maximized && !minimized {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_ok()
+                && rc.right > rc.left
+                && rc.bottom > rc.top
+            {
+                let dip_w = self.dpi.dip_width(rc.right - rc.left);
+                let dip_h = self.dpi.dip_width(rc.bottom - rc.top);
+                self.settings.placement.x = rc.left;
+                self.settings.placement.y = rc.top;
+                self.settings.placement.width = dip_w.max(480);
+                self.settings.placement.height = dip_h.max(306);
+                self.settings.placement.maximized = false;
+                self.dirty_settings.placement = true;
+            }
+        } else {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
+                self.settings.placement.maximized = if maximized {
+                    true
+                } else {
+                    (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0
+                };
+                if self.settings.placement.x == i32::MIN {
+                    let rc = wp.rcNormalPosition;
+                    if rc.right > rc.left && rc.bottom > rc.top {
+                        let dip_w = self.dpi.dip_width(rc.right - rc.left);
+                        let dip_h = self.dpi.dip_width(rc.bottom - rc.top);
+                        self.settings.placement.x = rc.left;
+                        self.settings.placement.y = rc.top;
+                        self.settings.placement.width = dip_w.max(480);
+                        self.settings.placement.height = dip_h.max(306);
+                    }
+                }
+                self.dirty_settings.placement = true;
+            }
+        }
+    }
+
     fn save_placement_and_settings(&mut self) {
         if self.bench_exit_after_settled_ms.is_some() {
             return;
         }
-        let mut wp = WINDOWPLACEMENT {
-            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
-            let rc = wp.rcNormalPosition;
-            let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
-            let dip_w = self.dpi.dip_width(rc.right - rc.left);
-            let dip_h = self.dpi.dip_width(rc.bottom - rc.top);
-            self.settings.placement.x = rc.left;
-            self.settings.placement.y = rc.top;
-            self.settings.placement.width = dip_w.max(480);
-            self.settings.placement.height = dip_h.max(306);
-            self.settings.placement.maximized = maximized;
-            self.dirty_settings.placement = true;
-        }
+        self.capture_window_placement();
         if let Err(err) =
             save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings)
             && self.status_banner_notice.is_none()
@@ -5236,6 +5339,13 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_SIZE => {
             state.borrow_mut().layout_children();
             flush_win_sync(&state);
+            if wparam.0 == SIZE_RESTORED as usize || wparam.0 == SIZE_MAXIMIZED as usize {
+                state.borrow_mut().capture_window_placement();
+            }
+            return LRESULT(0);
+        }
+        WM_EXITSIZEMOVE => {
+            state.borrow_mut().capture_window_placement();
             return LRESULT(0);
         }
         WM_PAINT => {
@@ -5882,10 +5992,13 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             drain_deferred_ui(&state);
             return LRESULT(0);
         }
-        WM_CLOSE if state.borrow().ops_is_busy() => {
-            state.borrow_mut().deferred_ui = Some(DeferredUiAction::ConfirmCloseWhileBusy);
-            drain_deferred_ui(&state);
-            return LRESULT(0);
+        WM_CLOSE => {
+            if state.borrow().ops_is_busy() {
+                state.borrow_mut().deferred_ui = Some(DeferredUiAction::ConfirmCloseWhileBusy);
+                drain_deferred_ui(&state);
+                return LRESULT(0);
+            }
+            state.borrow_mut().save_placement_and_settings();
         }
         WM_DESTROY => {
             let (lv_hwnd, drop_reg, clip_reg) = {
@@ -6212,7 +6325,11 @@ pub fn try_handle_listview_middle_click(app: &AppWindow, msg_hwnd: HWND, lparam:
 }
 
 pub fn format_window_title(loc: &Location) -> String {
-    format!("{} - LightCommander", loc.edit_string())
+    format!(
+        "{} - LightCommander v{}",
+        loc.edit_string(),
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 pub fn command_for_xbutton(xbutton: u16) -> Option<Command> {
@@ -6514,15 +6631,16 @@ mod window_helper_tests {
 
     #[test]
     fn title_shows_full_path_and_this_pc() {
+        let ver = env!("CARGO_PKG_VERSION");
         assert_eq!(
             format_window_title(&Location::ThisPc),
-            "This PC - LightCommander"
+            format!("This PC - LightCommander v{ver}")
         );
         assert_eq!(
             format_window_title(&Location::FsPath(WidePath::from_str_lossless(
                 r"D:\Backup\AppData\npm-cache"
             ))),
-            r"D:\Backup\AppData\npm-cache - LightCommander"
+            format!(r"D:\Backup\AppData\npm-cache - LightCommander v{ver}")
         );
     }
 

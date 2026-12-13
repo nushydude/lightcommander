@@ -19,10 +19,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
-    SHGetFileInfoW,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, PostMessageW, WM_APP};
 use windows::core::PCWSTR;
@@ -141,7 +144,7 @@ pub struct IconCache {
 impl IconCache {
     pub fn new() -> Self {
         Self {
-            max_entries: 256,
+            max_entries: 1024,
             order: VecDeque::with_capacity(256),
             map: HashMap::with_capacity(256),
         }
@@ -197,6 +200,27 @@ impl Drop for IconCache {
     }
 }
 
+#[derive(Clone, Debug)]
+struct IconRequest {
+    cache_key: String,
+    query_path: String,
+    use_file_attrs: bool,
+    is_dir: bool,
+    dpi: u32,
+}
+
+struct ComAptGuard(bool);
+
+impl Drop for ComAptGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 pub struct JobRuntime {
     shutdown: Arc<AtomicBool>,
     ui_hwnd: Arc<AtomicU64>,
@@ -206,7 +230,7 @@ pub struct JobRuntime {
     local_slot: Arc<LatestSlot<ReadTask>>,
     remote_queue: Arc<BlockingQueue<ReadTask>>,
     proj_slot: Arc<LatestSlot<ProjectionTask>>,
-    icon_queue: Arc<BlockingQueue<(String, bool, u32)>>,
+    icon_queue: Arc<BlockingQueue<IconRequest>>,
     active_read_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_proj_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     pending_icon_keys: Mutex<HashMap<(String, u32), bool>>,
@@ -223,7 +247,7 @@ impl JobRuntime {
         let local_slot = Arc::new(LatestSlot::<ReadTask>::new());
         let remote_queue = Arc::new(BlockingQueue::<ReadTask>::new(16));
         let proj_slot = Arc::new(LatestSlot::<ProjectionTask>::new());
-        let icon_queue = Arc::new(BlockingQueue::<(String, bool, u32)>::new(128));
+        let icon_queue = Arc::new(BlockingQueue::<IconRequest>::new(256));
 
         let mut threads = Vec::new();
 
@@ -352,6 +376,9 @@ impl JobRuntime {
                 thread::Builder::new()
                     .name("lc-icon-meta".into())
                     .spawn(move || {
+                        let _com = ComAptGuard(
+                            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok(),
+                        );
                         loop {
                             let item = {
                                 let mut g = q.queue.lock().unwrap();
@@ -363,8 +390,8 @@ impl JobRuntime {
                                 }
                                 g.pop_front()
                             };
-                            if let Some((ext_key, is_dir, dpi)) = item {
-                                let info = resolve_type_and_icon_off_thread(&ext_key, is_dir, dpi);
+                            if let Some(req) = item {
+                                let info = resolve_type_and_icon_off_thread(&req);
                                 let _ = tx.send(JobEvent::IconResolved(info));
                                 wake_ui(&hw, &wp);
                             }
@@ -554,18 +581,45 @@ impl JobRuntime {
     }
 
     pub fn request_icon_type(&self, ext_key: &str, is_dir: bool, dpi: u32) {
+        let query_path = if is_dir {
+            "folder".to_string()
+        } else if ext_key.is_empty() {
+            "file".to_string()
+        } else {
+            format!("file{ext_key}")
+        };
+        self.enqueue_icon_request(IconRequest {
+            cache_key: ext_key.to_string(),
+            query_path,
+            use_file_attrs: true,
+            is_dir,
+            dpi,
+        });
+    }
+
+    pub fn request_icon_path(&self, cache_key: &str, real_path: &str, is_dir: bool, dpi: u32) {
+        self.enqueue_icon_request(IconRequest {
+            cache_key: cache_key.to_string(),
+            query_path: real_path.to_string(),
+            use_file_attrs: false,
+            is_dir,
+            dpi,
+        });
+    }
+
+    fn enqueue_icon_request(&self, req: IconRequest) {
         if let Ok(mut pending) = self.pending_icon_keys.lock() {
-            let key = (ext_key.to_string(), dpi);
-            if pending.len() > 512 || pending.contains_key(&key) {
+            let key = (req.cache_key.clone(), req.dpi);
+            if pending.len() > 1024 || pending.contains_key(&key) {
                 return;
             }
             pending.insert(key, true);
         }
-        let ext_owned = ext_key.to_string();
-        self.icon_queue
-            .push_collapse((ext_owned.clone(), is_dir, dpi), |(k, _, d)| {
-                *k == ext_owned && *d == dpi
-            });
+        let match_key = req.cache_key.clone();
+        let match_dpi = req.dpi;
+        self.icon_queue.push_collapse(req, |existing| {
+            existing.cache_key == match_key && existing.dpi == match_dpi
+        });
     }
 
     pub fn clear_pending_icon(&self, ext_key: &str, dpi: u32) {
@@ -713,25 +767,47 @@ fn enumerate_directory_streaming_cb(
     crate::fs::enum_dir::enumerate_directory_with_sink(tab_id, nav_gen, dir, cancel, &mut emit);
 }
 
-fn resolve_type_and_icon_off_thread(ext_key: &str, is_dir: bool, dpi: u32) -> IconTypeInfo {
+fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
     let mut sfi = SHFILEINFOW::default();
-    let (dummy_name, attrs) = if is_dir {
-        ("folder".to_string(), 0x10u32)
-    } else if ext_key.is_empty() {
-        ("file".to_string(), FILE_ATTRIBUTE_NORMAL.0)
+    let wide: Vec<u16> = req.query_path.encode_utf16().chain(Some(0)).collect();
+    let size_flag = if req.dpi >= 144 {
+        SHGFI_LARGEICON
     } else {
-        (format!("file{ext_key}"), FILE_ATTRIBUTE_NORMAL.0)
+        SHGFI_SMALLICON
     };
-    let wide: Vec<u16> = dummy_name.encode_utf16().chain(Some(0)).collect();
-    let res = unsafe {
-        SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attrs),
-            Some(&mut sfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME | SHGFI_ICON | SHGFI_SMALLICON,
-        )
+    let fallback_attrs = if req.is_dir {
+        FILE_ATTRIBUTE_DIRECTORY.0
+    } else {
+        FILE_ATTRIBUTE_NORMAL.0
     };
+
+    let mut res = if !req.use_file_attrs {
+        unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut sfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | size_flag | SHGFI_TYPENAME,
+            )
+        }
+    } else {
+        0
+    };
+
+    if res == 0 || sfi.hIcon.0.is_null() {
+        sfi = SHFILEINFOW::default();
+        res = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(fallback_attrs),
+                Some(&mut sfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME | SHGFI_ICON | size_flag,
+            )
+        };
+    }
+
     let type_name = if res != 0 {
         let len = sfi
             .szTypeName
@@ -739,15 +815,15 @@ fn resolve_type_and_icon_off_thread(ext_key: &str, is_dir: bool, dpi: u32) -> Ic
             .position(|&c| c == 0)
             .unwrap_or(sfi.szTypeName.len());
         String::from_utf16_lossy(&sfi.szTypeName[..len])
-    } else if is_dir {
+    } else if req.is_dir {
         "File folder".to_string()
     } else {
         "File".to_string()
     };
     IconTypeInfo {
-        ext_key: ext_key.to_string(),
+        ext_key: req.cache_key.clone(),
         type_name,
         icon: sfi.hIcon.0 as isize,
-        dpi,
+        dpi: req.dpi,
     }
 }

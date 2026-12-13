@@ -5,15 +5,20 @@ use crate::model::tab::CommittedView;
 use crate::ui::theme::ThemeResources;
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::{FILETIME, HINSTANCE, HWND, LPARAM, SYSTEMTIME, WPARAM};
-use windows::Win32::Graphics::Gdi::{FrameRect, InvalidateRect};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, FrameRect, GetDC, InvalidateRect, PatBlt, ReleaseDC,
+    SelectObject, WHITENESS,
+};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FileTimeToLocalFileTime,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_SYSTEM, FileTimeToLocalFileTime,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NEWFONT,
     CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW,
-    HIMAGELIST, ILC_COLOR32, ILC_MASK, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
+    HIMAGELIST, ILC_COLOR32, ILC_MASK, ImageList_Add, ImageList_Create, ImageList_Destroy,
     LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
     LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
     LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
@@ -24,11 +29,12 @@ use windows::Win32::UI::Controls::{
     NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
+    SHGetFileInfoW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyIcon, HICON, SendMessageW, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, HICON, SendMessageW, WM_SETFONT,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -54,6 +60,8 @@ pub struct ListViewController {
     pub col_widths: [i32; 4],
     pub visible_cols: [bool; 4],
     pub row_height: i32,
+    pub slot_w: i32,
+    pub icon_size: i32,
     pub suppressing_sel_events: bool,
 }
 
@@ -111,6 +119,8 @@ impl ListViewController {
             col_widths: [320, 190, 175, 110],
             visible_cols: [true; 4],
             row_height,
+            slot_w: 18,
+            icon_size: 16,
             suppressing_sel_events: false,
         };
 
@@ -149,17 +159,34 @@ impl ListViewController {
     }
 
     pub fn rebuild_image_list(&mut self, row_height: i32, dpi: u32) {
-        self.row_height = row_height;
-        let icon_w = ((16 * dpi as i32) / 96).max(16);
-        let h = row_height.max(icon_w);
-        let new_il = unsafe { ImageList_Create(icon_w, h, ILC_COLOR32 | ILC_MASK, 16, 64) };
+        let (slot_w, slot_h, icon_size) = compute_image_list_geometry(row_height, dpi);
+        self.icon_size = icon_size;
+        self.slot_w = slot_w;
+        self.row_height = slot_h;
+        let new_il = unsafe { ImageList_Create(slot_w, slot_h, ILC_COLOR32 | ILC_MASK, 32, 64) };
         if new_il.is_invalid() {
             return;
         }
 
         // 0: generic folder, 1: generic file
-        let folder_idx = add_generic_icon(new_il, "folder", FILE_ATTRIBUTE_DIRECTORY.0);
-        let file_idx = add_generic_icon(new_il, "file", FILE_ATTRIBUTE_NORMAL.0);
+        let folder_idx = add_generic_icon(
+            new_il,
+            "folder",
+            FILE_ATTRIBUTE_DIRECTORY.0,
+            dpi,
+            slot_w,
+            slot_h,
+            icon_size,
+        );
+        let file_idx = add_generic_icon(
+            new_il,
+            "file",
+            FILE_ATTRIBUTE_NORMAL.0,
+            dpi,
+            slot_w,
+            slot_h,
+            icon_size,
+        );
 
         unsafe {
             SendMessageW(
@@ -186,10 +213,16 @@ impl ListViewController {
         if let Some(&idx) = self.icon_indices.get(ext_key) {
             return Some(idx);
         }
-        if self.icon_indices.len() >= 250 {
+        if self.icon_indices.len() >= 1024 {
             return None;
         }
-        let idx = unsafe { ImageList_ReplaceIcon(self.image_list, -1, icon) };
+        let idx = add_centered_icon(
+            self.image_list,
+            icon,
+            self.slot_w,
+            self.row_height,
+            self.icon_size,
+        );
         if idx >= 0 {
             self.icon_indices.insert(ext_key.to_string(), idx);
             self.cell_cache.clear();
@@ -543,16 +576,59 @@ impl ListViewController {
         };
 
         let (type_z, icon_idx) = if is_this_pc {
-            (
-                "Local Disk\0".encode_utf16().collect(),
-                self.folder_icon_idx,
-            )
-        } else if rec.is_dir() {
-            if let Some((tname, _)) = icon_cache.get("<DIR>", dpi) {
+            let drive_str = String::from_utf16_lossy(name_u16);
+            let drive_root = if drive_str.ends_with('\\') {
+                drive_str.clone()
+            } else {
+                format!("{drive_str}\\")
+            };
+            let cache_key = format!("path:{}", drive_root.to_ascii_lowercase());
+            if let Some((tname, _)) = icon_cache.get(&cache_key, dpi) {
+                let icon_i = self
+                    .icon_indices
+                    .get(&cache_key)
+                    .copied()
+                    .unwrap_or(self.folder_icon_idx);
+                let t = if tname.is_empty() {
+                    "Local Disk"
+                } else {
+                    tname
+                };
+                (t.encode_utf16().chain(Some(0)).collect(), icon_i)
+            } else {
+                jobs.request_icon_path(&cache_key, &drive_root, true, dpi);
                 (
-                    tname.encode_utf16().chain(Some(0)).collect(),
+                    "Local Disk\0".encode_utf16().collect(),
                     self.folder_icon_idx,
                 )
+            }
+        } else if rec.is_dir() {
+            let is_custom_dir =
+                (rec.attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0;
+            if is_custom_dir && let Location::FsPath(ref parent) = view.location {
+                let full_path = parent.join_child(name_u16).to_string_lossy();
+                let cache_key = format!("path:{}", full_path.to_ascii_lowercase());
+                if let Some((tname, _)) = icon_cache.get(&cache_key, dpi) {
+                    let icon_i = self
+                        .icon_indices
+                        .get(&cache_key)
+                        .copied()
+                        .unwrap_or(self.folder_icon_idx);
+                    (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
+                } else {
+                    jobs.request_icon_path(&cache_key, &full_path, true, dpi);
+                    (
+                        "File folder\0".encode_utf16().collect(),
+                        self.folder_icon_idx,
+                    )
+                }
+            } else if let Some((tname, _)) = icon_cache.get("<DIR>", dpi) {
+                let icon_i = self
+                    .icon_indices
+                    .get("<DIR>")
+                    .copied()
+                    .unwrap_or(self.folder_icon_idx);
+                (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
             } else {
                 jobs.request_icon_type("<DIR>", true, dpi);
                 (
@@ -563,15 +639,30 @@ impl ListViewController {
         } else {
             let ext_u16 = view.snapshot.ext_slice(ei);
             let ext_lower = String::from_utf16_lossy(ext_u16).to_ascii_lowercase();
-            if let Some((tname, _)) = icon_cache.get(&ext_lower, dpi) {
+            let (lookup_key, real_path) = if is_per_file_icon_ext(&ext_lower)
+                && let Location::FsPath(ref parent) = view.location
+            {
+                let full_path = parent.join_child(name_u16).to_string_lossy();
+                (
+                    format!("path:{}", full_path.to_ascii_lowercase()),
+                    Some(full_path),
+                )
+            } else {
+                (ext_lower.clone(), None)
+            };
+            if let Some((tname, _)) = icon_cache.get(&lookup_key, dpi) {
                 let icon_i = self
                     .icon_indices
-                    .get(&ext_lower)
+                    .get(&lookup_key)
                     .copied()
                     .unwrap_or(self.file_icon_idx);
                 (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
             } else {
-                jobs.request_icon_type(&ext_lower, false, dpi);
+                if let Some(full_path) = real_path {
+                    jobs.request_icon_path(&lookup_key, &full_path, false, dpi);
+                } else {
+                    jobs.request_icon_type(&lookup_key, false, dpi);
+                }
                 let fallback_type = if ext_lower.is_empty() {
                     "File".to_string()
                 } else {
@@ -616,20 +707,118 @@ impl Drop for ListViewController {
     }
 }
 
-fn add_generic_icon(il: HIMAGELIST, name: &str, attrs: u32) -> i32 {
+pub fn compute_image_list_geometry(row_height: i32, dpi: u32) -> (i32, i32, i32) {
+    let icon_size = ((16 * dpi as i32) / 96).max(16);
+    let slot_w = icon_size + ((4 * dpi as i32) / 96).max(2);
+    let slot_h = row_height.max(icon_size);
+    (slot_w, slot_h, icon_size)
+}
+
+pub fn is_per_file_icon_ext(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        ".exe" | ".lnk" | ".ico" | ".cur" | ".ani" | ".msi" | ".scr" | ".url"
+    )
+}
+
+fn add_centered_icon(il: HIMAGELIST, icon: HICON, slot_w: i32, slot_h: i32, icon_size: i32) -> i32 {
+    if il.is_invalid() || icon.0.is_null() || slot_w <= 0 || slot_h <= 0 || icon_size <= 0 {
+        return -1;
+    }
+    let screen_dc = unsafe { GetDC(None) };
+    let color_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    let mask_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: slot_w,
+            biHeight: -slot_h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let hbm_color =
+        unsafe { CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) };
+    let hbm_mask = unsafe { CreateBitmap(slot_w, slot_h, 1, 1, None) };
+
+    let mut idx = -1;
+    if let Ok(color_bmp) = hbm_color
+        && !color_bmp.is_invalid()
+        && !hbm_mask.is_invalid()
+    {
+        if !bits.is_null() {
+            unsafe {
+                std::ptr::write_bytes(bits as *mut u8, 0, (slot_w * slot_h * 4) as usize);
+            }
+        }
+        let x_off = (slot_w - icon_size) / 2;
+        let y_off = (slot_h - icon_size) / 2;
+        let old_color = unsafe { SelectObject(color_dc, color_bmp.into()) };
+        let old_mask = unsafe { SelectObject(mask_dc, hbm_mask.into()) };
+        unsafe {
+            let _ = DrawIconEx(
+                color_dc, x_off, y_off, icon, icon_size, icon_size, 0, None, DI_NORMAL,
+            );
+            let _ = PatBlt(mask_dc, 0, 0, slot_w, slot_h, WHITENESS);
+            let _ = DrawIconEx(
+                mask_dc, x_off, y_off, icon, icon_size, icon_size, 0, None, DI_MASK,
+            );
+            SelectObject(color_dc, old_color);
+            SelectObject(mask_dc, old_mask);
+            idx = ImageList_Add(il, color_bmp, Some(hbm_mask));
+            let _ = DeleteObject(color_bmp.into());
+        }
+    } else if let Ok(color_bmp) = hbm_color
+        && !color_bmp.is_invalid()
+    {
+        unsafe {
+            let _ = DeleteObject(color_bmp.into());
+        }
+    }
+
+    unsafe {
+        if !hbm_mask.is_invalid() {
+            let _ = DeleteObject(hbm_mask.into());
+        }
+        let _ = DeleteDC(color_dc);
+        let _ = DeleteDC(mask_dc);
+        ReleaseDC(None, screen_dc);
+    }
+    idx
+}
+
+fn add_generic_icon(
+    il: HIMAGELIST,
+    name: &str,
+    attrs: u32,
+    dpi: u32,
+    slot_w: i32,
+    slot_h: i32,
+    icon_size: i32,
+) -> i32 {
     let mut sfi = SHFILEINFOW::default();
     let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let size_flag = if dpi >= 144 {
+        SHGFI_LARGEICON
+    } else {
+        SHGFI_SMALLICON
+    };
     let res = unsafe {
         SHGetFileInfoW(
             PCWSTR(w.as_ptr()),
             windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attrs),
             Some(&mut sfi),
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_SMALLICON,
+            SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | size_flag,
         )
     };
     if res != 0 && !sfi.hIcon.0.is_null() {
-        let idx = unsafe { ImageList_ReplaceIcon(il, -1, sfi.hIcon) };
+        let idx = add_centered_icon(il, sfi.hIcon, slot_w, slot_h, icon_size);
         unsafe {
             let _ = DestroyIcon(sfi.hIcon);
         }
@@ -949,5 +1138,20 @@ mod tests {
         assert_eq!(plan.selected_rows, vec![1, 2]);
         assert_eq!(plan.focused_row, Some(1));
         assert_eq!(plan.ensure_visible_row, Some(1));
+    }
+
+    #[test]
+    fn image_list_geometry_keeps_square_icons_and_per_file_extensions() {
+        for (row_h, dpi, expected_icon) in [(30, 96, 16), (45, 144, 24), (60, 192, 32)] {
+            let (slot_w, slot_h, icon_sz) = compute_image_list_geometry(row_h, dpi);
+            assert_eq!(icon_sz, expected_icon);
+            assert!(slot_w >= icon_sz);
+            assert!(slot_h >= icon_sz);
+        }
+        assert!(is_per_file_icon_ext(".exe"));
+        assert!(is_per_file_icon_ext(".lnk"));
+        assert!(is_per_file_icon_ext(".ico"));
+        assert!(!is_per_file_icon_ext(".png"));
+        assert!(!is_per_file_icon_ext(".md"));
     }
 }
