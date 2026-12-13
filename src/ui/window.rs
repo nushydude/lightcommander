@@ -1,0 +1,5792 @@
+use crate::fs::drives::{
+    DriveInfo, KnownFolderSeed, default_startup_downloads, default_user_profile,
+};
+use crate::fs::enum_dir::ReadEvent;
+use crate::fs::fake_provider::FakeMode;
+use crate::fs::watcher::DirWatcher;
+use crate::jobs::{IconCache, JobEvent, JobRuntime, WM_APP_WAKE};
+use crate::metrics::{MetricsSink, qpc_now};
+use crate::model::commands::{Command, CommandEligibility, capture_selection};
+use crate::model::entry::{DirSnapshot, EntryKey, StorageLimits};
+use crate::model::filter::{build_projection, filter_sorted_indices};
+use crate::model::location::{Location, WidePath, parse_address_input};
+use crate::model::sort::{SortColumn, SortDirection};
+use crate::model::tab::{
+    CommittedView, FocusRegion, InactiveCache, NavError, PendingNav, TabState,
+};
+use crate::settings::{
+    DirtyFields, EverythingMode, PinEntry, Settings, clamp_rect_to_monitor, load_settings,
+    save_settings_merged,
+};
+use crate::shell::clipboard::{
+    has_clipboard_files, notify_ole_paste_succeeded, read_clipboard_files,
+    validate_transfer_targets, write_clipboard_files,
+};
+use crate::shell::companions::{
+    CompanionApp, file_ext_lower, is_lightframe_image_ext, is_lightpad_text_ext, launch_companion,
+    resolve_companion_exe,
+};
+use crate::shell::dnd::{LcDropTarget, start_shell_drag};
+use crate::shell::everything::{launch_everything_for_dir, resolve_everything_exe};
+use crate::shell::file_ops::{
+    FileIdentity, capture_file_identity, check_recycle_safety, create_new_folder,
+    delete_paths_permanently_no_follow, extension_changed, rename_item_safe, rename_stem_selection,
+    suggest_unique_folder_name, validate_entry_name,
+};
+use crate::shell::ops_sta::{ItemStatus, OpsStaHost, WM_APP_OPS_DONE, WriteVerb};
+use crate::ui::chrome::{
+    ChromeLayout, ChromeTarget, filter_cue_for_location, middle_click_folder_location,
+};
+use crate::ui::dpi::DpiMetrics;
+use crate::ui::listview::{IDC_LISTVIEW, ListViewController};
+use crate::ui::properties_dialog::{PropertiesDialogAction, show_properties_dialog};
+use crate::ui::theme::{Palette, ThemeKind, ThemeResources, apply_immersive_dark_titlebar};
+use crate::ui::treeview::{IDC_TREEVIEW, TreeNodeKind, TreeViewController};
+use crate::ui::update_dialog::show_update_dialog;
+use crate::update::{self, UpdateChannel, UpdateInfo};
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DrawTextW, EndPaint, FillRect,
+    InvalidateRect, PAINTSTRUCT, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT, UpdateWindow,
+};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IDataObject};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{DROPEFFECT_MOVE, RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
+use windows::Win32::UI::Controls::{
+    LVHITTESTINFO, LVIR_LABEL, LVM_GETSUBITEMRECT, LVM_HITTEST, LVN_BEGINDRAG, LVN_COLUMNCLICK,
+    LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ODCACHEHINT, LVN_ODFINDITEMW,
+    LVN_ODSTATECHANGED, NM_CUSTOMDRAW, NM_RCLICK, NMHDR, NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW,
+    NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, NMTREEVIEWW, NMTVCUSTOMDRAW, TOOLTIPS_CLASSW,
+    TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW, TTTOOLINFOW,
+    TVHITTESTINFO, TVHT_ONITEMBUTTON, TVM_HITTEST, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
+    TVN_SELCHANGEDW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_F3, VK_F5,
+    VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_XBUTTON1,
+    VK_XBUTTON2,
+};
+use windows::Win32::UI::Shell::{
+    FOS_FILEMUSTEXIST, FileOpenDialog, IFileOpenDialog, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
+    SIGDN_FILESYSPATH, ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, BN_CLICKED, CREATESTRUCTW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetCursorPos,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
+    IDC_SIZEWE, IDOK, IDYES, IsZoomed, KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_MAXIMIZE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOWPLACEMENT, WM_ACTIVATE,
+    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE,
+};
+use windows::core::PCWSTR;
+
+const IDC_EDIT_ADDRESS: usize = 2010;
+const IDC_EDIT_FILTER: usize = 2011;
+const IDC_EDIT_INLINE: usize = 2012;
+const IDC_BTN_OVERLAY_PRIMARY: usize = 2020;
+const IDC_BTN_OVERLAY_SECONDARY: usize = 2021;
+const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
+const WM_APP_DEFER_INIT: u32 = WM_APP + 15;
+const WM_APP_UPDATE_RESULT: u32 = WM_APP + 16;
+const WM_APP_UPDATE_INSTALLED: u32 = WM_APP + 17;
+
+const IDT_PENDING_OVERLAY: usize = 1;
+const IDT_FILTER_DEBOUNCE: usize = 2;
+const IDT_BENCH_STEP: usize = 3;
+const IDT_BENCH_EXIT: usize = 4;
+const IDT_DEFER_INIT: usize = 5;
+
+const IDM_BASE_ELIDED: u32 = 10_000;
+const IDM_BASE_TAB: u32 = 11_000;
+const IDM_SORT_NAME: u32 = 12_001;
+const IDM_SORT_DATE: u32 = 12_002;
+const IDM_SORT_TYPE: u32 = 12_003;
+const IDM_SORT_SIZE: u32 = 12_004;
+const IDM_SORT_ASC: u32 = 12_005;
+const IDM_SORT_DESC: u32 = 12_006;
+const IDM_VIEW_NAVPANE: u32 = 12_101;
+const IDM_VIEW_HIDDEN: u32 = 12_102;
+const IDM_VIEW_COMPACT: u32 = 12_103;
+const IDM_CMD_NEWFOLDER: u32 = 12_201;
+const IDM_CMD_CUT: u32 = 12_202;
+const IDM_CMD_COPY: u32 = 12_203;
+const IDM_CMD_PASTE: u32 = 12_204;
+const IDM_CMD_RENAME: u32 = 12_205;
+const IDM_CMD_DELETE: u32 = 12_206;
+const IDM_CMD_REFRESH: u32 = 12_207;
+const IDM_CMD_FORWARD: u32 = 12_208;
+const IDM_CMD_OPEN: u32 = 12_209;
+const IDM_CMD_OPEN_TAB: u32 = 12_210;
+const IDM_CMD_OPEN_WIN: u32 = 12_211;
+const IDM_CMD_PIN: u32 = 12_212;
+const IDM_CMD_COPYPATH: u32 = 12_213;
+const IDM_CMD_PROPS: u32 = 12_214;
+const IDM_CMD_EVERYTHING: u32 = 12_216;
+const IDM_CMD_EV_CHOOSE: u32 = 12_217;
+const IDM_CMD_EV_AUTO: u32 = 12_218;
+const IDM_CMD_EV_DISABLE: u32 = 12_219;
+const IDM_CMD_CLEAR_FILTER: u32 = 12_220;
+const IDM_CMD_ABOUT: u32 = 12_221;
+const IDM_CMD_LIGHTPAD: u32 = 12_222;
+const IDM_CMD_LIGHTFRAME: u32 = 12_223;
+const IDM_CMD_LP_CONFIG: u32 = 12_224;
+const IDM_CMD_LF_CONFIG: u32 = 12_225;
+const IDM_CMD_LP_AUTO: u32 = 12_226;
+const IDM_CMD_LP_CHOOSE: u32 = 12_227;
+const IDM_CMD_LP_DISABLE: u32 = 12_228;
+const IDM_CMD_LF_AUTO: u32 = 12_229;
+const IDM_CMD_LF_CHOOSE: u32 = 12_230;
+const IDM_CMD_LF_DISABLE: u32 = 12_231;
+const IDM_CMD_UPDATE_CHECK: u32 = 12_240;
+const IDM_CMD_UPDATE_INSTALL: u32 = 12_241;
+const IDM_CMD_CHANNEL_STABLE: u32 = 12_242;
+const IDM_CMD_CHANNEL_PREVIEW: u32 = 12_243;
+const IDM_PIN_OPEN: u32 = 12_301;
+const IDM_PIN_OPEN_TAB: u32 = 12_302;
+const IDM_PIN_REMOVE: u32 = 12_303;
+
+const EVENT_OBJECT_NAMECHANGE_ID: u32 = 0x800C;
+const OBJID_CLIENT_ID: i32 = -4;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+#[derive(Clone)]
+pub struct LaunchOptions {
+    pub initial_location: Option<Location>,
+    pub select_entry: Option<EntryKey>,
+    pub limits: StorageLimits,
+    pub fake_mode: Option<FakeMode>,
+    pub bench_actions: Vec<String>,
+    pub bench_exit_after_settled_ms: Option<u32>,
+    pub metrics: Option<Arc<MetricsSink>>,
+    pub settings_override: Option<PathBuf>,
+    pub theme_override: Option<ThemeKind>,
+    pub size_override: Option<(i32, i32)>,
+    pub relaunch: bool,
+}
+
+#[derive(Clone)]
+enum InlineEditMode {
+    NewFolder {
+        dir: WidePath,
+    },
+    Rename {
+        dir: WidePath,
+        old_name_u16: Vec<u16>,
+        is_dir: bool,
+        expected_id: Option<FileIdentity>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PopupKind {
+    Elided,
+    TabOverflow,
+    Sort,
+    View,
+    Filter,
+    MoreOrList,
+    EverythingConfig,
+    LightPadConfig,
+    LightFrameConfig,
+    TreePin(usize),
+}
+
+struct UpdateCheckEvent {
+    manual: bool,
+    channel: UpdateChannel,
+    result: Result<Option<UpdateInfo>, String>,
+}
+
+enum DeferredUiAction {
+    PopupMenu {
+        hmenu_raw: isize,
+        pt: POINT,
+        kind: PopupKind,
+        pin_path: Option<WidePath>,
+    },
+    MessageInfo {
+        title: String,
+        msg: String,
+    },
+    MessageError {
+        title: String,
+        msg: String,
+    },
+    ConfirmRecycle {
+        sources: Vec<WidePath>,
+        folder_name: String,
+    },
+    ConfirmPermanentDelete {
+        sources: Vec<WidePath>,
+        folder_name: String,
+        reason: Option<String>,
+    },
+    ConfirmExtRename {
+        dir: WidePath,
+        old_name_u16: Vec<u16>,
+        new_name: String,
+        expected_id: Option<FileIdentity>,
+    },
+    ConfirmCloseWhileBusy,
+    StartDrag(Vec<WidePath>),
+    PickEverythingExe,
+    PickCompanionExe(CompanionApp),
+    ShowProperties(WidePath),
+    ConfirmUpdate(UpdateInfo),
+}
+
+struct WindowInner {
+    hwnd: HWND,
+    dpi: DpiMetrics,
+    theme: ThemeResources,
+    theme_override: Option<ThemeKind>,
+    listview: ListViewController,
+    treeview: TreeViewController,
+    tooltip: HWND,
+    tooltip_count: usize,
+    edit_address: HWND,
+    edit_filter: HWND,
+    edit_inline: HWND,
+    btn_overlay_primary: HWND,
+    btn_overlay_secondary: HWND,
+    chrome: ChromeLayout,
+    hover_target: Option<ChromeTarget>,
+    focused_chrome_idx: Option<usize>,
+    address_editing: bool,
+    inline_mode: Option<InlineEditMode>,
+    narrow_filter_swapped: bool,
+    drawer_open: bool,
+    dragging_splitter: bool,
+    splitter_rect: RECT,
+    tree_rect: RECT,
+    list_rect: RECT,
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    next_tab_id: u64,
+    inactive_cache: InactiveCache,
+    icon_cache: IconCache,
+    jobs: Rc<JobRuntime>,
+    ops_sta: Option<Arc<OpsStaHost>>,
+    pending_paste_ole: Option<(u64, IDataObject, u32)>,
+    close_after_ops: bool,
+    self_clipboard_write: bool,
+    clipboard_listener_registered: bool,
+    drop_registered: bool,
+    defer_init_done: bool,
+    watcher: Option<DirWatcher>,
+    watched_dir: Option<WidePath>,
+    limits: StorageLimits,
+    fake_mode: Option<FakeMode>,
+    fake_target: Option<Location>,
+    proj_pending: bool,
+    metrics: Option<Arc<MetricsSink>>,
+    settings: Settings,
+    settings_path: PathBuf,
+    dirty_settings: DirtyFields,
+    cut_paths: HashSet<Vec<u16>>,
+    suppress_edit_change: bool,
+    bench_actions: Vec<String>,
+    bench_cursor: usize,
+    bench_exit_after_settled_ms: Option<u32>,
+    window_active: bool,
+    everything_available: Option<bool>,
+    lightpad_available: Option<bool>,
+    lightframe_available: Option<bool>,
+    checking_update: bool,
+    installing_update: bool,
+    available_update: Option<UpdateInfo>,
+    update_events: Arc<Mutex<VecDeque<UpdateCheckEvent>>>,
+    install_events: Arc<Mutex<VecDeque<Result<PathBuf, String>>>>,
+    status_banner_notice: Option<String>,
+    deferred_ui: Option<DeferredUiAction>,
+}
+
+pub struct AppWindow {
+    hwnd: HWND,
+    state: Rc<RefCell<WindowInner>>,
+}
+
+impl AppWindow {
+    pub fn create_and_show(opts: LaunchOptions) -> Result<Self, String> {
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map_err(|e| e.to_string())?.into() };
+        let class_name: Vec<u16> = "LightCommanderMainWnd\0".encode_utf16().collect();
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(main_wnd_proc),
+            hInstance: hinst,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassExW(&wc);
+        }
+
+        let loaded = load_settings(opts.settings_override.clone());
+        let mut settings = loaded.settings;
+
+        let title_w: Vec<u16> = "LightCommander\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                1080,
+                570,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW failed: {e}"))?
+        };
+
+        let dpi = DpiMetrics::for_hwnd(hwnd, settings.compact_rows, false);
+        let (win_w, win_h, has_pos, pos_x, pos_y) = if let Some((sw, sh)) = opts.size_override {
+            (dpi.scale(sw), dpi.scale(sh), false, 0, 0)
+        } else if settings.placement.x != i32::MIN {
+            let (cx, cy, cw, ch) = clamp_rect_to_monitor(
+                settings.placement.x,
+                settings.placement.y,
+                dpi.scale(settings.placement.width),
+                dpi.scale(settings.placement.height),
+            );
+            (cw, ch, true, cx, cy)
+        } else {
+            (dpi.scale(1080), dpi.scale(570), false, 0, 0)
+        };
+
+        unsafe {
+            let flags = if has_pos {
+                SWP_NOZORDER | SWP_NOACTIVATE
+            } else {
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE
+            };
+            let _ = SetWindowPos(hwnd, None, pos_x, pos_y, win_w, win_h, flags);
+        }
+
+        let palette = match opts.theme_override {
+            Some(ThemeKind::Dark) => Palette::dark(),
+            Some(ThemeKind::Light) => Palette::light(),
+            Some(ThemeKind::HighContrast) => Palette::high_contrast(),
+            None => Palette::detect(),
+        };
+        apply_immersive_dark_titlebar(hwnd, &palette);
+        let theme = ThemeResources::new(palette, dpi.dpi);
+
+        let jobs = JobRuntime::start(hwnd, opts.metrics.clone());
+        let initial_loc = resolve_startup_location(opts.initial_location);
+        let fake_target = if opts.fake_mode.is_some() {
+            Some(initial_loc.clone())
+        } else {
+            None
+        };
+        let initial_tab = TabState::new(
+            1,
+            initial_loc.clone(),
+            settings.default_sort,
+            settings.show_hidden,
+        );
+
+        let listview = ListViewController::create(hwnd, hinst, dpi.row_h, dpi.dpi);
+        listview.apply_theme(&theme);
+        let mut treeview = TreeViewController::create(hwnd, hinst, dpi.row_h);
+        treeview.apply_theme(&theme, dpi.row_h);
+        if !settings.pins.is_empty() {
+            treeview.set_pins(&settings.pins);
+        }
+
+        let edit_address = create_edit(hwnd, hinst, IDC_EDIT_ADDRESS, false);
+        let edit_filter = create_edit(hwnd, hinst, IDC_EDIT_FILTER, true);
+        let edit_inline = create_inline_edit(hwnd, hinst, IDC_EDIT_INLINE);
+        let btn_overlay_primary = create_btn(hwnd, hinst, IDC_BTN_OVERLAY_PRIMARY, "Cancel");
+        let btn_overlay_secondary = create_btn(hwnd, hinst, IDC_BTN_OVERLAY_SECONDARY, "Retry");
+        let tooltip = create_tooltip(hwnd, hinst);
+
+        for h in [
+            edit_address,
+            edit_filter,
+            edit_inline,
+            btn_overlay_primary,
+            btn_overlay_secondary,
+        ] {
+            unsafe {
+                SendMessageW(
+                    h,
+                    WM_SETFONT_MSG,
+                    Some(WPARAM(theme.font_body.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+        show_hwnd(edit_address, false);
+        show_hwnd(edit_inline, false);
+
+        // Kick off navigation & background discovery immediately
+        settings.nav_pane_width_dip = settings.nav_pane_width_dip.clamp(150, 460);
+
+        let is_bench_or_test_session = !opts.bench_actions.is_empty()
+            || opts.bench_exit_after_settled_ms.is_some()
+            || opts.metrics.is_some()
+            || opts.settings_override.is_some()
+            || opts.fake_mode.is_some();
+        let initial_channel = settings.update_channel;
+        let _relaunch = opts.relaunch;
+
+        let state = Rc::new(RefCell::new(WindowInner {
+            hwnd,
+            dpi,
+            theme,
+            theme_override: opts.theme_override,
+            listview,
+            treeview,
+            tooltip,
+            tooltip_count: 0,
+            edit_address,
+            edit_filter,
+            edit_inline,
+            btn_overlay_primary,
+            btn_overlay_secondary,
+            chrome: ChromeLayout::default(),
+            hover_target: None,
+            focused_chrome_idx: None,
+            address_editing: false,
+            inline_mode: None,
+            narrow_filter_swapped: false,
+            drawer_open: false,
+            dragging_splitter: false,
+            splitter_rect: RECT::default(),
+            tree_rect: RECT::default(),
+            list_rect: RECT::default(),
+            tabs: vec![initial_tab],
+            active_tab: 0,
+            next_tab_id: 2,
+            inactive_cache: InactiveCache::new(),
+            icon_cache: IconCache::new(),
+            jobs,
+            ops_sta: None,
+            pending_paste_ole: None,
+            close_after_ops: false,
+            self_clipboard_write: false,
+            clipboard_listener_registered: false,
+            drop_registered: false,
+            defer_init_done: false,
+            watcher: None,
+            watched_dir: None,
+            limits: opts.limits,
+            fake_mode: opts.fake_mode,
+            fake_target,
+            proj_pending: false,
+            metrics: opts.metrics,
+            settings,
+            settings_path: loaded.path,
+            dirty_settings: DirtyFields::default(),
+            cut_paths: HashSet::new(),
+            suppress_edit_change: false,
+            bench_actions: opts.bench_actions,
+            bench_cursor: 0,
+            bench_exit_after_settled_ms: opts.bench_exit_after_settled_ms,
+            window_active: true,
+            everything_available: None,
+            lightpad_available: None,
+            lightframe_available: None,
+            checking_update: false,
+            installing_update: false,
+            available_update: None,
+            update_events: Arc::new(Mutex::new(VecDeque::new())),
+            install_events: Arc::new(Mutex::new(VecDeque::new())),
+            status_banner_notice: loaded.notice,
+            deferred_ui: None,
+        }));
+
+        let raw_ptr = Rc::into_raw(Rc::clone(&state)) as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
+        }
+
+        {
+            let mut inner = state.borrow_mut();
+            inner.layout_children();
+            inner.start_navigation(0, initial_loc, opts.select_entry, None);
+            if !inner.bench_actions.is_empty() {
+                unsafe {
+                    SetTimer(Some(hwnd), IDT_BENCH_STEP, 50, None);
+                }
+            }
+        }
+
+        let show_cmd = if state.borrow().settings.placement.maximized {
+            SW_MAXIMIZE
+        } else {
+            SW_SHOWNORMAL
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, show_cmd);
+            SetTimer(Some(hwnd), IDT_DEFER_INIT, 200, None);
+        }
+        if let Some(ref m) = state.borrow().metrics {
+            m.record("window_visible", Some(1), None, None, None);
+        }
+
+        if !cfg!(test) && !is_bench_or_test_session {
+            let events = Arc::clone(&state.borrow().update_events);
+            let hwnd_raw = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    update::INITIAL_CHECK_DELAY_MS,
+                ));
+                let result = update::check_for_update(initial_channel);
+                if let Ok(mut q) = events.lock() {
+                    q.push_back(UpdateCheckEvent {
+                        manual: false,
+                        channel: initial_channel,
+                        result,
+                    });
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_UPDATE_RESULT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        }
+
+        Ok(Self { hwnd, state })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn handle_global_keydown(&self, vk: u16, focus: HWND) -> bool {
+        let ctrl = is_key_down(VK_CONTROL.0 as i32);
+        let alt = is_key_down(VK_MENU.0 as i32);
+        let shift = is_key_down(VK_SHIFT.0 as i32);
+        let is_edit = {
+            let s = self.state.borrow();
+            focus == s.edit_address || focus == s.edit_filter || focus == s.edit_inline
+        };
+
+        // Tab & window shortcuts
+        if ctrl && shift && vk == b'F' as u16 {
+            self.dispatch_command(Command::OpenInEverything);
+            return true;
+        }
+        if ctrl && shift && vk == b'N' as u16 && !is_edit {
+            self.dispatch_command(Command::NewFolder);
+            return true;
+        }
+        if ctrl && shift && vk == b'C' as u16 && !is_edit {
+            self.dispatch_command(Command::CopyAsPath);
+            return true;
+        }
+        if ctrl && vk == b'T' as u16 {
+            self.dispatch_command(Command::NewTab);
+            return true;
+        }
+        if ctrl && vk == b'N' as u16 {
+            self.dispatch_command(Command::NewWindow);
+            return true;
+        }
+        if ctrl && vk == b'W' as u16 {
+            self.dispatch_command(Command::CloseTab);
+            return true;
+        }
+        if ctrl && vk == VK_TAB.0 {
+            self.dispatch_command(if shift {
+                Command::PrevTab
+            } else {
+                Command::NextTab
+            });
+            return true;
+        }
+        if ctrl && (b'1' as u16..=b'8' as u16).contains(&vk) {
+            self.dispatch_command(Command::SelectTabIndex((vk - b'1' as u16) as usize));
+            return true;
+        }
+        if ctrl && vk == b'9' as u16 {
+            self.dispatch_command(Command::SelectLastTab);
+            return true;
+        }
+        if (ctrl && vk == b'L' as u16) || (alt && vk == b'D' as u16) {
+            self.dispatch_command(Command::FocusAddress);
+            return true;
+        }
+        if (ctrl && vk == b'F' as u16) || vk == VK_F3.0 {
+            self.dispatch_command(Command::FocusFilter);
+            return true;
+        }
+        if alt && vk == b'N' as u16 {
+            self.dispatch_command(Command::ToggleDrawerOrTree);
+            return true;
+        }
+        if alt && vk == b'M' as u16 {
+            self.dispatch_command(Command::OpenMoreMenu);
+            return true;
+        }
+        if vk == VK_F5.0 {
+            self.dispatch_command(Command::Refresh);
+            return true;
+        }
+        if vk == VK_F6.0 {
+            self.dispatch_command(Command::CycleRegion(!shift));
+            return true;
+        }
+        if alt && vk == VK_LEFT.0 {
+            self.dispatch_command(Command::Back);
+            return true;
+        }
+        if alt && vk == VK_RIGHT.0 {
+            self.dispatch_command(Command::Forward);
+            return true;
+        }
+        if alt && vk == VK_UP.0 {
+            self.dispatch_command(Command::Up);
+            return true;
+        }
+        if alt && vk == VK_RETURN.0 && !is_edit {
+            self.dispatch_command(Command::Properties);
+            return true;
+        }
+        if shift && vk == VK_F10.0 && !is_edit {
+            self.show_context_menu_for_focus(focus);
+            return true;
+        }
+
+        // Inside text edits: edit owns Delete, Ctrl+A/C/X/V/Z, etc.
+        if is_edit {
+            if alt && vk == VK_DOWN.0 && focus == self.state.borrow().edit_filter {
+                self.dispatch_command(Command::OpenFilterMenu);
+                return true;
+            }
+            if vk == VK_RETURN.0 {
+                let (addr_h, inline_h) = {
+                    let s = self.state.borrow();
+                    (s.edit_address, s.edit_inline)
+                };
+                if focus == addr_h {
+                    self.commit_address_bar();
+                } else if focus == inline_h {
+                    self.commit_inline_edit();
+                } else {
+                    self.focus_list_from_filter();
+                }
+                return true;
+            }
+            if vk == VK_ESCAPE.0 {
+                let (addr_h, inline_h) = {
+                    let s = self.state.borrow();
+                    (s.edit_address, s.edit_inline)
+                };
+                if focus == addr_h {
+                    self.cancel_address_edit();
+                } else if focus == inline_h {
+                    self.cancel_inline_edit();
+                } else {
+                    self.dispatch_command(Command::ClearFilter);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // Chrome toolbar / keyboard focus handling when focus is on main window
+        if focus == self.hwnd && self.handle_chrome_focus_key(vk) {
+            return true;
+        }
+
+        // TreeView Enter / splitter keyboard resize
+        if focus == self.state.borrow().treeview.hwnd {
+            if ctrl && shift && vk == VK_LEFT.0 {
+                self.adjust_tree_width(-24);
+                return true;
+            }
+            if ctrl && shift && vk == VK_RIGHT.0 {
+                self.adjust_tree_width(24);
+                return true;
+            }
+        }
+
+        if vk == VK_BACK.0 {
+            self.dispatch_command(Command::Back);
+            return true;
+        }
+        if vk == VK_ESCAPE.0 {
+            let mut handled = false;
+            {
+                let mut inner = self.state.borrow_mut();
+                if inner.drawer_open {
+                    inner.drawer_open = false;
+                    inner.layout_children();
+                    handled = true;
+                } else if inner.narrow_filter_swapped {
+                    inner.narrow_filter_swapped = false;
+                    inner.execute_command(Command::ClearFilter);
+                    handled = true;
+                }
+            }
+            if handled {
+                return true;
+            }
+            let has_pending = self.state.borrow().active_tab().pending.is_some();
+            if has_pending {
+                self.dispatch_command(Command::CancelPending);
+                return true;
+            }
+            let has_filter = !self.state.borrow().active_tab().saved_filter.is_empty();
+            if has_filter {
+                self.dispatch_command(Command::ClearFilter);
+                return true;
+            }
+        }
+
+        // File-level shortcuts when ListView has focus
+        if focus == self.state.borrow().listview.hwnd {
+            if vk == VK_RETURN.0 {
+                self.dispatch_command(Command::OpenFocused);
+                return true;
+            }
+            if vk == VK_F2.0 {
+                self.dispatch_command(Command::Rename);
+                return true;
+            }
+            if vk == VK_DELETE.0 {
+                if shift {
+                    self.dispatch_command(Command::DeletePermanent);
+                } else {
+                    self.dispatch_command(Command::DeleteRecycle);
+                }
+                return true;
+            }
+            if ctrl && vk == b'A' as u16 {
+                let mut inner = self.state.borrow_mut();
+                inner.select_all_visible();
+                return true;
+            }
+            if ctrl && vk == b'C' as u16 {
+                self.dispatch_command(Command::Copy);
+                return true;
+            }
+            if ctrl && vk == b'X' as u16 {
+                self.dispatch_command(Command::Cut);
+                return true;
+            }
+            if ctrl && vk == b'V' as u16 {
+                self.dispatch_command(Command::Paste);
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn handle_chrome_focus_key(&self, vk: u16) -> bool {
+        let mut inner = self.state.borrow_mut();
+        let len = inner.chrome.buttons.len();
+        if len == 0 {
+            return false;
+        }
+        let cur = inner.focused_chrome_idx.unwrap_or(0).min(len - 1);
+        if vk == VK_RIGHT.0 || vk == VK_DOWN.0 {
+            let next = (cur + 1) % len;
+            inner.focused_chrome_idx = Some(next);
+            inner.hover_target = Some(inner.chrome.buttons[next].target.clone());
+            unsafe {
+                let _ = InvalidateRect(Some(inner.hwnd), None, false);
+            }
+            return true;
+        }
+        if vk == VK_LEFT.0 || vk == VK_UP.0 {
+            let prev = if cur == 0 { len - 1 } else { cur - 1 };
+            inner.focused_chrome_idx = Some(prev);
+            inner.hover_target = Some(inner.chrome.buttons[prev].target.clone());
+            unsafe {
+                let _ = InvalidateRect(Some(inner.hwnd), None, false);
+            }
+            return true;
+        }
+        if vk == VK_RETURN.0
+            && let Some(idx) = inner.focused_chrome_idx
+            && let Some(btn) = inner.chrome.buttons.get(idx).cloned()
+        {
+            inner.activate_chrome_target(&btn.target);
+            drop(inner);
+            drain_deferred_ui(&self.state);
+            return true;
+        }
+        false
+    }
+
+    fn adjust_tree_width(&self, delta_dip: i32) {
+        let mut inner = self.state.borrow_mut();
+        inner.settings.nav_pane_width_dip =
+            (inner.settings.nav_pane_width_dip + delta_dip).clamp(150, 460);
+        inner.dirty_settings.nav_pane_width_dip = true;
+        inner.layout_children();
+    }
+
+    fn show_context_menu_for_focus(&self, focus: HWND) {
+        let (tv_hwnd, lv_hwnd) = {
+            let s = self.state.borrow();
+            (s.treeview.hwnd, s.listview.hwnd)
+        };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        if focus == tv_hwnd {
+            self.state.borrow_mut().prepare_tree_context_menu(pt);
+            drain_deferred_ui(&self.state);
+        } else if focus == lv_hwnd {
+            self.state.borrow_mut().prepare_list_context_menu(pt);
+            drain_deferred_ui(&self.state);
+        }
+    }
+
+    pub fn dispatch_command(&self, cmd: Command) {
+        self.state.borrow_mut().execute_command(cmd);
+        drain_deferred_ui(&self.state);
+    }
+
+    fn commit_inline_edit(&self) {
+        self.state.borrow_mut().commit_inline_edit_inner();
+        drain_deferred_ui(&self.state);
+    }
+
+    fn cancel_inline_edit(&self) {
+        let lv = {
+            let mut inner = self.state.borrow_mut();
+            inner.inline_mode = None;
+            show_hwnd(inner.edit_inline, false);
+            inner.listview.hwnd
+        };
+        unsafe {
+            let _ = SetFocus(Some(lv));
+        }
+    }
+
+    fn commit_address_bar(&self) {
+        let (raw, committed_loc) = {
+            let inner = self.state.borrow();
+            let txt = get_window_text_string(inner.edit_address);
+            let base = inner
+                .active_tab()
+                .committed
+                .as_ref()
+                .map(|c| c.location.clone());
+            (txt, base)
+        };
+        match parse_address_input(&raw, committed_loc.as_ref()) {
+            Ok(Location::ThisPc) => {
+                let mut inner = self.state.borrow_mut();
+                inner.set_address_editing(false);
+                let active = inner.active_tab;
+                inner.start_navigation(active, Location::ThisPc, None, None);
+            }
+            Ok(Location::FsPath(wp)) => {
+                let ext = wp.to_extended_wide_z();
+                let attrs = unsafe {
+                    windows::Win32::Storage::FileSystem::GetFileAttributesW(PCWSTR(ext.as_ptr()))
+                };
+                let mut inner = self.state.borrow_mut();
+                inner.set_address_editing(false);
+                let active = inner.active_tab;
+                if attrs != windows::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES
+                    && (attrs & 0x10) == 0
+                    && let Some(parent) = wp.parent()
+                {
+                    let key = EntryKey::from_slice(wp.file_name_u16());
+                    inner.start_navigation(active, Location::FsPath(parent), Some(key), None);
+                } else {
+                    inner.start_navigation(active, Location::FsPath(wp), None, None);
+                }
+            }
+            Err(err) => {
+                let mut inner = self.state.borrow_mut();
+                let idx = inner.active_tab;
+                let target = inner.tabs[idx].visible_location().clone();
+                inner.tabs[idx].error = Some(NavError {
+                    target,
+                    title: "Invalid path".to_string(),
+                    detail: err.user_message().to_string(),
+                    can_go_back: inner.tabs[idx].committed.is_some(),
+                    after_partial: false,
+                });
+                inner.refresh_chrome_and_overlays();
+            }
+        }
+    }
+
+    fn cancel_address_edit(&self) {
+        let mut inner = self.state.borrow_mut();
+        inner.set_address_editing(false);
+        let lv = inner.listview.hwnd;
+        drop(inner);
+        unsafe {
+            let _ = SetFocus(Some(lv));
+        }
+    }
+
+    fn focus_list_from_filter(&self) {
+        let lv = self.state.borrow().listview.hwnd;
+        unsafe {
+            let _ = SetFocus(Some(lv));
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let (jobs, ops_sta) = {
+            let mut inner = self.state.borrow_mut();
+            inner.watcher.take();
+            inner.save_placement_and_settings();
+            (Rc::clone(&inner.jobs), inner.ops_sta.clone())
+        };
+        jobs.shutdown();
+        if let Some(ops) = ops_sta {
+            ops.shutdown();
+        }
+    }
+}
+
+impl WindowInner {
+    fn ops_is_busy(&self) -> bool {
+        self.ops_sta.as_ref().is_some_and(|o| o.is_busy())
+    }
+
+    fn ensure_ops_sta(&mut self) -> Arc<OpsStaHost> {
+        if let Some(ref existing) = self.ops_sta {
+            return Arc::clone(existing);
+        }
+        let started = OpsStaHost::start();
+        self.ops_sta = Some(Arc::clone(&started));
+        started
+    }
+
+    fn active_tab(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+
+    fn active_tab_mut(&mut self) -> &mut TabState {
+        let idx = self.active_tab;
+        &mut self.tabs[idx]
+    }
+
+    fn is_everything_available(&mut self) -> bool {
+        if let Some(cached) = self.everything_available {
+            return cached;
+        }
+        let avail = resolve_everything_exe(
+            self.settings.everything_mode,
+            &self.settings.everything_custom_path,
+        )
+        .is_some();
+        self.everything_available = Some(avail);
+        avail
+    }
+
+    fn is_companion_available(&mut self, app: CompanionApp) -> bool {
+        let cached = match app {
+            CompanionApp::LightPad => self.lightpad_available,
+            CompanionApp::LightFrame => self.lightframe_available,
+        };
+        if let Some(v) = cached {
+            return v;
+        }
+        let avail = match app {
+            CompanionApp::LightPad => resolve_companion_exe(
+                CompanionApp::LightPad,
+                self.settings.lightpad_mode,
+                &self.settings.lightpad_custom_path,
+            )
+            .is_some(),
+            CompanionApp::LightFrame => resolve_companion_exe(
+                CompanionApp::LightFrame,
+                self.settings.lightframe_mode,
+                &self.settings.lightframe_custom_path,
+            )
+            .is_some(),
+        };
+        match app {
+            CompanionApp::LightPad => self.lightpad_available = Some(avail),
+            CompanionApp::LightFrame => self.lightframe_available = Some(avail),
+        }
+        avail
+    }
+
+    fn current_update_pill_label(&self) -> Option<String> {
+        if self.installing_update {
+            Some("Updating…".to_string())
+        } else {
+            self.available_update
+                .as_ref()
+                .map(|info| format!("Update v{}", info.version))
+        }
+    }
+
+    fn set_address_editing(&mut self, editing: bool) {
+        self.address_editing = editing;
+        if editing {
+            self.narrow_filter_swapped = false;
+            let text = self.active_tab().visible_location().edit_string();
+            set_window_text_str(self.edit_address, &text);
+            self.layout_children();
+            show_hwnd(self.edit_address, true);
+            unsafe {
+                let _ = SetFocus(Some(self.edit_address));
+                SendMessageW(self.edit_address, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+        } else {
+            show_hwnd(self.edit_address, false);
+            self.layout_children();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn layout_children(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(200);
+        let h = (rc.bottom - rc.top).max(200);
+        let d = self.dpi;
+        let dip_w = d.dip_width(w);
+
+        let can_ev = self.is_everything_available();
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        let filter_txt = self.active_tab().saved_filter.clone();
+        let update_label = self.current_update_pill_label();
+
+        self.chrome = ChromeLayout::compute(
+            w,
+            h,
+            &d,
+            &self.tabs,
+            self.active_tab,
+            &elig,
+            self.address_editing,
+            self.narrow_filter_swapped,
+            &filter_txt,
+            can_ev,
+            update_label.as_deref(),
+        );
+
+        // Update filter edit cue banner dynamically
+        let cue = filter_cue_for_location(self.active_tab().visible_location());
+        let cue_w: Vec<u16> = cue.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            SendMessageW(
+                self.edit_filter,
+                0x1501,
+                Some(WPARAM(1)),
+                Some(LPARAM(cue_w.as_ptr() as isize)),
+            );
+        }
+
+        // Address edit placement
+        if self.address_editing
+            && self.chrome.address_edit_rect.right > self.chrome.address_edit_rect.left
+        {
+            let ar = self.chrome.address_edit_rect;
+            move_hwnd(
+                self.edit_address,
+                ar.left,
+                ar.top,
+                ar.right - ar.left,
+                ar.bottom - ar.top,
+            );
+            show_hwnd(self.edit_address, true);
+        } else {
+            show_hwnd(self.edit_address, false);
+        }
+
+        // Filter edit placement
+        if self.chrome.filter_edit_rect.right > self.chrome.filter_edit_rect.left {
+            let fr = self.chrome.filter_edit_rect;
+            move_hwnd(
+                self.edit_filter,
+                fr.left,
+                fr.top,
+                fr.right - fr.left,
+                fr.bottom - fr.top,
+            );
+            show_hwnd(self.edit_filter, true);
+        } else {
+            show_hwnd(self.edit_filter, false);
+        }
+
+        // Content area: TreeView + Splitter + ListView
+        let top = self.chrome.content_top;
+        let bot = self.chrome.status_top - 1;
+        let content_h = (bot - top).max(40);
+        let narrow = self.chrome.narrow_mode;
+        if !narrow && self.drawer_open {
+            self.drawer_open = false;
+        }
+
+        let tree_w = d
+            .scale(self.settings.nav_pane_width_dip)
+            .clamp(d.min_tree_w, w / 2);
+        let show_persistent_tree = !narrow && self.settings.nav_pane_visible;
+
+        if narrow && self.drawer_open {
+            let drawer_w = tree_w.min(w - d.scale(48));
+            self.tree_rect = RECT {
+                left: 0,
+                top,
+                right: drawer_w,
+                bottom: bot,
+            };
+            self.splitter_rect = RECT {
+                left: drawer_w,
+                top,
+                right: drawer_w + 1,
+                bottom: bot,
+            };
+            self.list_rect = RECT {
+                left: drawer_w + 1,
+                top,
+                right: w,
+                bottom: bot,
+            };
+            move_hwnd(self.treeview.hwnd, 0, top, drawer_w, content_h);
+            show_hwnd(self.treeview.hwnd, true);
+        } else if show_persistent_tree {
+            self.tree_rect = RECT {
+                left: 0,
+                top,
+                right: tree_w,
+                bottom: bot,
+            };
+            self.splitter_rect = RECT {
+                left: tree_w,
+                top,
+                right: tree_w + d.splitter_w,
+                bottom: bot,
+            };
+            let list_x = tree_w + d.splitter_w;
+            self.list_rect = RECT {
+                left: list_x,
+                top,
+                right: w,
+                bottom: bot,
+            };
+            move_hwnd(self.treeview.hwnd, 0, top, tree_w, content_h);
+            show_hwnd(self.treeview.hwnd, true);
+        } else {
+            self.tree_rect = RECT::default();
+            self.splitter_rect = RECT::default();
+            self.list_rect = RECT {
+                left: 0,
+                top,
+                right: w,
+                bottom: bot,
+            };
+            show_hwnd(self.treeview.hwnd, false);
+        }
+
+        let list_w = (self.list_rect.right - self.list_rect.left).max(120);
+        move_hwnd(
+            self.listview.hwnd,
+            self.list_rect.left,
+            top,
+            list_w,
+            content_h,
+        );
+        self.listview
+            .layout_columns(list_w, d.dip_width(list_w), d.dpi);
+        let _ = dip_w;
+
+        // Overlay buttons positioned inside list_rect
+        let ob_x = self.list_rect.left + d.scale(24);
+        let ob_y = top + d.scale(92);
+        let ob_w = d.scale(116);
+        let ob_h = d.scale(33).max(d.btn_h);
+        move_hwnd(self.btn_overlay_primary, ob_x, ob_y, ob_w, ob_h);
+        move_hwnd(
+            self.btn_overlay_secondary,
+            ob_x + ob_w + d.scale(12),
+            ob_y,
+            ob_w,
+            ob_h,
+        );
+
+        self.sync_tooltips();
+    }
+
+    fn sync_tooltips(&mut self) {
+        if self.tooltip.is_invalid() {
+            return;
+        }
+        let count = self.chrome.buttons.len();
+        for (idx, b) in self.chrome.buttons.iter().enumerate() {
+            let mut tip_w: Vec<u16> = b.tooltip.encode_utf16().chain(Some(0)).collect();
+            let ti = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_SUBCLASS,
+                hwnd: self.hwnd,
+                uId: idx + 1,
+                rect: b.rect,
+                lpszText: windows::core::PWSTR(tip_w.as_mut_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                if idx >= self.tooltip_count {
+                    SendMessageW(
+                        self.tooltip,
+                        TTM_ADDTOOLW,
+                        None,
+                        Some(LPARAM(&ti as *const _ as isize)),
+                    );
+                    self.tooltip_count = idx + 1;
+                } else {
+                    SendMessageW(
+                        self.tooltip,
+                        TTM_NEWTOOLRECTW,
+                        None,
+                        Some(LPARAM(&ti as *const _ as isize)),
+                    );
+                    SendMessageW(
+                        self.tooltip,
+                        TTM_UPDATETIPTEXTW,
+                        None,
+                        Some(LPARAM(&ti as *const _ as isize)),
+                    );
+                }
+            }
+        }
+        if count < self.tooltip_count {
+            for idx in count..self.tooltip_count {
+                let ti = TTTOOLINFOW {
+                    cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                    hwnd: self.hwnd,
+                    uId: idx + 1,
+                    ..Default::default()
+                };
+                unsafe {
+                    SendMessageW(
+                        self.tooltip,
+                        TTM_DELTOOLW,
+                        None,
+                        Some(LPARAM(&ti as *const _ as isize)),
+                    );
+                }
+            }
+            self.tooltip_count = count;
+        }
+    }
+
+    fn start_navigation(
+        &mut self,
+        tab_idx: usize,
+        target: Location,
+        reveal_key: Option<EntryKey>,
+        history_move: Option<usize>,
+    ) {
+        let tab = &mut self.tabs[tab_idx];
+        tab.update_current_history_snapshot();
+        tab.nav_gen += 1;
+        let nav_gen = tab.nav_gen;
+        let tab_id = tab.tab_id;
+        let focus_was_in_list = unsafe { GetFocus() == self.listview.hwnd };
+
+        self.jobs.cancel_tab(tab_id);
+        tab.error = None;
+        tab.pending = Some(PendingNav {
+            generation: nav_gen,
+            target: target.clone(),
+            reveal_key,
+            is_history_move: history_move,
+            show_overlay: false,
+            focus_was_in_list,
+        });
+
+        if let Some(ref m) = self.metrics {
+            m.record("nav_start", Some(tab_id), Some(nav_gen), None, None);
+        }
+
+        if tab_idx == self.active_tab {
+            self.treeview.set_active_location(&target);
+            self.refresh_chrome_and_overlays();
+            unsafe {
+                SetTimer(Some(self.hwnd), IDT_PENDING_OVERLAY, 150, None);
+            }
+        }
+
+        let fake = if self.fake_target.as_ref() == Some(&target) {
+            self.fake_mode.clone()
+        } else {
+            None
+        };
+        self.proj_pending = false;
+        self.jobs.request_read(tab_id, nav_gen, target, fake);
+    }
+
+    fn attach_watcher_for_active_tab(&mut self) {
+        let target_dir = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .and_then(|c| c.location.as_fs_path().cloned());
+        if self.watched_dir == target_dir {
+            return;
+        }
+        self.watcher.take();
+        self.watched_dir = target_dir.clone();
+        if let Some(dir) = target_dir
+            && self.fake_mode.is_none()
+        {
+            self.watcher = self.jobs.start_watcher(dir);
+        }
+    }
+
+    fn handle_job_event(&mut self, ev: JobEvent) {
+        match ev {
+            JobEvent::Read(rev) => self.handle_read_event(rev),
+            JobEvent::Projection(pres) => self.handle_projection_result(pres),
+            JobEvent::IconResolved(info) => {
+                self.jobs.clear_pending_icon(&info.ext_key, info.dpi);
+                let hicon = windows::Win32::UI::WindowsAndMessaging::HICON(info.icon as *mut _);
+                let _ = self.listview.register_resolved_icon(&info.ext_key, hicon);
+                self.icon_cache
+                    .insert(info.ext_key, info.dpi, info.type_name, hicon);
+                unsafe {
+                    let _ = InvalidateRect(Some(self.listview.hwnd), None, false);
+                }
+            }
+            JobEvent::KnownFolders(seeds) => {
+                if !self.settings.pins_seeded {
+                    self.seed_default_pins(&seeds);
+                }
+            }
+            JobEvent::DrivesLoaded(drives) => {
+                self.handle_drives_loaded(drives);
+            }
+            JobEvent::TreeChildren(res) => {
+                self.treeview.handle_children_loaded(res);
+            }
+            JobEvent::WatcherDirty { path } => {
+                self.handle_watcher_dirty(&path);
+            }
+            JobEvent::WatcherUnavailable { path } => {
+                self.handle_watcher_unavailable(&path);
+            }
+        }
+    }
+
+    fn seed_default_pins(&mut self, seeds: &[KnownFolderSeed]) {
+        if self.settings.pins.is_empty() {
+            for s in seeds {
+                self.settings.pins.push(PinEntry {
+                    label: s.name.to_string(),
+                    path: s.path.to_string_lossy(),
+                });
+            }
+        }
+        self.settings.pins_seeded = true;
+        self.dirty_settings.pins = true;
+        let pins = self.settings.pins.clone();
+        self.treeview.set_pins(&pins);
+    }
+
+    fn handle_drives_loaded(&mut self, drives: Vec<DriveInfo>) {
+        self.treeview.set_drives(&drives);
+    }
+
+    fn handle_watcher_dirty(&mut self, path: &WidePath) {
+        // Mark matching inactive tabs dirty; coalesce/refresh matching active tab while preserving anchor
+        for idx in 0..self.tabs.len() {
+            let matches = self.tabs[idx]
+                .committed
+                .as_ref()
+                .is_some_and(|c| c.location.as_fs_path() == Some(path));
+            if !matches {
+                continue;
+            }
+            if idx != self.active_tab {
+                self.tabs[idx].last_dirty = true;
+                if let Some(ref mut c) = self.tabs[idx].committed {
+                    c.is_dirty = true;
+                }
+            } else if self.tabs[idx].pending.is_none() {
+                // Capture current anchor and refresh silently
+                if let Some(ref mut view) = self.tabs[idx].committed {
+                    self.listview.read_selected_rows_into_model(view);
+                }
+                let loc = Location::FsPath(path.clone());
+                let cur_h = self.tabs[idx].history_cursor;
+                self.tabs[idx].update_current_history_snapshot();
+                self.start_navigation(idx, loc, None, cur_h);
+            }
+        }
+    }
+
+    fn handle_watcher_unavailable(&mut self, path: &WidePath) {
+        if self
+            .active_tab()
+            .committed
+            .as_ref()
+            .and_then(|c| c.location.as_fs_path())
+            == Some(path)
+        {
+            if let Some(ref mut c) = self.active_tab_mut().committed {
+                c.is_dirty = true;
+            }
+            self.watcher.take();
+            self.watched_dir = None;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn handle_read_event(&mut self, ev: ReadEvent) {
+        let (tab_id, nav_gen) = match &ev {
+            ReadEvent::Batch {
+                tab_id, nav_gen, ..
+            }
+            | ReadEvent::End {
+                tab_id, nav_gen, ..
+            }
+            | ReadEvent::Failure {
+                tab_id, nav_gen, ..
+            } => (*tab_id, *nav_gen),
+        };
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == tab_id) else {
+            if let Some(ref m) = self.metrics {
+                m.record_drop();
+            }
+            return;
+        };
+        if !self.tabs[tab_idx].matches_generation(tab_id, nav_gen) {
+            if let Some(ref m) = self.metrics {
+                m.record_drop();
+            }
+            return;
+        }
+
+        match ev {
+            ReadEvent::Batch { batch, .. } => {
+                let is_first_commit = self.tabs[tab_idx].pending.is_some();
+                if is_first_commit {
+                    let pending = self.tabs[tab_idx].pending.take().unwrap();
+                    if tab_idx == self.active_tab {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
+                        }
+                    }
+                    let parent_arc = match &pending.target {
+                        Location::ThisPc => Arc::new(WidePath::from_str_lossless("This PC")),
+                        Location::FsPath(wp) => Arc::new(wp.clone()),
+                    };
+                    let mut snap = DirSnapshot::new(parent_arc);
+                    let _ = snap.append_batch(&batch, self.limits);
+
+                    let (sort, filter_text, selected_keys, focused_key, top_anchor_key) =
+                        if let Some(h_idx) = pending.is_history_move
+                            && let Some(he) = self.tabs[tab_idx].history.get(h_idx).cloned()
+                        {
+                            self.tabs[tab_idx].history_cursor = Some(h_idx);
+                            let mut set = HashSet::with_capacity(he.selection_sample.len());
+                            for k in &he.selection_sample {
+                                set.insert(k.clone());
+                            }
+                            (
+                                he.sort,
+                                he.filter_text,
+                                set,
+                                he.focused_key,
+                                he.top_anchor_key,
+                            )
+                        } else {
+                            let mut set = HashSet::new();
+                            if let Some(ref rk) = pending.reveal_key {
+                                set.insert(rk.clone());
+                            }
+                            (
+                                self.tabs[tab_idx].saved_sort,
+                                String::new(),
+                                set,
+                                pending.reveal_key.clone(),
+                                pending.reveal_key.clone(),
+                            )
+                        };
+
+                    let show_hidden = self.tabs[tab_idx].saved_show_hidden;
+                    let (ordered_indices, stats) =
+                        build_projection(&snap, &filter_text, show_hidden, sort);
+
+                    let mut committed = CommittedView {
+                        location: pending.target.clone(),
+                        snapshot: Arc::new(snap),
+                        ordered_indices,
+                        base_sorted: None,
+                        stats,
+                        sort,
+                        filter_text: filter_text.clone(),
+                        show_hidden,
+                        selected_keys,
+                        focused_key,
+                        top_anchor_key,
+                        is_streaming: true,
+                        is_dirty: false,
+                    };
+                    if committed.focused_key.is_none() && !committed.ordered_indices.is_empty() {
+                        let ei = committed.ordered_indices[0] as usize;
+                        committed.focused_key = Some(committed.snapshot.entry_key(ei));
+                    }
+
+                    self.tabs[tab_idx].logical_location = pending.target.clone();
+                    self.tabs[tab_idx].saved_filter = filter_text.clone();
+                    self.tabs[tab_idx].committed = Some(committed);
+                    self.tabs[tab_idx].error = None;
+                    self.tabs[tab_idx].view_rev += 1;
+
+                    if pending.is_history_move.is_none()
+                        && let Some(he) = self.tabs[tab_idx].snapshot_for_history()
+                    {
+                        self.tabs[tab_idx].record_committed_history(he);
+                    }
+
+                    if tab_idx == self.active_tab {
+                        self.suppress_edit_change = true;
+                        set_window_text_str(self.edit_filter, &filter_text);
+                        self.suppress_edit_change = false;
+                        self.sync_active_view_to_listview(true, true);
+                        self.refresh_chrome_and_overlays();
+                        self.attach_watcher_for_active_tab();
+                        if pending.focus_was_in_list {
+                            unsafe {
+                                let _ = SetFocus(Some(self.listview.hwnd));
+                            }
+                        }
+                        unsafe {
+                            let _ = UpdateWindow(self.hwnd);
+                            let _ = UpdateWindow(self.listview.hwnd);
+                        }
+                        if let Some(ref m) = self.metrics {
+                            let count = self.tabs[tab_idx]
+                                .committed
+                                .as_ref()
+                                .map(|c| c.ordered_indices.len())
+                                .unwrap_or(0);
+                            m.record(
+                                "first_page_painted",
+                                Some(tab_id),
+                                Some(nav_gen),
+                                Some(count),
+                                None,
+                            );
+                        }
+                        if !self.defer_init_done {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(self.hwnd),
+                                    WM_APP_DEFER_INIT,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(ref mut view) = self.tabs[tab_idx].committed {
+                    let snap_mut = Arc::make_mut(&mut view.snapshot);
+                    let old_len = snap_mut.entries.len();
+                    let cap_res = snap_mut.append_batch(&batch, self.limits);
+                    let new_len = snap_mut.entries.len();
+                    let (mut extra_indices, extra_stats) = build_projection_range(
+                        snap_mut,
+                        old_len..new_len,
+                        &view.filter_text,
+                        view.show_hidden,
+                    );
+                    view.ordered_indices.append(&mut extra_indices);
+                    view.stats.total_visible += extra_stats.total_visible;
+                    view.stats.hidden_only_count += extra_stats.hidden_only_count;
+                    view.stats.matched_count = view.ordered_indices.len();
+
+                    if cap_res.is_err() {
+                        view.is_streaming = false;
+                    }
+                    if tab_idx == self.active_tab {
+                        let count = view.ordered_indices.len();
+                        self.listview.set_virtual_count(count, false, false);
+                        unsafe {
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                    }
+                }
+            }
+            ReadEvent::End { total_raw, .. } => {
+                if let Some(pending) = self.tabs[tab_idx].pending.take() {
+                    if tab_idx == self.active_tab {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
+                        }
+                    }
+                    let parent_arc = match &pending.target {
+                        Location::ThisPc => Arc::new(WidePath::from_str_lossless("This PC")),
+                        Location::FsPath(wp) => Arc::new(wp.clone()),
+                    };
+                    let mut snap = DirSnapshot::new(parent_arc);
+                    snap.is_complete = true;
+                    let committed = CommittedView {
+                        location: pending.target.clone(),
+                        snapshot: Arc::new(snap),
+                        ordered_indices: Vec::new(),
+                        base_sorted: None,
+                        stats: Default::default(),
+                        sort: self.tabs[tab_idx].saved_sort,
+                        filter_text: String::new(),
+                        show_hidden: self.tabs[tab_idx].saved_show_hidden,
+                        selected_keys: HashSet::new(),
+                        focused_key: None,
+                        top_anchor_key: None,
+                        is_streaming: false,
+                        is_dirty: false,
+                    };
+                    self.tabs[tab_idx].logical_location = pending.target;
+                    self.tabs[tab_idx].committed = Some(committed);
+                    if pending.is_history_move.is_none()
+                        && let Some(he) = self.tabs[tab_idx].snapshot_for_history()
+                    {
+                        self.tabs[tab_idx].record_committed_history(he);
+                    }
+                    if tab_idx == self.active_tab {
+                        self.sync_active_view_to_listview(true, true);
+                        self.refresh_chrome_and_overlays();
+                        self.attach_watcher_for_active_tab();
+                        announce_accessibility(self.hwnd);
+                        unsafe {
+                            let _ = UpdateWindow(self.hwnd);
+                            let _ = UpdateWindow(self.listview.hwnd);
+                        }
+                        if let Some(ref m) = self.metrics {
+                            m.record(
+                                "first_page_painted",
+                                Some(tab_id),
+                                Some(nav_gen),
+                                Some(0),
+                                None,
+                            );
+                            m.record(
+                                "enum_end",
+                                Some(tab_id),
+                                Some(nav_gen),
+                                Some(total_raw),
+                                None,
+                            );
+                            m.record(
+                                "final_sorted_paint",
+                                Some(tab_id),
+                                Some(nav_gen),
+                                Some(0),
+                                None,
+                            );
+                        }
+                        self.arm_bench_exit_if_needed();
+                    }
+                    return;
+                }
+
+                let end_action = if let Some(ref mut view) = self.tabs[tab_idx].committed {
+                    let snap_mut = Arc::make_mut(&mut view.snapshot);
+                    snap_mut.is_complete = true;
+                    view.is_streaming = false;
+                    let count = view.snapshot.len();
+                    if let Some(ref m) = self.metrics {
+                        m.record("enum_end", Some(tab_id), Some(nav_gen), Some(count), None);
+                    }
+                    Some((
+                        count,
+                        view.ordered_indices.len(),
+                        Arc::clone(&view.snapshot),
+                        view.filter_text.clone(),
+                        view.show_hidden,
+                        view.sort,
+                    ))
+                } else {
+                    None
+                };
+
+                if let Some((count, vis_count, snap, filter_text, show_hidden, sort)) = end_action {
+                    if count <= 64 {
+                        if tab_idx == self.active_tab {
+                            self.refresh_chrome_and_overlays();
+                            announce_accessibility(self.hwnd);
+                            unsafe {
+                                let _ = UpdateWindow(self.hwnd);
+                                let _ = UpdateWindow(self.listview.hwnd);
+                            }
+                            if let Some(ref m) = self.metrics {
+                                m.record(
+                                    "final_sorted_paint",
+                                    Some(tab_id),
+                                    Some(nav_gen),
+                                    Some(vis_count),
+                                    None,
+                                );
+                            }
+                            self.arm_bench_exit_if_needed();
+                        }
+                    } else {
+                        self.tabs[tab_idx].view_rev += 1;
+                        let rev = self.tabs[tab_idx].view_rev;
+                        self.proj_pending = true;
+                        self.jobs.request_projection(
+                            tab_id,
+                            nav_gen,
+                            rev,
+                            snap,
+                            filter_text,
+                            show_hidden,
+                            sort,
+                        );
+                    }
+                }
+            }
+            ReadEvent::Failure { title, detail, .. } => {
+                if tab_idx == self.active_tab {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
+                    }
+                }
+                let pending = self.tabs[tab_idx].pending.take();
+                let (target, after_partial) = if let Some(p) = pending {
+                    (p.target, false)
+                } else if let Some(ref mut view) = self.tabs[tab_idx].committed {
+                    view.is_streaming = false;
+                    (view.location.clone(), true)
+                } else {
+                    (self.tabs[tab_idx].logical_location.clone(), false)
+                };
+                let can_go_back =
+                    self.tabs[tab_idx].committed.is_some() || self.tabs[tab_idx].can_go_back();
+                self.tabs[tab_idx].error = Some(NavError {
+                    target,
+                    title,
+                    detail,
+                    can_go_back,
+                    after_partial,
+                });
+                if tab_idx == self.active_tab {
+                    self.refresh_chrome_and_overlays();
+                    announce_accessibility(self.hwnd);
+                }
+            }
+        }
+    }
+
+    fn handle_projection_result(&mut self, pres: crate::jobs::ProjectionResult) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == pres.tab_id) else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_idx];
+        if !tab.matches_generation(pres.tab_id, pres.nav_gen) || tab.view_rev != pres.view_rev {
+            return;
+        }
+        if let Some(ref mut view) = tab.committed {
+            view.ordered_indices = pres.ordered_indices;
+            view.stats = pres.stats;
+            if view.filter_text.is_empty() && view.snapshot.is_complete {
+                view.base_sorted =
+                    Some((view.sort, view.show_hidden, view.ordered_indices.clone()));
+            }
+            if !view.selected_keys.is_empty() {
+                let mut visible_sel = HashSet::with_capacity(
+                    view.selected_keys.len().min(view.ordered_indices.len()),
+                );
+                for &ei in &view.ordered_indices {
+                    let k = view.snapshot.entry_key(ei as usize);
+                    if view.selected_keys.contains(&k) {
+                        visible_sel.insert(k);
+                    }
+                }
+                view.selected_keys = visible_sel;
+            }
+            if view.focused_key.is_none() && !view.ordered_indices.is_empty() {
+                let ei = view.ordered_indices[0] as usize;
+                view.focused_key = Some(view.snapshot.entry_key(ei));
+            }
+        }
+        self.proj_pending = false;
+        if tab_idx == self.active_tab {
+            let count = self.tabs[tab_idx]
+                .committed
+                .as_ref()
+                .map(|c| c.ordered_indices.len())
+                .unwrap_or(0);
+            self.sync_active_view_to_listview(true, false);
+            self.refresh_chrome_and_overlays();
+            announce_accessibility(self.hwnd);
+            unsafe {
+                let _ = UpdateWindow(self.hwnd);
+                let _ = UpdateWindow(self.listview.hwnd);
+            }
+            if let Some(ref m) = self.metrics {
+                m.record(
+                    "final_sorted_paint",
+                    Some(pres.tab_id),
+                    Some(pres.nav_gen),
+                    Some(count),
+                    None,
+                );
+            }
+            self.arm_bench_exit_if_needed();
+        }
+    }
+
+    fn arm_bench_exit_if_needed(&self) {
+        if let Some(ms) = self.bench_exit_after_settled_ms {
+            if ms == 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            } else {
+                unsafe {
+                    SetTimer(Some(self.hwnd), IDT_BENCH_EXIT, ms, None);
+                }
+            }
+        }
+    }
+
+    fn sync_active_view_to_listview(&mut self, invalidate: bool, reset_scroll: bool) {
+        let rev = self.tabs[self.active_tab].view_rev;
+        self.listview.invalidate_cache(rev);
+        if let Some(ref view) = self.tabs[self.active_tab].committed {
+            self.listview.set_sort_header(view.sort);
+            self.listview
+                .set_virtual_count(view.ordered_indices.len(), invalidate, reset_scroll);
+            self.listview.sync_selection_from_model(view);
+        } else {
+            self.listview.set_virtual_count(0, true, true);
+        }
+    }
+
+    fn refresh_chrome_and_overlays(&mut self) {
+        let (vis_loc, show_pending, show_error, show_empty_or_zero, err_back, zero_filtered) = {
+            let tab = self.active_tab();
+            let sp = tab.pending.as_ref().is_some_and(|p| p.show_overlay);
+            let se = tab.error.is_some();
+            let sez = !sp
+                && !se
+                && tab
+                    .committed
+                    .as_ref()
+                    .is_some_and(|c| c.ordered_indices.is_empty() && !c.is_streaming);
+            let eb = tab.error.as_ref().is_some_and(|e| e.can_go_back);
+            let zf = tab
+                .committed
+                .as_ref()
+                .is_some_and(|c| c.ordered_indices.is_empty() && !c.filter_text.is_empty());
+            (tab.visible_location().clone(), sp, se, sez, eb, zf)
+        };
+        let title = format!("{} - LightCommander", vis_loc.title_name());
+        set_window_text_str(self.hwnd, &title);
+        self.treeview.set_active_location(&vis_loc);
+
+        if self.address_editing && unsafe { GetFocus() } != self.edit_address {
+            set_window_text_str(self.edit_address, &vis_loc.edit_string());
+        }
+
+        let show_overlay = show_pending || show_error || show_empty_or_zero;
+        show_hwnd(self.listview.hwnd, !show_overlay);
+
+        if show_pending {
+            set_window_text_str(self.btn_overlay_primary, "Cancel");
+            show_hwnd(self.btn_overlay_primary, true);
+            show_hwnd(self.btn_overlay_secondary, false);
+        } else if show_error {
+            set_window_text_str(self.btn_overlay_primary, "Back");
+            set_window_text_str(self.btn_overlay_secondary, "Retry");
+            show_hwnd(self.btn_overlay_primary, err_back);
+            show_hwnd(self.btn_overlay_secondary, true);
+        } else if zero_filtered {
+            set_window_text_str(self.btn_overlay_primary, "Clear filter");
+            show_hwnd(self.btn_overlay_primary, true);
+            show_hwnd(self.btn_overlay_secondary, false);
+        } else {
+            show_hwnd(self.btn_overlay_primary, false);
+            show_hwnd(self.btn_overlay_secondary, false);
+        }
+
+        self.layout_children();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn switch_to_tab(&mut self, new_idx: usize) {
+        if new_idx >= self.tabs.len() || new_idx == self.active_tab {
+            return;
+        }
+        // Snapshot current active tab into 16 MiB InactiveCache (SPEC §5.9)
+        let old_idx = self.active_tab;
+        self.tabs[old_idx].last_focused_region = if unsafe { GetFocus() } == self.treeview.hwnd {
+            FocusRegion::Tree
+        } else {
+            FocusRegion::List
+        };
+        if let Some(ref mut view) = self.tabs[old_idx].committed {
+            self.listview.read_selected_rows_into_model(view);
+            let snap = Arc::clone(&view.snapshot);
+            let tid = self.tabs[old_idx].tab_id;
+            self.inactive_cache.put(tid, snap);
+        }
+        self.tabs[old_idx].update_current_history_snapshot();
+
+        self.active_tab = new_idx;
+        let tab_id = self.tabs[new_idx].tab_id;
+        let _ = self.inactive_cache.take(tab_id);
+
+        let filter_txt = self.tabs[new_idx].saved_filter.clone();
+        self.suppress_edit_change = true;
+        set_window_text_str(self.edit_filter, &filter_txt);
+        self.suppress_edit_change = false;
+        self.set_address_editing(false);
+
+        let needs_reload = self.tabs[new_idx].last_dirty
+            || (self.tabs[new_idx].committed.is_none() && self.tabs[new_idx].pending.is_none());
+        if needs_reload {
+            self.tabs[new_idx].last_dirty = false;
+            let loc = self.tabs[new_idx].logical_location.clone();
+            let cur_h = self.tabs[new_idx].history_cursor;
+            self.start_navigation(new_idx, loc, None, cur_h);
+        } else {
+            self.sync_active_view_to_listview(true, false);
+            self.refresh_chrome_and_overlays();
+            self.attach_watcher_for_active_tab();
+        }
+        let target_focus = match self.tabs[new_idx].last_focused_region {
+            FocusRegion::Tree if is_hwnd_visible(self.treeview.hwnd) => self.treeview.hwnd,
+            _ => self.listview.hwnd,
+        };
+        unsafe {
+            let _ = SetFocus(Some(target_focus));
+        }
+    }
+
+    fn open_tab(&mut self, loc: Location, switch_immediately: bool) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = TabState::new(
+            id,
+            loc.clone(),
+            self.settings.default_sort,
+            self.settings.show_hidden,
+        );
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        if switch_immediately {
+            self.switch_to_tab(new_idx);
+        } else {
+            self.refresh_chrome_and_overlays();
+            self.start_navigation(new_idx, loc, None, None);
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        let closed_id = self.tabs[idx].tab_id;
+        self.jobs.cancel_tab(closed_id);
+        self.inactive_cache.remove(closed_id);
+        self.tabs.remove(idx);
+
+        if idx == self.active_tab {
+            let next_active = idx.min(self.tabs.len() - 1);
+            self.active_tab = next_active;
+            let filter_txt = self.tabs[next_active].saved_filter.clone();
+            self.suppress_edit_change = true;
+            set_window_text_str(self.edit_filter, &filter_txt);
+            self.suppress_edit_change = false;
+            self.sync_active_view_to_listview(true, false);
+            self.refresh_chrome_and_overlays();
+            self.attach_watcher_for_active_tab();
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+            self.refresh_chrome_and_overlays();
+        } else {
+            self.refresh_chrome_and_overlays();
+        }
+    }
+
+    fn execute_command(&mut self, cmd: Command) {
+        match cmd {
+            Command::NewTab => {
+                let loc = self.active_tab().visible_location().clone();
+                self.open_tab(loc, true);
+            }
+            Command::NewWindow => {
+                let loc = self.active_tab().visible_location();
+                launch_new_window_at(loc);
+            }
+            Command::CloseTab => {
+                self.close_tab(self.active_tab);
+            }
+            Command::NextTab => {
+                if self.tabs.len() > 1 {
+                    let next = (self.active_tab + 1) % self.tabs.len();
+                    self.switch_to_tab(next);
+                }
+            }
+            Command::PrevTab => {
+                if self.tabs.len() > 1 {
+                    let prev = if self.active_tab == 0 {
+                        self.tabs.len() - 1
+                    } else {
+                        self.active_tab - 1
+                    };
+                    self.switch_to_tab(prev);
+                }
+            }
+            Command::SelectTabIndex(idx) => {
+                if idx < self.tabs.len() {
+                    self.switch_to_tab(idx);
+                }
+            }
+            Command::SelectLastTab => {
+                if !self.tabs.is_empty() {
+                    self.switch_to_tab(self.tabs.len() - 1);
+                }
+            }
+            Command::Back => {
+                if self.active_tab().pending.is_some() {
+                    self.execute_command(Command::CancelPending);
+                    return;
+                }
+                if let Some(c) = self.active_tab().history_cursor
+                    && c > 0
+                {
+                    let target = self.active_tab().history[c - 1].location.clone();
+                    self.start_navigation(self.active_tab, target, None, Some(c - 1));
+                }
+            }
+            Command::Forward => {
+                let len = self.active_tab().history.len();
+                if let Some(c) = self.active_tab().history_cursor
+                    && c + 1 < len
+                {
+                    let target = self.active_tab().history[c + 1].location.clone();
+                    self.start_navigation(self.active_tab, target, None, Some(c + 1));
+                }
+            }
+            Command::Up => {
+                if let Some(parent) = self.active_tab().visible_location().parent() {
+                    let reveal = self
+                        .active_tab()
+                        .visible_location()
+                        .as_fs_path()
+                        .map(|wp| EntryKey::from_slice(wp.file_name_u16()));
+                    self.start_navigation(self.active_tab, parent, reveal, None);
+                }
+            }
+            Command::Refresh => {
+                let loc = self.active_tab().visible_location().clone();
+                self.start_navigation(self.active_tab, loc, None, None);
+            }
+            Command::CancelPending => {
+                let tab = &mut self.tabs[self.active_tab];
+                if let Some(pending) = tab.pending.take() {
+                    tab.nav_gen += 1;
+                    self.jobs.cancel_tab(tab.tab_id);
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
+                    }
+                    if let Some(ref m) = self.metrics {
+                        m.record(
+                            "cancel_ack",
+                            Some(tab.tab_id),
+                            Some(pending.generation),
+                            None,
+                            None,
+                        );
+                    }
+                    self.refresh_chrome_and_overlays();
+                    if pending.focus_was_in_list {
+                        unsafe {
+                            let _ = SetFocus(Some(self.listview.hwnd));
+                        }
+                    }
+                }
+            }
+            Command::RetryNav => {
+                if let Some(err) = self.active_tab().error.clone() {
+                    self.start_navigation(self.active_tab, err.target, None, None);
+                }
+            }
+            Command::FocusAddress => {
+                self.set_address_editing(true);
+            }
+            Command::FocusFilter => {
+                if self.chrome.narrow_mode && !self.narrow_filter_swapped {
+                    self.narrow_filter_swapped = true;
+                    self.address_editing = false;
+                    self.layout_children();
+                }
+                unsafe {
+                    let _ = SetFocus(Some(self.edit_filter));
+                    SendMessageW(self.edit_filter, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+                }
+            }
+            Command::ClearFilter => {
+                self.suppress_edit_change = true;
+                set_window_text_str(self.edit_filter, "");
+                self.suppress_edit_change = false;
+                if self.narrow_filter_swapped {
+                    self.narrow_filter_swapped = false;
+                    self.layout_children();
+                }
+                self.apply_filter_text(String::new());
+                unsafe {
+                    let _ = SetFocus(Some(self.listview.hwnd));
+                }
+            }
+            Command::OpenFilterMenu => self.prepare_filter_menu(),
+            Command::OpenInEverything => self.launch_everything_current(),
+            Command::ConfigureEverything => self.prepare_everything_menu(),
+            Command::ToggleDrawerOrTree => {
+                if self.chrome.narrow_mode {
+                    self.drawer_open = !self.drawer_open;
+                    self.layout_children();
+                    if self.drawer_open {
+                        unsafe {
+                            let _ = SetFocus(Some(self.treeview.hwnd));
+                        }
+                    } else {
+                        unsafe {
+                            let _ = SetFocus(Some(self.listview.hwnd));
+                        }
+                    }
+                } else {
+                    self.settings.nav_pane_visible = !self.settings.nav_pane_visible;
+                    self.dirty_settings.nav_pane_visible = true;
+                    self.layout_children();
+                    if self.settings.nav_pane_visible {
+                        unsafe {
+                            let _ = SetFocus(Some(self.treeview.hwnd));
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            Command::ToggleNavPane => {
+                self.settings.nav_pane_visible = !self.settings.nav_pane_visible;
+                self.dirty_settings.nav_pane_visible = true;
+                self.layout_children();
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            Command::ToggleHidden => {
+                self.settings.show_hidden = !self.settings.show_hidden;
+                self.dirty_settings.show_hidden = true;
+                let sh = self.settings.show_hidden;
+                let tab = self.active_tab_mut();
+                tab.saved_show_hidden = sh;
+                if let Some(ref mut view) = tab.committed {
+                    view.show_hidden = sh;
+                    tab.view_rev += 1;
+                    let rev = tab.view_rev;
+                    let nav_gen = tab.nav_gen;
+                    let tid = tab.tab_id;
+                    let snap = Arc::clone(&view.snapshot);
+                    let f = view.filter_text.clone();
+                    let sort = view.sort;
+                    self.jobs
+                        .request_projection(tid, nav_gen, rev, snap, f, sh, sort);
+                }
+            }
+            Command::ToggleCompactRows => {
+                self.settings.compact_rows = !self.settings.compact_rows;
+                self.dirty_settings.compact_rows = true;
+                let compact = self.settings.compact_rows;
+                self.dpi = DpiMetrics::from_dpi(self.dpi.dpi, compact, false);
+                self.listview
+                    .rebuild_image_list(self.dpi.row_h, self.dpi.dpi);
+                self.treeview.apply_theme(&self.theme, self.dpi.row_h);
+                self.layout_children();
+            }
+            Command::SortBy(col) => {
+                let tab = self.active_tab_mut();
+                if let Some(ref mut view) = tab.committed {
+                    if view.sort.column == col {
+                        view.sort.direction = view.sort.direction.flipped();
+                    } else {
+                        view.sort.column = col;
+                        view.sort.direction = SortDirection::Ascending;
+                    }
+                    let sort = view.sort;
+                    tab.saved_sort = sort;
+                    tab.view_rev += 1;
+                    let rev = tab.view_rev;
+                    let nav_gen = tab.nav_gen;
+                    let tid = tab.tab_id;
+                    let snap = Arc::clone(&view.snapshot);
+                    let f = view.filter_text.clone();
+                    let sh = view.show_hidden;
+                    self.settings.default_sort = sort;
+                    self.dirty_settings.default_sort = true;
+                    self.jobs
+                        .request_projection(tid, nav_gen, rev, snap, f, sh, sort);
+                }
+            }
+            Command::OpenSortMenu => self.prepare_sort_menu(),
+            Command::OpenViewMenu => self.prepare_view_menu(),
+            Command::OpenMoreMenu => self.prepare_more_menu(),
+            Command::OpenFocused => {
+                let action = self.focused_row_target();
+                if let Some((is_dir, target)) = action {
+                    if is_dir {
+                        self.start_navigation(
+                            self.active_tab,
+                            Location::FsPath(target),
+                            None,
+                            None,
+                        );
+                    } else {
+                        self.open_file_smart(&target);
+                    }
+                }
+            }
+            Command::OpenFocusedFolderInNewTab => {
+                if let Some((true, target)) = self.focused_row_target() {
+                    self.open_tab(Location::FsPath(target), false);
+                }
+            }
+            Command::OpenFocusedFolderInNewWindow => {
+                if let Some((true, target)) = self.focused_row_target() {
+                    launch_new_window_at(&Location::FsPath(target));
+                }
+            }
+            Command::OpenInLightPad => self.open_selection_in_companion(CompanionApp::LightPad),
+            Command::OpenInLightFrame => self.open_selection_in_companion(CompanionApp::LightFrame),
+            Command::ConfigureLightPad => self.prepare_companion_menu(CompanionApp::LightPad),
+            Command::ConfigureLightFrame => self.prepare_companion_menu(CompanionApp::LightFrame),
+            Command::Properties => self.open_properties(),
+            Command::CopyAsPath => self.copy_as_path_text(),
+            Command::TogglePinCurrentOrFocused => self.toggle_pin(),
+            Command::CycleRegion(forward) => self.cycle_focus_region(forward),
+            Command::CheckForUpdates => self.trigger_update_check(true),
+            Command::InstallUpdate => {
+                if let Some(info) = self.available_update.clone() {
+                    if !self.installing_update {
+                        self.deferred_ui = Some(DeferredUiAction::ConfirmUpdate(info));
+                    }
+                } else {
+                    self.trigger_update_check(true);
+                }
+            }
+            Command::SetUpdateChannel(channel) => {
+                if self.settings.update_channel != channel {
+                    self.settings.update_channel = channel;
+                    self.dirty_settings.update_channel = true;
+                    self.available_update = None;
+                    self.status_banner_notice =
+                        Some(format!("Switched to {} update channel", channel.label()));
+                    let _ = save_settings_merged(
+                        &self.settings_path,
+                        &self.settings,
+                        self.dirty_settings,
+                    );
+                    self.layout_children();
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                    self.trigger_update_check(false);
+                }
+            }
+            Command::About => {
+                let lp = if self.is_companion_available(CompanionApp::LightPad) {
+                    "Detected"
+                } else {
+                    "Not detected"
+                };
+                let lf = if self.is_companion_available(CompanionApp::LightFrame) {
+                    "Detected"
+                } else {
+                    "Not detected"
+                };
+                let ev = if self.is_everything_available() {
+                    "Detected"
+                } else {
+                    "Not detected"
+                };
+                self.deferred_ui = Some(DeferredUiAction::MessageInfo {
+                    title: "About LightCommander".to_string(),
+                    msg: format!(
+                        "LightCommander v{} (Rust + Win32)\nFast, self-contained Windows file browser.\n\nUpdate channel: {}\nCompanion integrations:\n• LightPad: {lp}\n• LightFrame: {lf}\n• Everything: {ev}",
+                        update::CURRENT_VERSION,
+                        self.settings.update_channel.label()
+                    ),
+                });
+            }
+            Command::NewFolder => self.begin_inline_new_folder(),
+            Command::Rename => self.begin_inline_rename(),
+            Command::Cut => self.perform_clipboard_copy_cut(true),
+            Command::Copy => self.perform_clipboard_copy_cut(false),
+            Command::Paste => self.perform_clipboard_paste(),
+            Command::DeleteRecycle => self.perform_recycle_delete(),
+            Command::DeletePermanent => self.perform_permanent_delete(),
+        }
+    }
+
+    fn begin_inline_new_folder(&mut self) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        if !elig.can_new_folder {
+            return;
+        }
+        let Some(dir) = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .and_then(|c| c.location.as_fs_path())
+            .cloned()
+        else {
+            return;
+        };
+        let suggested = suggest_unique_folder_name(&dir);
+        self.inline_mode = Some(InlineEditMode::NewFolder { dir });
+        let edit_w = (self.list_rect.right - self.list_rect.left - self.dpi.scale(48))
+            .clamp(self.dpi.scale(140), self.dpi.scale(320));
+        let edit_h = self.dpi.scale(26).max(self.dpi.row_h - 4);
+        let edit_x = self.list_rect.left + self.dpi.scale(28);
+        let edit_y = self.list_rect.top + self.dpi.scale(28);
+        set_window_text_str(self.edit_inline, &suggested);
+        move_hwnd(self.edit_inline, edit_x, edit_y, edit_w, edit_h);
+        show_hwnd(self.edit_inline, true);
+        unsafe {
+            let _ = SetFocus(Some(self.edit_inline));
+            SendMessageW(self.edit_inline, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+
+    fn begin_inline_rename(&mut self) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        if !elig.can_rename {
+            return;
+        }
+        let (dir, old_name_u16, is_dir, row_idx) = {
+            let Some(view) = self.active_tab().committed.as_ref() else {
+                return;
+            };
+            let Location::FsPath(ref d) = view.location else {
+                return;
+            };
+            let row = if let Some(r) = self.listview.focused_row() {
+                r
+            } else if let Some(r) = view.selected_row_indices().first().copied() {
+                r
+            } else {
+                return;
+            };
+            let Some(ei) = view.entry_index_at_row(row) else {
+                return;
+            };
+            (
+                d.clone(),
+                view.snapshot.name_slice(ei).to_vec(),
+                view.snapshot.entries[ei].is_dir(),
+                row,
+            )
+        };
+
+        let old_path = dir.join_child(&old_name_u16);
+        let expected_id = capture_file_identity(&old_path);
+        let old_str = String::from_utf16_lossy(&old_name_u16);
+        let (sel_start, sel_end) = rename_stem_selection(&old_str, is_dir);
+
+        // Compute cell rect via LVM_GETSUBITEMRECT
+        let mut cell_rc = RECT {
+            top: 0,
+            left: LVIR_LABEL as i32,
+            ..Default::default()
+        };
+        let got_rect = unsafe {
+            SendMessageW(
+                self.listview.hwnd,
+                LVM_GETSUBITEMRECT,
+                Some(WPARAM(row_idx)),
+                Some(LPARAM(&mut cell_rc as *mut _ as isize)),
+            )
+            .0 != 0
+        };
+        let (ex, ey, ew, eh) = if got_rect {
+            (
+                self.list_rect.left + cell_rc.left,
+                self.list_rect.top + cell_rc.top,
+                (cell_rc.right - cell_rc.left).max(self.dpi.scale(160)),
+                (cell_rc.bottom - cell_rc.top).max(self.dpi.scale(24)),
+            )
+        } else {
+            (
+                self.list_rect.left + self.dpi.scale(28),
+                self.list_rect.top + self.dpi.scale(28),
+                self.dpi.scale(240),
+                self.dpi.scale(26),
+            )
+        };
+
+        self.inline_mode = Some(InlineEditMode::Rename {
+            dir,
+            old_name_u16,
+            is_dir,
+            expected_id,
+        });
+        set_window_text_str(self.edit_inline, &old_str);
+        move_hwnd(self.edit_inline, ex, ey, ew, eh);
+        show_hwnd(self.edit_inline, true);
+        unsafe {
+            let _ = SetFocus(Some(self.edit_inline));
+            SendMessageW(
+                self.edit_inline,
+                0x00B1,
+                Some(WPARAM(sel_start)),
+                Some(LPARAM(sel_end as isize)),
+            );
+        }
+    }
+
+    fn commit_inline_edit_inner(&mut self) {
+        let Some(mode) = self.inline_mode.clone() else {
+            return;
+        };
+        let new_name = get_window_text_string(self.edit_inline);
+        let trimmed = new_name.trim_matches(['\r', '\n']);
+
+        match mode {
+            InlineEditMode::NewFolder { dir } => match create_new_folder(&dir, trimmed) {
+                Ok(created) => {
+                    self.inline_mode = None;
+                    show_hwnd(self.edit_inline, false);
+                    self.reveal_created_or_renamed(&dir, created.file_name_u16(), "Created folder");
+                }
+                Err(msg) => {
+                    self.deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "New folder".to_string(),
+                        msg,
+                    });
+                }
+            },
+            InlineEditMode::Rename {
+                dir,
+                old_name_u16,
+                is_dir,
+                expected_id,
+            } => {
+                if let Err(err) = validate_entry_name(trimmed) {
+                    self.deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Rename".to_string(),
+                        msg: err.to_string(),
+                    });
+                    return;
+                }
+                let old_str = String::from_utf16_lossy(&old_name_u16);
+                if old_str == trimmed {
+                    self.inline_mode = None;
+                    show_hwnd(self.edit_inline, false);
+                    unsafe {
+                        let _ = SetFocus(Some(self.listview.hwnd));
+                    }
+                    return;
+                }
+                if extension_changed(&old_str, trimmed, is_dir) {
+                    self.deferred_ui = Some(DeferredUiAction::ConfirmExtRename {
+                        dir,
+                        old_name_u16,
+                        new_name: trimmed.to_string(),
+                        expected_id,
+                    });
+                    return;
+                }
+                self.finish_rename(&dir, &old_name_u16, trimmed, expected_id);
+            }
+        }
+    }
+
+    fn finish_rename(
+        &mut self,
+        dir: &WidePath,
+        old_name_u16: &[u16],
+        new_name: &str,
+        expected_id: Option<FileIdentity>,
+    ) {
+        match rename_item_safe(dir, old_name_u16, new_name, expected_id) {
+            Ok(renamed) => {
+                self.inline_mode = None;
+                show_hwnd(self.edit_inline, false);
+                self.reveal_created_or_renamed(dir, renamed.file_name_u16(), "Renamed item");
+            }
+            Err(msg) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Rename".to_string(),
+                    msg,
+                });
+            }
+        }
+    }
+
+    fn reveal_created_or_renamed(&mut self, dir: &WidePath, child_u16: &[u16], reason: &str) {
+        let idx = self.active_tab;
+        if !self.tabs[idx].saved_filter.is_empty() {
+            let child_lower = String::from_utf16_lossy(child_u16).to_lowercase();
+            let filter_lower = self.tabs[idx].saved_filter.trim().to_lowercase();
+            if !child_lower.contains(&filter_lower) {
+                self.suppress_edit_change = true;
+                set_window_text_str(self.edit_filter, "");
+                self.suppress_edit_change = false;
+                self.tabs[idx].saved_filter.clear();
+                self.status_banner_notice =
+                    Some(format!("{reason}: cleared filter to reveal item."));
+            }
+        }
+        let key = EntryKey::from_slice(child_u16);
+        let cur_h = self.tabs[idx].history_cursor;
+        self.start_navigation(idx, Location::FsPath(dir.clone()), Some(key), cur_h);
+        unsafe {
+            let _ = SetFocus(Some(self.listview.hwnd));
+        }
+    }
+
+    fn perform_clipboard_copy_cut(&mut self, is_cut: bool) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        let allowed = if is_cut { elig.can_cut } else { elig.can_copy };
+        if !allowed {
+            return;
+        }
+        let Some(cap) = capture_selection(self.active_tab()) else {
+            return;
+        };
+        if cap.sources.is_empty() {
+            return;
+        }
+        self.self_clipboard_write = true;
+        let res = write_clipboard_files(self.hwnd, &cap.sources, is_cut);
+        if res.is_ok() {
+            self.cut_paths.clear();
+            if is_cut {
+                for s in &cap.sources {
+                    self.cut_paths.insert(s.to_wide_z());
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.listview.hwnd), None, false);
+            }
+        } else if let Err(msg) = res {
+            self.self_clipboard_write = false;
+            self.deferred_ui = Some(DeferredUiAction::MessageError {
+                title: "Clipboard".to_string(),
+                msg,
+            });
+        }
+    }
+
+    fn perform_clipboard_paste(&mut self) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        if !elig.can_paste {
+            return;
+        }
+        let Some(dest_dir) = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .and_then(|c| c.location.as_fs_path())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(clip) = read_clipboard_files(self.hwnd) else {
+            return;
+        };
+        self.dispatch_transfer(clip.paths, dest_dir, clip.is_move, clip.data_object);
+    }
+
+    fn dispatch_transfer(
+        &mut self,
+        sources: Vec<WidePath>,
+        dest: WidePath,
+        is_move: bool,
+        ole_obj: Option<IDataObject>,
+    ) {
+        let same_parent_copy = match validate_transfer_targets(&sources, &dest, is_move) {
+            Ok(sp) => sp,
+            Err(msg) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: if is_move { "Move" } else { "Copy" }.to_string(),
+                    msg,
+                });
+                return;
+            }
+        };
+        let verb = if is_move {
+            WriteVerb::Move
+        } else {
+            WriteVerb::Copy
+        };
+        let ops = self.ensure_ops_sta();
+        match ops.submit(verb, sources, Some(dest), same_parent_copy, self.hwnd) {
+            Ok(op_id) => {
+                if is_move && let Some(obj) = ole_obj {
+                    self.pending_paste_ole = Some((op_id, obj, DROPEFFECT_MOVE.0));
+                }
+                self.layout_children();
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            Err(e) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Operation busy".to_string(),
+                    msg: e.message(),
+                });
+            }
+        }
+    }
+
+    fn perform_recycle_delete(&mut self) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        if !elig.can_delete {
+            return;
+        }
+        let Some(cap) = capture_selection(self.active_tab()) else {
+            return;
+        };
+        if cap.sources.is_empty() {
+            return;
+        }
+        if let Err(reason) = check_recycle_safety(&cap.sources) {
+            let folder_name = cap.committed_dir.display_name();
+            self.deferred_ui = Some(DeferredUiAction::ConfirmPermanentDelete {
+                sources: cap.sources,
+                folder_name,
+                reason: Some(reason),
+            });
+            return;
+        }
+        let folder_name = cap.committed_dir.display_name();
+        self.deferred_ui = Some(DeferredUiAction::ConfirmRecycle {
+            sources: cap.sources,
+            folder_name,
+        });
+    }
+
+    fn perform_permanent_delete(&mut self) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        if !elig.can_delete {
+            return;
+        }
+        let Some(cap) = capture_selection(self.active_tab()) else {
+            return;
+        };
+        if cap.sources.is_empty() {
+            return;
+        }
+        let folder_name = cap.committed_dir.display_name();
+        self.deferred_ui = Some(DeferredUiAction::ConfirmPermanentDelete {
+            sources: cap.sources,
+            folder_name,
+            reason: None,
+        });
+    }
+
+    fn handle_ops_done(&mut self) {
+        let Some(ops) = self.ops_sta.as_ref().map(Arc::clone) else {
+            return;
+        };
+        while let Some(res) = ops.pop_result() {
+            let (ok, skip, cancel, fail, unk) = res.summary_counts();
+
+            if let Some((op_id, obj, eff)) = self.pending_paste_ole.take()
+                && op_id == res.operation_id
+                && ok > 0
+                && !res.aborted
+            {
+                notify_ole_paste_succeeded(&obj, eff);
+            }
+            if res.verb == WriteVerb::Move && ok > 0 {
+                self.cut_paths.clear();
+            }
+
+            // Refresh all open tabs matching affected locations without stealing focus
+            for idx in 0..self.tabs.len() {
+                let matches = self.tabs[idx]
+                    .committed
+                    .as_ref()
+                    .and_then(|c| c.location.as_fs_path())
+                    .is_some_and(|p| res.affected_locations.contains(p));
+                if matches {
+                    if idx == self.active_tab {
+                        let loc = self.tabs[idx].logical_location.clone();
+                        let cur_h = self.tabs[idx].history_cursor;
+                        self.start_navigation(idx, loc, None, cur_h);
+                    } else {
+                        self.tabs[idx].last_dirty = true;
+                        if let Some(ref mut c) = self.tabs[idx].committed {
+                            c.is_dirty = true;
+                        }
+                    }
+                }
+            }
+
+            if res.aborted
+                || skip > 0
+                || cancel > 0
+                || fail > 0
+                || unk > 0
+                || res.error_message.is_some()
+            {
+                let mut msg = format!(
+                    "Completed: {ok}\nSkipped: {skip}\nCancelled: {cancel}\nFailed: {fail}\nUnknown: {unk}"
+                );
+                if let Some(ref em) = res.error_message {
+                    msg.push_str(&format!("\n\nDetails: {em}"));
+                }
+                let failed_items: Vec<&str> = res
+                    .outcomes
+                    .iter()
+                    .filter(|o| o.status != ItemStatus::Completed && !o.source.is_empty())
+                    .take(5)
+                    .map(|o| o.source.as_str())
+                    .collect();
+                if !failed_items.is_empty() {
+                    msg.push_str("\n\nAffected items:\n• ");
+                    msg.push_str(&failed_items.join("\n• "));
+                }
+                self.deferred_ui = Some(DeferredUiAction::MessageInfo {
+                    title: "Operation summary".to_string(),
+                    msg,
+                });
+            }
+        }
+
+        self.layout_children();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+
+        if self.close_after_ops && !self.ops_is_busy() {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn focused_row_target(&self) -> Option<(bool, WidePath)> {
+        let tab = self.active_tab();
+        let view = tab.committed.as_ref()?;
+        let row = self.listview.focused_row()?;
+        let ei = view.entry_index_at_row(row)?;
+        let rec = &view.snapshot.entries[ei];
+        let name_u16 = view.snapshot.name_slice(ei);
+        match &view.location {
+            Location::ThisPc => Some((true, WidePath::from_slice(name_u16))),
+            Location::FsPath(dir) => Some((rec.is_dir(), dir.join_child(name_u16))),
+        }
+    }
+
+    fn select_all_visible(&mut self) {
+        let idx = self.active_tab;
+        if let Some(ref mut view) = self.tabs[idx].committed {
+            view.selected_keys.clear();
+            for &ei in &view.ordered_indices {
+                view.selected_keys
+                    .insert(view.snapshot.entry_key(ei as usize));
+            }
+            self.listview.sync_selection_from_model(view);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn cycle_focus_region(&mut self, forward: bool) {
+        let cur = unsafe { GetFocus() };
+        let tree_vis = is_hwnd_visible(self.treeview.hwnd);
+        let mut order: Vec<HWND> = Vec::with_capacity(4);
+        order.push(self.hwnd); // chrome / tabs / toolbar
+        if self.address_editing {
+            order.push(self.edit_address);
+        } else if is_hwnd_visible(self.edit_filter) {
+            order.push(self.edit_filter);
+        }
+        if tree_vis {
+            order.push(self.treeview.hwnd);
+        }
+        order.push(self.listview.hwnd);
+
+        let pos = order.iter().position(|&h| h == cur);
+        let next_idx = match pos {
+            Some(i) if forward => (i + 1) % order.len(),
+            Some(i) => {
+                if i == 0 {
+                    order.len() - 1
+                } else {
+                    i - 1
+                }
+            }
+            None => 0,
+        };
+        let target = order[next_idx];
+        if target == self.hwnd {
+            self.focused_chrome_idx = Some(0);
+        } else {
+            self.focused_chrome_idx = None;
+        }
+        unsafe {
+            let _ = SetFocus(Some(target));
+        }
+    }
+
+    fn launch_everything_current(&mut self) {
+        let Some(dir) = self.active_tab().visible_location().as_fs_path().cloned() else {
+            self.deferred_ui = Some(DeferredUiAction::MessageInfo {
+                title: "Everything".to_string(),
+                msg: "Open a filesystem folder to search it in Everything.".to_string(),
+            });
+            return;
+        };
+        if let Err(e) = launch_everything_for_dir(
+            self.settings.everything_mode,
+            &self.settings.everything_custom_path,
+            &dir,
+        ) {
+            self.everything_available = Some(false);
+            self.deferred_ui = Some(DeferredUiAction::MessageInfo {
+                title: "Everything unavailable".to_string(),
+                msg: format!(
+                    "{e}\n\nYou can locate Everything.exe under More -> Everything settings."
+                ),
+            });
+        }
+    }
+
+    fn prepare_everything_menu(&mut self) {
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        unsafe {
+            append_menu_item(
+                hmenu,
+                IDM_CMD_EV_AUTO,
+                "Auto-detect in Program Files",
+                self.settings.everything_mode == EverythingMode::Auto,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_CMD_EV_CHOOSE,
+                "Locate Everything.exe…",
+                self.settings.everything_mode == EverythingMode::Custom,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_CMD_EV_DISABLE,
+                "Disable Everything integration",
+                self.settings.everything_mode == EverythingMode::Disabled,
+                true,
+            );
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt,
+            kind: PopupKind::EverythingConfig,
+            pin_path: None,
+        });
+    }
+
+    fn toggle_pin(&mut self) {
+        let target_path = if let Some((true, p)) = self.focused_row_target() {
+            p
+        } else if let Some(p) = self.active_tab().visible_location().as_fs_path() {
+            p.clone()
+        } else {
+            return;
+        };
+        let target_str = target_path.to_string_lossy();
+        if let Some(pos) = self
+            .settings
+            .pins
+            .iter()
+            .position(|pin| pin.path.eq_ignore_ascii_case(&target_str))
+        {
+            self.settings.pins.remove(pos);
+        } else {
+            self.settings.pins.push(PinEntry {
+                label: target_path.display_name(),
+                path: target_str,
+            });
+        }
+        self.settings.pins_seeded = true;
+        self.dirty_settings.pins = true;
+        let pins = self.settings.pins.clone();
+        self.treeview.set_pins(&pins);
+    }
+
+    fn open_file_smart(&mut self, target: &WidePath) {
+        let ext = file_ext_lower(target);
+        if is_lightframe_image_ext(&ext)
+            && self.is_companion_available(CompanionApp::LightFrame)
+            && launch_companion(
+                CompanionApp::LightFrame,
+                self.settings.lightframe_mode,
+                &self.settings.lightframe_custom_path,
+                std::slice::from_ref(target),
+            )
+            .is_ok()
+        {
+            return;
+        }
+        if is_lightpad_text_ext(&ext)
+            && self.is_companion_available(CompanionApp::LightPad)
+            && launch_companion(
+                CompanionApp::LightPad,
+                self.settings.lightpad_mode,
+                &self.settings.lightpad_custom_path,
+                std::slice::from_ref(target),
+            )
+            .is_ok()
+        {
+            return;
+        }
+        open_file_via_shell(self.hwnd, target);
+    }
+
+    fn open_selection_in_companion(&mut self, app: CompanionApp) {
+        let targets: Vec<WidePath> = if let Some(cap) = capture_selection(self.active_tab())
+            && !cap.sources.is_empty()
+        {
+            if app == CompanionApp::LightPad {
+                // Only pass non-directory items to LightPad if multiple are selected, unless user targeted them directly
+                cap.sources
+            } else {
+                cap.sources
+            }
+        } else if let Some((_, focused)) = self.focused_row_target() {
+            vec![focused]
+        } else if app == CompanionApp::LightFrame
+            && let Some(dir) = self.active_tab().visible_location().as_fs_path().cloned()
+        {
+            vec![dir]
+        } else {
+            return;
+        };
+
+        let (mode, custom) = match app {
+            CompanionApp::LightPad => (
+                self.settings.lightpad_mode,
+                self.settings.lightpad_custom_path.clone(),
+            ),
+            CompanionApp::LightFrame => (
+                self.settings.lightframe_mode,
+                self.settings.lightframe_custom_path.clone(),
+            ),
+        };
+        if let Err(err) = launch_companion(app, mode, &custom, &targets) {
+            match app {
+                CompanionApp::LightPad => self.lightpad_available = Some(false),
+                CompanionApp::LightFrame => self.lightframe_available = Some(false),
+            }
+            self.deferred_ui = Some(DeferredUiAction::MessageInfo {
+                title: format!("{} unavailable", app.display_name()),
+                msg: format!(
+                    "{err}\n\nYou can locate {} under More -> {} settings.",
+                    app.display_name(),
+                    app.display_name()
+                ),
+            });
+        }
+    }
+
+    fn prepare_companion_menu(&mut self, app: CompanionApp) {
+        let (mode, auto_id, choose_id, disable_id, kind) = match app {
+            CompanionApp::LightPad => (
+                self.settings.lightpad_mode,
+                IDM_CMD_LP_AUTO,
+                IDM_CMD_LP_CHOOSE,
+                IDM_CMD_LP_DISABLE,
+                PopupKind::LightPadConfig,
+            ),
+            CompanionApp::LightFrame => (
+                self.settings.lightframe_mode,
+                IDM_CMD_LF_AUTO,
+                IDM_CMD_LF_CHOOSE,
+                IDM_CMD_LF_DISABLE,
+                PopupKind::LightFrameConfig,
+            ),
+        };
+        let label = app.display_name();
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        unsafe {
+            append_menu_item(
+                hmenu,
+                auto_id,
+                &format!("Auto-detect {label}"),
+                mode == EverythingMode::Auto,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                choose_id,
+                &format!("Locate {label} executable…"),
+                mode == EverythingMode::Custom,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                disable_id,
+                &format!("Disable {label} integration"),
+                mode == EverythingMode::Disabled,
+                true,
+            );
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt,
+            kind,
+            pin_path: None,
+        });
+    }
+
+    fn trigger_update_check(&mut self, manual: bool) {
+        if self.checking_update || self.installing_update {
+            return;
+        }
+        self.checking_update = true;
+        if manual {
+            self.status_banner_notice = Some("Checking for updates…".to_string());
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        let channel = self.settings.update_channel;
+        let events = Arc::clone(&self.update_events);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = update::check_for_update(channel);
+            if let Ok(mut q) = events.lock() {
+                q.push_back(UpdateCheckEvent {
+                    manual,
+                    channel,
+                    result,
+                });
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_UPDATE_RESULT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn start_update_install(&mut self, info: UpdateInfo) {
+        if self.installing_update {
+            return;
+        }
+        self.installing_update = true;
+        self.status_banner_notice = Some("Downloading and verifying update…".to_string());
+        self.layout_children();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        let events = Arc::clone(&self.install_events);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = update::install_update(&info);
+            if let Ok(mut q) = events.lock() {
+                q.push_back(result);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_UPDATE_INSTALLED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn handle_update_check_events(&mut self) {
+        let items: Vec<UpdateCheckEvent> = self
+            .update_events
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        for ev in items {
+            self.checking_update = false;
+            match ev.result {
+                Ok(Some(info)) => {
+                    self.status_banner_notice =
+                        Some(format!("Update available: v{}", info.version));
+                    self.available_update = Some(info.clone());
+                    self.layout_children();
+                    if ev.manual {
+                        self.deferred_ui = Some(DeferredUiAction::ConfirmUpdate(info));
+                    }
+                }
+                Ok(None) => {
+                    self.available_update = None;
+                    if ev.manual {
+                        self.status_banner_notice = None;
+                        self.deferred_ui = Some(DeferredUiAction::MessageInfo {
+                            title: "LightCommander Updates".to_string(),
+                            msg: format!(
+                                "LightCommander v{} is up to date ({} channel).",
+                                update::CURRENT_VERSION,
+                                ev.channel.label()
+                            ),
+                        });
+                    }
+                    self.layout_children();
+                }
+                Err(err) => {
+                    if ev.manual {
+                        self.status_banner_notice = None;
+                        self.deferred_ui = Some(DeferredUiAction::MessageError {
+                            title: "LightCommander Updates".to_string(),
+                            msg: format!("Couldn't check for updates.\n\n{err}"),
+                        });
+                    }
+                }
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn handle_update_install_events(&mut self) {
+        let items: Vec<Result<PathBuf, String>> = self
+            .install_events
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        for res in items {
+            self.installing_update = false;
+            match res {
+                Ok(exe) => {
+                    self.save_placement_and_settings();
+                    match update::relaunch(&exe) {
+                        Ok(()) => {
+                            unsafe {
+                                let _ =
+                                    PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
+                            return;
+                        }
+                        Err(err) => {
+                            self.status_banner_notice = None;
+                            self.deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "Update failed".to_string(),
+                                msg: err,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.status_banner_notice = None;
+                    self.deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Update failed".to_string(),
+                        msg: format!("Update failed.\n\n{err}"),
+                    });
+                }
+            }
+            self.layout_children();
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn open_properties(&mut self) {
+        let target = if let Some((_, t)) = self.focused_row_target() {
+            Some(t)
+        } else {
+            self.active_tab().visible_location().as_fs_path().cloned()
+        };
+        if let Some(path) = target {
+            self.deferred_ui = Some(DeferredUiAction::ShowProperties(path));
+        }
+    }
+
+    fn copy_as_path_text(&self) {
+        let Some(cap) = capture_selection(self.active_tab()) else {
+            return;
+        };
+        if cap.sources.is_empty() {
+            return;
+        }
+        let lines: Vec<String> = cap
+            .sources
+            .iter()
+            .map(|p| format!("\"{}\"", p.to_string_lossy()))
+            .collect();
+        let joined = lines.join("\r\n");
+        copy_unicode_text_to_clipboard(self.hwnd, &joined);
+    }
+
+    fn activate_chrome_target(&mut self, target: &ChromeTarget) {
+        match target {
+            ChromeTarget::Tab(idx) => self.switch_to_tab(*idx),
+            ChromeTarget::TabClose(idx) => self.close_tab(*idx),
+            ChromeTarget::TabOverflow => self.prepare_tab_overflow_menu(),
+            ChromeTarget::BreadcrumbSegment(loc) => {
+                self.start_navigation(self.active_tab, loc.clone(), None, None);
+            }
+            ChromeTarget::BreadcrumbElided => self.prepare_elided_breadcrumbs_menu(),
+            ChromeTarget::BreadcrumbEmptySpace => self.set_address_editing(true),
+            ChromeTarget::NarrowSearchToggle => {
+                self.narrow_filter_swapped = true;
+                self.address_editing = false;
+                self.layout_children();
+                unsafe {
+                    let _ = SetFocus(Some(self.edit_filter));
+                }
+            }
+            other => {
+                if let Some(cmd) = ChromeLayout::target_command(other) {
+                    self.execute_command(cmd);
+                }
+            }
+        }
+    }
+
+    fn prepare_elided_breadcrumbs_menu(&mut self) {
+        if self.chrome.elided_locations.is_empty() {
+            return;
+        }
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        for (i, (label, _)) in self.chrome.elided_locations.iter().enumerate() {
+            unsafe {
+                append_menu_item(hmenu, IDM_BASE_ELIDED + i as u32, label, false, true);
+            }
+        }
+        let pt = client_pt_to_screen(
+            self.hwnd,
+            self.chrome.breadcrumb_box.left,
+            self.chrome.breadcrumb_box.bottom,
+        );
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt,
+            kind: PopupKind::Elided,
+            pin_path: None,
+        });
+    }
+
+    fn prepare_tab_overflow_menu(&mut self) {
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        for (i, t) in self.tabs.iter().enumerate() {
+            let label = format!(
+                "{} — {}",
+                t.visible_location().title_name(),
+                t.visible_location().edit_string()
+            );
+            unsafe {
+                append_menu_item(
+                    hmenu,
+                    IDM_BASE_TAB + i as u32,
+                    &label,
+                    i == self.active_tab,
+                    true,
+                );
+            }
+        }
+        let rect = self.chrome.tab_overflow_rect.unwrap_or_default();
+        let pt = client_pt_to_screen(self.hwnd, rect.left, rect.bottom);
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt,
+            kind: PopupKind::TabOverflow,
+            pin_path: None,
+        });
+    }
+
+    fn prepare_sort_menu(&mut self) {
+        let sort = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .map(|c| c.sort)
+            .unwrap_or(self.settings.default_sort);
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        unsafe {
+            append_menu_item(
+                hmenu,
+                IDM_SORT_NAME,
+                "Name",
+                sort.column == SortColumn::Name,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_SORT_DATE,
+                "Date modified",
+                sort.column == SortColumn::DateModified,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_SORT_TYPE,
+                "Type",
+                sort.column == SortColumn::Type,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_SORT_SIZE,
+                "Size",
+                sort.column == SortColumn::Size,
+                true,
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_menu_item(
+                hmenu,
+                IDM_SORT_ASC,
+                "Ascending",
+                sort.direction == SortDirection::Ascending,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_SORT_DESC,
+                "Descending",
+                sort.direction == SortDirection::Descending,
+                true,
+            );
+        }
+        let pt = button_menu_pt(self.hwnd, &self.chrome, ChromeTarget::CmdSort);
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt,
+            kind: PopupKind::Sort,
+            pin_path: None,
+        });
+    }
+
+    fn set_sort_direction(&mut self, dir: SortDirection) {
+        let tab = self.active_tab_mut();
+        if let Some(ref mut view) = tab.committed
+            && view.sort.direction != dir
+        {
+            view.sort.direction = dir;
+            let sort = view.sort;
+            tab.saved_sort = sort;
+            tab.view_rev += 1;
+            let rev = tab.view_rev;
+            let nav_gen = tab.nav_gen;
+            let tid = tab.tab_id;
+            let snap = Arc::clone(&view.snapshot);
+            let f = view.filter_text.clone();
+            let sh = view.show_hidden;
+            self.settings.default_sort = sort;
+            self.dirty_settings.default_sort = true;
+            self.jobs
+                .request_projection(tid, nav_gen, rev, snap, f, sh, sort);
+        }
+    }
+
+    fn prepare_view_menu(&mut self) {
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        unsafe {
+            append_menu_item(
+                hmenu,
+                IDM_VIEW_NAVPANE,
+                "Navigation pane\tAlt+N",
+                self.settings.nav_pane_visible,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_VIEW_HIDDEN,
+                "Show hidden items",
+                self.settings.show_hidden,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_VIEW_COMPACT,
+                "Compact rows",
+                self.settings.compact_rows,
+                true,
+            );
+        }
+        let pt = button_menu_pt(self.hwnd, &self.chrome, ChromeTarget::CmdView);
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt,
+            kind: PopupKind::View,
+            pin_path: None,
+        });
+    }
+
+    fn prepare_filter_menu(&mut self) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        let can_ev = elig.can_open_in_everything;
+        let has_filter = !self.active_tab().saved_filter.is_empty();
+        unsafe {
+            append_menu_item(
+                hmenu,
+                IDM_CMD_EVERYTHING,
+                "Open this folder in Everything\tCtrl+Shift+F",
+                false,
+                can_ev,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_CMD_CLEAR_FILTER,
+                "Clear filter\tEsc",
+                false,
+                has_filter,
+            );
+        }
+        let r = self
+            .chrome
+            .filter_menu_rect
+            .unwrap_or(self.chrome.filter_box);
+        let pt = client_pt_to_screen(self.hwnd, r.left, r.bottom);
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt,
+            kind: PopupKind::Filter,
+            pin_path: None,
+        });
+    }
+
+    fn prepare_more_menu(&mut self) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        let ov = self.chrome.overflow.clone();
+        let is_pinned = self
+            .active_tab()
+            .visible_location()
+            .as_fs_path()
+            .is_some_and(|wp| {
+                let s = wp.to_string_lossy();
+                self.settings
+                    .pins
+                    .iter()
+                    .any(|p| p.path.eq_ignore_ascii_case(&s))
+            });
+        let has_fs = self.active_tab().visible_location().as_fs_path().is_some();
+
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        unsafe {
+            if ov.refresh_in_more {
+                append_menu_item(
+                    hmenu,
+                    IDM_CMD_REFRESH,
+                    "Refresh\tF5",
+                    false,
+                    elig.can_refresh,
+                );
+            }
+            if ov.forward_in_more {
+                append_menu_item(
+                    hmenu,
+                    IDM_CMD_FORWARD,
+                    "Forward\tAlt+Right",
+                    false,
+                    elig.can_forward,
+                );
+            }
+            if ov.sort_in_more {
+                append_menu_item(hmenu, IDM_SORT_NAME, "Sort by Name", false, true);
+            }
+            if ov.view_in_more {
+                append_menu_item(
+                    hmenu,
+                    IDM_VIEW_HIDDEN,
+                    "Show hidden items",
+                    self.settings.show_hidden,
+                    true,
+                );
+                append_menu_item(
+                    hmenu,
+                    IDM_VIEW_COMPACT,
+                    "Compact rows",
+                    self.settings.compact_rows,
+                    true,
+                );
+            }
+            if ov.rename_in_more {
+                append_menu_item(hmenu, IDM_CMD_RENAME, "Rename\tF2", false, elig.can_rename);
+            }
+            if ov.delete_in_more {
+                append_menu_item(hmenu, IDM_CMD_DELETE, "Delete\tDel", false, elig.can_delete);
+            }
+            if ov.cut_in_more {
+                append_menu_item(hmenu, IDM_CMD_CUT, "Cut\tCtrl+X", false, elig.can_cut);
+            }
+            if ov.copy_in_more {
+                append_menu_item(hmenu, IDM_CMD_COPY, "Copy\tCtrl+C", false, elig.can_copy);
+            }
+            if ov.paste_in_more {
+                append_menu_item(hmenu, IDM_CMD_PASTE, "Paste\tCtrl+V", false, elig.can_paste);
+            }
+            if ov.refresh_in_more || ov.forward_in_more || ov.sort_in_more || ov.view_in_more {
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            append_menu_item(
+                hmenu,
+                IDM_CMD_COPYPATH,
+                "Copy as path\tCtrl+Shift+C",
+                false,
+                elig.can_copy_as_path,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_CMD_PIN,
+                if is_pinned {
+                    "Unpin current folder"
+                } else {
+                    "Pin current folder"
+                },
+                false,
+                has_fs,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_CMD_PROPS,
+                "Properties\tAlt+Enter",
+                false,
+                elig.can_properties,
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_menu_item(
+                hmenu,
+                IDM_CMD_EVERYTHING,
+                "Open folder in Everything\tCtrl+Shift+F",
+                false,
+                has_fs,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_CMD_EV_CHOOSE,
+                "Everything settings…",
+                false,
+                true,
+            );
+            append_menu_item(hmenu, IDM_CMD_LP_CONFIG, "LightPad settings…", false, true);
+            append_menu_item(
+                hmenu,
+                IDM_CMD_LF_CONFIG,
+                "LightFrame settings…",
+                false,
+                true,
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            if let Some(ref info) = self.available_update {
+                append_menu_item(
+                    hmenu,
+                    IDM_CMD_UPDATE_INSTALL,
+                    &format!("Install update v{}…", info.version),
+                    false,
+                    !self.installing_update,
+                );
+            }
+            append_menu_item(
+                hmenu,
+                IDM_CMD_UPDATE_CHECK,
+                "Check for updates…",
+                false,
+                !self.checking_update && !self.installing_update,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_CMD_CHANNEL_STABLE,
+                "Update channel: Stable",
+                self.settings.update_channel == UpdateChannel::Stable,
+                true,
+            );
+            append_menu_item(
+                hmenu,
+                IDM_CMD_CHANNEL_PREVIEW,
+                "Update channel: Preview",
+                self.settings.update_channel == UpdateChannel::Preview,
+                true,
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_menu_item(hmenu, IDM_CMD_ABOUT, "About LightCommander", false, true);
+        }
+        let pt = button_menu_pt(self.hwnd, &self.chrome, ChromeTarget::CmdMore);
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt,
+            kind: PopupKind::MoreOrList,
+            pin_path: None,
+        });
+    }
+
+    fn prepare_list_context_menu(&mut self, screen_pt: POINT) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        let has_sel = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .is_some_and(|c| !c.selected_keys.is_empty());
+        let focused_target = self.focused_row_target();
+        let focused_is_dir = focused_target.as_ref().is_some_and(|(d, _)| *d);
+        let focused_is_image = focused_target
+            .as_ref()
+            .is_some_and(|(d, p)| !d && is_lightframe_image_ext(&file_ext_lower(p)));
+        let has_fs = self.active_tab().visible_location().as_fs_path().is_some();
+        let lp_avail = self.is_companion_available(CompanionApp::LightPad);
+        let lf_avail = self.is_companion_available(CompanionApp::LightFrame);
+
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        unsafe {
+            if has_sel {
+                append_menu_item(hmenu, IDM_CMD_OPEN, "Open\tEnter", false, elig.can_open);
+                if focused_is_dir {
+                    append_menu_item(
+                        hmenu,
+                        IDM_CMD_OPEN_TAB,
+                        "Open folder in new tab",
+                        false,
+                        true,
+                    );
+                    append_menu_item(
+                        hmenu,
+                        IDM_CMD_OPEN_WIN,
+                        "Open folder in new window",
+                        false,
+                        true,
+                    );
+                    if lf_avail {
+                        append_menu_item(
+                            hmenu,
+                            IDM_CMD_LIGHTFRAME,
+                            "Open folder in LightFrame",
+                            false,
+                            true,
+                        );
+                    }
+                } else {
+                    if focused_is_image && lf_avail {
+                        append_menu_item(
+                            hmenu,
+                            IDM_CMD_LIGHTFRAME,
+                            "Open in LightFrame",
+                            false,
+                            true,
+                        );
+                    }
+                    if lp_avail {
+                        append_menu_item(hmenu, IDM_CMD_LIGHTPAD, "Open in LightPad", false, true);
+                    }
+                }
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                append_menu_item(hmenu, IDM_CMD_CUT, "Cut\tCtrl+X", false, elig.can_cut);
+                append_menu_item(hmenu, IDM_CMD_COPY, "Copy\tCtrl+C", false, elig.can_copy);
+                append_menu_item(hmenu, IDM_CMD_RENAME, "Rename\tF2", false, elig.can_rename);
+                append_menu_item(hmenu, IDM_CMD_DELETE, "Delete\tDel", false, elig.can_delete);
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                append_menu_item(
+                    hmenu,
+                    IDM_CMD_COPYPATH,
+                    "Copy as path\tCtrl+Shift+C",
+                    false,
+                    elig.can_copy_as_path,
+                );
+                append_menu_item(
+                    hmenu,
+                    IDM_CMD_PROPS,
+                    "Properties\tAlt+Enter",
+                    false,
+                    elig.can_properties,
+                );
+            } else {
+                append_menu_item(hmenu, IDM_CMD_PASTE, "Paste\tCtrl+V", false, elig.can_paste);
+                append_menu_item(
+                    hmenu,
+                    IDM_CMD_NEWFOLDER,
+                    "New folder\tCtrl+Shift+N",
+                    false,
+                    elig.can_new_folder,
+                );
+                append_menu_item(
+                    hmenu,
+                    IDM_CMD_REFRESH,
+                    "Refresh\tF5",
+                    false,
+                    elig.can_refresh,
+                );
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                append_menu_item(hmenu, IDM_SORT_NAME, "Sort by Name", false, true);
+                append_menu_item(
+                    hmenu,
+                    IDM_VIEW_HIDDEN,
+                    "Show hidden items",
+                    self.settings.show_hidden,
+                    true,
+                );
+                if lf_avail && has_fs {
+                    append_menu_item(
+                        hmenu,
+                        IDM_CMD_LIGHTFRAME,
+                        "Open folder in LightFrame",
+                        false,
+                        true,
+                    );
+                }
+                append_menu_item(hmenu, IDM_CMD_PROPS, "Properties\tAlt+Enter", false, has_fs);
+            }
+        }
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt: screen_pt,
+            kind: PopupKind::MoreOrList,
+            pin_path: None,
+        });
+    }
+
+    fn prepare_tree_context_menu(&mut self, screen_pt: POINT) {
+        let mut client_pt = screen_pt;
+        unsafe {
+            let _ = ScreenToClient(self.treeview.hwnd, &mut client_pt);
+        }
+        let mut ht = TVHITTESTINFO {
+            pt: client_pt,
+            ..Default::default()
+        };
+        let hitem = unsafe {
+            SendMessageW(
+                self.treeview.hwnd,
+                TVM_HITTEST,
+                None,
+                Some(LPARAM(&mut ht as *mut _ as isize)),
+            )
+            .0
+        };
+        let Some(meta) = self.treeview.node_by_hitem(hitem).cloned() else {
+            return;
+        };
+        let TreeNodeKind::Pin { index, path } = meta.kind else {
+            return;
+        };
+        let hmenu = unsafe { CreatePopupMenu().unwrap() };
+        unsafe {
+            append_menu_item(hmenu, IDM_PIN_OPEN, "Open", false, true);
+            append_menu_item(hmenu, IDM_PIN_OPEN_TAB, "Open in new tab", false, true);
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_menu_item(hmenu, IDM_PIN_REMOVE, "Remove from Pinned", false, true);
+        }
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            hmenu_raw: hmenu.0 as isize,
+            pt: screen_pt,
+            kind: PopupKind::TreePin(index),
+            pin_path: Some(path),
+        });
+    }
+
+    fn dispatch_popup_command(&mut self, kind: PopupKind, cmd: u32, pin_path: Option<WidePath>) {
+        if cmd == 0 {
+            return;
+        }
+        match kind {
+            PopupKind::Elided => {
+                if cmd >= IDM_BASE_ELIDED {
+                    let idx = (cmd - IDM_BASE_ELIDED) as usize;
+                    if let Some((_, loc)) = self.chrome.elided_locations.get(idx).cloned() {
+                        self.start_navigation(self.active_tab, loc, None, None);
+                    }
+                }
+            }
+            PopupKind::TabOverflow => {
+                if cmd >= IDM_BASE_TAB {
+                    let idx = (cmd - IDM_BASE_TAB) as usize;
+                    self.switch_to_tab(idx);
+                }
+            }
+            PopupKind::Sort => match cmd {
+                IDM_SORT_NAME => self.execute_command(Command::SortBy(SortColumn::Name)),
+                IDM_SORT_DATE => self.execute_command(Command::SortBy(SortColumn::DateModified)),
+                IDM_SORT_TYPE => self.execute_command(Command::SortBy(SortColumn::Type)),
+                IDM_SORT_SIZE => self.execute_command(Command::SortBy(SortColumn::Size)),
+                IDM_SORT_ASC => self.set_sort_direction(SortDirection::Ascending),
+                IDM_SORT_DESC => self.set_sort_direction(SortDirection::Descending),
+                _ => {}
+            },
+            PopupKind::View => match cmd {
+                IDM_VIEW_NAVPANE => self.execute_command(Command::ToggleNavPane),
+                IDM_VIEW_HIDDEN => self.execute_command(Command::ToggleHidden),
+                IDM_VIEW_COMPACT => self.execute_command(Command::ToggleCompactRows),
+                _ => {}
+            },
+            PopupKind::Filter => match cmd {
+                IDM_CMD_EVERYTHING => self.execute_command(Command::OpenInEverything),
+                IDM_CMD_CLEAR_FILTER => self.execute_command(Command::ClearFilter),
+                _ => {}
+            },
+            PopupKind::MoreOrList => {
+                self.dispatch_menu_id(cmd);
+            }
+            PopupKind::EverythingConfig => match cmd {
+                IDM_CMD_EV_AUTO => {
+                    self.settings.everything_mode = EverythingMode::Auto;
+                    self.settings.everything_custom_path.clear();
+                    self.dirty_settings.everything = true;
+                    self.everything_available = None;
+                }
+                IDM_CMD_EV_DISABLE => {
+                    self.settings.everything_mode = EverythingMode::Disabled;
+                    self.dirty_settings.everything = true;
+                    self.everything_available = Some(false);
+                }
+                IDM_CMD_EV_CHOOSE => {
+                    self.deferred_ui = Some(DeferredUiAction::PickEverythingExe);
+                }
+                _ => {}
+            },
+            PopupKind::LightPadConfig => match cmd {
+                IDM_CMD_LP_AUTO => {
+                    self.settings.lightpad_mode = EverythingMode::Auto;
+                    self.settings.lightpad_custom_path.clear();
+                    self.dirty_settings.companions = true;
+                    self.lightpad_available = None;
+                }
+                IDM_CMD_LP_DISABLE => {
+                    self.settings.lightpad_mode = EverythingMode::Disabled;
+                    self.dirty_settings.companions = true;
+                    self.lightpad_available = Some(false);
+                }
+                IDM_CMD_LP_CHOOSE => {
+                    self.deferred_ui =
+                        Some(DeferredUiAction::PickCompanionExe(CompanionApp::LightPad));
+                }
+                _ => {}
+            },
+            PopupKind::LightFrameConfig => match cmd {
+                IDM_CMD_LF_AUTO => {
+                    self.settings.lightframe_mode = EverythingMode::Auto;
+                    self.settings.lightframe_custom_path.clear();
+                    self.dirty_settings.companions = true;
+                    self.lightframe_available = None;
+                }
+                IDM_CMD_LF_DISABLE => {
+                    self.settings.lightframe_mode = EverythingMode::Disabled;
+                    self.dirty_settings.companions = true;
+                    self.lightframe_available = Some(false);
+                }
+                IDM_CMD_LF_CHOOSE => {
+                    self.deferred_ui =
+                        Some(DeferredUiAction::PickCompanionExe(CompanionApp::LightFrame));
+                }
+                _ => {}
+            },
+            PopupKind::TreePin(index) => match cmd {
+                IDM_PIN_OPEN => {
+                    if let Some(p) = pin_path {
+                        self.start_navigation(self.active_tab, Location::FsPath(p), None, None);
+                    }
+                }
+                IDM_PIN_OPEN_TAB => {
+                    if let Some(p) = pin_path {
+                        self.open_tab(Location::FsPath(p), false);
+                    }
+                }
+                IDM_PIN_REMOVE if index < self.settings.pins.len() => {
+                    self.settings.pins.remove(index);
+                    self.settings.pins_seeded = true;
+                    self.dirty_settings.pins = true;
+                    let pins = self.settings.pins.clone();
+                    self.treeview.set_pins(&pins);
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn dispatch_menu_id(&mut self, cmd: u32) {
+        match cmd {
+            IDM_CMD_NEWFOLDER => self.execute_command(Command::NewFolder),
+            IDM_CMD_CUT => self.execute_command(Command::Cut),
+            IDM_CMD_COPY => self.execute_command(Command::Copy),
+            IDM_CMD_PASTE => self.execute_command(Command::Paste),
+            IDM_CMD_RENAME => self.execute_command(Command::Rename),
+            IDM_CMD_DELETE => self.execute_command(Command::DeleteRecycle),
+            IDM_CMD_REFRESH => self.execute_command(Command::Refresh),
+            IDM_CMD_FORWARD => self.execute_command(Command::Forward),
+            IDM_CMD_OPEN => self.execute_command(Command::OpenFocused),
+            IDM_CMD_OPEN_TAB => self.execute_command(Command::OpenFocusedFolderInNewTab),
+            IDM_CMD_OPEN_WIN => self.execute_command(Command::OpenFocusedFolderInNewWindow),
+            IDM_CMD_PIN => self.execute_command(Command::TogglePinCurrentOrFocused),
+            IDM_CMD_COPYPATH => self.execute_command(Command::CopyAsPath),
+            IDM_CMD_PROPS => self.execute_command(Command::Properties),
+            IDM_CMD_LIGHTPAD => self.execute_command(Command::OpenInLightPad),
+            IDM_CMD_LIGHTFRAME => self.execute_command(Command::OpenInLightFrame),
+            IDM_CMD_LP_CONFIG => self.execute_command(Command::ConfigureLightPad),
+            IDM_CMD_LF_CONFIG => self.execute_command(Command::ConfigureLightFrame),
+            IDM_CMD_EVERYTHING => self.execute_command(Command::OpenInEverything),
+            IDM_CMD_EV_CHOOSE => self.execute_command(Command::ConfigureEverything),
+            IDM_CMD_UPDATE_CHECK => self.execute_command(Command::CheckForUpdates),
+            IDM_CMD_UPDATE_INSTALL => self.execute_command(Command::InstallUpdate),
+            IDM_CMD_CHANNEL_STABLE => {
+                self.execute_command(Command::SetUpdateChannel(UpdateChannel::Stable))
+            }
+            IDM_CMD_CHANNEL_PREVIEW => {
+                self.execute_command(Command::SetUpdateChannel(UpdateChannel::Preview))
+            }
+            IDM_CMD_ABOUT => self.execute_command(Command::About),
+            IDM_SORT_NAME => self.execute_command(Command::SortBy(SortColumn::Name)),
+            IDM_VIEW_HIDDEN => self.execute_command(Command::ToggleHidden),
+            IDM_VIEW_COMPACT => self.execute_command(Command::ToggleCompactRows),
+            _ => {}
+        }
+    }
+
+    fn apply_filter_text(&mut self, text: String) {
+        let mut fast_painted: Option<(u64, u64, usize)> = None;
+        {
+            let WindowInner {
+                ref mut tabs,
+                active_tab,
+                ref metrics,
+                ref jobs,
+                ref mut proj_pending,
+                ..
+            } = *self;
+            let tab = &mut tabs[active_tab];
+            tab.saved_filter = text.clone();
+            if let Some(ref mut view) = tab.committed {
+                view.filter_text = text.clone();
+                tab.view_rev += 1;
+                let rev = tab.view_rev;
+                let nav_gen = tab.nav_gen;
+                let tid = tab.tab_id;
+                if let Some(m) = metrics {
+                    m.record("filter_start", Some(tid), Some(nav_gen), None, None);
+                }
+                if let Some((cached_sort, cached_hidden, ref base_idx)) = view.base_sorted
+                    && cached_sort == view.sort
+                    && cached_hidden == view.show_hidden
+                {
+                    let new_indices = filter_sorted_indices(&view.snapshot, base_idx, &text);
+                    view.ordered_indices = new_indices;
+                    view.stats.matched_count = view.ordered_indices.len();
+                    if !view.selected_keys.is_empty() {
+                        let mut visible_sel = HashSet::with_capacity(
+                            view.selected_keys.len().min(view.ordered_indices.len()),
+                        );
+                        for &ei in &view.ordered_indices {
+                            let k = view.snapshot.entry_key(ei as usize);
+                            if view.selected_keys.contains(&k) {
+                                visible_sel.insert(k);
+                            }
+                        }
+                        view.selected_keys = visible_sel;
+                    }
+                    if view.focused_key.is_none() && !view.ordered_indices.is_empty() {
+                        let ei = view.ordered_indices[0] as usize;
+                        view.focused_key = Some(view.snapshot.entry_key(ei));
+                    }
+                    fast_painted = Some((tid, nav_gen, view.ordered_indices.len()));
+                } else {
+                    let snap = Arc::clone(&view.snapshot);
+                    let sh = view.show_hidden;
+                    let sort = view.sort;
+                    *proj_pending = true;
+                    jobs.request_projection(tid, nav_gen, rev, snap, text, sh, sort);
+                }
+            }
+        }
+        if let Some((tid, nav_gen, count)) = fast_painted {
+            self.proj_pending = false;
+            self.sync_active_view_to_listview(true, false);
+            self.refresh_chrome_and_overlays();
+            announce_accessibility(self.hwnd);
+            unsafe {
+                let _ = UpdateWindow(self.hwnd);
+                let _ = UpdateWindow(self.listview.hwnd);
+            }
+            if let Some(ref m) = self.metrics {
+                m.record(
+                    "final_sorted_paint",
+                    Some(tid),
+                    Some(nav_gen),
+                    Some(count),
+                    None,
+                );
+            }
+            self.arm_bench_exit_if_needed();
+        } else {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn save_placement_and_settings(&mut self) {
+        if self.bench_exit_after_settled_ms.is_some() {
+            return;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
+            let rc = wp.rcNormalPosition;
+            let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+            let dip_w = self.dpi.dip_width(rc.right - rc.left);
+            let dip_h = self.dpi.dip_width(rc.bottom - rc.top);
+            self.settings.placement.x = rc.left;
+            self.settings.placement.y = rc.top;
+            self.settings.placement.width = dip_w.max(480);
+            self.settings.placement.height = dip_h.max(306);
+            self.settings.placement.maximized = maximized;
+            self.dirty_settings.placement = true;
+        }
+        if let Err(err) =
+            save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings)
+            && self.status_banner_notice.is_none()
+        {
+            self.status_banner_notice = Some(err);
+        }
+    }
+
+    fn run_next_bench_action(&mut self) {
+        if self.bench_cursor >= self.bench_actions.len() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDT_BENCH_STEP);
+            }
+            return;
+        }
+        let act = self.bench_actions[self.bench_cursor].clone();
+        self.bench_cursor += 1;
+        if let Some(path) = act.strip_prefix("nav:") {
+            let loc = Location::FsPath(WidePath::from_str_lossless(path));
+            self.start_navigation(self.active_tab, loc, None, None);
+        } else if let Some(path) = act.strip_prefix("newtab:") {
+            let loc = Location::FsPath(WidePath::from_str_lossless(path));
+            self.open_tab(loc, true);
+        } else if let Some(idx_str) = act.strip_prefix("switchtab:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                self.switch_to_tab(idx);
+            }
+        } else if act == "closetab" {
+            self.close_tab(self.active_tab);
+        } else if let Some(q) = act.strip_prefix("filter:") {
+            self.suppress_edit_change = true;
+            set_window_text_str(self.edit_filter, q);
+            self.suppress_edit_change = false;
+            self.apply_filter_text(q.to_string());
+        } else if act == "cancel" {
+            self.execute_command(Command::CancelPending);
+        } else if act == "wait_settled" {
+            let settled = self.active_tab().pending.is_none()
+                && !self.proj_pending
+                && self
+                    .active_tab()
+                    .committed
+                    .as_ref()
+                    .is_none_or(|c| !c.is_streaming);
+            if !settled {
+                self.bench_cursor -= 1;
+            }
+        } else if let Some(label) = act.strip_prefix("mark:") {
+            if let Some(ref m) = self.metrics {
+                m.record("bench_mark", None, None, None, Some(label));
+            }
+        } else if act == "noop" {
+        } else if act == "quit" {
+            if let Some(ref m) = self.metrics {
+                m.record("bench_quit_start", None, None, None, None);
+            }
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDT_BENCH_STEP);
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn paint_chrome(&self) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(self.hwnd, &mut ps) };
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        let d = self.dpi;
+        let p = &self.theme.palette;
+
+        self.chrome.paint(
+            hdc,
+            w,
+            h,
+            &d,
+            &self.theme,
+            self.active_tab(),
+            self.address_editing,
+            &self.active_tab().saved_filter,
+            self.hover_target.as_ref(),
+            self.status_banner_notice.as_deref(),
+        );
+
+        unsafe {
+            // Divider between TreeView and ListView
+            if self.splitter_rect.right > self.splitter_rect.left {
+                FillRect(hdc, &self.splitter_rect, self.theme.brush_tree);
+                let line = RECT {
+                    left: self.splitter_rect.right - 1,
+                    top: self.splitter_rect.top,
+                    right: self.splitter_rect.right,
+                    bottom: self.splitter_rect.bottom,
+                };
+                FillRect(hdc, &line, self.theme.brush_divider);
+            }
+
+            // Content overlay surface when ListView is hidden
+            if !is_hwnd_visible(self.listview.hwnd) {
+                FillRect(hdc, &self.list_rect, self.theme.brush_page);
+                let tab = self.active_tab();
+                let (title, sub) = if let Some(ref pend) = tab.pending
+                    && pend.show_overlay
+                {
+                    (
+                        format!("Opening {}…", pend.target.title_name()),
+                        "You can switch tabs or go back while this folder opens.".to_string(),
+                    )
+                } else if let Some(ref err) = tab.error {
+                    (err.title.clone(), err.detail.clone())
+                } else if let Some(ref c) = tab.committed
+                    && c.ordered_indices.is_empty()
+                    && !c.is_streaming
+                {
+                    if !c.filter_text.is_empty() {
+                        let ev_hint = if self.everything_available == Some(true) {
+                            "Open this folder in Everything (Ctrl+Shift+F)."
+                        } else {
+                            "Try another name or clear the filter."
+                        };
+                        (
+                            format!("No matching names in {}.", c.location.title_name()),
+                            ev_hint.to_string(),
+                        )
+                    } else if c.stats.hidden_only_count > 0 {
+                        (
+                            "This folder only contains hidden items.".to_string(),
+                            "Enable Show hidden items in View to see them.".to_string(),
+                        )
+                    } else {
+                        ("This folder is empty.".to_string(), String::new())
+                    }
+                } else {
+                    (String::new(), String::new())
+                };
+
+                if !title.is_empty() {
+                    SetBkMode(hdc, TRANSPARENT);
+                    SelectObject(
+                        hdc,
+                        windows::Win32::Graphics::Gdi::HGDIOBJ(self.theme.font_title.0),
+                    );
+                    SetTextColor(hdc, p.text);
+                    let mut trc = RECT {
+                        left: self.list_rect.left + d.scale(24),
+                        top: self.list_rect.top + d.scale(24),
+                        right: self.list_rect.right - d.scale(24),
+                        bottom: self.list_rect.top + d.scale(52),
+                    };
+                    let mut tw: Vec<u16> = title.encode_utf16().collect();
+                    DrawTextW(
+                        hdc,
+                        &mut tw,
+                        &mut trc,
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+
+                    if !sub.is_empty() {
+                        SelectObject(
+                            hdc,
+                            windows::Win32::Graphics::Gdi::HGDIOBJ(self.theme.font_body.0),
+                        );
+                        SetTextColor(hdc, p.secondary);
+                        let mut src = RECT {
+                            left: self.list_rect.left + d.scale(24),
+                            top: self.list_rect.top + d.scale(54),
+                            right: self.list_rect.right - d.scale(24),
+                            bottom: self.list_rect.top + d.scale(80),
+                        };
+                        let mut sw: Vec<u16> = sub.encode_utf16().collect();
+                        DrawTextW(
+                            hdc,
+                            &mut sw,
+                            &mut src,
+                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                    }
+                }
+            }
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+}
+
+fn build_projection_range(
+    snap: &DirSnapshot,
+    range: std::ops::Range<usize>,
+    filter_text: &str,
+    show_hidden: bool,
+) -> (Vec<u32>, crate::model::filter::ProjectionStats) {
+    let mut stats = crate::model::filter::ProjectionStats::default();
+    let needle = filter_text.trim().to_lowercase();
+    let mut out = Vec::new();
+    for idx in range {
+        let rec = &snap.entries[idx];
+        if rec.is_protected_system() {
+            continue;
+        }
+        if rec.is_hidden() && !show_hidden {
+            stats.hidden_only_count += 1;
+            continue;
+        }
+        stats.total_visible += 1;
+        if needle.is_empty() {
+            out.push(idx as u32);
+        } else {
+            let name = String::from_utf16_lossy(snap.name_slice(idx)).to_lowercase();
+            if name.contains(&needle) {
+                out.push(idx as u32);
+            }
+        }
+    }
+    stats.matched_count = out.len();
+    (out, stats)
+}
+
+fn resolve_startup_location(explicit: Option<Location>) -> Location {
+    if let Some(loc) = explicit {
+        return loc;
+    }
+    if let Some(dl) = default_startup_downloads() {
+        return Location::FsPath(dl);
+    }
+    if let Some(prof) = default_user_profile() {
+        return Location::FsPath(prof);
+    }
+    Location::ThisPc
+}
+
+fn launch_new_window_at(loc: &Location) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    if let Location::FsPath(wp) = loc {
+        cmd.arg(wp.to_os_string());
+    }
+    let _ = cmd.spawn();
+}
+
+fn open_file_via_shell(owner: HWND, path: &WidePath) {
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file_z = path.to_wide_z();
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        hwnd: owner,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file_z.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = ShellExecuteExW(&mut sei);
+    }
+}
+
+fn pick_exe_dialog(owner: HWND, title: &str) -> Option<String> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog.SetOptions(opts | FOS_FILEMUSTEXIST).ok()?;
+        let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = WidePath::from_slice(pwstr.as_wide()).to_string_lossy();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        Some(s)
+    }
+}
+
+fn pick_everything_exe(owner: HWND) -> Option<String> {
+    pick_exe_dialog(owner, "Locate Everything.exe")
+}
+
+fn copy_unicode_text_to_clipboard(owner: HWND, text: &str) {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT_ID: u32 = 13;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(
+                    CF_UNICODETEXT_ID,
+                    Some(windows::Win32::Foundation::HANDLE(hmem.0)),
+                );
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+fn announce_accessibility(hwnd: HWND) {
+    unsafe {
+        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE_ID, hwnd, OBJID_CLIENT_ID, 0);
+    }
+}
+
+fn show_info_box(owner: HWND, title: &str, msg: &str) {
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let m: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            PCWSTR(m.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+unsafe fn append_menu_item(hmenu: HMENU, id: u32, text: &str, checked: bool, enabled: bool) {
+    let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let mut flags = MF_STRING;
+    flags |= if checked { MF_CHECKED } else { MF_UNCHECKED };
+    if !enabled {
+        flags |= MF_GRAYED;
+    }
+    unsafe {
+        let _ = AppendMenuW(hmenu, flags, id as usize, PCWSTR(w.as_ptr()));
+    }
+}
+
+fn button_menu_pt(hwnd: HWND, chrome: &ChromeLayout, target: ChromeTarget) -> POINT {
+    if let Some(b) = chrome.buttons.iter().find(|b| b.target == target) {
+        client_pt_to_screen(hwnd, b.rect.left, b.rect.bottom)
+    } else {
+        client_pt_to_screen(hwnd, 40, 120)
+    }
+}
+
+fn client_pt_to_screen(hwnd: HWND, x: i32, y: i32) -> POINT {
+    let mut pt = POINT { x, y };
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+    }
+    pt
+}
+
+const WM_SETFONT_MSG: u32 = 0x0030;
+
+fn create_btn(parent: HWND, hinst: HINSTANCE, id: usize, text: &str) -> HWND {
+    let cls: Vec<u16> = "BUTTON\0".encode_utf16().collect();
+    let txt: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(txt.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
+            0,
+            0,
+            60,
+            28,
+            Some(parent),
+            Some(HMENU(id as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .expect("CreateWindowExW BUTTON")
+    }
+}
+
+fn create_edit(parent: HWND, hinst: HINSTANCE, id: usize, is_filter: bool) -> HWND {
+    let cls: Vec<u16> = "EDIT\0".encode_utf16().collect();
+    let style = WS_CHILD
+        | WS_VISIBLE
+        | WS_TABSTOP
+        | WS_CLIPSIBLINGS
+        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x80); // ES_AUTOHSCROLL
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls.as_ptr()),
+            PCWSTR::null(),
+            style,
+            0,
+            0,
+            120,
+            24,
+            Some(parent),
+            Some(HMENU(id as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .expect("CreateWindowExW EDIT")
+    };
+    if is_filter {
+        let cue: Vec<u16> = "Filter names here\0".encode_utf16().collect();
+        unsafe {
+            SendMessageW(
+                hwnd,
+                0x1501,
+                Some(WPARAM(1)),
+                Some(LPARAM(cue.as_ptr() as isize)),
+            );
+        }
+    }
+    hwnd
+}
+
+fn create_inline_edit(parent: HWND, hinst: HINSTANCE, id: usize) -> HWND {
+    let cls: Vec<u16> = "EDIT\0".encode_utf16().collect();
+    let style = WS_CHILD
+        | WS_BORDER
+        | WS_TABSTOP
+        | WS_CLIPSIBLINGS
+        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x80); // ES_AUTOHSCROLL
+    unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls.as_ptr()),
+            PCWSTR::null(),
+            style,
+            0,
+            0,
+            160,
+            24,
+            Some(parent),
+            Some(HMENU(id as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .expect("CreateWindowExW inline EDIT")
+    }
+}
+
+fn create_tooltip(parent: HWND, hinst: HINSTANCE) -> HWND {
+    let cls: Vec<u16> = unsafe { TOOLTIPS_CLASSW.as_wide() }
+        .iter()
+        .copied()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x01 | 0x02), // TTS_ALWAYSTIP | TTS_NOPREFIX
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            Some(parent),
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default()
+    }
+}
+
+fn move_hwnd(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn show_hwnd(hwnd: HWND, visible: bool) {
+    unsafe {
+        let _ = ShowWindow(
+            hwnd,
+            if visible {
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOW
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE
+            },
+        );
+    }
+}
+
+fn is_hwnd_visible(hwnd: HWND) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() }
+}
+
+fn is_key_down(vk: i32) -> bool {
+    unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+fn set_window_text_str(hwnd: HWND, s: &str) {
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
+    }
+}
+
+fn get_window_text_string(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+}
+
+fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
+    while let Some(action) = state.borrow_mut().deferred_ui.take() {
+        let hwnd = state.borrow().hwnd;
+        match action {
+            DeferredUiAction::PopupMenu {
+                hmenu_raw,
+                pt,
+                kind,
+                pin_path,
+            } => {
+                let hmenu = HMENU(hmenu_raw as *mut _);
+                let cmd = unsafe {
+                    TrackPopupMenu(
+                        hmenu,
+                        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                        pt.x,
+                        pt.y,
+                        Some(0),
+                        hwnd,
+                        None,
+                    )
+                    .0 as u32
+                };
+                unsafe {
+                    let _ = DestroyMenu(hmenu);
+                }
+                state
+                    .borrow_mut()
+                    .dispatch_popup_command(kind, cmd, pin_path);
+            }
+            DeferredUiAction::MessageInfo { title, msg } => {
+                show_info_box(hwnd, &title, &msg);
+            }
+            DeferredUiAction::MessageError { title, msg } => {
+                let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+                let m: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
+                unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(m.as_ptr()),
+                        PCWSTR(t.as_ptr()),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
+            DeferredUiAction::ConfirmRecycle {
+                sources,
+                folder_name,
+            } => {
+                let desc = if sources.len() == 1 {
+                    format!("'{}'", sources[0].display_name())
+                } else {
+                    format!("{} selected items", sources.len())
+                };
+                let prompt = format!(
+                    "Move {desc} in \"{folder_name}\" to the Recycle Bin?\n\nYou can restore items from the Recycle Bin later."
+                );
+                let t: Vec<u16> = "Confirm Delete\0".encode_utf16().collect();
+                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
+                let res = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(m.as_ptr()),
+                        PCWSTR(t.as_ptr()),
+                        MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                if res == IDOK {
+                    let mut inner = state.borrow_mut();
+                    let hwnd_main = inner.hwnd;
+                    let ops = inner.ensure_ops_sta();
+                    match ops.submit(WriteVerb::Recycle, sources, None, false, hwnd_main) {
+                        Ok(_) => {
+                            inner.layout_children();
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd_main), None, false);
+                            }
+                        }
+                        Err(e) => {
+                            inner.deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "Delete".to_string(),
+                                msg: e.message(),
+                            });
+                        }
+                    }
+                }
+            }
+            DeferredUiAction::ConfirmPermanentDelete {
+                sources,
+                folder_name,
+                reason,
+            } => {
+                let desc = if sources.len() == 1 {
+                    format!("'{}'", sources[0].display_name())
+                } else {
+                    format!("{} selected items", sources.len())
+                };
+                let prompt = if let Some(why) = reason {
+                    format!(
+                        "{why}\n\nPermanently delete {desc} in \"{folder_name}\" instead? This cannot be undone."
+                    )
+                } else {
+                    format!(
+                        "Permanently delete {desc} in \"{folder_name}\"?\n\nThis skips the Recycle Bin and cannot be undone."
+                    )
+                };
+                let t: Vec<u16> = "Confirm Permanent Delete\0".encode_utf16().collect();
+                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
+                let res = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(m.as_ptr()),
+                        PCWSTR(t.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                if res == IDYES {
+                    match delete_paths_permanently_no_follow(&sources) {
+                        Ok(_) => {
+                            let mut inner = state.borrow_mut();
+                            let idx = inner.active_tab;
+                            let loc = inner.tabs[idx].logical_location.clone();
+                            let cur_h = inner.tabs[idx].history_cursor;
+                            inner.start_navigation(idx, loc, None, cur_h);
+                        }
+                        Err(err) => {
+                            state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "Permanent Delete".to_string(),
+                                msg: err,
+                            });
+                        }
+                    }
+                }
+            }
+            DeferredUiAction::ConfirmExtRename {
+                dir,
+                old_name_u16,
+                new_name,
+                expected_id,
+            } => {
+                let t: Vec<u16> = "Rename\0".encode_utf16().collect();
+                let m: Vec<u16> =
+                    "If you change a file name extension, the file might become unusable.\n\nAre you sure you want to change it?\0"
+                        .encode_utf16()
+                        .collect();
+                let res = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(m.as_ptr()),
+                        PCWSTR(t.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                if res == IDYES {
+                    state
+                        .borrow_mut()
+                        .finish_rename(&dir, &old_name_u16, &new_name, expected_id);
+                }
+            }
+            DeferredUiAction::ConfirmCloseWhileBusy => {
+                let t: Vec<u16> = "File operation in progress\0".encode_utf16().collect();
+                let m: Vec<u16> =
+                    "A file operation is still running.\n\nPress OK to request cancellation and wait for shutdown, or Cancel to keep the window open.\0"
+                        .encode_utf16()
+                        .collect();
+                let res = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(m.as_ptr()),
+                        PCWSTR(t.as_ptr()),
+                        MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                if res == IDOK {
+                    let mut inner = state.borrow_mut();
+                    if let Some(ref ops) = inner.ops_sta {
+                        ops.request_cancel();
+                    }
+                    inner.close_after_ops = true;
+                }
+            }
+            DeferredUiAction::StartDrag(sources) => {
+                start_shell_drag(&sources);
+            }
+            DeferredUiAction::PickEverythingExe => {
+                if let Some(p) = pick_everything_exe(hwnd) {
+                    let mut inner = state.borrow_mut();
+                    inner.settings.everything_mode = EverythingMode::Custom;
+                    inner.settings.everything_custom_path = p;
+                    inner.dirty_settings.everything = true;
+                    inner.everything_available = None;
+                    let _ = save_settings_merged(
+                        &inner.settings_path,
+                        &inner.settings,
+                        inner.dirty_settings,
+                    );
+                }
+            }
+            DeferredUiAction::PickCompanionExe(app) => {
+                let title = format!("Locate {} executable", app.display_name());
+                if let Some(p) = pick_exe_dialog(hwnd, &title) {
+                    let mut inner = state.borrow_mut();
+                    match app {
+                        CompanionApp::LightPad => {
+                            inner.settings.lightpad_mode = EverythingMode::Custom;
+                            inner.settings.lightpad_custom_path = p;
+                            inner.lightpad_available = None;
+                        }
+                        CompanionApp::LightFrame => {
+                            inner.settings.lightframe_mode = EverythingMode::Custom;
+                            inner.settings.lightframe_custom_path = p;
+                            inner.lightframe_available = None;
+                        }
+                    }
+                    inner.dirty_settings.companions = true;
+                    let _ = save_settings_merged(
+                        &inner.settings_path,
+                        &inner.settings,
+                        inner.dirty_settings,
+                    );
+                }
+            }
+            DeferredUiAction::ShowProperties(path) => {
+                let (palette, lp_avail, lf_avail) = {
+                    let mut inner = state.borrow_mut();
+                    let lp = inner.is_companion_available(CompanionApp::LightPad);
+                    let lf = inner.is_companion_available(CompanionApp::LightFrame);
+                    (inner.theme.palette, lp, lf)
+                };
+                match show_properties_dialog(hwnd, &path, &palette, lp_avail, lf_avail) {
+                    PropertiesDialogAction::OpenInLightPad => {
+                        let (mode, custom) = {
+                            let inner = state.borrow();
+                            (
+                                inner.settings.lightpad_mode,
+                                inner.settings.lightpad_custom_path.clone(),
+                            )
+                        };
+                        if let Err(err) = launch_companion(
+                            CompanionApp::LightPad,
+                            mode,
+                            &custom,
+                            std::slice::from_ref(&path),
+                        ) {
+                            state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "LightPad".to_string(),
+                                msg: err,
+                            });
+                        }
+                    }
+                    PropertiesDialogAction::OpenInLightFrame => {
+                        let (mode, custom) = {
+                            let inner = state.borrow();
+                            (
+                                inner.settings.lightframe_mode,
+                                inner.settings.lightframe_custom_path.clone(),
+                            )
+                        };
+                        if let Err(err) = launch_companion(
+                            CompanionApp::LightFrame,
+                            mode,
+                            &custom,
+                            std::slice::from_ref(&path),
+                        ) {
+                            state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "LightFrame".to_string(),
+                                msg: err,
+                            });
+                        }
+                    }
+                    PropertiesDialogAction::Closed => {}
+                }
+            }
+            DeferredUiAction::ConfirmUpdate(info) => {
+                let palette = state.borrow().theme.palette;
+                if show_update_dialog(hwnd, &info, &palette) {
+                    state.borrow_mut().start_update_install(info);
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn main_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }));
+    res.unwrap_or(LRESULT(0))
+}
+
+unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_CREATE {
+        let _ = lparam.0 as *const CREATESTRUCTW;
+        return LRESULT(0);
+    }
+
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowInner>;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { Rc::from_raw(ptr) };
+    let state_keep = Rc::clone(&state);
+    std::mem::forget(state_keep);
+
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => {
+            state.borrow_mut().layout_children();
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            state.borrow().paint_chrome();
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) != 0;
+            state.borrow_mut().window_active = active;
+            let lv = state.borrow().listview.hwnd;
+            unsafe {
+                let _ = InvalidateRect(Some(lv), None, false);
+            }
+        }
+        WM_SETCURSOR => {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let sr = state.borrow().splitter_rect;
+            if pt.x >= sr.left && pt.x < sr.right && pt.y >= sr.top && pt.y < sr.bottom {
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
+                        SetCursor(Some(cur));
+                    }
+                }
+                return LRESULT(1);
+            }
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut inner = state.borrow_mut();
+            if inner.dragging_splitter {
+                let new_dip = inner.dpi.dip_width(x).clamp(150, 460);
+                if inner.settings.nav_pane_width_dip != new_dip {
+                    inner.settings.nav_pane_width_dip = new_dip;
+                    inner.dirty_settings.nav_pane_width_dip = true;
+                    inner.layout_children();
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                return LRESULT(0);
+            }
+            let new_hover = inner.chrome.hit_test(x, y);
+            if new_hover != inner.hover_target {
+                inner.hover_target = new_hover;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE_MSG => {
+            let mut inner = state.borrow_mut();
+            if inner.hover_target.is_some() {
+                inner.hover_target = None;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut inner = state.borrow_mut();
+            let sr = inner.splitter_rect;
+            if x >= sr.left && x < sr.right && y >= sr.top && y < sr.bottom {
+                inner.dragging_splitter = true;
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                return LRESULT(0);
+            }
+            if let Some(target) = inner.chrome.hit_test(x, y) {
+                inner.activate_chrome_target(&target);
+                drop(inner);
+                drain_deferred_ui(&state);
+                return LRESULT(0);
+            }
+            if inner.address_editing {
+                inner.set_address_editing(false);
+            }
+        }
+        WM_LBUTTONUP => {
+            let mut inner = state.borrow_mut();
+            if inner.dragging_splitter {
+                inner.dragging_splitter = false;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_CAPTURECHANGED => {
+            state.borrow_mut().dragging_splitter = false;
+        }
+        WM_MBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut inner = state.borrow_mut();
+            if let Some(ChromeTarget::Tab(idx)) = inner.chrome.hit_test(x, y) {
+                inner.close_tab(idx);
+                return LRESULT(0);
+            }
+        }
+        WM_XBUTTONUP => {
+            let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            if xb == VK_XBUTTON1.0 {
+                state.borrow_mut().execute_command(Command::Back);
+                drain_deferred_ui(&state);
+                return LRESULT(1);
+            } else if xb == VK_XBUTTON2.0 {
+                state.borrow_mut().execute_command(Command::Forward);
+                drain_deferred_ui(&state);
+                return LRESULT(1);
+            }
+        }
+        WM_CONTEXTMENU => {
+            let target_hwnd = HWND(wparam.0 as *mut _);
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let pt = if x == -1 && y == -1 {
+                let mut cp = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut cp);
+                }
+                cp
+            } else {
+                POINT { x, y }
+            };
+            let lv = state.borrow().listview.hwnd;
+            let tv = state.borrow().treeview.hwnd;
+            if target_hwnd == lv {
+                state.borrow_mut().prepare_list_context_menu(pt);
+                drain_deferred_ui(&state);
+                return LRESULT(0);
+            } else if target_hwnd == tv {
+                state.borrow_mut().prepare_tree_context_menu(pt);
+                drain_deferred_ui(&state);
+                return LRESULT(0);
+            }
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            {
+                let mut inner = state.borrow_mut();
+                let compact = inner.settings.compact_rows;
+                let palette = match inner.theme_override {
+                    Some(ThemeKind::Dark) => Palette::dark(),
+                    Some(ThemeKind::Light) => Palette::light(),
+                    Some(ThemeKind::HighContrast) => Palette::high_contrast(),
+                    None => Palette::detect(),
+                };
+                inner.dpi = DpiMetrics::from_dpi(new_dpi, compact, false);
+                inner.theme = ThemeResources::new(palette, new_dpi);
+                let row_h = inner.dpi.row_h;
+                inner.listview.rebuild_image_list(row_h, new_dpi);
+                let WindowInner {
+                    ref listview,
+                    ref treeview,
+                    ref theme,
+                    edit_address,
+                    edit_filter,
+                    btn_overlay_primary,
+                    btn_overlay_secondary,
+                    ..
+                } = *inner;
+                listview.apply_theme(theme);
+                treeview.apply_theme(theme, row_h);
+                for h in [
+                    edit_address,
+                    edit_filter,
+                    btn_overlay_primary,
+                    btn_overlay_secondary,
+                ] {
+                    unsafe {
+                        SendMessageW(
+                            h,
+                            WM_SETFONT_MSG,
+                            Some(WPARAM(theme.font_body.0 as usize)),
+                            Some(LPARAM(0)),
+                        );
+                    }
+                }
+            }
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            state.borrow_mut().layout_children();
+            return LRESULT(0);
+        }
+        WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+            let mut inner = state.borrow_mut();
+            let palette = match inner.theme_override {
+                Some(ThemeKind::Dark) => Palette::dark(),
+                Some(ThemeKind::Light) => Palette::light(),
+                Some(ThemeKind::HighContrast) => Palette::high_contrast(),
+                None => Palette::detect(),
+            };
+            apply_immersive_dark_titlebar(hwnd, &palette);
+            inner.theme = ThemeResources::new(palette, inner.dpi.dpi);
+            let row_h = inner.dpi.row_h;
+            let WindowInner {
+                ref listview,
+                ref treeview,
+                ref theme,
+                ..
+            } = *inner;
+            listview.apply_theme(theme);
+            treeview.apply_theme(theme, row_h);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                let _ = InvalidateRect(Some(listview.hwnd), None, true);
+                let _ = InvalidateRect(Some(treeview.hwnd), None, true);
+            }
+        }
+        WM_CTLCOLOREDIT => {
+            let inner = state.borrow();
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            unsafe {
+                SetTextColor(hdc, inner.theme.palette.text);
+                windows::Win32::Graphics::Gdi::SetBkColor(hdc, inner.theme.palette.input_bg);
+            }
+            return LRESULT(inner.theme.brush_input.0 as isize);
+        }
+        WM_APP_WAKE => {
+            let jobs = Rc::clone(&state.borrow().jobs);
+            jobs.take_wake();
+            let start = qpc_now();
+            let mut more = false;
+            while let Some(ev) = jobs.try_recv() {
+                state.borrow_mut().handle_job_event(ev);
+                if crate::metrics::ticks_to_us(qpc_now().saturating_sub(start)) >= 4_000 {
+                    more = true;
+                    break;
+                }
+            }
+            if more {
+                jobs.schedule_more_drain();
+            }
+            return LRESULT(0);
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER => {
+            let id = wparam.0;
+            if id == IDT_PENDING_OVERLAY {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_PENDING_OVERLAY);
+                }
+                let mut inner = state.borrow_mut();
+                let focus_btn = if let Some(ref mut pend) = inner.active_tab_mut().pending {
+                    pend.show_overlay = true;
+                    pend.focus_was_in_list
+                } else {
+                    false
+                };
+                inner.refresh_chrome_and_overlays();
+                if focus_btn {
+                    let btn = inner.btn_overlay_primary;
+                    drop(inner);
+                    unsafe {
+                        let _ = SetFocus(Some(btn));
+                    }
+                }
+                return LRESULT(0);
+            } else if id == IDT_FILTER_DEBOUNCE {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_FILTER_DEBOUNCE);
+                }
+                let text = get_window_text_string(state.borrow().edit_filter);
+                state.borrow_mut().apply_filter_text(text);
+                return LRESULT(0);
+            } else if id == IDT_BENCH_STEP {
+                state.borrow_mut().run_next_bench_action();
+                return LRESULT(0);
+            } else if id == IDT_BENCH_EXIT {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_BENCH_EXIT);
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            } else if id == IDT_DEFER_INIT {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_DEFER_INIT);
+                    let _ = PostMessageW(Some(hwnd), WM_APP_DEFER_INIT, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if code == BN_CLICKED {
+                match id {
+                    IDC_BTN_OVERLAY_PRIMARY => {
+                        let inner = state.borrow();
+                        let tab = inner.active_tab();
+                        let cmd = if tab.pending.is_some() {
+                            Some(Command::CancelPending)
+                        } else if tab.error.is_some() {
+                            Some(Command::Back)
+                        } else if tab
+                            .committed
+                            .as_ref()
+                            .is_some_and(|c| !c.filter_text.is_empty())
+                        {
+                            Some(Command::ClearFilter)
+                        } else {
+                            None
+                        };
+                        drop(inner);
+                        if let Some(c) = cmd {
+                            state.borrow_mut().execute_command(c);
+                        }
+                    }
+                    IDC_BTN_OVERLAY_SECONDARY => {
+                        state.borrow_mut().execute_command(Command::RetryNav);
+                    }
+                    _ => {}
+                }
+                drain_deferred_ui(&state);
+                return LRESULT(0);
+            } else if id == IDC_EDIT_FILTER && code == EN_CHANGE {
+                if !state.borrow().suppress_edit_change {
+                    unsafe {
+                        SetTimer(Some(hwnd), IDT_FILTER_DEBOUNCE, 40, None);
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_NOTIFY => {
+            let nm = unsafe { &*(lparam.0 as *const NMHDR) };
+            if nm.idFrom == IDC_LISTVIEW {
+                let res = unsafe { handle_listview_notify(&state, nm.code, lparam) };
+                drain_deferred_ui(&state);
+                return res;
+            } else if nm.idFrom == IDC_TREEVIEW {
+                let res = unsafe { handle_treeview_notify(&state, nm.code, lparam) };
+                drain_deferred_ui(&state);
+                return res;
+            }
+        }
+        WM_KEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            if vk == VK_RETURN.0 && unsafe { GetFocus() } == state.borrow().listview.hwnd {
+                state.borrow_mut().execute_command(Command::OpenFocused);
+                drain_deferred_ui(&state);
+                return LRESULT(0);
+            }
+        }
+        WM_CLIPBOARDUPDATE_MSG => {
+            let mut inner = state.borrow_mut();
+            if inner.self_clipboard_write {
+                inner.self_clipboard_write = false;
+            } else if !inner.cut_paths.is_empty() {
+                inner.cut_paths.clear();
+                let lv = inner.listview.hwnd;
+                unsafe {
+                    let _ = InvalidateRect(Some(lv), None, false);
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_DEFER_INIT => {
+            let lv_hwnd = {
+                let mut inner = state.borrow_mut();
+                if inner.defer_init_done {
+                    return LRESULT(0);
+                }
+                inner.defer_init_done = true;
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_DEFER_INIT);
+                }
+                inner.jobs.spawn_drives_discovery();
+                if !inner.settings.pins_seeded {
+                    inner.jobs.spawn_known_folders_discovery();
+                }
+                if unsafe { AddClipboardFormatListener(hwnd) }.is_ok() {
+                    inner.clipboard_listener_registered = true;
+                }
+                inner.listview.hwnd
+            };
+            let weak_res = Rc::downgrade(&state);
+            let weak_drop = Rc::downgrade(&state);
+            let dt = LcDropTarget::new(
+                lv_hwnd,
+                Box::new(move |row_opt| {
+                    let s_rc = weak_res.upgrade()?;
+                    let s = s_rc.borrow();
+                    let view = s.active_tab().committed.as_ref()?;
+                    let Location::FsPath(ref cur_dir) = view.location else {
+                        return None;
+                    };
+                    if let Some(row) = row_opt
+                        && let Some(ei) = view.entry_index_at_row(row)
+                        && view.snapshot.entries[ei].is_dir()
+                    {
+                        return Some(cur_dir.join_child(view.snapshot.name_slice(ei)));
+                    }
+                    Some(cur_dir.clone())
+                }),
+                Box::new(move |sources, dest, is_move| {
+                    if let Some(s_rc) = weak_drop.upgrade() {
+                        s_rc.borrow_mut()
+                            .dispatch_transfer(sources, dest, is_move, None);
+                    }
+                }),
+            );
+            let dt_obj = windows::core::ComObject::new(dt);
+            let dt_iface: windows::Win32::System::Ole::IDropTarget = dt_obj.to_interface();
+            if unsafe { RegisterDragDrop(lv_hwnd, &dt_iface) }.is_ok() {
+                state.borrow_mut().drop_registered = true;
+            }
+            return LRESULT(0);
+        }
+        WM_APP_OPS_DONE => {
+            state.borrow_mut().handle_ops_done();
+            drain_deferred_ui(&state);
+            return LRESULT(0);
+        }
+        WM_APP_UPDATE_RESULT => {
+            state.borrow_mut().handle_update_check_events();
+            drain_deferred_ui(&state);
+            return LRESULT(0);
+        }
+        WM_APP_UPDATE_INSTALLED => {
+            state.borrow_mut().handle_update_install_events();
+            drain_deferred_ui(&state);
+            return LRESULT(0);
+        }
+        WM_CLOSE if state.borrow().ops_is_busy() => {
+            state.borrow_mut().deferred_ui = Some(DeferredUiAction::ConfirmCloseWhileBusy);
+            drain_deferred_ui(&state);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            let (lv_hwnd, drop_reg, clip_reg) = {
+                let mut inner = state.borrow_mut();
+                inner.watcher.take();
+                if let Some(ref m) = inner.metrics {
+                    m.record("exit_ready", None, None, None, None);
+                }
+                (
+                    inner.listview.hwnd,
+                    inner.drop_registered,
+                    inner.clipboard_listener_registered,
+                )
+            };
+            unsafe {
+                if drop_reg {
+                    let _ = RevokeDragDrop(lv_hwnd);
+                }
+                if clip_reg {
+                    let _ = RemoveClipboardFormatListener(hwnd);
+                }
+                let _ = KillTimer(Some(hwnd), IDT_PENDING_OVERLAY);
+                let _ = KillTimer(Some(hwnd), IDT_FILTER_DEBOUNCE);
+                let _ = KillTimer(Some(hwnd), IDT_BENCH_STEP);
+                let _ = KillTimer(Some(hwnd), IDT_BENCH_EXIT);
+                let _ = KillTimer(Some(hwnd), IDT_DEFER_INIT);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = Rc::from_raw(ptr);
+                PostQuitMessage(0);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe fn handle_treeview_notify(
+    state: &Rc<RefCell<WindowInner>>,
+    code: u32,
+    lparam: LPARAM,
+) -> LRESULT {
+    match code {
+        TVN_ITEMEXPANDINGW => {
+            let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
+            let mut inner = state.borrow_mut();
+            let jobs = Rc::clone(&inner.jobs);
+            LRESULT(inner.treeview.handle_expanding(nmtv, &jobs))
+        }
+        TVN_ITEMEXPANDEDW => {
+            let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
+            state.borrow_mut().treeview.handle_expanded(nmtv);
+            LRESULT(0)
+        }
+        TVN_SELCHANGEDW => {
+            let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
+            let mut inner = state.borrow_mut();
+            if inner.treeview.suppressing_sel {
+                return LRESULT(0);
+            }
+            // Check if click was on chevron button; if so, do NOT navigate (SPEC §2)
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(inner.treeview.hwnd, &mut pt);
+            }
+            let mut ht = TVHITTESTINFO {
+                pt,
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    inner.treeview.hwnd,
+                    TVM_HITTEST,
+                    None,
+                    Some(LPARAM(&mut ht as *mut _ as isize)),
+                );
+            }
+            if (ht.flags & TVHT_ONITEMBUTTON) != Default::default() {
+                return LRESULT(0);
+            }
+
+            let hitem = nmtv.itemNew.hItem.0;
+            let Some(meta) = inner.treeview.node_by_hitem(hitem).cloned() else {
+                return LRESULT(0);
+            };
+            match meta.kind {
+                TreeNodeKind::PinnedHeader => {}
+                TreeNodeKind::Pin { path, .. }
+                | TreeNodeKind::Drive { path, .. }
+                | TreeNodeKind::Folder { path } => {
+                    let active = inner.active_tab;
+                    inner.start_navigation(active, Location::FsPath(path), None, None);
+                }
+                TreeNodeKind::ThisPc => {
+                    let active = inner.active_tab;
+                    inner.start_navigation(active, Location::ThisPc, None, None);
+                }
+                TreeNodeKind::More {
+                    parent_id,
+                    dir,
+                    offset,
+                } => {
+                    inner.jobs.spawn_tree_children(parent_id, dir, offset);
+                }
+            }
+            LRESULT(0)
+        }
+        NM_RCLICK => {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            state.borrow_mut().prepare_tree_context_menu(pt);
+            LRESULT(0)
+        }
+        NM_CUSTOMDRAW => {
+            let cd = unsafe { &mut *(lparam.0 as *mut NMTVCUSTOMDRAW) };
+            let inner = state.borrow();
+            LRESULT(inner.treeview.handle_custom_draw(cd, &inner.theme))
+        }
+        _ => LRESULT(0),
+    }
+}
+
+unsafe fn handle_listview_notify(
+    state: &Rc<RefCell<WindowInner>>,
+    code: u32,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Middle-click (NM_CLICK doesn't fire for middle button; check WM_APP or NM_RCLICK; middle click handled via subclass or WM_PARENTNOTIFY? Wait: let's check NM_CLICK vs middle!)
+    let _ = (WM_APP, MB_ICONERROR);
+    match code {
+        LVN_GETDISPINFOW => {
+            let disp = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
+            let mut inner = state.borrow_mut();
+            let dpi = inner.dpi.dpi;
+            let jobs = Rc::clone(&inner.jobs);
+            let WindowInner {
+                ref mut listview,
+                ref tabs,
+                active_tab,
+                ref icon_cache,
+                ..
+            } = *inner;
+            if let Some(ref view) = tabs[active_tab].committed {
+                listview.handle_get_disp_info(disp, view, icon_cache, &jobs, dpi);
+            }
+            LRESULT(0)
+        }
+        LVN_ODCACHEHINT => {
+            let hint = unsafe { &*(lparam.0 as *const NMLVCACHEHINT) };
+            let mut inner = state.borrow_mut();
+            let dpi = inner.dpi.dpi;
+            let jobs = Rc::clone(&inner.jobs);
+            let WindowInner {
+                ref mut listview,
+                ref tabs,
+                active_tab,
+                ref icon_cache,
+                ..
+            } = *inner;
+            if let Some(ref view) = tabs[active_tab].committed {
+                listview.handle_cache_hint(hint, view, icon_cache, &jobs, dpi);
+            }
+            LRESULT(0)
+        }
+        LVN_ODFINDITEMW => {
+            let find = unsafe { &*(lparam.0 as *const NMLVFINDITEMW) };
+            let inner = state.borrow();
+            if let Some(ref view) = inner.active_tab().committed {
+                return LRESULT(inner.listview.handle_od_find_item(find, view));
+            }
+            LRESULT(-1)
+        }
+        LVN_ODSTATECHANGED => {
+            let od = unsafe { &*(lparam.0 as *const NMLVODSTATECHANGE) };
+            let mut inner = state.borrow_mut();
+            if inner.listview.suppressing_sel_events {
+                return LRESULT(0);
+            }
+            let idx = inner.active_tab;
+            let WindowInner {
+                ref listview,
+                ref mut tabs,
+                ..
+            } = *inner;
+            if let Some(ref mut view) = tabs[idx].committed {
+                listview.handle_od_state_changed(od, view);
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(inner.hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        LVN_ITEMCHANGED => {
+            let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+            let mut inner = state.borrow_mut();
+            if inner.listview.suppressing_sel_events {
+                return LRESULT(0);
+            }
+            let idx = inner.active_tab;
+            let WindowInner {
+                ref listview,
+                ref mut tabs,
+                ..
+            } = *inner;
+            if let Some(ref mut view) = tabs[idx].committed {
+                if nmlv.iItem == -1 {
+                    listview.read_selected_rows_into_model(view);
+                } else if let Some(ei) = view.entry_index_at_row(nmlv.iItem as usize) {
+                    let key = view.snapshot.entry_key(ei);
+                    let sel_now =
+                        (nmlv.uNewState & windows::Win32::UI::Controls::LVIS_SELECTED.0) != 0;
+                    let sel_old =
+                        (nmlv.uOldState & windows::Win32::UI::Controls::LVIS_SELECTED.0) != 0;
+                    if sel_now != sel_old {
+                        if sel_now {
+                            view.selected_keys.insert(key.clone());
+                        } else {
+                            view.selected_keys.remove(&key);
+                        }
+                    }
+                    if (nmlv.uNewState & windows::Win32::UI::Controls::LVIS_FOCUSED.0) != 0 {
+                        view.focused_key = Some(key);
+                    }
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(inner.hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        LVN_COLUMNCLICK => {
+            let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+            let col = match nmlv.iSubItem {
+                0 => SortColumn::Name,
+                1 => SortColumn::DateModified,
+                2 => SortColumn::Type,
+                3 => SortColumn::Size,
+                _ => return LRESULT(0),
+            };
+            state.borrow_mut().execute_command(Command::SortBy(col));
+            LRESULT(0)
+        }
+        LVN_ITEMACTIVATE => {
+            state.borrow_mut().execute_command(Command::OpenFocused);
+            LRESULT(0)
+        }
+        LVN_BEGINDRAG => {
+            let inner = state.borrow();
+            let sources = capture_selection(inner.active_tab())
+                .map(|c| c.sources)
+                .unwrap_or_default();
+            drop(inner);
+            if !sources.is_empty() {
+                state.borrow_mut().deferred_ui = Some(DeferredUiAction::StartDrag(sources));
+            }
+            LRESULT(0)
+        }
+        NM_RCLICK => {
+            // Right-click on unselected row selects it; right-click inside selection preserves it (SPEC §2)
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let mut client_pt = pt;
+            let lv_hwnd = state.borrow().listview.hwnd;
+            unsafe {
+                let _ = ScreenToClient(lv_hwnd, &mut client_pt);
+            }
+            let mut ht = LVHITTESTINFO {
+                pt: client_pt,
+                ..Default::default()
+            };
+            let hit_row = unsafe {
+                SendMessageW(
+                    lv_hwnd,
+                    LVM_HITTEST,
+                    None,
+                    Some(LPARAM(&mut ht as *mut _ as isize)),
+                )
+                .0
+            };
+            if hit_row >= 0 {
+                let mut inner = state.borrow_mut();
+                let idx = inner.active_tab;
+                if let Some(ref mut view) = inner.tabs[idx].committed
+                    && let Some(ei) = view.entry_index_at_row(hit_row as usize)
+                {
+                    let key = view.snapshot.entry_key(ei);
+                    if !view.selected_keys.contains(&key) {
+                        view.selected_keys.clear();
+                        view.selected_keys.insert(key.clone());
+                        view.focused_key = Some(key);
+                        let view_c = view.clone();
+                        inner.listview.sync_selection_from_model(&view_c);
+                    }
+                }
+            } else {
+                let mut inner = state.borrow_mut();
+                let idx = inner.active_tab;
+                if let Some(ref mut view) = inner.tabs[idx].committed {
+                    view.selected_keys.clear();
+                    let view_c = view.clone();
+                    inner.listview.sync_selection_from_model(&view_c);
+                }
+            }
+            state.borrow_mut().prepare_list_context_menu(pt);
+            LRESULT(0)
+        }
+        NM_CUSTOMDRAW => {
+            let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
+            let inner = state.borrow();
+            let list_focus = unsafe { GetFocus() == inner.listview.hwnd } && inner.window_active;
+            let res = inner.listview.handle_custom_draw(
+                cd,
+                &inner.theme,
+                &inner.cut_paths,
+                inner.active_tab().committed.as_ref(),
+                list_focus,
+            );
+            LRESULT(res)
+        }
+        _ => LRESULT(0),
+    }
+}
+
+/// Helper used by main loop when middle-click occurs over the ListView child HWND.
+pub fn try_handle_listview_middle_click(app: &AppWindow, msg_hwnd: HWND, lparam: LPARAM) -> bool {
+    let lv_hwnd = app.state.borrow().listview.hwnd;
+    if msg_hwnd != lv_hwnd {
+        return false;
+    }
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let mut ht = LVHITTESTINFO {
+        pt: POINT { x, y },
+        ..Default::default()
+    };
+    let row = unsafe {
+        SendMessageW(
+            lv_hwnd,
+            LVM_HITTEST,
+            None,
+            Some(LPARAM(&mut ht as *mut _ as isize)),
+        )
+        .0
+    };
+    if row < 0 {
+        return false;
+    }
+    let target = {
+        let inner = app.state.borrow();
+        let Some(ref view) = inner.active_tab().committed else {
+            return false;
+        };
+        let Some(ei) = view.entry_index_at_row(row as usize) else {
+            return false;
+        };
+        if !view.snapshot.entries[ei].is_dir() {
+            return false;
+        }
+        middle_click_folder_location(&view.location, view.snapshot.name_slice(ei))
+    };
+    app.state.borrow_mut().open_tab(target, false);
+    true
+}

@@ -1,0 +1,440 @@
+use crate::model::location::WidePath;
+use crate::model::sort::{SortColumn, SortDirection, SortSpec};
+use crate::update::UpdateChannel;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+};
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::core::PCWSTR;
+
+const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
+const SETTINGS_MUTEX_NAME: &str = "Local\\LightCommander.SettingsLock\0";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinEntry {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPlacementSettings {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+impl Default for WindowPlacementSettings {
+    fn default() -> Self {
+        Self {
+            x: i32::MIN,
+            y: i32::MIN,
+            width: 1080,
+            height: 570,
+            maximized: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EverythingMode {
+    #[default]
+    Auto,
+    Custom,
+    Disabled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub version: u32,
+    pub placement: WindowPlacementSettings,
+    pub pins: Vec<PinEntry>,
+    pub pins_seeded: bool,
+    pub nav_pane_visible: bool,
+    pub nav_pane_width_dip: i32,
+    pub compact_rows: bool,
+    pub show_hidden: bool,
+    pub col_widths_dip: [i32; 4],
+    pub default_sort: SortSpec,
+    pub everything_mode: EverythingMode,
+    pub everything_custom_path: String,
+    pub lightpad_mode: EverythingMode,
+    pub lightpad_custom_path: String,
+    pub lightframe_mode: EverythingMode,
+    pub lightframe_custom_path: String,
+    pub update_channel: UpdateChannel,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            placement: WindowPlacementSettings::default(),
+            pins: Vec::new(),
+            pins_seeded: false,
+            nav_pane_visible: true,
+            nav_pane_width_dip: 212,
+            compact_rows: false,
+            show_hidden: false,
+            col_widths_dip: [320, 190, 175, 110],
+            default_sort: SortSpec {
+                column: SortColumn::Name,
+                direction: SortDirection::Ascending,
+            },
+            everything_mode: EverythingMode::Auto,
+            everything_custom_path: String::new(),
+            lightpad_mode: EverythingMode::Auto,
+            lightpad_custom_path: String::new(),
+            lightframe_mode: EverythingMode::Auto,
+            lightframe_custom_path: String::new(),
+            update_channel: UpdateChannel::Stable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirtyFields {
+    pub placement: bool,
+    pub pins: bool,
+    pub nav_pane_visible: bool,
+    pub nav_pane_width_dip: bool,
+    pub compact_rows: bool,
+    pub show_hidden: bool,
+    pub col_widths_dip: bool,
+    pub default_sort: bool,
+    pub everything: bool,
+    pub companions: bool,
+    pub update_channel: bool,
+}
+
+impl DirtyFields {
+    pub fn any(&self) -> bool {
+        self.placement
+            || self.pins
+            || self.nav_pane_visible
+            || self.nav_pane_width_dip
+            || self.compact_rows
+            || self.show_hidden
+            || self.col_widths_dip
+            || self.default_sort
+            || self.everything
+            || self.companions
+            || self.update_channel
+    }
+}
+
+pub struct LoadedSettings {
+    pub settings: Settings,
+    pub path: PathBuf,
+    pub notice: Option<String>,
+}
+
+pub fn default_settings_path() -> Option<PathBuf> {
+    unsafe {
+        let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None) else {
+            return None;
+        };
+        let wp = WidePath::from_slice(pwstr.as_wide());
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        Some(
+            PathBuf::from(wp.to_os_string())
+                .join("LightCommander")
+                .join("settings.json"),
+        )
+    }
+}
+
+pub fn load_settings(override_path: Option<PathBuf>) -> LoadedSettings {
+    let path = override_path
+        .or_else(default_settings_path)
+        .unwrap_or_else(|| PathBuf::from("settings.json"));
+
+    let mut notice = None;
+    let settings = if path.exists() {
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_SETTINGS_BYTES => {
+                notice =
+                    Some("Settings file exceeded size limit; using session defaults.".to_string());
+                Settings::default()
+            }
+            Ok(_) => match fs::read_to_string(&path) {
+                Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
+                    Ok(mut s) => {
+                        s.nav_pane_width_dip = s.nav_pane_width_dip.clamp(140, 480);
+                        s
+                    }
+                    Err(_) => {
+                        preserve_corrupt_file(&path);
+                        notice = Some(
+                            "Settings file was malformed; preserved a backup and loaded defaults."
+                                .to_string(),
+                        );
+                        Settings::default()
+                    }
+                },
+                Err(_) => {
+                    notice = Some("Could not read settings; using session defaults.".to_string());
+                    Settings::default()
+                }
+            },
+            Err(_) => Settings::default(),
+        }
+    } else {
+        Settings::default()
+    };
+
+    LoadedSettings {
+        settings,
+        path,
+        notice,
+    }
+}
+
+fn preserve_corrupt_file(path: &Path) {
+    let corrupt_path = path.with_extension("json.corrupt");
+    if !corrupt_path.exists() {
+        let _ = fs::copy(path, &corrupt_path);
+    }
+}
+
+struct NamedMutexGuard(HANDLE);
+impl Drop for NamedMutexGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = ReleaseMutex(self.0);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_settings_mutex() -> Option<NamedMutexGuard> {
+    let name_w: Vec<u16> = SETTINGS_MUTEX_NAME.encode_utf16().collect();
+    unsafe {
+        let Ok(h) = CreateMutexW(None, false, PCWSTR(name_w.as_ptr())) else {
+            return None;
+        };
+        let wait = WaitForSingleObject(h, 2_000);
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            Some(NamedMutexGuard(h))
+        } else {
+            let _ = CloseHandle(h);
+            None
+        }
+    }
+}
+
+/// Merge only touched fields under a per-user named mutex and replace atomically.
+pub fn save_settings_merged(
+    path: &Path,
+    local: &Settings,
+    dirty: DirtyFields,
+) -> Result<(), String> {
+    if !dirty.any() {
+        return Ok(());
+    }
+    let _lock = acquire_settings_mutex();
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("Create settings dir: {e}"))?;
+    }
+
+    // Re-read existing valid settings on disk before merging so concurrent windows don't clobber each other.
+    // Do NOT overwrite an unreadable or malformed file if we couldn't parse it—unless user explicitly changed settings;
+    // preserve corrupt copy first if malformed!
+    let mut base = if path.exists() {
+        match fs::metadata(path) {
+            Ok(m) if m.len() <= MAX_SETTINGS_BYTES => match fs::read_to_string(path) {
+                Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        preserve_corrupt_file(path);
+                        Settings::default()
+                    }
+                },
+                Err(e) => return Err(format!("Cannot read settings for merge: {e}")),
+            },
+            _ => Settings::default(),
+        }
+    } else {
+        Settings::default()
+    };
+
+    base.version = 1;
+    if dirty.placement {
+        base.placement = local.placement.clone();
+    }
+    if dirty.pins {
+        base.pins = local.pins.clone();
+        base.pins_seeded = local.pins_seeded;
+    }
+    if dirty.nav_pane_visible {
+        base.nav_pane_visible = local.nav_pane_visible;
+    }
+    if dirty.nav_pane_width_dip {
+        base.nav_pane_width_dip = local.nav_pane_width_dip;
+    }
+    if dirty.compact_rows {
+        base.compact_rows = local.compact_rows;
+    }
+    if dirty.show_hidden {
+        base.show_hidden = local.show_hidden;
+    }
+    if dirty.col_widths_dip {
+        base.col_widths_dip = local.col_widths_dip;
+    }
+    if dirty.default_sort {
+        base.default_sort = local.default_sort;
+    }
+    if dirty.everything {
+        base.everything_mode = local.everything_mode;
+        base.everything_custom_path = local.everything_custom_path.clone();
+    }
+    if dirty.companions {
+        base.lightpad_mode = local.lightpad_mode;
+        base.lightpad_custom_path = local.lightpad_custom_path.clone();
+        base.lightframe_mode = local.lightframe_mode;
+        base.lightframe_custom_path = local.lightframe_custom_path.clone();
+    }
+    if dirty.update_channel {
+        base.update_channel = local.update_channel;
+    }
+
+    let json = serde_json::to_string_pretty(&base).map_err(|e| e.to_string())?;
+    let tmp_path = path.with_file_name(format!("settings.json.tmp.{}", std::process::id()));
+    {
+        let mut f =
+            fs::File::create(&tmp_path).map_err(|e| format!("Create temp settings: {e}"))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("Write temp settings: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("Flush temp settings: {e}"))?;
+    }
+
+    let tmp_w: Vec<u16> = WidePath::from_os_str(tmp_path.as_os_str()).to_wide_z();
+    let dst_w: Vec<u16> = WidePath::from_os_str(path.as_os_str()).to_wide_z();
+    let res = unsafe {
+        MoveFileExW(
+            PCWSTR(tmp_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Atomic replace settings failed: {e}"));
+    }
+    Ok(())
+}
+
+/// Clamp restored window bounds to the nearest monitor work area.
+pub fn clamp_rect_to_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let min_w = 480;
+    let min_h = 306;
+    let w = w.max(min_w);
+    let h = h.max(min_h);
+    let rc = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(w),
+        bottom: y.saturating_add(h),
+    };
+    unsafe {
+        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            let work_w = (work.right - work.left).max(min_w);
+            let work_h = (work.bottom - work.top).max(min_h);
+            let clamped_w = w.min(work_w);
+            let clamped_h = h.min(work_h);
+            let clamped_x = x.clamp(work.left, work.right - clamped_w);
+            let clamped_y = y.clamp(work.top, work.bottom - clamped_h);
+            return (clamped_x, clamped_y, clamped_w, clamped_h);
+        }
+    }
+    (x, y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_and_newer_settings_recover_safely() {
+        let dir = std::env::temp_dir().join(format!("lc-set-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+
+        // 1. Corrupt settings: loads defaults and preserves .corrupt backup
+        fs::write(&p, "{ broken json !!!").unwrap();
+        let loaded = load_settings(Some(p.clone()));
+        assert!(loaded.notice.is_some());
+        assert_eq!(loaded.settings.version, 1);
+        assert!(p.with_extension("json.corrupt").exists());
+
+        // 2. Newer schema with unknown fields: parses cleanly, keeps known fields
+        fs::write(
+            &p,
+            r#"{"version":99,"future_flag":true,"nav_pane_width_dip":260,"show_hidden":true}"#,
+        )
+        .unwrap();
+        let loaded2 = load_settings(Some(p.clone()));
+        assert!(loaded2.notice.is_none());
+        assert_eq!(loaded2.settings.nav_pane_width_dip, 260);
+        assert!(loaded2.settings.show_hidden);
+
+        // 3. Concurrent field-level merge preserves untouched fields on disk
+        let local_a = Settings {
+            compact_rows: true,
+            update_channel: UpdateChannel::Preview,
+            lightpad_mode: EverythingMode::Custom,
+            lightpad_custom_path: r"C:\apps\Lightpad\Lightpad.exe".to_string(),
+            ..Default::default()
+        };
+        save_settings_merged(
+            &p,
+            &local_a,
+            DirtyFields {
+                compact_rows: true,
+                update_channel: true,
+                companions: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after = load_settings(Some(p.clone()));
+        assert!(after.settings.compact_rows);
+        assert!(after.settings.show_hidden);
+        assert_eq!(after.settings.nav_pane_width_dip, 260);
+        assert_eq!(after.settings.update_channel, UpdateChannel::Preview);
+        assert_eq!(after.settings.lightpad_mode, EverythingMode::Custom);
+        assert_eq!(
+            after.settings.lightpad_custom_path,
+            r"C:\apps\Lightpad\Lightpad.exe"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

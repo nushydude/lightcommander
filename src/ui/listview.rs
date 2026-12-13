@@ -1,0 +1,851 @@
+use crate::jobs::{IconCache, JobRuntime};
+use crate::model::location::Location;
+use crate::model::sort::{SortColumn, SortDirection, SortSpec, natural_cmp_u16};
+use crate::model::tab::CommittedView;
+use crate::ui::theme::ThemeResources;
+use std::collections::{HashMap, HashSet};
+use windows::Win32::Foundation::{FILETIME, HINSTANCE, HWND, LPARAM, SYSTEMTIME, WPARAM};
+use windows::Win32::Graphics::Gdi::FrameRect;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FileTimeToLocalFileTime,
+};
+use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::Win32::UI::Controls::{
+    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NEWFONT,
+    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW,
+    HIMAGELIST, ILC_COLOR32, ILC_MASK, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
+    LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
+    LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
+    LVM_INSERTCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
+    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
+    LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCACHEHINT, NMLVCUSTOMDRAW,
+    NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, WC_LISTVIEWW,
+};
+use windows::Win32::UI::Shell::{
+    SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyIcon, HICON, SendMessageW, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_TABSTOP, WS_VISIBLE,
+};
+use windows::core::PCWSTR;
+
+pub const IDC_LISTVIEW: usize = 1001;
+
+#[derive(Clone)]
+struct CachedRowDisplay {
+    name_z: Vec<u16>,
+    date_z: Vec<u16>,
+    type_z: Vec<u16>,
+    size_z: Vec<u16>,
+    icon_idx: i32,
+}
+
+pub struct ListViewController {
+    pub hwnd: HWND,
+    image_list: HIMAGELIST,
+    icon_indices: HashMap<String, i32>,
+    folder_icon_idx: i32,
+    file_icon_idx: i32,
+    cell_cache: HashMap<usize, CachedRowDisplay>,
+    cache_rev: u64,
+    pub col_widths: [i32; 4],
+    pub visible_cols: [bool; 4],
+    pub row_height: i32,
+    pub suppressing_sel_events: bool,
+}
+
+impl ListViewController {
+    pub fn create(parent: HWND, hinst: HINSTANCE, row_height: i32, dpi: u32) -> Self {
+        let class_w: Vec<u16> = unsafe { WC_LISTVIEWW.as_wide() }
+            .iter()
+            .copied()
+            .chain(Some(0))
+            .collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WS_CLIPSIBLINGS
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                        LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
+                    ),
+                0,
+                0,
+                100,
+                100,
+                Some(parent),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    IDC_LISTVIEW as *mut _,
+                )),
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW ListView")
+        };
+
+        unsafe {
+            let ex_style = LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT;
+            SendMessageW(
+                hwnd,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                Some(WPARAM(ex_style as usize)),
+                Some(LPARAM(ex_style as isize)),
+            );
+        }
+
+        let mut ctrl = Self {
+            hwnd,
+            image_list: HIMAGELIST::default(),
+            icon_indices: HashMap::new(),
+            folder_icon_idx: 0,
+            file_icon_idx: 1,
+            cell_cache: HashMap::with_capacity(256),
+            cache_rev: 0,
+            col_widths: [320, 190, 175, 110],
+            visible_cols: [true; 4],
+            row_height,
+            suppressing_sel_events: false,
+        };
+
+        ctrl.insert_columns(dpi);
+        ctrl.rebuild_image_list(row_height, dpi);
+        ctrl
+    }
+
+    fn insert_columns(&mut self, dpi: u32) {
+        let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
+        let specs = [
+            ("Name", LVCFMT_LEFT, scale(320)),
+            ("Date modified", LVCFMT_LEFT, scale(190)),
+            ("Type", LVCFMT_LEFT, scale(175)),
+            ("Size", LVCFMT_RIGHT, scale(110)),
+        ];
+        for (idx, (title, fmt, width)) in specs.iter().enumerate() {
+            let mut title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+            let col = LVCOLUMNW {
+                mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+                fmt: *fmt,
+                cx: *width,
+                pszText: windows::core::PWSTR(title_w.as_mut_ptr()),
+                iSubItem: idx as i32,
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_INSERTCOLUMNW,
+                    Some(WPARAM(idx)),
+                    Some(LPARAM(&col as *const _ as isize)),
+                );
+            }
+        }
+    }
+
+    pub fn rebuild_image_list(&mut self, row_height: i32, dpi: u32) {
+        self.row_height = row_height;
+        let icon_w = ((16 * dpi as i32) / 96).max(16);
+        let h = row_height.max(icon_w);
+        let new_il = unsafe { ImageList_Create(icon_w, h, ILC_COLOR32 | ILC_MASK, 16, 64) };
+        if new_il.is_invalid() {
+            return;
+        }
+
+        // 0: generic folder, 1: generic file
+        let folder_idx = add_generic_icon(new_il, "folder", FILE_ATTRIBUTE_DIRECTORY.0);
+        let file_idx = add_generic_icon(new_il, "file", FILE_ATTRIBUTE_NORMAL.0);
+
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                LVM_SETIMAGELIST,
+                Some(WPARAM(LVSIL_SMALL as usize)),
+                Some(LPARAM(new_il.0)),
+            );
+            if !self.image_list.is_invalid() {
+                let _ = ImageList_Destroy(Some(self.image_list));
+            }
+        }
+        self.image_list = new_il;
+        self.folder_icon_idx = folder_idx.max(0);
+        self.file_icon_idx = file_idx.max(0);
+        self.icon_indices.clear();
+        self.cell_cache.clear();
+    }
+
+    pub fn register_resolved_icon(&mut self, ext_key: &str, icon: HICON) -> Option<i32> {
+        if self.image_list.is_invalid() || icon.0.is_null() {
+            return None;
+        }
+        if let Some(&idx) = self.icon_indices.get(ext_key) {
+            return Some(idx);
+        }
+        if self.icon_indices.len() >= 250 {
+            return None;
+        }
+        let idx = unsafe { ImageList_ReplaceIcon(self.image_list, -1, icon) };
+        if idx >= 0 {
+            self.icon_indices.insert(ext_key.to_string(), idx);
+            self.cell_cache.clear();
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    pub fn apply_theme(&self, theme: &ThemeResources) {
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                WM_SETFONT,
+                Some(WPARAM(theme.font_body.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            // LVM_SETBKCOLOR (0x1001), LVM_SETTEXTBKCOLOR (0x1026), LVM_SETTEXTCOLOR (0x1024)
+            SendMessageW(
+                self.hwnd,
+                0x1001,
+                Some(WPARAM(0)),
+                Some(LPARAM(theme.palette.page.0 as isize)),
+            );
+            SendMessageW(
+                self.hwnd,
+                0x1026,
+                Some(WPARAM(0)),
+                Some(LPARAM(theme.palette.page.0 as isize)),
+            );
+            SendMessageW(
+                self.hwnd,
+                0x1024,
+                Some(WPARAM(0)),
+                Some(LPARAM(theme.palette.text.0 as isize)),
+            );
+        }
+    }
+
+    pub fn set_sort_header(&self, sort: SortSpec) {
+        let hdr_raw = unsafe { SendMessageW(self.hwnd, LVM_GETHEADER, None, None).0 };
+        if hdr_raw == 0 {
+            return;
+        }
+        let hdr = HWND(hdr_raw as *mut _);
+        let active_col = match sort.column {
+            SortColumn::Name => 0,
+            SortColumn::DateModified => 1,
+            SortColumn::Type => 2,
+            SortColumn::Size => 3,
+        };
+        let arrow = match sort.direction {
+            SortDirection::Ascending => HDF_SORTUP,
+            SortDirection::Descending => HDF_SORTDOWN,
+        };
+        for col in 0..4i32 {
+            let mut item = HDITEMW {
+                mask: HDI_FORMAT,
+                ..Default::default()
+            };
+            // HDM_GETITEMW = 0x120B, HDM_SETITEMW = 0x120C
+            unsafe {
+                let got = SendMessageW(
+                    hdr,
+                    0x120B,
+                    Some(WPARAM(col as usize)),
+                    Some(LPARAM(&mut item as *mut _ as isize)),
+                );
+                if got.0 != 0 {
+                    item.fmt.0 &= !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
+                    if col == active_col {
+                        item.fmt.0 |= arrow.0;
+                    }
+                    SendMessageW(
+                        hdr,
+                        0x120C,
+                        Some(WPARAM(col as usize)),
+                        Some(LPARAM(&item as *const _ as isize)),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn layout_columns(&mut self, total_width_px: i32, dip_width: i32, dpi: u32) {
+        let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
+        let show_type = dip_width >= 680;
+        let show_size = dip_width >= 560;
+        let show_date = dip_width >= 480;
+
+        let date_w = if show_date { scale(170) } else { 0 };
+        let type_w = if show_type { scale(155) } else { 0 };
+        let size_w = if show_size { scale(95) } else { 0 };
+        let scroll_reserve = scale(22);
+        let name_w = (total_width_px - date_w - type_w - size_w - scroll_reserve).max(scale(180));
+
+        self.visible_cols = [true, show_date, show_type, show_size];
+        self.col_widths = [name_w, date_w, type_w, size_w];
+        for (idx, w) in self.col_widths.iter().enumerate() {
+            unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_SETCOLUMNWIDTH,
+                    Some(WPARAM(idx)),
+                    Some(LPARAM(*w as isize)),
+                );
+            }
+        }
+    }
+
+    pub fn invalidate_cache(&mut self, rev: u64) {
+        self.cache_rev = rev;
+        self.cell_cache.clear();
+    }
+
+    pub fn set_virtual_count(&mut self, count: usize, invalidate: bool, reset_scroll: bool) {
+        let mut flags = 0usize;
+        if !invalidate {
+            flags |= LVSICF_NOINVALIDATEALL as usize;
+        }
+        if !reset_scroll {
+            flags |= LVSICF_NOSCROLL as usize;
+        }
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                LVM_SETITEMCOUNT,
+                Some(WPARAM(count)),
+                Some(LPARAM(flags as isize)),
+            );
+        }
+    }
+
+    pub fn sync_selection_from_model(&mut self, view: &CommittedView) {
+        self.suppressing_sel_events = true;
+        unsafe {
+            // Clear all first via iItem = -1
+            let clear_item = LVITEMW {
+                stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                state: LIST_VIEW_ITEM_STATE_FLAGS(0),
+                ..Default::default()
+            };
+            SendMessageW(
+                self.hwnd,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(&clear_item as *const _ as isize)),
+            );
+
+            let mut focused_row: Option<usize> = None;
+            let mut anchor_row: Option<usize> = None;
+            for (row_idx, &entry_idx) in view.ordered_indices.iter().enumerate() {
+                let key = view.snapshot.entry_key(entry_idx as usize);
+                let is_sel = view.selected_keys.contains(&key);
+                let is_foc = view.focused_key.as_ref() == Some(&key);
+                if is_foc {
+                    focused_row = Some(row_idx);
+                }
+                if view.top_anchor_key.as_ref() == Some(&key) {
+                    anchor_row = Some(row_idx);
+                }
+                if is_sel || is_foc {
+                    let mut st = 0u32;
+                    if is_sel {
+                        st |= LVIS_SELECTED.0;
+                    }
+                    if is_foc {
+                        st |= LVIS_FOCUSED.0;
+                    }
+                    let lv = LVITEMW {
+                        stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                        state: LIST_VIEW_ITEM_STATE_FLAGS(st),
+                        ..Default::default()
+                    };
+                    SendMessageW(
+                        self.hwnd,
+                        LVM_SETITEMSTATE,
+                        Some(WPARAM(row_idx)),
+                        Some(LPARAM(&lv as *const _ as isize)),
+                    );
+                }
+            }
+
+            if let Some(row) = anchor_row.or(focused_row) {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_ENSUREVISIBLE,
+                    Some(WPARAM(row)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+        self.suppressing_sel_events = false;
+    }
+
+    pub fn focused_row(&self) -> Option<usize> {
+        let idx = unsafe {
+            SendMessageW(
+                self.hwnd,
+                LVM_GETNEXTITEM,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(LVNI_FOCUSED as isize)),
+            )
+            .0
+        };
+        if idx >= 0 { Some(idx as usize) } else { None }
+    }
+
+    pub fn top_visible_row(&self) -> usize {
+        let idx = unsafe { SendMessageW(self.hwnd, LVM_GETTOPINDEX, None, None).0 };
+        idx.max(0) as usize
+    }
+
+    pub fn read_selected_rows_into_model(&self, view: &mut CommittedView) {
+        view.selected_keys.clear();
+        let mut cur: isize = -1;
+        loop {
+            cur = unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_GETNEXTITEM,
+                    Some(WPARAM(cur as usize)),
+                    Some(LPARAM(LVNI_SELECTED as isize)),
+                )
+                .0
+            };
+            if cur < 0 {
+                break;
+            }
+            if let Some(entry_idx) = view.entry_index_at_row(cur as usize) {
+                view.selected_keys
+                    .insert(view.snapshot.entry_key(entry_idx));
+            }
+        }
+        view.focused_key = self
+            .focused_row()
+            .and_then(|r| view.entry_index_at_row(r))
+            .map(|e| view.snapshot.entry_key(e));
+        let top = self.top_visible_row();
+        view.top_anchor_key = view
+            .entry_index_at_row(top)
+            .map(|e| view.snapshot.entry_key(e));
+    }
+
+    pub fn handle_od_state_changed(&self, nm: &NMLVODSTATECHANGE, view: &mut CommittedView) {
+        if self.suppressing_sel_events {
+            return;
+        }
+        let from = nm.iFrom.max(0) as usize;
+        let to = (nm.iTo.max(0) as usize).min(view.ordered_indices.len().saturating_sub(1));
+        let selected_now = (nm.uNewState.0 & LVIS_SELECTED.0) != 0;
+        let was_selected = (nm.uOldState.0 & LVIS_SELECTED.0) != 0;
+        if selected_now != was_selected && from <= to && !view.ordered_indices.is_empty() {
+            for row in from..=to {
+                if let Some(ei) = view.entry_index_at_row(row) {
+                    let key = view.snapshot.entry_key(ei);
+                    if selected_now {
+                        view.selected_keys.insert(key);
+                    } else {
+                        view.selected_keys.remove(&key);
+                    }
+                }
+            }
+        }
+        view.focused_key = self
+            .focused_row()
+            .and_then(|r| view.entry_index_at_row(r))
+            .map(|e| view.snapshot.entry_key(e));
+    }
+
+    pub fn handle_cache_hint(
+        &mut self,
+        hint: &NMLVCACHEHINT,
+        view: &CommittedView,
+        icon_cache: &IconCache,
+        jobs: &JobRuntime,
+        dpi: u32,
+    ) {
+        let from = hint.iFrom.max(0) as usize;
+        let to = (hint.iTo.max(0) as usize).min(view.ordered_indices.len().saturating_sub(1));
+        if view.ordered_indices.is_empty() || from > to {
+            return;
+        }
+        if self.cell_cache.len() > 512 {
+            self.cell_cache.clear();
+        }
+        for row in from..=to {
+            self.ensure_row_cached(row, view, icon_cache, jobs, dpi);
+        }
+    }
+
+    pub fn handle_get_disp_info(
+        &mut self,
+        disp: &mut NMLVDISPINFOW,
+        view: &CommittedView,
+        icon_cache: &IconCache,
+        jobs: &JobRuntime,
+        dpi: u32,
+    ) {
+        let row = disp.item.iItem;
+        if row < 0 {
+            return;
+        }
+        let row_idx = row as usize;
+        if row_idx >= view.ordered_indices.len() {
+            return;
+        }
+
+        if self.cell_cache.len() > 512 {
+            self.cell_cache.clear();
+        }
+        self.ensure_row_cached(row_idx, view, icon_cache, jobs, dpi);
+        let Some(cached) = self.cell_cache.get(&row_idx) else {
+            return;
+        };
+
+        let mask = disp.item.mask;
+        if (mask & LVIF_IMAGE) != Default::default() && disp.item.iSubItem == 0 {
+            disp.item.iImage = cached.icon_idx;
+        }
+        if (mask & LVIF_TEXT) != Default::default() && !disp.item.pszText.is_null() {
+            let src = match disp.item.iSubItem {
+                0 => &cached.name_z,
+                1 => &cached.date_z,
+                2 => &cached.type_z,
+                3 => &cached.size_z,
+                _ => return,
+            };
+            let max_chars = disp.item.cchTextMax.max(0) as usize;
+            if max_chars > 0 {
+                let copy_len = src.len().min(max_chars);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), disp.item.pszText.0, copy_len);
+                    *disp.item.pszText.0.add(copy_len.min(max_chars - 1)) = 0;
+                }
+            }
+        }
+    }
+
+    pub fn handle_od_find_item(&self, find: &NMLVFINDITEMW, view: &CommittedView) -> isize {
+        let total = view.ordered_indices.len();
+        if total == 0 {
+            return -1;
+        }
+        let psz = find.lvfi.psz;
+        if psz.is_null() {
+            return -1;
+        }
+        let prefix = unsafe { psz.as_wide() };
+        if prefix.is_empty() {
+            return -1;
+        }
+        let start = (find.iStart.max(0) as usize) % total;
+        for offset in 0..total {
+            let row = (start + offset) % total;
+            let ei = view.ordered_indices[row] as usize;
+            let name = view.snapshot.name_slice(ei);
+            if starts_with_icase_u16(name, prefix) {
+                return row as isize;
+            }
+        }
+        -1
+    }
+
+    pub fn handle_custom_draw(
+        &self,
+        cd: &mut NMLVCUSTOMDRAW,
+        theme: &ThemeResources,
+        cut_paths: &HashSet<Vec<u16>>,
+        view: Option<&CommittedView>,
+        list_has_focus: bool,
+    ) -> isize {
+        let stage = cd.nmcd.dwDrawStage;
+        if stage == CDDS_PREPAINT {
+            return CDRF_NOTIFYITEMDRAW as isize;
+        }
+        if stage == CDDS_ITEMPREPAINT {
+            let row = cd.nmcd.dwItemSpec;
+            let state = unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_GETITEMSTATE,
+                    Some(WPARAM(row)),
+                    Some(LPARAM((LVIS_SELECTED.0 | LVIS_FOCUSED.0) as isize)),
+                )
+                .0 as u32
+            };
+            let is_selected = (state & LVIS_SELECTED.0) != 0;
+            let is_cut = if !cut_paths.is_empty()
+                && let Some(v) = view
+                && let Some(ei) = v.entry_index_at_row(row)
+                && let Location::FsPath(ref parent) = v.location
+            {
+                let full_z = parent.join_child_z(v.snapshot.name_slice(ei));
+                cut_paths.contains(&full_z)
+            } else {
+                false
+            };
+
+            if is_selected {
+                cd.clrTextBk = if list_has_focus {
+                    theme.palette.selection
+                } else {
+                    theme.palette.inactive_selection
+                };
+                cd.clrText = if is_cut {
+                    theme.palette.secondary
+                } else if list_has_focus {
+                    theme.palette.selection_text
+                } else {
+                    theme.palette.text
+                };
+            } else {
+                cd.clrTextBk = theme.palette.page;
+                cd.clrText = if is_cut {
+                    theme.palette.disabled
+                } else {
+                    theme.palette.text
+                };
+            }
+            return (CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT) as isize;
+        }
+        if stage == CDDS_ITEMPOSTPAINT {
+            let row = cd.nmcd.dwItemSpec;
+            let state = unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_GETITEMSTATE,
+                    Some(WPARAM(row)),
+                    Some(LPARAM(LVIS_FOCUSED.0 as isize)),
+                )
+                .0 as u32
+            };
+            if (state & LVIS_FOCUSED.0) != 0 && list_has_focus {
+                let rc = cd.nmcd.rc;
+                if rc.right > rc.left && rc.bottom > rc.top {
+                    unsafe {
+                        let _ = FrameRect(cd.nmcd.hdc, &rc, theme.brush_focus);
+                    }
+                }
+            }
+            return CDRF_DODEFAULT as isize;
+        }
+        CDRF_DODEFAULT as isize
+    }
+
+    fn ensure_row_cached(
+        &mut self,
+        row: usize,
+        view: &CommittedView,
+        icon_cache: &IconCache,
+        jobs: &JobRuntime,
+        dpi: u32,
+    ) {
+        if self.cell_cache.contains_key(&row) {
+            return;
+        }
+        let Some(&ei) = view.ordered_indices.get(row) else {
+            return;
+        };
+        let ei = ei as usize;
+        let rec = &view.snapshot.entries[ei];
+        let name_u16 = view.snapshot.name_slice(ei);
+        let is_this_pc = matches!(view.location, Location::ThisPc);
+
+        let mut name_z = Vec::with_capacity(name_u16.len() + 1);
+        if is_this_pc && name_u16.len() >= 2 && name_u16[1] == b':' as u16 {
+            let letter = (name_u16[0] as u8 as char).to_ascii_uppercase();
+            let disp = format!("Local Disk ({letter}:)");
+            name_z.extend(disp.encode_utf16());
+        } else {
+            name_z.extend_from_slice(name_u16);
+        }
+        name_z.push(0);
+
+        let date_z = if rec.modified_ft == 0 {
+            vec![0]
+        } else {
+            format_filetime_local_z(rec.modified_ft)
+        };
+
+        let (type_z, icon_idx) = if is_this_pc {
+            (
+                "Local Disk\0".encode_utf16().collect(),
+                self.folder_icon_idx,
+            )
+        } else if rec.is_dir() {
+            if let Some((tname, _)) = icon_cache.get("<DIR>", dpi) {
+                (
+                    tname.encode_utf16().chain(Some(0)).collect(),
+                    self.folder_icon_idx,
+                )
+            } else {
+                jobs.request_icon_type("<DIR>", true, dpi);
+                (
+                    "File folder\0".encode_utf16().collect(),
+                    self.folder_icon_idx,
+                )
+            }
+        } else {
+            let ext_u16 = view.snapshot.ext_slice(ei);
+            let ext_lower = String::from_utf16_lossy(ext_u16).to_ascii_lowercase();
+            if let Some((tname, _)) = icon_cache.get(&ext_lower, dpi) {
+                let icon_i = self
+                    .icon_indices
+                    .get(&ext_lower)
+                    .copied()
+                    .unwrap_or(self.file_icon_idx);
+                (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
+            } else {
+                jobs.request_icon_type(&ext_lower, false, dpi);
+                let fallback_type = if ext_lower.is_empty() {
+                    "File".to_string()
+                } else {
+                    format!(
+                        "{} File",
+                        ext_lower.trim_start_matches('.').to_ascii_uppercase()
+                    )
+                };
+                (
+                    fallback_type.encode_utf16().chain(Some(0)).collect(),
+                    self.file_icon_idx,
+                )
+            }
+        };
+
+        let size_z = if rec.is_dir() {
+            vec![0]
+        } else {
+            format_size_kb_z(rec.size)
+        };
+
+        self.cell_cache.insert(
+            row,
+            CachedRowDisplay {
+                name_z,
+                date_z,
+                type_z,
+                size_z,
+                icon_idx,
+            },
+        );
+    }
+}
+
+impl Drop for ListViewController {
+    fn drop(&mut self) {
+        if !self.image_list.is_invalid() {
+            unsafe {
+                let _ = ImageList_Destroy(Some(self.image_list));
+            }
+        }
+    }
+}
+
+fn add_generic_icon(il: HIMAGELIST, name: &str, attrs: u32) -> i32 {
+    let mut sfi = SHFILEINFOW::default();
+    let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(w.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attrs),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_SMALLICON,
+        )
+    };
+    if res != 0 && !sfi.hIcon.0.is_null() {
+        let idx = unsafe { ImageList_ReplaceIcon(il, -1, sfi.hIcon) };
+        unsafe {
+            let _ = DestroyIcon(sfi.hIcon);
+        }
+        idx
+    } else {
+        -1
+    }
+}
+
+fn starts_with_icase_u16(hay: &[u16], prefix: &[u16]) -> bool {
+    if hay.len() < prefix.len() {
+        return false;
+    }
+    let _ = natural_cmp_u16;
+    hay[..prefix.len()]
+        .iter()
+        .zip(prefix.iter())
+        .all(|(&a, &b)| {
+            if a < 128 && b < 128 {
+                (a as u8).eq_ignore_ascii_case(&(b as u8))
+            } else {
+                a == b
+            }
+        })
+}
+
+fn format_size_kb_z(bytes: u64) -> Vec<u16> {
+    let kb = if bytes == 0 { 0 } else { bytes.div_ceil(1024) };
+    let s = format_thousands(kb);
+    let full = format!("{s} KB");
+    full.encode_utf16().chain(Some(0)).collect()
+}
+
+pub fn format_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+pub fn format_total_size_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+fn format_filetime_local_z(ft_u64: u64) -> Vec<u16> {
+    let ft = FILETIME {
+        dwLowDateTime: (ft_u64 & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ft_u64 >> 32) as u32,
+    };
+    let mut local_ft = FILETIME::default();
+    let mut st = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToLocalFileTime(&ft, &mut local_ft).is_err()
+            || FileTimeToSystemTime(&local_ft, &mut st).is_err()
+        {
+            return vec![0];
+        }
+    }
+    let (hour12, ampm) = if st.wHour == 0 {
+        (12, "am")
+    } else if st.wHour < 12 {
+        (st.wHour, "am")
+    } else if st.wHour == 12 {
+        (12, "pm")
+    } else {
+        (st.wHour - 12, "pm")
+    };
+    let s = format!(
+        "{:02}/{:02}/{:04}  {}:{:02} {}",
+        st.wDay, st.wMonth, st.wYear, hour12, st.wMinute, ampm
+    );
+    s.encode_utf16().chain(Some(0)).collect()
+}

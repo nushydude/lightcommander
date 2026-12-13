@@ -1,0 +1,1216 @@
+use crate::model::commands::{Command, CommandEligibility};
+use crate::model::location::{Location, WidePath};
+use crate::model::tab::TabState;
+use crate::ui::dpi::DpiMetrics;
+use crate::ui::listview::{format_thousands, format_total_size_human};
+use crate::ui::theme::ThemeResources;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Gdi::{
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, FrameRect,
+    HDC, HGDIOBJ, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChromeTarget {
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
+    TabOverflow,
+    NavDrawer,
+    NavBack,
+    NavForward,
+    NavUp,
+    NavRefresh,
+    BreadcrumbSegment(Location),
+    BreadcrumbElided,
+    BreadcrumbEmptySpace,
+    NarrowSearchToggle,
+    FilterClear,
+    FilterMenu,
+    CmdNewFolder,
+    CmdCut,
+    CmdCopy,
+    CmdPaste,
+    CmdRename,
+    CmdDelete,
+    CmdSort,
+    CmdView,
+    CmdMore,
+    CmdUpdate,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChromeButton {
+    pub target: ChromeTarget,
+    pub rect: RECT,
+    pub glyph: u16,
+    pub label: &'static str,
+    pub tooltip: &'static str,
+    pub enabled: bool,
+    pub accent_glyph: bool,
+    pub has_dropdown: bool,
+    pub active_badge: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TabSlot {
+    pub index: usize,
+    pub rect: RECT,
+    pub close_rect: RECT,
+    pub title: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BreadcrumbSlot {
+    pub rect: RECT,
+    pub label: String,
+    pub target: Option<Location>, // None = elided "..." menu
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OverflowState {
+    pub refresh_in_more: bool,
+    pub forward_in_more: bool,
+    pub hide_labels: bool,
+    pub sort_in_more: bool,
+    pub view_in_more: bool,
+    pub rename_in_more: bool,
+    pub delete_in_more: bool,
+    pub cut_in_more: bool,
+    pub copy_in_more: bool,
+    pub paste_in_more: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChromeLayout {
+    pub tab_slots: Vec<TabSlot>,
+    pub new_tab_rect: Option<RECT>,
+    pub tab_overflow_rect: Option<RECT>,
+    pub buttons: Vec<ChromeButton>,
+    pub dividers: Vec<RECT>,
+    pub breadcrumb_box: RECT,
+    pub breadcrumb_slots: Vec<BreadcrumbSlot>,
+    pub elided_locations: Vec<(String, Location)>,
+    pub filter_box: RECT,
+    pub filter_edit_rect: RECT,
+    pub filter_clear_rect: Option<RECT>,
+    pub filter_menu_rect: Option<RECT>,
+    pub address_edit_rect: RECT,
+    pub narrow_mode: bool,
+    pub narrow_filter_swapped: bool,
+    pub overflow: OverflowState,
+    pub update_pill_rect: Option<RECT>,
+    pub update_pill_label: Option<String>,
+    pub content_top: i32,
+    pub status_top: i32,
+}
+
+impl ChromeLayout {
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        client_w: i32,
+        client_h: i32,
+        d: &DpiMetrics,
+        tabs: &[TabState],
+        active_tab: usize,
+        elig: &CommandEligibility,
+        address_editing: bool,
+        narrow_filter_swapped: bool,
+        filter_text: &str,
+        can_everything: bool,
+        update_label: Option<&str>,
+    ) -> Self {
+        let mut lay = Self {
+            content_top: d.tab_bar_h + d.nav_bar_h + d.cmd_bar_h + 2,
+            status_top: (client_h - d.status_bar_h)
+                .max(d.tab_bar_h + d.nav_bar_h + d.cmd_bar_h + 20),
+            narrow_filter_swapped,
+            ..Default::default()
+        };
+
+        let dip_w = d.dip_width(client_w);
+        lay.narrow_mode = dip_w < 760;
+
+        // 1. Tab strip (0 .. tab_bar_h)
+        let tab_top = d.scale(5);
+        let tab_bot = d.tab_bar_h;
+        let plus_w = d.scale(34);
+        let overflow_w = d.scale(28);
+        let avail_tab_w = (client_w - d.scale(16) - plus_w - overflow_w).max(d.scale(120));
+        let max_tab_w = d.scale(200);
+        let min_tab_w = d.scale(108);
+        let raw_w = if tabs.is_empty() {
+            max_tab_w
+        } else {
+            (avail_tab_w / tabs.len() as i32).clamp(min_tab_w, max_tab_w)
+        };
+        let mut tx = d.scale(8);
+        let mut has_overflow_tabs = false;
+        for (i, t) in tabs.iter().enumerate() {
+            if tx + raw_w > avail_tab_w + d.scale(8) && i > 0 {
+                has_overflow_tabs = true;
+                break;
+            }
+            let r = RECT {
+                left: tx,
+                top: tab_top,
+                right: tx + raw_w,
+                bottom: tab_bot,
+            };
+            let cw = d.scale(24);
+            let close_rect = RECT {
+                left: r.right - cw - d.scale(4),
+                top: tab_top + d.scale(4),
+                right: r.right - d.scale(4),
+                bottom: tab_bot - d.scale(4),
+            };
+            lay.tab_slots.push(TabSlot {
+                index: i,
+                rect: r,
+                close_rect,
+                title: t.visible_location().title_name(),
+                active: i == active_tab,
+            });
+            tx += raw_w + d.scale(4);
+        }
+        lay.new_tab_rect = Some(RECT {
+            left: tx,
+            top: tab_top + d.scale(2),
+            right: tx + plus_w,
+            bottom: tab_bot - d.scale(2),
+        });
+        if has_overflow_tabs || tabs.len() > 1 {
+            let ox = tx + plus_w + d.scale(2);
+            if ox + overflow_w <= client_w - d.scale(4) {
+                lay.tab_overflow_rect = Some(RECT {
+                    left: ox,
+                    top: tab_top + d.scale(2),
+                    right: ox + overflow_w,
+                    bottom: tab_bot - d.scale(2),
+                });
+            }
+        }
+
+        // 2. Navigation bar (tab_bar_h .. tab_bar_h + nav_bar_h)
+        let nav_top = d.tab_bar_h;
+        let nav_btn_sz = d.btn_h.min(d.nav_bar_h - d.scale(6));
+        let nav_btn_y = nav_top + (d.nav_bar_h - nav_btn_sz) / 2;
+        let mut nx = d.scale(8);
+
+        if lay.narrow_mode {
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::NavDrawer,
+                rect: rect_wh(nx, nav_btn_y, nav_btn_sz, nav_btn_sz),
+                glyph: 0xE700,
+                label: "",
+                tooltip: "Navigation pane (Alt+N)",
+                enabled: true,
+                accent_glyph: false,
+                has_dropdown: false,
+                active_badge: false,
+            });
+            nx += nav_btn_sz + d.scale(4);
+        }
+
+        lay.buttons.push(ChromeButton {
+            target: ChromeTarget::NavBack,
+            rect: rect_wh(nx, nav_btn_y, nav_btn_sz, nav_btn_sz),
+            glyph: 0xE72B,
+            label: "",
+            tooltip: "Back (Alt+Left)",
+            enabled: elig.can_back,
+            accent_glyph: false,
+            has_dropdown: false,
+            active_badge: false,
+        });
+        nx += nav_btn_sz + d.scale(4);
+
+        lay.overflow.forward_in_more = dip_w <= 500;
+        lay.overflow.refresh_in_more = dip_w <= 540;
+
+        if !lay.overflow.forward_in_more {
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::NavForward,
+                rect: rect_wh(nx, nav_btn_y, nav_btn_sz, nav_btn_sz),
+                glyph: 0xE72A,
+                label: "",
+                tooltip: "Forward (Alt+Right)",
+                enabled: elig.can_forward,
+                accent_glyph: false,
+                has_dropdown: false,
+                active_badge: false,
+            });
+            nx += nav_btn_sz + d.scale(4);
+        }
+
+        lay.buttons.push(ChromeButton {
+            target: ChromeTarget::NavUp,
+            rect: rect_wh(nx, nav_btn_y, nav_btn_sz, nav_btn_sz),
+            glyph: 0xE74A,
+            label: "",
+            tooltip: "Up (Alt+Up)",
+            enabled: elig.can_up,
+            accent_glyph: false,
+            has_dropdown: false,
+            active_badge: false,
+        });
+        nx += nav_btn_sz + d.scale(4);
+
+        if !lay.overflow.refresh_in_more {
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::NavRefresh,
+                rect: rect_wh(nx, nav_btn_y, nav_btn_sz, nav_btn_sz),
+                glyph: 0xE72C,
+                label: "",
+                tooltip: "Refresh (F5)",
+                enabled: elig.can_refresh,
+                accent_glyph: false,
+                has_dropdown: false,
+                active_badge: false,
+            });
+            nx += nav_btn_sz + d.scale(6);
+        } else {
+            nx += d.scale(4);
+        }
+
+        let box_h = d.scale(32).max(nav_btn_sz);
+        let box_y = nav_top + (d.nav_bar_h - box_h) / 2;
+        let pad_r = d.scale(10);
+
+        if !lay.narrow_mode {
+            let filter_w = (client_w / 4).clamp(d.scale(210), d.scale(270));
+            let f_left = (client_w - pad_r - filter_w).max(nx + d.scale(120));
+            lay.filter_box = RECT {
+                left: f_left,
+                top: box_y,
+                right: client_w - pad_r,
+                bottom: box_y + box_h,
+            };
+            lay.breadcrumb_box = RECT {
+                left: nx,
+                top: box_y,
+                right: (f_left - d.scale(10)).max(nx + d.scale(80)),
+                bottom: box_y + box_h,
+            };
+            lay.address_edit_rect = inset_rect(lay.breadcrumb_box, d.scale(6), d.scale(4));
+            lay.compute_filter_inner(d, filter_text, can_everything);
+        } else if lay.narrow_filter_swapped && !address_editing {
+            // Narrow swapped: filter occupies the wide box!
+            lay.filter_box = RECT {
+                left: nx,
+                top: box_y,
+                right: (client_w - pad_r).max(nx + d.scale(100)),
+                bottom: box_y + box_h,
+            };
+            lay.breadcrumb_box = RECT::default();
+            lay.address_edit_rect = RECT::default();
+            lay.compute_filter_inner(d, filter_text, can_everything);
+        } else {
+            // Narrow normal: breadcrumb + search toggle button
+            let search_btn_x = (client_w - pad_r - nav_btn_sz).max(nx + d.scale(60));
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::NarrowSearchToggle,
+                rect: rect_wh(search_btn_x, nav_btn_y, nav_btn_sz, nav_btn_sz),
+                glyph: 0xE721,
+                label: "",
+                tooltip: "Filter names (Ctrl+F)",
+                enabled: true,
+                accent_glyph: !filter_text.is_empty(),
+                has_dropdown: false,
+                active_badge: !filter_text.is_empty(),
+            });
+            lay.breadcrumb_box = RECT {
+                left: nx,
+                top: box_y,
+                right: (search_btn_x - d.scale(6)).max(nx + d.scale(60)),
+                bottom: box_y + box_h,
+            };
+            lay.address_edit_rect = inset_rect(lay.breadcrumb_box, d.scale(6), d.scale(4));
+        }
+
+        if !address_editing && lay.breadcrumb_box.right > lay.breadcrumb_box.left {
+            let loc = tabs[active_tab].visible_location();
+            lay.compute_breadcrumbs(d, loc);
+        }
+
+        // 3. Command bar (tab_bar_h + nav_bar_h + 1 .. + cmd_bar_h)
+        let cmd_top = d.tab_bar_h + d.nav_bar_h + 1;
+        let cmd_btn_h = d.btn_h.min(d.cmd_bar_h - d.scale(6));
+        let cmd_btn_y = cmd_top + (d.cmd_bar_h - cmd_btn_h) / 2;
+
+        // Progressive overflow order per SPEC §2:
+        // Remove labels before moving Sort, View, Rename, Delete, Cut, Copy, Paste into More.
+        lay.overflow.hide_labels = dip_w < 700;
+        lay.overflow.sort_in_more = dip_w < 540;
+        lay.overflow.view_in_more = dip_w < 500;
+        lay.overflow.rename_in_more = dip_w < 460;
+        lay.overflow.delete_in_more = dip_w < 430;
+        lay.overflow.cut_in_more = dip_w < 400;
+        lay.overflow.copy_in_more = dip_w < 370;
+        lay.overflow.paste_in_more = dip_w < 340;
+
+        let mut cx = d.scale(10);
+        let icon_btn_w = d.scale(38).max(cmd_btn_h);
+
+        // New folder (always kept visible!)
+        let nf_w = if lay.overflow.hide_labels {
+            icon_btn_w
+        } else {
+            d.scale(112)
+        };
+        lay.buttons.push(ChromeButton {
+            target: ChromeTarget::CmdNewFolder,
+            rect: rect_wh(cx, cmd_btn_y, nf_w, cmd_btn_h),
+            glyph: 0xE8F4,
+            label: if lay.overflow.hide_labels {
+                ""
+            } else {
+                "New folder"
+            },
+            tooltip: "New folder (Ctrl+Shift+N)",
+            enabled: elig.can_new_folder,
+            accent_glyph: elig.can_new_folder,
+            has_dropdown: false,
+            active_badge: false,
+        });
+        cx += nf_w + d.scale(6);
+
+        lay.dividers.push(RECT {
+            left: cx,
+            top: cmd_top + d.scale(10),
+            right: cx + 1,
+            bottom: cmd_top + d.cmd_bar_h - d.scale(10),
+        });
+        cx += d.scale(8);
+
+        let mut any_edit_cmd = false;
+        if !lay.overflow.cut_in_more {
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::CmdCut,
+                rect: rect_wh(cx, cmd_btn_y, icon_btn_w, cmd_btn_h),
+                glyph: 0xE8C6,
+                label: "",
+                tooltip: "Cut (Ctrl+X)",
+                enabled: elig.can_cut,
+                accent_glyph: false,
+                has_dropdown: false,
+                active_badge: false,
+            });
+            cx += icon_btn_w + d.scale(4);
+            any_edit_cmd = true;
+        }
+        if !lay.overflow.copy_in_more {
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::CmdCopy,
+                rect: rect_wh(cx, cmd_btn_y, icon_btn_w, cmd_btn_h),
+                glyph: 0xE8C8,
+                label: "",
+                tooltip: "Copy (Ctrl+C)",
+                enabled: elig.can_copy,
+                accent_glyph: false,
+                has_dropdown: false,
+                active_badge: false,
+            });
+            cx += icon_btn_w + d.scale(4);
+            any_edit_cmd = true;
+        }
+        if !lay.overflow.paste_in_more {
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::CmdPaste,
+                rect: rect_wh(cx, cmd_btn_y, icon_btn_w, cmd_btn_h),
+                glyph: 0xE77F,
+                label: "",
+                tooltip: "Paste (Ctrl+V)",
+                enabled: elig.can_paste,
+                accent_glyph: false,
+                has_dropdown: false,
+                active_badge: false,
+            });
+            cx += icon_btn_w + d.scale(4);
+            any_edit_cmd = true;
+        }
+        if !lay.overflow.rename_in_more {
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::CmdRename,
+                rect: rect_wh(cx, cmd_btn_y, icon_btn_w, cmd_btn_h),
+                glyph: 0xE8AC,
+                label: "",
+                tooltip: "Rename (F2)",
+                enabled: elig.can_rename,
+                accent_glyph: false,
+                has_dropdown: false,
+                active_badge: false,
+            });
+            cx += icon_btn_w + d.scale(4);
+            any_edit_cmd = true;
+        }
+        if !lay.overflow.delete_in_more {
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::CmdDelete,
+                rect: rect_wh(cx, cmd_btn_y, icon_btn_w, cmd_btn_h),
+                glyph: 0xE74D,
+                label: "",
+                tooltip: "Delete to Recycle Bin (Delete)",
+                enabled: elig.can_delete,
+                accent_glyph: false,
+                has_dropdown: false,
+                active_badge: false,
+            });
+            cx += icon_btn_w + d.scale(4);
+            any_edit_cmd = true;
+        }
+
+        if any_edit_cmd && (!lay.overflow.sort_in_more || !lay.overflow.view_in_more) {
+            lay.dividers.push(RECT {
+                left: cx + d.scale(2),
+                top: cmd_top + d.scale(10),
+                right: cx + d.scale(3),
+                bottom: cmd_top + d.cmd_bar_h - d.scale(10),
+            });
+            cx += d.scale(10);
+        }
+
+        if !lay.overflow.sort_in_more {
+            let sw = if lay.overflow.hide_labels {
+                icon_btn_w
+            } else {
+                d.scale(82)
+            };
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::CmdSort,
+                rect: rect_wh(cx, cmd_btn_y, sw, cmd_btn_h),
+                glyph: 0xE8CB,
+                label: if lay.overflow.hide_labels { "" } else { "Sort" },
+                tooltip: "Sort items",
+                enabled: true,
+                accent_glyph: false,
+                has_dropdown: !lay.overflow.hide_labels,
+                active_badge: false,
+            });
+            cx += sw + d.scale(6);
+        }
+        if !lay.overflow.view_in_more {
+            let vw = if lay.overflow.hide_labels {
+                icon_btn_w
+            } else {
+                d.scale(86)
+            };
+            lay.buttons.push(ChromeButton {
+                target: ChromeTarget::CmdView,
+                rect: rect_wh(cx, cmd_btn_y, vw, cmd_btn_h),
+                glyph: 0xE8FD,
+                label: if lay.overflow.hide_labels { "" } else { "View" },
+                tooltip: "View options",
+                enabled: true,
+                accent_glyph: false,
+                has_dropdown: !lay.overflow.hide_labels,
+                active_badge: false,
+            });
+            cx += vw + d.scale(6);
+        }
+
+        // More button always visible (clamped inside right edge if very narrow)
+        let more_x = cx.min((client_w - icon_btn_w - d.scale(8)).max(d.scale(8)));
+        lay.buttons.push(ChromeButton {
+            target: ChromeTarget::CmdMore,
+            rect: rect_wh(more_x, cmd_btn_y, icon_btn_w, cmd_btn_h),
+            glyph: 0xE712,
+            label: "",
+            tooltip: "More options (Alt+M)",
+            enabled: true,
+            accent_glyph: false,
+            has_dropdown: false,
+            active_badge: false,
+        });
+
+        if let Some(label) = update_label {
+            let pill_w = d.scale((label.chars().count() as i32 * 7 + 34).clamp(96, 176));
+            let pill_right = client_w - d.scale(10);
+            let pill_left = pill_right - pill_w;
+            if pill_left >= more_x + icon_btn_w + d.scale(10) {
+                lay.update_pill_rect = Some(RECT {
+                    left: pill_left,
+                    top: cmd_btn_y + d.scale(2),
+                    right: pill_right,
+                    bottom: cmd_btn_y + cmd_btn_h - d.scale(2),
+                });
+                lay.update_pill_label = Some(label.to_string());
+            }
+        }
+
+        lay
+    }
+
+    fn compute_filter_inner(&mut self, d: &DpiMetrics, filter_text: &str, _can_everything: bool) {
+        let fb = self.filter_box;
+        if fb.right <= fb.left {
+            return;
+        }
+        let icon_w = d.scale(26);
+        let menu_w = d.scale(24);
+        let clear_w = if filter_text.is_empty() {
+            0
+        } else {
+            d.scale(22)
+        };
+        self.filter_menu_rect = Some(RECT {
+            left: fb.right - menu_w,
+            top: fb.top + 1,
+            right: fb.right - 1,
+            bottom: fb.bottom - 1,
+        });
+        if clear_w > 0 {
+            self.filter_clear_rect = Some(RECT {
+                left: fb.right - menu_w - clear_w,
+                top: fb.top + 1,
+                right: fb.right - menu_w,
+                bottom: fb.bottom - 1,
+            });
+        }
+        self.filter_edit_rect = RECT {
+            left: fb.left + icon_w + d.scale(4),
+            top: fb.top + d.scale(5),
+            right: (fb.right - menu_w - clear_w - d.scale(2)).max(fb.left + icon_w + d.scale(16)),
+            bottom: fb.bottom - d.scale(4),
+        };
+    }
+
+    fn compute_breadcrumbs(&mut self, d: &DpiMetrics, loc: &Location) {
+        let bb = self.breadcrumb_box;
+        let icon_pad = d.scale(30);
+        let avail_w = (bb.right - bb.left - icon_pad - d.scale(12)).max(d.scale(40));
+
+        let mut full_segs: Vec<(String, Location)> = Vec::new();
+        full_segs.push(("This PC".to_string(), Location::ThisPc));
+        if let Location::FsPath(wp) = loc {
+            for (label, path) in wp.segments() {
+                full_segs.push((label, Location::FsPath(path)));
+            }
+        }
+
+        // Estimate segment widths; elide middle ancestors first (keeping root/This PC? Wait:
+        // in states.png narrow view, it shows `… › Projects › Archive`! So keep last 2 and elide earlier ones if needed!)
+        let est_w =
+            |s: &str| -> i32 { d.scale((s.chars().count() as i32 * 8).clamp(24, 180) + 18) };
+        let sep_w = d.scale(14);
+
+        let total_est: i32 = full_segs.iter().map(|(l, _)| est_w(l) + sep_w).sum();
+        let mut display_segs: Vec<(String, Option<Location>)> = Vec::new();
+
+        if total_est <= avail_w || full_segs.len() <= 2 {
+            for (l, loc) in full_segs {
+                display_segs.push((l, Some(loc)));
+            }
+        } else {
+            // Elide from the front/middle while keeping at least the last 2 (or 1 if very narrow)
+            let mut keep_tail = 2.min(full_segs.len());
+            let mut used = d.scale(28); // "…"
+            for (l, _) in &full_segs[full_segs.len() - keep_tail..] {
+                used += est_w(l) + sep_w;
+            }
+            if used > avail_w && keep_tail > 1 {
+                keep_tail = 1;
+            }
+            let elide_end = full_segs.len().saturating_sub(keep_tail);
+            if elide_end > 0 {
+                self.elided_locations = full_segs[..elide_end].to_vec();
+                display_segs.push(("…".to_string(), None));
+            }
+            for (l, loc) in full_segs[elide_end..].iter().cloned() {
+                display_segs.push((l, Some(loc)));
+            }
+        }
+
+        let mut x = bb.left + icon_pad;
+        let max_x = bb.right - d.scale(6);
+        for (idx, (label, target)) in display_segs.into_iter().enumerate() {
+            if x >= max_x {
+                break;
+            }
+            let w = est_w(&label).min(max_x - x);
+            self.breadcrumb_slots.push(BreadcrumbSlot {
+                rect: RECT {
+                    left: x,
+                    top: bb.top + d.scale(3),
+                    right: x + w,
+                    bottom: bb.bottom - d.scale(3),
+                },
+                label,
+                target,
+            });
+            x += w;
+            if idx + 1 < 100 {
+                x += sep_w;
+            }
+        }
+    }
+
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<ChromeTarget> {
+        for t in &self.tab_slots {
+            if pt_in_rect(x, y, &t.close_rect) {
+                return Some(ChromeTarget::TabClose(t.index));
+            }
+            if pt_in_rect(x, y, &t.rect) {
+                return Some(ChromeTarget::Tab(t.index));
+            }
+        }
+        if let Some(ref r) = self.new_tab_rect
+            && pt_in_rect(x, y, r)
+        {
+            return Some(ChromeTarget::NewTab);
+        }
+        if let Some(ref r) = self.tab_overflow_rect
+            && pt_in_rect(x, y, r)
+        {
+            return Some(ChromeTarget::TabOverflow);
+        }
+        for b in &self.buttons {
+            if pt_in_rect(x, y, &b.rect) {
+                return Some(b.target.clone());
+            }
+        }
+        if let Some(ref ur) = self.update_pill_rect
+            && pt_in_rect(x, y, ur)
+        {
+            return Some(ChromeTarget::CmdUpdate);
+        }
+        if let Some(ref r) = self.filter_clear_rect
+            && pt_in_rect(x, y, r)
+        {
+            return Some(ChromeTarget::FilterClear);
+        }
+        if let Some(ref r) = self.filter_menu_rect
+            && pt_in_rect(x, y, r)
+        {
+            return Some(ChromeTarget::FilterMenu);
+        }
+        if pt_in_rect(x, y, &self.breadcrumb_box) {
+            for seg in &self.breadcrumb_slots {
+                if pt_in_rect(x, y, &seg.rect) {
+                    return match &seg.target {
+                        Some(loc) => Some(ChromeTarget::BreadcrumbSegment(loc.clone())),
+                        None => Some(ChromeTarget::BreadcrumbElided),
+                    };
+                }
+            }
+            return Some(ChromeTarget::BreadcrumbEmptySpace);
+        }
+        None
+    }
+
+    pub fn target_command(target: &ChromeTarget) -> Option<Command> {
+        match target {
+            ChromeTarget::NewTab => Some(Command::NewTab),
+            ChromeTarget::NavDrawer => Some(Command::ToggleDrawerOrTree),
+            ChromeTarget::NavBack => Some(Command::Back),
+            ChromeTarget::NavForward => Some(Command::Forward),
+            ChromeTarget::NavUp => Some(Command::Up),
+            ChromeTarget::NavRefresh => Some(Command::Refresh),
+            ChromeTarget::FilterClear => Some(Command::ClearFilter),
+            ChromeTarget::FilterMenu => Some(Command::OpenFilterMenu),
+            ChromeTarget::CmdNewFolder => Some(Command::NewFolder),
+            ChromeTarget::CmdCut => Some(Command::Cut),
+            ChromeTarget::CmdCopy => Some(Command::Copy),
+            ChromeTarget::CmdPaste => Some(Command::Paste),
+            ChromeTarget::CmdRename => Some(Command::Rename),
+            ChromeTarget::CmdDelete => Some(Command::DeleteRecycle),
+            ChromeTarget::CmdSort => Some(Command::OpenSortMenu),
+            ChromeTarget::CmdView => Some(Command::OpenViewMenu),
+            ChromeTarget::CmdMore => Some(Command::OpenMoreMenu),
+            ChromeTarget::CmdUpdate => Some(Command::InstallUpdate),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &self,
+        hdc: HDC,
+        client_w: i32,
+        client_h: i32,
+        d: &DpiMetrics,
+        theme: &ThemeResources,
+        tab: &TabState,
+        address_editing: bool,
+        filter_text: &str,
+        hover_target: Option<&ChromeTarget>,
+        status_notice: Option<&str>,
+    ) {
+        let p = &theme.palette;
+        unsafe {
+            SetBkMode(hdc, TRANSPARENT);
+
+            // 1. Tab strip background
+            let tab_bg = RECT {
+                left: 0,
+                top: 0,
+                right: client_w,
+                bottom: d.tab_bar_h,
+            };
+            FillRect(hdc, &tab_bg, theme.brush_bar);
+
+            for slot in &self.tab_slots {
+                if slot.active {
+                    FillRect(hdc, &slot.rect, theme.brush_page);
+                } else if hover_target == Some(&ChromeTarget::Tab(slot.index)) {
+                    FillRect(hdc, &slot.rect, theme.brush_sel);
+                }
+                // Folder glyph
+                let folder_rc = RECT {
+                    left: slot.rect.left + d.scale(10),
+                    top: slot.rect.top,
+                    right: slot.rect.left + d.scale(28),
+                    bottom: slot.rect.bottom,
+                };
+                draw_glyph(hdc, theme.font_icon, 0xE8B7, &folder_rc, p.folder_top);
+
+                // Title
+                SelectObject(
+                    hdc,
+                    HGDIOBJ(if slot.active {
+                        theme.font_semibold.0
+                    } else {
+                        theme.font_body.0
+                    }),
+                );
+                SetTextColor(hdc, p.text);
+                let mut trc = RECT {
+                    left: slot.rect.left + d.scale(32),
+                    top: slot.rect.top,
+                    right: slot.close_rect.left - d.scale(4),
+                    bottom: slot.rect.bottom,
+                };
+                let mut tw: Vec<u16> = slot.title.encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut tw,
+                    &mut trc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                // Close x
+                draw_glyph(
+                    hdc,
+                    theme.font_icon_sm,
+                    0xE711,
+                    &slot.close_rect,
+                    if hover_target == Some(&ChromeTarget::TabClose(slot.index)) {
+                        p.text
+                    } else {
+                        p.secondary
+                    },
+                );
+            }
+
+            if let Some(ref nr) = self.new_tab_rect {
+                if hover_target == Some(&ChromeTarget::NewTab) {
+                    FillRect(hdc, nr, theme.brush_sel);
+                }
+                draw_glyph(hdc, theme.font_icon, 0xE710, nr, p.text);
+            }
+            if let Some(ref or) = self.tab_overflow_rect {
+                if hover_target == Some(&ChromeTarget::TabOverflow) {
+                    FillRect(hdc, or, theme.brush_sel);
+                }
+                draw_glyph(hdc, theme.font_icon_sm, 0xE70D, or, p.secondary);
+            }
+
+            // 2. Nav bar + Command bar backgrounds (connected to active tab: `page` fill)
+            let nav_and_cmd = RECT {
+                left: 0,
+                top: d.tab_bar_h,
+                right: client_w,
+                bottom: self.content_top,
+            };
+            FillRect(hdc, &nav_and_cmd, theme.brush_page);
+
+            let div_nav = RECT {
+                left: 0,
+                top: d.tab_bar_h + d.nav_bar_h,
+                right: client_w,
+                bottom: d.tab_bar_h + d.nav_bar_h + 1,
+            };
+            FillRect(hdc, &div_nav, theme.brush_divider);
+
+            let div_cmd = RECT {
+                left: 0,
+                top: self.content_top - 1,
+                right: client_w,
+                bottom: self.content_top,
+            };
+            FillRect(hdc, &div_cmd, theme.brush_divider);
+
+            for dr in &self.dividers {
+                FillRect(hdc, dr, theme.brush_divider);
+            }
+
+            // 3. Breadcrumb box
+            if !address_editing && self.breadcrumb_box.right > self.breadcrumb_box.left {
+                let b_brush = if self.narrow_mode {
+                    theme.brush_bar
+                } else {
+                    theme.brush_input
+                };
+                FillRect(hdc, &self.breadcrumb_box, b_brush);
+                FrameRect(hdc, &self.breadcrumb_box, theme.brush_divider);
+
+                if !self.narrow_mode {
+                    let ico_rc = RECT {
+                        left: self.breadcrumb_box.left + d.scale(6),
+                        top: self.breadcrumb_box.top,
+                        right: self.breadcrumb_box.left + d.scale(28),
+                        bottom: self.breadcrumb_box.bottom,
+                    };
+                    let glyph = match tab.visible_location() {
+                        Location::ThisPc => 0xE7F8,
+                        Location::FsPath(_) => 0xE770,
+                    };
+                    draw_glyph(hdc, theme.font_icon, glyph, &ico_rc, p.focus);
+                }
+
+                SelectObject(hdc, HGDIOBJ(theme.font_body.0));
+                for (idx, seg) in self.breadcrumb_slots.iter().enumerate() {
+                    if hover_target
+                        == seg
+                            .target
+                            .as_ref()
+                            .map(|l| ChromeTarget::BreadcrumbSegment(l.clone()))
+                            .as_ref()
+                        || (seg.target.is_none()
+                            && hover_target == Some(&ChromeTarget::BreadcrumbElided))
+                    {
+                        FillRect(hdc, &seg.rect, theme.brush_sel);
+                    }
+                    SetTextColor(hdc, p.text);
+                    let mut r = seg.rect;
+                    let mut w: Vec<u16> = seg.label.encode_utf16().collect();
+                    DrawTextW(
+                        hdc,
+                        &mut w,
+                        &mut r,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    if idx + 1 < self.breadcrumb_slots.len() {
+                        let sep_rc = RECT {
+                            left: seg.rect.right,
+                            top: self.breadcrumb_box.top,
+                            right: seg.rect.right + d.scale(14),
+                            bottom: self.breadcrumb_box.bottom,
+                        };
+                        SetTextColor(hdc, p.secondary);
+                        let mut sep_w: Vec<u16> = "›".encode_utf16().collect();
+                        let mut sr = sep_rc;
+                        DrawTextW(
+                            hdc,
+                            &mut sep_w,
+                            &mut sr,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
+                }
+            }
+
+            // 4. Filter box
+            if self.filter_box.right > self.filter_box.left {
+                FillRect(hdc, &self.filter_box, theme.brush_input);
+                let border_brush = if !filter_text.is_empty() || self.narrow_filter_swapped {
+                    theme.brush_focus
+                } else {
+                    theme.brush_divider
+                };
+                FrameRect(hdc, &self.filter_box, border_brush);
+
+                let mag_rc = RECT {
+                    left: self.filter_box.left + d.scale(6),
+                    top: self.filter_box.top,
+                    right: self.filter_box.left + d.scale(26),
+                    bottom: self.filter_box.bottom,
+                };
+                draw_glyph(
+                    hdc,
+                    theme.font_icon,
+                    0xE721,
+                    &mag_rc,
+                    if filter_text.is_empty() {
+                        p.secondary
+                    } else {
+                        p.focus
+                    },
+                );
+
+                if let Some(ref cr) = self.filter_clear_rect {
+                    if hover_target == Some(&ChromeTarget::FilterClear) {
+                        FillRect(hdc, cr, theme.brush_sel);
+                    }
+                    draw_glyph(hdc, theme.font_icon_sm, 0xE711, cr, p.text);
+                }
+                if let Some(ref mr) = self.filter_menu_rect {
+                    if hover_target == Some(&ChromeTarget::FilterMenu) {
+                        FillRect(hdc, mr, theme.brush_sel);
+                    }
+                    draw_glyph(hdc, theme.font_icon_sm, 0xE70D, mr, p.secondary);
+                }
+            }
+
+            // 5. Chrome buttons
+            for b in &self.buttons {
+                if hover_target == Some(&b.target) && b.enabled {
+                    FillRect(hdc, &b.rect, theme.brush_sel);
+                }
+                let fg = if !b.enabled {
+                    p.disabled
+                } else if b.accent_glyph {
+                    p.focus
+                } else {
+                    p.text
+                };
+
+                if b.label.is_empty() {
+                    draw_glyph(hdc, theme.font_icon, b.glyph, &b.rect, fg);
+                    if b.active_badge {
+                        let dot = RECT {
+                            left: b.rect.right - d.scale(8),
+                            top: b.rect.top + d.scale(5),
+                            right: b.rect.right - d.scale(3),
+                            bottom: b.rect.top + d.scale(10),
+                        };
+                        FillRect(hdc, &dot, theme.brush_focus);
+                    }
+                } else {
+                    let ico_rc = RECT {
+                        left: b.rect.left + d.scale(6),
+                        top: b.rect.top,
+                        right: b.rect.left + d.scale(26),
+                        bottom: b.rect.bottom,
+                    };
+                    draw_glyph(hdc, theme.font_icon, b.glyph, &ico_rc, fg);
+
+                    SelectObject(hdc, HGDIOBJ(theme.font_body.0));
+                    SetTextColor(hdc, fg);
+                    let mut trc = RECT {
+                        left: b.rect.left + d.scale(28),
+                        top: b.rect.top,
+                        right: b.rect.right
+                            - if b.has_dropdown {
+                                d.scale(18)
+                            } else {
+                                d.scale(4)
+                            },
+                        bottom: b.rect.bottom,
+                    };
+                    let mut lw: Vec<u16> = b.label.encode_utf16().collect();
+                    DrawTextW(hdc, &mut lw, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                    if b.has_dropdown {
+                        let dr_rc = RECT {
+                            left: b.rect.right - d.scale(18),
+                            top: b.rect.top,
+                            right: b.rect.right - d.scale(4),
+                            bottom: b.rect.bottom,
+                        };
+                        draw_glyph(hdc, theme.font_icon_sm, 0xE70D, &dr_rc, p.secondary);
+                    }
+                }
+            }
+
+            if let (Some(ur), Some(label)) = (&self.update_pill_rect, &self.update_pill_label) {
+                let bg_brush = if hover_target == Some(&ChromeTarget::CmdUpdate) {
+                    theme.brush_update_hover
+                } else {
+                    theme.brush_update_bg
+                };
+                let old_brush = SelectObject(hdc, HGDIOBJ(bg_brush.0));
+                let old_pen = SelectObject(hdc, HGDIOBJ(theme.pen_update_border.0));
+                let rad = d.scale(5);
+                let _ = RoundRect(hdc, ur.left, ur.top, ur.right, ur.bottom, rad, rad);
+                let _ = SelectObject(hdc, old_brush);
+                let _ = SelectObject(hdc, old_pen);
+
+                let ico_rc = RECT {
+                    left: ur.left + d.scale(6),
+                    top: ur.top,
+                    right: ur.left + d.scale(22),
+                    bottom: ur.bottom,
+                };
+                draw_glyph(hdc, theme.font_icon_sm, 0xE896, &ico_rc, p.focus);
+
+                SelectObject(hdc, HGDIOBJ(theme.font_semibold.0));
+                SetTextColor(hdc, p.text);
+                let mut trc = RECT {
+                    left: ur.left + d.scale(24),
+                    top: ur.top,
+                    right: ur.right - d.scale(6),
+                    bottom: ur.bottom,
+                };
+                let mut lw: Vec<u16> = label.encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut lw,
+                    &mut trc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+
+            // 6. Status bar
+            let div_status = RECT {
+                left: 0,
+                top: self.status_top - 1,
+                right: client_w,
+                bottom: self.status_top,
+            };
+            FillRect(hdc, &div_status, theme.brush_divider);
+
+            let st_bg = RECT {
+                left: 0,
+                top: self.status_top,
+                right: client_w,
+                bottom: client_h,
+            };
+            FillRect(hdc, &st_bg, theme.brush_bar);
+
+            let mut status_text = format_status_bar(tab);
+            if let Some(notice) = status_notice
+                && !notice.is_empty()
+            {
+                status_text.push_str("   |   ");
+                status_text.push_str(notice);
+            }
+            SelectObject(hdc, HGDIOBJ(theme.font_secondary.0));
+            SetTextColor(hdc, p.secondary);
+            let mut strc = RECT {
+                left: d.scale(16),
+                top: self.status_top,
+                right: client_w - d.scale(48),
+                bottom: client_h,
+            };
+            let mut stw: Vec<u16> = status_text.encode_utf16().collect();
+            DrawTextW(
+                hdc,
+                &mut stw,
+                &mut strc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            // Right-hand Details indicator
+            let det_rc = RECT {
+                left: client_w - d.scale(40),
+                top: self.status_top,
+                right: client_w - d.scale(10),
+                bottom: client_h,
+            };
+            draw_glyph(hdc, theme.font_icon, 0xE8FD, &det_rc, p.focus);
+        }
+    }
+}
+
+pub fn format_status_bar(tab: &TabState) -> String {
+    if let Some(ref pend) = tab.pending
+        && pend.show_overlay
+    {
+        return "Loading…".to_string();
+    }
+    if let Some(ref err) = tab.error
+        && !err.after_partial
+    {
+        return "Folder unavailable".to_string();
+    }
+    let Some(ref c) = tab.committed else {
+        return "Ready".to_string();
+    };
+    let mut parts = Vec::new();
+    let vis = c.ordered_indices.len();
+    let total = c.stats.total_visible;
+    if !c.filter_text.is_empty() {
+        parts.push(format!(
+            "{} of {} items",
+            format_thousands(vis as u64),
+            format_thousands(total as u64)
+        ));
+    } else {
+        let noun = if vis == 1 { "item" } else { "items" };
+        parts.push(format!("{} {noun}", format_thousands(vis as u64)));
+    }
+    let sel_count = c.selected_keys.len();
+    if sel_count > 0 {
+        let mut size_sum: u64 = 0;
+        let mut any_file = false;
+        for &ei in &c.ordered_indices {
+            let rec = &c.snapshot.entries[ei as usize];
+            if !rec.is_dir() && c.selected_keys.contains(&c.snapshot.entry_key(ei as usize)) {
+                size_sum = size_sum.saturating_add(rec.size);
+                any_file = true;
+            }
+        }
+        if any_file {
+            parts.push(format!(
+                "{sel_count} selected ({})",
+                format_total_size_human(size_sum)
+            ));
+        } else {
+            parts.push(format!("{sel_count} selected"));
+        }
+    }
+    if c.is_streaming {
+        parts.push("Loading…".to_string());
+    } else if c.snapshot.truncated_reason.is_some() {
+        parts.push("Incomplete listing".to_string());
+    } else if c.is_dirty {
+        parts.push("May be out of date".to_string());
+    }
+    parts.join("   |   ")
+}
+
+unsafe fn draw_glyph(
+    hdc: HDC,
+    font: windows::Win32::Graphics::Gdi::HFONT,
+    code: u16,
+    rc: &RECT,
+    color: windows::Win32::Foundation::COLORREF,
+) {
+    unsafe {
+        SelectObject(hdc, HGDIOBJ(font.0));
+        SetTextColor(hdc, color);
+        let mut buf = [code];
+        let mut r = *rc;
+        DrawTextW(
+            hdc,
+            &mut buf,
+            &mut r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+}
+
+fn rect_wh(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn inset_rect(r: RECT, dx: i32, dy: i32) -> RECT {
+    RECT {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: (r.right - dx).max(r.left + dx + 8),
+        bottom: (r.bottom - dy).max(r.top + dy + 8),
+    }
+}
+
+fn pt_in_rect(x: i32, y: i32, r: &RECT) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn filter_cue_for_location(loc: &Location) -> String {
+    format!("Filter names in {}", loc.title_name())
+}
+
+pub fn middle_click_folder_location(loc: &Location, name: &[u16]) -> Location {
+    match loc {
+        Location::ThisPc => Location::FsPath(WidePath::from_slice(name)),
+        Location::FsPath(dir) => Location::FsPath(dir.join_child(name)),
+    }
+}

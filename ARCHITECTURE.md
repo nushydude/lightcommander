@@ -1,0 +1,43 @@
+# LightCommander v1 Architecture
+
+## Threading & Execution Model
+
+LightCommander separates the Win32 UI thread from all filesystem, projection, icon, monitoring, and COM write operations:
+
+| Thread / Pool | Purpose | Lifetime & Ordering |
+|---|---|---|
+| **UI Thread (STA)** (`src/main.rs`, `src/ui/window.rs`) | `OleInitialize`, main `HWND`, chrome custom paint, virtual `SysListView32`, `SysTreeView32`, modal dialogs via `DeferredUiAction` | Always responsive (`WM_NULL` p95 `<= 50 ms`). Never performs blocking disk or COM calls while holding `RefCell` borrows. |
+| **Lane 1: Local Reader** (`src/jobs/mod.rs`) | Single-slot LIFO (`LatestSlot`) local fixed-volume directory enumeration (`FindFirstFileExW` / `FindNextFileW`) | Fast local loads (`S` / `L`) never queue behind stalled network/slow reads. |
+| **Lane 2: Remote / Slow Reader** (`src/jobs/mod.rs`) | 2-worker bounded queue (`BlockingQueue`, cap 16) for UNC/non-fixed/fake slow paths | Stalled 15 s paths never block parallel local tabs or `CancelPending`. |
+| **Projection Worker** (`src/jobs/mod.rs`) | Single-slot sort & filter (`src/model/sort.rs`, `src/model/filter.rs`) | Runs full sort/projection off UI thread when no base sort cache exists. |
+| **Icon / Type Worker** (`src/jobs/mod.rs`) | Background `SHGetFileInfoW` resolution keyed by normalized `(extension/DIR, dpi)` | Results cached once per type/DPI in `IconCache` + `HIMAGELIST`. |
+| **Directory Watcher** (`src/fs/watcher.rs`) | Overlapped `ReadDirectoryChangesW` with `CancelIoEx` + `GetOverlappedResult` drain | Coalesces bursts over 150 ms windows; exits cleanly on tab switch/close. |
+| **Shell Ops STA (`OpsStaHost`)** (`src/shell/ops_sta.rs`) | Dedicated lazy message-pumping COM STA (`COINIT_APARTMENTTHREADED`) for `IFileOperation` | Spawned on demand on first Copy/Move/Recycle; single active write batch enforced. |
+
+## Core Data & Memory Design
+
+- **Compact Snapshot (`src/model/entry.rs`)**:
+  - Each `EntryRecord` is 32 bytes (`#[repr(C)]`, compile-time asserted), paired with one contiguous UTF-16 `name_arena` (`Vec<u16>`).
+  - Enforces default caps (`DEFAULT_MAX_ENTRIES = 1,000,000`, `DEFAULT_MAX_STORAGE_BYTES = 96 MiB`).
+- **Inactive Tab Cache (`src/model/tab.rs`)**:
+  - `InactiveCache` retains up to `16 MiB` of recently used inactive tab `Arc<DirSnapshot>`s via LRU eviction, keeping 10 open S tabs settled around ~4 MiB Private Working Set.
+- **Cached Base Sort & Fast Filtering (`src/model/filter.rs`, `src/model/tab.rs`, `src/ui/window.rs`)**:
+  - When an unfiltered listing finishes sorting, `CommittedView::base_sorted` caches `(SortSpec, show_hidden, ordered_indices)`.
+  - Subsequent filter typing or clearing filters via `filter_sorted_indices` directly over `base_sorted` without re-sorting, eliminating sort spikes on 100k-entry folders.
+- **Generation Gating & Streaming (`src/fs/enum_dir.rs`, `src/ui/window.rs`)**:
+  - Every `TabState` increments `(tab_id, nav_gen, view_rev)` monotonically. Worker batches carrying stale generations are discarded and counted in `MetricsSink`.
+  - First batch flushes at 64 entries or `20 ms` (`FIRST_BATCH_US`), painting the initial viewport before remaining entries stream in 4,096-entry batches.
+- **Deferred UI & Safe ComCtl Usage (`src/ui/window.rs`)**:
+  - Context menus, `MessageBoxW` prompts, `IFileOpenDialog`, and `DoDragDrop` are queued into `WindowInner::deferred_ui` and executed in `drain_deferred_ui` after dropping `RefCell<WindowInner>` borrows, preventing Win32 re-entrant borrow panics.
+  - `sync_tooltips` tracks `tooltip_count` so `TTM_ADDTOOLW` is called once per toolbar slot and updated via `TTM_NEWTOOLRECTW`/`TTM_UPDATETIPTEXTW` (preventing Win32 tooltip heap growth under heavy churn).
+  - `AddClipboardFormatListener`, `RegisterDragDrop`, and drive/known-folder discovery are deferred past `first_page_painted` via `WM_APP_DEFER_INIT`.
+- **Safe File Mutations (`src/shell/{file_ops,clipboard,dnd,ops_sta}.rs`)**:
+  - `New folder` (`CreateDirectoryW`) and inline `Rename` (`MoveFileExW` with `FileIdentity` handle verification, extension-change confirmation, reserved name validation, and collision rejection).
+  - Clipboard `CF_HDROP` + `CFSTR_PREFERREDDROPEFFECT` with listener-contention retry (`open_clipboard_retry`), target loop prevention (`validate_transfer_targets`), and OLE `CFSTR_PERFORMEDDROPEFFECT` / `CFSTR_PASTESUCCEEDED` handoff.
+  - `IFileOperation` Recycle Bin (`FOFX_RECYCLEONDELETE`) validates non-null `PostDeleteItem` shell items so permanent-delete policy fallbacks cannot happen silently. Explicit `Shift+Delete` or user-confirmed policy fallback runs `delete_paths_permanently_no_follow` using Win32 APIs without recursing into junctions/symlinks.
+
+## Self-Contained Integrations & Native Updater
+
+- **Companion App Launcher (`src/shell/companions.rs`)**: Lazily resolves `LightPad` and `LightFrame` installations (sibling `C:\apps\*`, `%LocalAppData%`, `%ProgramFiles%`, or HKCU/HKLM registry metadata) with zero startup overhead. Smart `OpenFocused` routes images directly to LightFrame and text/code files to LightPad without delegating folder browsing or property sheets to Windows Explorer.
+- **Native Themed Modal Dialogs (`src/ui/update_dialog.rs`, `src/ui/properties_dialog.rs`)**: Self-contained Win32 dialogs styled with DWM dark title bars and LightCommander's palette. The Properties dialog calculates directory sizes on a cancellable background worker without following reparse points.
+- **Auto-Updater (`src/update.rs`)**: Deferred by `8 s` past launch (skipped in benchmark/test sessions) so startup latency is unaffected. Fetches `latest.json` over HTTPS via WinHTTP (`WinHttp`), enriches combined release notes via GitHub Releases/Compare APIs, verifies SHA-256 digests with Windows CNG (`BCrypt`), atomically swaps `LightCommander.exe` via `.tmp`/`.old`, and cleans up `.old` on `--relaunch`.
