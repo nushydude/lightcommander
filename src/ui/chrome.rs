@@ -37,6 +37,7 @@ pub enum ChromeTarget {
     CmdView,
     CmdMore,
     CmdUpdate,
+    StatusAction,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +103,9 @@ pub struct ChromeLayout {
     pub overflow: OverflowState,
     pub update_pill_rect: Option<RECT>,
     pub update_pill_label: Option<String>,
+    pub status_action_rect: Option<RECT>,
+    pub status_action_label: Option<String>,
+    pub drag_indicator_x: Option<i32>,
     pub content_top: i32,
     pub status_top: i32,
 }
@@ -646,6 +650,60 @@ impl ChromeLayout {
         }
     }
 
+    pub fn set_status_action(&mut self, client_w: i32, d: &DpiMetrics, label: Option<&str>) {
+        if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
+            let pill_w = d.scale((lbl.chars().count() as i32 * 7 + 26).clamp(72, 180));
+            let pill_right = client_w - d.scale(48);
+            let pill_left = pill_right - pill_w;
+            if pill_left >= d.scale(140) {
+                let top = self.status_top + d.scale(3);
+                let bottom = (self.status_top + d.status_bar_h - d.scale(3)).max(top + d.scale(14));
+                self.status_action_rect = Some(RECT {
+                    left: pill_left,
+                    top,
+                    right: pill_right,
+                    bottom,
+                });
+                self.status_action_label = Some(lbl.to_string());
+                return;
+            }
+        }
+        self.status_action_rect = None;
+        self.status_action_label = None;
+    }
+
+    pub fn set_drag_indicator(&mut self, x: Option<i32>) {
+        self.drag_indicator_x = x;
+    }
+
+    pub fn tab_drop_index(&self, x: i32) -> Option<usize> {
+        if self.tab_slots.is_empty() {
+            return None;
+        }
+        for slot in &self.tab_slots {
+            let mid = (slot.rect.left + slot.rect.right) / 2;
+            if x < mid {
+                return Some(slot.index);
+            }
+        }
+        self.tab_slots.last().map(|s| s.index + 1)
+    }
+
+    pub fn tab_drop_indicator_x(&self, drop_index: usize) -> Option<i32> {
+        if self.tab_slots.is_empty() {
+            return None;
+        }
+        if drop_index == 0 {
+            return Some(self.tab_slots[0].rect.left);
+        }
+        if let Some(pos) = self.tab_slots.iter().position(|s| s.index == drop_index) {
+            let prev = &self.tab_slots[pos - 1];
+            let curr = &self.tab_slots[pos];
+            return Some((prev.rect.right + curr.rect.left) / 2);
+        }
+        self.tab_slots.last().map(|s| s.rect.right + 2)
+    }
+
     pub fn hit_test(&self, x: i32, y: i32) -> Option<ChromeTarget> {
         for t in &self.tab_slots {
             if pt_in_rect(x, y, &t.close_rect) {
@@ -674,6 +732,11 @@ impl ChromeLayout {
             && pt_in_rect(x, y, ur)
         {
             return Some(ChromeTarget::CmdUpdate);
+        }
+        if let Some(ref sr) = self.status_action_rect
+            && pt_in_rect(x, y, sr)
+        {
+            return Some(ChromeTarget::StatusAction);
         }
         if let Some(ref r) = self.filter_clear_rect
             && pt_in_rect(x, y, r)
@@ -814,6 +877,17 @@ impl ChromeLayout {
                     FillRect(hdc, or, theme.brush_sel);
                 }
                 draw_glyph(hdc, theme.font_icon_sm, 0xE70D, or, p.secondary);
+            }
+            if let Some(dx) = self.drag_indicator_x {
+                let line_w = d.scale(3).max(2);
+                let left = (dx - line_w / 2).max(0);
+                let ind_rc = RECT {
+                    left,
+                    top: d.scale(4),
+                    right: (left + line_w).min(client_w),
+                    bottom: d.tab_bar_h - d.scale(2),
+                };
+                FillRect(hdc, &ind_rc, theme.brush_focus);
             }
 
             // 2. Nav bar + Command bar backgrounds (connected to active tab: `page` fill)
@@ -1076,12 +1150,17 @@ impl ChromeLayout {
                 status_text.push_str("   |   ");
                 status_text.push_str(notice);
             }
+            let status_right = if let Some(ref sr) = self.status_action_rect {
+                (sr.left - d.scale(10)).min(client_w - d.scale(48))
+            } else {
+                client_w - d.scale(48)
+            };
             SelectObject(hdc, HGDIOBJ(theme.font_secondary.0));
             SetTextColor(hdc, p.secondary);
             let mut strc = RECT {
                 left: d.scale(16),
                 top: self.status_top,
-                right: client_w - d.scale(48),
+                right: status_right.max(d.scale(16)),
                 bottom: client_h,
             };
             let mut stw: Vec<u16> = status_text.encode_utf16().collect();
@@ -1091,6 +1170,36 @@ impl ChromeLayout {
                 &mut strc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
+
+            if let (Some(sr), Some(label)) = (&self.status_action_rect, &self.status_action_label) {
+                let bg_brush = if hover_target == Some(&ChromeTarget::StatusAction) {
+                    theme.brush_update_hover
+                } else {
+                    theme.brush_update_bg
+                };
+                let old_brush = SelectObject(hdc, HGDIOBJ(bg_brush.0));
+                let old_pen = SelectObject(hdc, HGDIOBJ(theme.pen_update_border.0));
+                let rad = d.scale(5);
+                let _ = RoundRect(hdc, sr.left, sr.top, sr.right, sr.bottom, rad, rad);
+                let _ = SelectObject(hdc, old_brush);
+                let _ = SelectObject(hdc, old_pen);
+
+                SelectObject(hdc, HGDIOBJ(theme.font_semibold.0));
+                SetTextColor(hdc, p.text);
+                let mut trc = RECT {
+                    left: sr.left + d.scale(8),
+                    top: sr.top,
+                    right: sr.right - d.scale(8),
+                    bottom: sr.bottom,
+                };
+                let mut lw: Vec<u16> = label.encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut lw,
+                    &mut trc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
 
             // Right-hand Details indicator
             let det_rc = RECT {
@@ -1212,5 +1321,72 @@ pub fn middle_click_folder_location(loc: &Location, name: &[u16]) -> Location {
     match loc {
         Location::ThisPc => Location::FsPath(WidePath::from_slice(name)),
         Location::FsPath(dir) => Location::FsPath(dir.join_child(name)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::sort::SortSpec;
+
+    fn test_layout(num_tabs: usize, client_w: i32, client_h: i32) -> ChromeLayout {
+        let d = DpiMetrics::from_dpi(96, false, false);
+        let tabs: Vec<TabState> = (0..num_tabs)
+            .map(|i| TabState::new(i as u64 + 1, Location::ThisPc, SortSpec::default(), false))
+            .collect();
+        let elig = CommandEligibility::compute(&tabs[0], false, false);
+        ChromeLayout::compute(
+            client_w, client_h, &d, &tabs, 0, &elig, false, false, "", false, None,
+        )
+    }
+
+    #[test]
+    fn tab_drop_index_tracks_midpoints_across_tabs() {
+        let lay = test_layout(3, 1200, 800);
+        assert_eq!(lay.tab_slots.len(), 3);
+
+        let mid0 = (lay.tab_slots[0].rect.left + lay.tab_slots[0].rect.right) / 2;
+        let mid1 = (lay.tab_slots[1].rect.left + lay.tab_slots[1].rect.right) / 2;
+        let mid2 = (lay.tab_slots[2].rect.left + lay.tab_slots[2].rect.right) / 2;
+
+        assert_eq!(lay.tab_drop_index(0), Some(0));
+        assert_eq!(lay.tab_drop_index(mid0 - 1), Some(0));
+        assert_eq!(lay.tab_drop_index(mid0), Some(1));
+        assert_eq!(lay.tab_drop_index(mid1 - 1), Some(1));
+        assert_eq!(lay.tab_drop_index(mid1), Some(2));
+        assert_eq!(lay.tab_drop_index(mid2 - 1), Some(2));
+        assert_eq!(lay.tab_drop_index(mid2), Some(3));
+        assert_eq!(lay.tab_drop_index(1000), Some(3));
+
+        let empty = ChromeLayout::default();
+        assert_eq!(empty.tab_drop_index(50), None);
+    }
+
+    #[test]
+    fn status_action_pill_hit_tests_and_clears() {
+        let d = DpiMetrics::from_dpi(96, false, false);
+        let mut lay = test_layout(1, 1000, 700);
+        assert_eq!(lay.status_action_rect, None);
+        assert_eq!(lay.status_action_label, None);
+
+        lay.set_status_action(1000, &d, Some("Show files"));
+        let sr = lay.status_action_rect.expect("status action rect");
+        assert_eq!(lay.status_action_label.as_deref(), Some("Show files"));
+
+        let cx = (sr.left + sr.right) / 2;
+        let cy = (sr.top + sr.bottom) / 2;
+        assert_eq!(lay.hit_test(cx, cy), Some(ChromeTarget::StatusAction));
+        assert_ne!(
+            lay.hit_test(sr.left - 5, cy),
+            Some(ChromeTarget::StatusAction)
+        );
+        assert_ne!(
+            lay.hit_test(sr.right + 5, cy),
+            Some(ChromeTarget::StatusAction)
+        );
+
+        lay.set_status_action(1000, &d, None);
+        assert_eq!(lay.status_action_rect, None);
+        assert_eq!(lay.hit_test(cx, cy), None);
     }
 }

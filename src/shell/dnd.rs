@@ -25,8 +25,10 @@ use windows::core::{BOOL, HRESULT, PCWSTR, Result, implement};
 
 const CF_HDROP_U16: u16 = 15;
 
-pub type DropDispatchFn = Box<dyn Fn(Vec<WidePath>, WidePath, bool)>;
 pub type ResolveDropFolderFn = Box<dyn Fn(Option<usize>) -> Option<WidePath>>;
+pub type DropEligibilityFn = Box<dyn Fn() -> bool>;
+pub type GatedDropDispatchFn =
+    Box<dyn Fn(Vec<WidePath>, WidePath, bool, Option<IDataObject>) -> bool>;
 
 #[implement(IDropSource)]
 pub struct LcDropSource;
@@ -50,20 +52,23 @@ impl IDropSource_Impl for LcDropSource_Impl {
 #[implement(IDropTarget)]
 pub struct LcDropTarget {
     listview_hwnd: HWND,
+    eligibility_fn: DropEligibilityFn,
     resolve_dest: ResolveDropFolderFn,
-    on_drop: DropDispatchFn,
+    on_drop: GatedDropDispatchFn,
     drag_sources: RefCell<Vec<WidePath>>,
     highlighted_row: RefCell<Option<usize>>,
 }
 
 impl LcDropTarget {
-    pub fn new(
+    pub fn new_gated(
         listview_hwnd: HWND,
+        eligibility_fn: DropEligibilityFn,
         resolve_dest: ResolveDropFolderFn,
-        on_drop: DropDispatchFn,
+        on_drop: GatedDropDispatchFn,
     ) -> Self {
         Self {
             listview_hwnd,
+            eligibility_fn,
             resolve_dest,
             on_drop,
             drag_sources: RefCell::new(Vec::new()),
@@ -104,6 +109,10 @@ impl LcDropTarget {
         pt: &POINTL,
         allowed: DROPEFFECT,
     ) -> (DROPEFFECT, Option<WidePath>) {
+        if !(self.eligibility_fn)() {
+            self.clear_highlight();
+            return (DROPEFFECT_NONE, None);
+        }
         let sources = self.drag_sources.borrow();
         if sources.is_empty() {
             return (DROPEFFECT_NONE, None);
@@ -226,13 +235,18 @@ impl IDropTarget_Impl for LcDropTarget_Impl {
         let allowed = unsafe { *pdweffect };
         let (eff, dest) = self.compute_effect(grfkeystate, pt, allowed);
         let sources = std::mem::take(&mut *self.drag_sources.borrow_mut());
-        unsafe {
-            *pdweffect = eff;
-        }
+        let mut final_eff = eff;
         if eff != DROPEFFECT_NONE
             && let Some(dest_dir) = dest
         {
-            (self.on_drop)(sources, dest_dir, eff == DROPEFFECT_MOVE);
+            let data_obj = pdataobj.as_ref().cloned();
+            let dispatched = (self.on_drop)(sources, dest_dir, eff == DROPEFFECT_MOVE, data_obj);
+            if !dispatched || eff == DROPEFFECT_MOVE {
+                final_eff = DROPEFFECT_NONE;
+            }
+        }
+        unsafe {
+            *pdweffect = final_eff;
         }
         Ok(())
     }

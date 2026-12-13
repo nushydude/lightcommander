@@ -54,6 +54,18 @@ pub enum Command {
     InstallUpdate,
     SetUpdateChannel(UpdateChannel),
     About,
+    OpenFolderPicker,
+    MoveSelectedTo,
+    CopySelectedTo,
+    ReopenClosedTab,
+    DuplicateTab,
+    RememberFolderSort,
+    ResetFolderSort,
+    OpenTerminalHere,
+    CopyRelativePath,
+    OpenWithDialog,
+    ShowInExplorer,
+    ShowLastTransferFiles,
 }
 
 /// Immutable captured target resolved before any dialog or worker dispatch (SPEC §4).
@@ -75,6 +87,10 @@ pub struct CommandEligibility {
     pub can_paste: bool,
     pub can_rename: bool,
     pub can_delete: bool,
+    pub can_drag: bool,
+    pub can_drop: bool,
+    pub can_move_to: bool,
+    pub can_copy_to: bool,
     pub can_open: bool,
     pub can_properties: bool,
     pub can_copy_as_path: bool,
@@ -122,6 +138,10 @@ impl CommandEligibility {
             can_paste: can_mutate && has_clipboard_files,
             can_rename: can_mutate && (sel_count == 1 || (sel_count == 0 && has_focus)),
             can_delete: can_mutate && sel_count > 0,
+            can_drag: can_mutate && sel_count > 0,
+            can_drop: can_mutate,
+            can_move_to: can_mutate && sel_count > 0,
+            can_copy_to: can_mutate && sel_count > 0,
             can_open: has_valid_list_context && has_targets,
             can_properties: has_valid_list_context
                 && is_fs_committed
@@ -151,6 +171,24 @@ pub fn capture_selection(tab: &TabState) -> Option<CapturedSelection> {
         committed_dir: dir.clone(),
         sources,
     })
+}
+
+pub fn capture_eligible_selection(
+    tab: &TabState,
+    mutation_active: bool,
+) -> Option<CapturedSelection> {
+    if mutation_active || tab.pending.is_some() || tab.error.is_some() {
+        return None;
+    }
+    let c = tab.committed.as_ref()?;
+    if !c.snapshot.is_complete || c.snapshot.truncated_reason.is_some() {
+        return None;
+    }
+    let cap = capture_selection(tab)?;
+    if cap.sources.is_empty() {
+        return None;
+    }
+    Some(cap)
 }
 
 #[cfg(test)]
@@ -217,7 +255,7 @@ mod tests {
 
         // Nav error blocks mutation even if committed view remains
         tab.error = Some(NavError {
-            target: loc,
+            target: loc.clone(),
             title: "Err".into(),
             detail: "Denied".into(),
             can_go_back: false,
@@ -225,5 +263,112 @@ mod tests {
         });
         let errored = CommandEligibility::compute(&tab, true, false);
         assert!(!errored.can_delete);
+        assert!(!errored.can_drag);
+        assert!(!errored.can_drop);
+        assert!(!errored.can_move_to);
+        assert!(!errored.can_copy_to);
+    }
+
+    #[test]
+    fn drag_drop_move_copy_and_capture_eligible_selection_gates() {
+        use crate::model::tab::PendingNav;
+        let wp = Arc::new(WidePath::from_str_lossless(r"C:\Temp"));
+        let loc = Location::FsPath(WidePath::from_str_lossless(r"C:\Temp"));
+        let mut snap = DirSnapshot::new(wp);
+        snap.entries.push(EntryRecord {
+            name_offset: 0,
+            name_len: 5,
+            ext_offset: 1,
+            attrs: 0x20,
+            reparse_tag: 0,
+            size: 10,
+            modified_ft: 0,
+        });
+        snap.name_arena.extend("a.txt".encode_utf16());
+        snap.is_complete = true;
+        let snap = Arc::new(snap);
+        let (ordered_indices, stats) = build_projection(&snap, "", true, SortSpec::default());
+        let key = EntryKey::from_slice(&"a.txt".encode_utf16().collect::<Vec<u16>>());
+
+        let mut tab = TabState::new(1, loc.clone(), SortSpec::default(), true);
+        tab.committed = Some(CommittedView {
+            location: loc.clone(),
+            snapshot: Arc::clone(&snap),
+            ordered_indices,
+            base_sorted: None,
+            stats,
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: HashSet::from([key]),
+            focused_key: None,
+            top_anchor_key: None,
+            is_streaming: false,
+            is_dirty: false,
+        });
+
+        let elig = CommandEligibility::compute(&tab, false, false);
+        assert!(elig.can_drag);
+        assert!(elig.can_drop);
+        assert!(elig.can_move_to);
+        assert!(elig.can_copy_to);
+        assert_eq!(
+            capture_eligible_selection(&tab, false)
+                .unwrap()
+                .sources
+                .len(),
+            1
+        );
+
+        // Busy blocks everything
+        let busy = CommandEligibility::compute(&tab, false, true);
+        assert!(!busy.can_drag);
+        assert!(!busy.can_drop);
+        assert!(!busy.can_move_to);
+        assert!(!busy.can_copy_to);
+        assert!(capture_eligible_selection(&tab, true).is_none());
+
+        // Incomplete (streaming) snapshot blocks mutation & eligible capture
+        Arc::make_mut(&mut tab.committed.as_mut().unwrap().snapshot).is_complete = false;
+        let streaming = CommandEligibility::compute(&tab, false, false);
+        assert!(!streaming.can_drag);
+        assert!(!streaming.can_drop);
+        assert!(!streaming.can_move_to);
+        assert!(!streaming.can_copy_to);
+        assert!(capture_eligible_selection(&tab, false).is_none());
+
+        // Truncated snapshot blocks mutation & eligible capture
+        {
+            let s = Arc::make_mut(&mut tab.committed.as_mut().unwrap().snapshot);
+            s.is_complete = true;
+            s.truncated_reason = Some("cap".to_string());
+        }
+        let trunc = CommandEligibility::compute(&tab, false, false);
+        assert!(!trunc.can_drag);
+        assert!(!trunc.can_drop);
+        assert!(capture_eligible_selection(&tab, false).is_none());
+
+        // Clean again, but empty selection allows drop and blocks drag/move_to/copy_to/capture
+        Arc::make_mut(&mut tab.committed.as_mut().unwrap().snapshot).truncated_reason = None;
+        tab.committed.as_mut().unwrap().selected_keys.clear();
+        let no_sel = CommandEligibility::compute(&tab, false, false);
+        assert!(!no_sel.can_drag);
+        assert!(no_sel.can_drop);
+        assert!(!no_sel.can_move_to);
+        assert!(!no_sel.can_copy_to);
+        assert!(capture_eligible_selection(&tab, false).is_none());
+
+        // Pending blocks drop and capture even when committed is clean
+        tab.pending = Some(PendingNav {
+            generation: 1,
+            target: loc,
+            reveal_key: None,
+            is_history_move: None,
+            show_overlay: false,
+            focus_was_in_list: false,
+        });
+        let pend = CommandEligibility::compute(&tab, false, false);
+        assert!(!pend.can_drop);
+        assert!(capture_eligible_selection(&tab, false).is_none());
     }
 }
