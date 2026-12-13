@@ -150,6 +150,7 @@ const WM_APP_UPDATE_INSTALLED: u32 = WM_APP + 17;
 const WM_APP_DRAIN_DEFERRED: u32 = WM_APP + 18;
 const WM_APP_JUMPLIST: u32 = WM_APP + 19;
 const WM_APP_UNPIN: u32 = WM_APP + 20;
+const WM_APP_SAVE_SETTINGS: u32 = WM_APP + 21;
 
 const MAX_RECENT_DESTINATIONS: usize = 32;
 
@@ -482,6 +483,7 @@ struct WindowInner {
     settings: Settings,
     settings_path: PathBuf,
     dirty_settings: DirtyFields,
+    settings_save_posted: bool,
     cut_paths: HashSet<Vec<u16>>,
     suppress_edit_change: bool,
     bench_actions: Vec<String>,
@@ -726,6 +728,7 @@ impl AppWindow {
             settings,
             settings_path: loaded.path,
             dirty_settings: DirtyFields::default(),
+            settings_save_posted: false,
             cut_paths: HashSet::new(),
             suppress_edit_change: false,
             bench_actions: opts.bench_actions,
@@ -1127,6 +1130,7 @@ impl AppWindow {
             inner.settings.nav_pane_width_dip =
                 (inner.settings.nav_pane_width_dip + delta_dip).clamp(150, 460);
             inner.dirty_settings.nav_pane_width_dip = true;
+            inner.request_settings_save();
             inner.layout_children();
         }
         flush_win_sync(&self.state);
@@ -1269,12 +1273,17 @@ impl AppWindow {
     }
 
     pub fn shutdown(&self) {
-        let (jobs, ops_sta) = {
+        let (jobs, ops_sta, snapshot) = {
             let mut inner = self.state.borrow_mut();
             inner.watcher.take();
-            inner.save_placement_and_settings();
-            (Rc::clone(&inner.jobs), inner.ops_sta.clone())
+            inner.settings_save_posted = false;
+            inner.capture_window_placement();
+            let snapshot = settings_snapshot(&inner);
+            (Rc::clone(&inner.jobs), inner.ops_sta.clone(), snapshot)
         };
+        if let Some((path, settings, dirty)) = snapshot {
+            let _ = save_settings_merged(&path, &settings, dirty);
+        }
         jobs.shutdown();
         if let Some(ops) = ops_sta {
             ops.shutdown();
@@ -1869,6 +1878,7 @@ impl WindowInner {
         self.dirty_settings.pins = true;
         let pins = self.settings.pins.clone();
         self.treeview.set_pins(&pins);
+        self.request_settings_save();
         self.schedule_jump_list(true);
     }
 
@@ -1922,7 +1932,7 @@ impl WindowInner {
         let pins = self.settings.pins.clone();
         self.treeview.set_pins(&pins);
         self.pending_sync.repaint_tv = true;
-        let _ = save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings);
+        self.request_settings_save();
     }
 
     fn request_visible_thumbnails(&mut self) {
@@ -3314,14 +3324,7 @@ impl WindowInner {
                 self.settings.search_use_everything_index =
                     !self.settings.search_use_everything_index;
                 self.dirty_settings.search_use_everything_index = true;
-                let _ = save_settings_merged(
-                    &self.settings_path,
-                    &self.settings,
-                    DirtyFields {
-                        search_use_everything_index: true,
-                        ..Default::default()
-                    },
-                );
+                self.request_settings_save();
                 let should_rerun = self.active_tab().search_subfolders
                     && !self.active_tab().saved_filter.trim().is_empty();
                 if should_rerun {
@@ -3382,6 +3385,7 @@ impl WindowInner {
                 } else {
                     self.settings.nav_pane_visible = !self.settings.nav_pane_visible;
                     self.dirty_settings.nav_pane_visible = true;
+                    self.request_settings_save();
                     self.layout_children();
                     if self.settings.nav_pane_visible {
                         self.pending_sync.focus_target = Some(self.treeview.hwnd);
@@ -3392,12 +3396,14 @@ impl WindowInner {
             Command::ToggleNavPane => {
                 self.settings.nav_pane_visible = !self.settings.nav_pane_visible;
                 self.dirty_settings.nav_pane_visible = true;
+                self.request_settings_save();
                 self.layout_children();
                 self.pending_sync.repaint_main = true;
             }
             Command::ToggleHidden => {
                 self.settings.show_hidden = !self.settings.show_hidden;
                 self.dirty_settings.show_hidden = true;
+                self.request_settings_save();
                 let sh = self.settings.show_hidden;
                 let rerun_search = {
                     let tab = self.active_tab_mut();
@@ -3432,6 +3438,7 @@ impl WindowInner {
             Command::ToggleCompactRows => {
                 self.settings.compact_rows = !self.settings.compact_rows;
                 self.dirty_settings.compact_rows = true;
+                self.request_settings_save();
                 let compact = self.settings.compact_rows;
                 self.dpi = DpiMetrics::from_dpi(self.dpi.dpi, compact, false);
                 self.listview
@@ -3443,6 +3450,7 @@ impl WindowInner {
                 if self.settings.view_mode != mode {
                     self.settings.view_mode = mode;
                     self.dirty_settings.view_mode = true;
+                    self.request_settings_save();
                     let dpi = self.dpi.dpi;
                     self.listview.set_view_mode(mode, dpi);
                     self.pending_sync.repaint_lv = true;
@@ -3496,6 +3504,7 @@ impl WindowInner {
                         self.settings.default_sort = sort;
                         self.dirty_settings.default_sort = true;
                     }
+                    self.request_settings_save();
                 }
             }
             Command::OpenSortMenu => self.prepare_sort_menu(),
@@ -3554,11 +3563,7 @@ impl WindowInner {
                     self.available_update = None;
                     self.status_banner_notice =
                         Some(format!("Switched to {} update channel", channel.label()));
-                    let _ = save_settings_merged(
-                        &self.settings_path,
-                        &self.settings,
-                        self.dirty_settings,
-                    );
+                    self.request_settings_save();
                     self.layout_children();
                     unsafe {
                         let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -4495,7 +4500,7 @@ impl WindowInner {
         let pins = self.settings.pins.clone();
         self.treeview.set_pins(&pins);
         self.pending_sync.repaint_tv = true;
-        let _ = save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings);
+        self.request_settings_save();
         self.schedule_jump_list(true);
     }
 
@@ -4774,7 +4779,7 @@ impl WindowInner {
         self.pending_sync.repaint_main = true;
     }
 
-    fn handle_update_install_events(&mut self) {
+    fn handle_update_install_events(&mut self) -> Option<std::path::PathBuf> {
         let items: Vec<Result<PathBuf, String>> = self
             .install_events
             .lock()
@@ -4783,25 +4788,7 @@ impl WindowInner {
         for res in items {
             self.installing_update = false;
             match res {
-                Ok(exe) => {
-                    self.save_placement_and_settings();
-                    match update::relaunch(&exe) {
-                        Ok(()) => {
-                            unsafe {
-                                let _ =
-                                    PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                            }
-                            return;
-                        }
-                        Err(err) => {
-                            self.status_banner_notice = None;
-                            self.deferred_ui = Some(DeferredUiAction::MessageError {
-                                title: "Update failed".to_string(),
-                                msg: err,
-                            });
-                        }
-                    }
-                }
+                Ok(exe) => return Some(exe),
                 Err(err) => {
                     self.status_banner_notice = None;
                     self.deferred_ui = Some(DeferredUiAction::MessageError {
@@ -4813,6 +4800,7 @@ impl WindowInner {
             self.layout_children();
             self.pending_sync.repaint_main = true;
         }
+        None
     }
 
     fn open_properties(&mut self) {
@@ -5010,7 +4998,7 @@ impl WindowInner {
                 Some(format!("Remembered sort for \"{}\".", wp.display_name()));
         }
         self.dirty_settings.folder_sorts = true;
-        let _ = save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings);
+        self.request_settings_save();
         self.pending_sync.repaint_main = true;
     }
 
@@ -5020,7 +5008,7 @@ impl WindowInner {
         };
         clear_folder_sort(&mut self.settings, &wp);
         self.dirty_settings.folder_sorts = true;
-        let _ = save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings);
+        self.request_settings_save();
         let def_sort = self.settings.default_sort;
         let tab = self.active_tab_mut();
         tab.saved_sort = def_sort;
@@ -5468,6 +5456,7 @@ impl WindowInner {
                 self.settings.default_sort = sort;
                 self.dirty_settings.default_sort = true;
             }
+            self.request_settings_save();
         }
     }
 
@@ -6763,16 +6752,18 @@ impl WindowInner {
         }
     }
 
-    fn save_placement_and_settings(&mut self) {
-        if self.bench_exit_after_settled_ms.is_some() {
+    fn request_settings_save(&mut self) {
+        if self.bench_exit_after_settled_ms.is_some()
+            || self.settings_save_posted
+            || !self.dirty_settings.any()
+        {
             return;
         }
-        self.capture_window_placement();
-        if let Err(err) =
-            save_settings_merged(&self.settings_path, &self.settings, self.dirty_settings)
-            && self.status_banner_notice.is_none()
-        {
-            self.status_banner_notice = Some(err);
+        let posted = unsafe {
+            PostMessageW(Some(self.hwnd), WM_APP_SAVE_SETTINGS, WPARAM(0), LPARAM(0)).is_ok()
+        };
+        if posted {
+            self.settings_save_posted = true;
         }
     }
 
@@ -7536,11 +7527,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     inner.dirty_settings.everything = true;
                     inner.everything_available = None;
                     inner.companion_icons.invalidate(AppIconSlot::Everything);
-                    let _ = save_settings_merged(
-                        &inner.settings_path,
-                        &inner.settings,
-                        inner.dirty_settings,
-                    );
+                    inner.request_settings_save();
                 }
             }
             DeferredUiAction::PickCompanionExe(app) => {
@@ -7564,11 +7551,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         }
                     }
                     inner.dirty_settings.companions = true;
-                    let _ = save_settings_merged(
-                        &inner.settings_path,
-                        &inner.settings,
-                        inner.dirty_settings,
-                    );
+                    inner.request_settings_save();
                 }
             }
             DeferredUiAction::ShowProperties(path) => {
@@ -7810,11 +7793,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     inner.settings.open_external_in_existing_window =
                         res.open_external_in_existing_window;
                     inner.dirty_settings.default_explorer = true;
-                    let _ = save_settings_merged(
-                        &inner.settings_path,
-                        &inner.settings,
-                        inner.dirty_settings,
-                    );
+                    inner.request_settings_save();
                 }
                 if let Some(msg) = res.status_notice {
                     inner.status_banner_notice = Some(msg);
@@ -7847,7 +7826,16 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 drop(_guard);
                 if res == IDYES {
                     let mut inner = state.borrow_mut();
-                    if !inner.eject_busy {
+                    let allowed = inner
+                        .drives
+                        .iter()
+                        .any(|drive| same_drive_letter(&root, &drive.root) && eject_allowed(drive));
+                    if !allowed {
+                        inner.status_banner_notice =
+                            Some("That drive can no longer be ejected.".to_string());
+                        inner.layout_children();
+                        inner.pending_sync.repaint_main = true;
+                    } else if !inner.eject_busy {
                         inner.eject_busy = true;
                         inner.jobs.spawn_eject(root);
                     }
@@ -7855,6 +7843,45 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             }
         }
         flush_win_sync(state);
+    }
+}
+
+fn settings_snapshot(inner: &WindowInner) -> Option<(PathBuf, Settings, DirtyFields)> {
+    if inner.bench_exit_after_settled_ms.is_some() || !inner.dirty_settings.any() {
+        None
+    } else {
+        Some((
+            inner.settings_path.clone(),
+            inner.settings.clone(),
+            inner.dirty_settings,
+        ))
+    }
+}
+
+fn flush_settings_outside(state: &Rc<RefCell<WindowInner>>) {
+    let snapshot = {
+        let inner = state.borrow();
+        settings_snapshot(&inner)
+    };
+    let Some((path, settings, dirty)) = snapshot else {
+        return;
+    };
+    match save_settings_merged(&path, &settings, dirty) {
+        Ok(()) => {
+            let mut inner = state.borrow_mut();
+            inner.dirty_settings.clear_written(dirty);
+            if inner.dirty_settings.any() {
+                inner.request_settings_save();
+            }
+        }
+        Err(err) => {
+            let mut inner = state.borrow_mut();
+            if inner.status_banner_notice.is_none() {
+                inner.status_banner_notice = Some(err);
+                inner.layout_children();
+                inner.pending_sync.repaint_main = true;
+            }
+        }
     }
 }
 
@@ -8114,6 +8141,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 let mut inner = state.borrow_mut();
                 if inner.dragging_splitter {
                     inner.dragging_splitter = false;
+                    inner.request_settings_save();
                     release = true;
                 } else if let Some(drag) = inner.tab_drag.take() {
                     release = true;
@@ -8782,8 +8810,35 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             return LRESULT(0);
         }
         WM_APP_UPDATE_INSTALLED => {
-            state.borrow_mut().handle_update_install_events();
+            let relaunch_exe = state.borrow_mut().handle_update_install_events();
+            if let Some(exe) = relaunch_exe {
+                {
+                    let mut inner = state.borrow_mut();
+                    inner.capture_window_placement();
+                    inner.settings_save_posted = false;
+                }
+                flush_settings_outside(&state);
+                match update::relaunch(&exe) {
+                    Ok(()) => unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    },
+                    Err(err) => {
+                        let mut inner = state.borrow_mut();
+                        inner.status_banner_notice = None;
+                        inner.deferred_ui = Some(DeferredUiAction::MessageError {
+                            title: "Update failed".to_string(),
+                            msg: err,
+                        });
+                    }
+                }
+            }
             drain_deferred_ui(&state);
+            return LRESULT(0);
+        }
+        WM_APP_SAVE_SETTINGS => {
+            state.borrow_mut().settings_save_posted = false;
+            flush_settings_outside(&state);
+            flush_win_sync(&state);
             return LRESULT(0);
         }
         WM_CLOSE => {
@@ -8792,7 +8847,12 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 drain_deferred_ui(&state);
                 return LRESULT(0);
             }
-            state.borrow_mut().save_placement_and_settings();
+            {
+                let mut inner = state.borrow_mut();
+                inner.capture_window_placement();
+                inner.settings_save_posted = false;
+            }
+            flush_settings_outside(&state);
         }
         WM_DESTROY => {
             let (lv_hwnd, drop_reg, clip_reg, transfer_win) = {

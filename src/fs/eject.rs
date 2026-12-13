@@ -1,4 +1,8 @@
-use crate::fs::drives::{drive_letter, system_drive_letter};
+#[cfg(test)]
+use crate::fs::drives::DRIVE_REMOTE;
+use crate::fs::drives::{
+    DRIVE_FIXED, DRIVE_REMOVABLE, drive_letter, system_drive_letter, volume_is_usb,
+};
 use crate::model::location::WidePath;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_Status, CM_Get_Parent, CM_Request_Device_EjectW, CR_REMOVE_VETOED, CR_SUCCESS,
@@ -9,7 +13,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    GetDriveTypeW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -17,6 +21,26 @@ use windows::Win32::System::Ioctl::{
     IOCTL_STORAGE_EJECT_MEDIA, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
 };
 use windows::core::PCWSTR;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EjectRoute {
+    /// Removable media. A failed non-veto PnP request may use the volume eject IOCTLs.
+    Removable,
+    /// Fixed USB disk. PnP eject only; never lock or dismount the volume.
+    PnpOnly,
+}
+
+/// Decide whether a volume may be ejected from its drive type and bus.
+/// The system drive is refused by the caller before this runs.
+pub(crate) fn classify_eject(drive_type: u32, is_usb: bool) -> Result<EjectRoute, &'static str> {
+    if drive_type == DRIVE_REMOVABLE {
+        Ok(EjectRoute::Removable)
+    } else if drive_type == DRIVE_FIXED && is_usb {
+        Ok(EjectRoute::PnpOnly)
+    } else {
+        Err("That drive cannot be ejected.")
+    }
+}
 
 /// Ask Windows to safely remove a removable or USB volume.
 /// Runs blocking device IOCTL and PnP calls. Callers must not be the UI thread.
@@ -27,14 +51,25 @@ pub fn eject_drive_root(root: &WidePath) -> Result<(), String> {
     if system_drive_letter() == Some(letter) {
         return Err("The system drive cannot be ejected.".to_string());
     }
+    let drive_type = drive_type_of(letter);
+    let usb = drive_type == DRIVE_FIXED && volume_is_usb(root);
+    let route = classify_eject(drive_type, usb).map_err(str::to_string)?;
     if let Some(dev) = disk_devinst_for_letter(letter) {
         match request_eject(dev) {
             Ok(()) => return Ok(()),
-            Err(err) if err.veto => return Err(err.message),
+            Err(err) if err.veto || route == EjectRoute::PnpOnly => return Err(err.message),
             Err(_) => {}
         }
     }
-    eject_via_ioctl(letter)
+    match route {
+        EjectRoute::Removable => eject_via_ioctl(letter),
+        EjectRoute::PnpOnly => Err("Windows could not find the device to eject.".to_string()),
+    }
+}
+
+fn drive_type_of(letter: char) -> u32 {
+    let path: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+    unsafe { GetDriveTypeW(PCWSTR(path.as_ptr())) }
 }
 
 struct EjectError {
@@ -297,5 +332,20 @@ mod tests {
         let root = WidePath::from_str_lossless(&format!("{letter}:\\"));
         let err = eject_drive_root(&root).unwrap_err();
         assert!(err.contains("system drive"));
+    }
+
+    #[test]
+    fn fixed_non_usb_is_refused_before_any_dismount() {
+        let err = classify_eject(DRIVE_FIXED, false).unwrap_err();
+        assert!(err.contains("cannot be ejected"));
+        assert!(classify_eject(DRIVE_REMOTE, true).is_err());
+        assert_eq!(
+            classify_eject(DRIVE_REMOVABLE, false).unwrap(),
+            EjectRoute::Removable
+        );
+        assert_eq!(
+            classify_eject(DRIVE_FIXED, true).unwrap(),
+            EjectRoute::PnpOnly
+        );
     }
 }

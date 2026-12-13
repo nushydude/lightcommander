@@ -170,6 +170,55 @@ impl DirtyFields {
             || self.default_explorer
             || self.search_use_everything_index
     }
+
+    /// Drop bits that a successful save already wrote. Bits set after that snapshot stay dirty.
+    pub fn clear_written(&mut self, written: DirtyFields) {
+        if written.placement {
+            self.placement = false;
+        }
+        if written.pins {
+            self.pins = false;
+        }
+        if written.nav_pane_visible {
+            self.nav_pane_visible = false;
+        }
+        if written.nav_pane_width_dip {
+            self.nav_pane_width_dip = false;
+        }
+        if written.compact_rows {
+            self.compact_rows = false;
+        }
+        if written.view_mode {
+            self.view_mode = false;
+        }
+        if written.show_hidden {
+            self.show_hidden = false;
+        }
+        if written.col_widths_dip {
+            self.col_widths_dip = false;
+        }
+        if written.default_sort {
+            self.default_sort = false;
+        }
+        if written.folder_sorts {
+            self.folder_sorts = false;
+        }
+        if written.everything {
+            self.everything = false;
+        }
+        if written.companions {
+            self.companions = false;
+        }
+        if written.update_channel {
+            self.update_channel = false;
+        }
+        if written.default_explorer {
+            self.default_explorer = false;
+        }
+        if written.search_use_everything_index {
+            self.search_use_everything_index = false;
+        }
+    }
 }
 
 pub struct LoadedSettings {
@@ -283,7 +332,9 @@ pub fn save_settings_merged(
     if !dirty.any() {
         return Ok(());
     }
-    let _lock = acquire_settings_mutex();
+    let _lock = acquire_settings_mutex().ok_or_else(|| {
+        "Another LightCommander window is saving settings. Try again.".to_string()
+    })?;
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -292,21 +343,24 @@ pub fn save_settings_merged(
     }
 
     // Re-read existing valid settings on disk before merging so concurrent windows don't clobber each other.
-    // Do NOT overwrite an unreadable or malformed file if we couldn't parse it—unless user explicitly changed settings;
-    // preserve corrupt copy first if malformed!
+    // A file over the cap is left untouched. A malformed file is preserved as .corrupt before defaults are used.
     let mut base = if path.exists() {
-        match fs::metadata(path) {
-            Ok(m) if m.len() <= MAX_SETTINGS_BYTES => match fs::read_to_string(path) {
-                Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
-                    Ok(parsed) => parsed,
-                    Err(_) => {
-                        preserve_corrupt_file(path);
-                        Settings::default()
-                    }
-                },
-                Err(e) => return Err(format!("Cannot read settings for merge: {e}")),
+        let meta =
+            fs::metadata(path).map_err(|e| format!("Cannot read settings for merge: {e}"))?;
+        if meta.len() > MAX_SETTINGS_BYTES {
+            return Err(
+                "Settings file exceeded the size limit; left the file unchanged.".to_string(),
+            );
+        }
+        match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    preserve_corrupt_file(path);
+                    Settings::default()
+                }
             },
-            _ => Settings::default(),
+            Err(e) => return Err(format!("Cannot read settings for merge: {e}")),
         }
     } else {
         Settings::default()
@@ -365,6 +419,9 @@ pub fn save_settings_merged(
     }
 
     let json = serde_json::to_string_pretty(&base).map_err(|e| e.to_string())?;
+    if json.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err("Settings would exceed the size limit; left the file unchanged.".to_string());
+    }
     let tmp_path = path.with_file_name(format!("settings.json.tmp.{}", std::process::id()));
     {
         let mut f =
@@ -604,6 +661,96 @@ mod tests {
         let reloaded = load_settings(Some(p));
         assert_eq!(reloaded.settings.folder_sorts, settings.folder_sorts);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_settings_file_is_left_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-set-big-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let mut big = vec![b'x'; (MAX_SETTINGS_BYTES as usize) + 64];
+        big[0] = b'{';
+        fs::write(&p, &big).unwrap();
+        let err = save_settings_merged(
+            &p,
+            &Settings {
+                pins: vec![PinEntry {
+                    label: "Desktop".to_string(),
+                    path: r"C:\Users\Desktop".to_string(),
+                }],
+                ..Settings::default()
+            },
+            DirtyFields {
+                pins: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("size limit"));
+        assert_eq!(fs::read(&p).unwrap(), big);
+        assert!(!p.with_extension("json.corrupt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placement_save_keeps_pins_written_by_another_window() {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-set-pins-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let with_pin = Settings {
+            pins: vec![PinEntry {
+                label: "Photos".to_string(),
+                path: r"D:\Photos".to_string(),
+            }],
+            pins_seeded: true,
+            ..Settings::default()
+        };
+        save_settings_merged(
+            &p,
+            &with_pin,
+            DirtyFields {
+                pins: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut dirty = DirtyFields {
+            pins: true,
+            placement: true,
+            ..Default::default()
+        };
+        dirty.clear_written(DirtyFields {
+            pins: true,
+            ..Default::default()
+        });
+        assert!(!dirty.pins);
+        assert!(dirty.placement);
+
+        let other_window = Settings {
+            placement: WindowPlacementSettings {
+                x: 12,
+                y: 24,
+                width: 800,
+                height: 600,
+                maximized: false,
+            },
+            pins: Vec::new(),
+            ..Settings::default()
+        };
+        save_settings_merged(&p, &other_window, dirty).unwrap();
+        let loaded = load_settings(Some(p));
+        assert_eq!(loaded.settings.pins, with_pin.pins);
+        assert_eq!(loaded.settings.placement.x, 12);
         let _ = fs::remove_dir_all(&dir);
     }
 }

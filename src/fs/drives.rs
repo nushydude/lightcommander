@@ -346,21 +346,23 @@ pub fn merge_drive_lists(previous: &[DriveInfo], incoming: &[DriveInfo]) -> Vec<
 
 fn merge_drive(prev: &DriveInfo, inc: &DriveInfo) -> DriveInfo {
     let mut out = inc.clone();
-    if !inc.probed_label && prev.probed_label {
+    // A new device on the same letter must not inherit the previous volume's eject flag.
+    let same_kind = prev.drive_type == inc.drive_type;
+    if same_kind && !inc.probed_label && prev.probed_label {
         out.volume_name = prev.volume_name.clone();
         out.probed_label = true;
     }
-    if !inc.probed_space && prev.probed_space {
+    if same_kind && !inc.probed_space && prev.probed_space {
         out.free_bytes = prev.free_bytes;
         out.total_bytes = prev.total_bytes;
         out.probed_space = true;
     }
-    if !inc.probed_bus && prev.probed_bus {
+    if same_kind && !inc.probed_bus && prev.probed_bus {
         out.ejectable = prev.ejectable;
         out.probed_bus = true;
         out.is_system = prev.is_system || inc.is_system;
     }
-    if inc.is_system || prev.is_system {
+    if inc.is_system || (same_kind && prev.is_system) {
         out.is_system = true;
         out.ejectable = false;
     }
@@ -411,7 +413,7 @@ fn read_space(root: &WidePath) -> Option<(u64, u64)> {
     }
 }
 
-fn volume_is_usb(root: &WidePath) -> bool {
+pub(crate) fn volume_is_usb(root: &WidePath) -> bool {
     let Some(letter) = drive_letter(root) else {
         return false;
     };
@@ -586,6 +588,26 @@ mod tests {
         assert_eq!(merged[0].free_bytes, Some(10));
         assert_eq!(merged[0].total_bytes, Some(20));
         assert!(merged[0].ejectable);
+    }
+
+    #[test]
+    fn merge_drops_ejectable_when_the_letter_changes_drive_type() {
+        let prev = drive(
+            'E',
+            DRIVE_REMOVABLE,
+            "Stick",
+            Some(1),
+            Some(2),
+            true,
+            true,
+            false,
+        );
+        let fast = drive('E', DRIVE_FIXED, "Data", None, None, false, false, false);
+        let merged = merge_drive_lists(&[prev], &[fast]);
+        assert!(!merged[0].ejectable);
+        assert!(!merged[0].probed_bus);
+        assert_eq!(merged[0].volume_name, "Data");
+        assert!(merged[0].free_bytes.is_none());
     }
 
     #[test]
