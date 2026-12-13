@@ -46,6 +46,7 @@ struct CachedRowDisplay {
     date_z: Vec<u16>,
     type_z: Vec<u16>,
     size_z: Vec<u16>,
+    folder_z: Vec<u16>,
     icon_idx: i32,
 }
 
@@ -57,8 +58,8 @@ pub struct ListViewController {
     file_icon_idx: i32,
     cell_cache: HashMap<usize, CachedRowDisplay>,
     cache_rev: u64,
-    pub col_widths: [i32; 4],
-    pub visible_cols: [bool; 4],
+    pub col_widths: [i32; 5],
+    pub visible_cols: [bool; 5],
     pub row_height: i32,
     pub slot_w: i32,
     pub icon_size: i32,
@@ -116,8 +117,8 @@ impl ListViewController {
             file_icon_idx: 1,
             cell_cache: HashMap::with_capacity(256),
             cache_rev: 0,
-            col_widths: [320, 190, 175, 110],
-            visible_cols: [true; 4],
+            col_widths: [320, 190, 175, 110, 0],
+            visible_cols: [true, true, true, true, false],
             row_height,
             slot_w: 18,
             icon_size: 16,
@@ -136,6 +137,7 @@ impl ListViewController {
             ("Date modified", LVCFMT_LEFT, scale(190)),
             ("Type", LVCFMT_LEFT, scale(175)),
             ("Size", LVCFMT_RIGHT, scale(110)),
+            ("Folder", LVCFMT_LEFT, 0),
         ];
         for (idx, (title, fmt, width)) in specs.iter().enumerate() {
             let mut title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
@@ -267,20 +269,31 @@ impl ListViewController {
         total_width_px: i32,
         dip_width: i32,
         dpi: u32,
-    ) -> [i32; 4] {
+        show_folder_col: bool,
+    ) -> [i32; 5] {
         let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
-        let show_type = dip_width >= 680;
-        let show_size = dip_width >= 560;
-        let show_date = dip_width >= 480;
+        let show_type = dip_width >= if show_folder_col { 820 } else { 680 };
+        let show_size = dip_width >= if show_folder_col { 640 } else { 560 };
+        let show_date = dip_width >= if show_folder_col { 520 } else { 480 };
 
         let date_w = if show_date { scale(170) } else { 0 };
         let type_w = if show_type { scale(155) } else { 0 };
         let size_w = if show_size { scale(95) } else { 0 };
+        let folder_w = if show_folder_col {
+            if dip_width >= 480 {
+                scale(200)
+            } else {
+                scale(120)
+            }
+        } else {
+            0
+        };
         let scroll_reserve = scale(22);
-        let name_w = (total_width_px - date_w - type_w - size_w - scroll_reserve).max(scale(180));
+        let name_w =
+            (total_width_px - date_w - type_w - size_w - folder_w - scroll_reserve).max(scale(160));
 
-        self.visible_cols = [true, show_date, show_type, show_size];
-        self.col_widths = [name_w, date_w, type_w, size_w];
+        self.visible_cols = [true, show_date, show_type, show_size, show_folder_col];
+        self.col_widths = [name_w, date_w, type_w, size_w, folder_w];
         self.col_widths
     }
 
@@ -420,6 +433,7 @@ impl ListViewController {
                 1 => &cached.date_z,
                 2 => &cached.type_z,
                 3 => &cached.size_z,
+                4 => &cached.folder_z,
                 _ => return,
             };
             let max_chars = disp.item.cchTextMax.max(0) as usize;
@@ -485,9 +499,9 @@ impl ListViewController {
             let is_cut = if !cut_paths.is_empty()
                 && let Some(v) = view
                 && let Some(ei) = v.entry_index_at_row(row)
-                && let Location::FsPath(ref parent) = v.location
+                && matches!(v.location, Location::FsPath(_))
             {
-                let full_z = parent.join_child_z(v.snapshot.name_slice(ei));
+                let full_z = v.snapshot.entry_full_path(ei).to_wide_z();
                 cut_paths.contains(&full_z)
             } else {
                 false
@@ -605,8 +619,8 @@ impl ListViewController {
         } else if rec.is_dir() {
             let is_custom_dir =
                 (rec.attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0;
-            if is_custom_dir && let Location::FsPath(ref parent) = view.location {
-                let full_path = parent.join_child(name_u16).to_string_lossy();
+            if is_custom_dir && matches!(view.location, Location::FsPath(_)) {
+                let full_path = view.snapshot.entry_full_path(ei).to_string_lossy();
                 let cache_key = format!("path:{}", full_path.to_ascii_lowercase());
                 if let Some((tname, _)) = icon_cache.get(&cache_key, dpi) {
                     let icon_i = self
@@ -640,9 +654,9 @@ impl ListViewController {
             let ext_u16 = view.snapshot.ext_slice(ei);
             let ext_lower = String::from_utf16_lossy(ext_u16).to_ascii_lowercase();
             let (lookup_key, real_path) = if is_per_file_icon_ext(&ext_lower)
-                && let Location::FsPath(ref parent) = view.location
+                && matches!(view.location, Location::FsPath(_))
             {
-                let full_path = parent.join_child(name_u16).to_string_lossy();
+                let full_path = view.snapshot.entry_full_path(ei).to_string_lossy();
                 (
                     format!("path:{}", full_path.to_ascii_lowercase()),
                     Some(full_path),
@@ -684,6 +698,11 @@ impl ListViewController {
             format_size_kb_z(rec.size)
         };
 
+        let rel_u16 = view.snapshot.entry_rel_dir(ei);
+        let mut folder_z = Vec::with_capacity(rel_u16.len() + 1);
+        folder_z.extend_from_slice(rel_u16);
+        folder_z.push(0);
+
         self.cell_cache.insert(
             row,
             CachedRowDisplay {
@@ -691,6 +710,7 @@ impl ListViewController {
                 date_z,
                 type_z,
                 size_z,
+                folder_z,
                 icon_idx,
             },
         );
@@ -951,12 +971,13 @@ pub fn apply_sort_header(hwnd: HWND, sort: SortSpec) {
         SortColumn::DateModified => 1,
         SortColumn::Type => 2,
         SortColumn::Size => 3,
+        SortColumn::Folder => 4,
     };
     let arrow = match sort.direction {
         SortDirection::Ascending => HDF_SORTUP,
         SortDirection::Descending => HDF_SORTDOWN,
     };
-    for col in 0..4i32 {
+    for col in 0..5i32 {
         let mut item = HDITEMW {
             mask: HDI_FORMAT,
             ..Default::default()
@@ -984,7 +1005,7 @@ pub fn apply_sort_header(hwnd: HWND, sort: SortSpec) {
     }
 }
 
-pub fn apply_column_widths(hwnd: HWND, widths: &[i32; 4]) {
+pub fn apply_column_widths(hwnd: HWND, widths: &[i32; 5]) {
     for (idx, w) in widths.iter().enumerate() {
         unsafe {
             SendMessageW(

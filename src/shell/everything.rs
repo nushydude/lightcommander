@@ -38,12 +38,12 @@ pub fn default_installed_everything() -> Option<PathBuf> {
         CoTaskMemFree(Some(pwstr.0 as *const _));
         PathBuf::from(wp.to_os_string())
     };
-    let candidate = pf.join("Everything").join("Everything.exe");
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
-    }
+    let candidates = [
+        pf.join("Everything").join("Everything.exe"),
+        pf.join("Everything 1.5a").join("Everything64.exe"),
+        pf.join("Everything 1.5a").join("Everything.exe"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// Quote a single Windows command-line argument according to MSVCRT / CommandLineToArgvW rules,

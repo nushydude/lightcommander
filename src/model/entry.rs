@@ -1,4 +1,5 @@
 use crate::model::location::WidePath;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const FILE_ATTR_DIRECTORY: u32 = 0x10;
@@ -77,11 +78,137 @@ impl Default for StorageLimits {
     }
 }
 
+/// Interned relative parent-directory table for recursive search snapshots.
+/// `dir_id == 0` always represents `""` (direct child of the search root).
+#[derive(Clone, Debug)]
+pub struct RelDirTable {
+    dir_arena: Vec<u16>,
+    dir_spans: Vec<(u32, u32)>,
+    lookup: HashMap<Box<[u16]>, u32>,
+    entry_dir_ids: Vec<u32>,
+}
+
+impl RelDirTable {
+    pub fn new() -> Self {
+        Self {
+            dir_arena: Vec::new(),
+            dir_spans: vec![(0, 0)],
+            lookup: HashMap::new(),
+            entry_dir_ids: Vec::new(),
+        }
+    }
+
+    /// Intern a relative directory slice (without leading/trailing `\`) and return its `dir_id`.
+    /// Empty slices always map to `0`.
+    pub fn intern(&mut self, rel_dir: &[u16]) -> u32 {
+        let trimmed = trim_backslashes_u16(rel_dir);
+        if trimmed.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.lookup.get(trimmed) {
+            return id;
+        }
+        let Ok(off) = u32::try_from(self.dir_arena.len()) else {
+            return 0;
+        };
+        let Ok(len) = u32::try_from(trimmed.len()) else {
+            return 0;
+        };
+        let Ok(id) = u32::try_from(self.dir_spans.len()) else {
+            return 0;
+        };
+        self.dir_arena.extend_from_slice(trimmed);
+        self.dir_spans.push((off, len));
+        self.lookup.insert(trimmed.into(), id);
+        id
+    }
+
+    pub fn push_entry_dir(&mut self, dir_id: u32) {
+        self.entry_dir_ids.push(dir_id);
+    }
+
+    pub fn ensure_entry_len(&mut self, len: usize) {
+        if self.entry_dir_ids.len() < len {
+            self.entry_dir_ids.resize(len, 0);
+        }
+    }
+
+    pub fn dir_slice(&self, dir_id: u32) -> &[u16] {
+        let Some(&(off, len)) = self.dir_spans.get(dir_id as usize) else {
+            return &[];
+        };
+        let start = off as usize;
+        let end = start.saturating_add(len as usize);
+        if end <= self.dir_arena.len() {
+            &self.dir_arena[start..end]
+        } else {
+            &[]
+        }
+    }
+
+    pub fn entry_dir_slice(&self, entry_idx: usize) -> &[u16] {
+        let Some(&dir_id) = self.entry_dir_ids.get(entry_idx) else {
+            return &[];
+        };
+        if dir_id == 0 {
+            return &[];
+        }
+        self.dir_slice(dir_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn unique_dir_count(&self) -> usize {
+        self.dir_spans.len()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        let arena = self.dir_arena.capacity().saturating_mul(2);
+        let spans = self.dir_spans.capacity().saturating_mul(8);
+        let ids = self.entry_dir_ids.capacity().saturating_mul(4);
+        let lookup_overhead = self
+            .lookup
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Box<[u16]>, u32)>())
+            .saturating_add(self.dir_arena.len().saturating_mul(2));
+        arena
+            .saturating_add(spans)
+            .saturating_add(ids)
+            .saturating_add(lookup_overhead)
+    }
+}
+
+impl Default for RelDirTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn trim_backslashes_u16(mut s: &[u16]) -> &[u16] {
+    let slash = b'\\' as u16;
+    while let Some(&first) = s.first() {
+        if first == slash {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last == slash {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 #[derive(Clone, Debug)]
 pub struct DirSnapshot {
     pub parent: Arc<WidePath>,
     pub name_arena: Vec<u16>,
     pub entries: Vec<EntryRecord>,
+    pub rel_dirs: Option<RelDirTable>,
     pub is_complete: bool,
     pub truncated_reason: Option<String>,
 }
@@ -92,13 +219,34 @@ impl DirSnapshot {
             parent,
             name_arena: Vec::new(),
             entries: Vec::new(),
+            rel_dirs: None,
             is_complete: false,
             truncated_reason: None,
         }
     }
 
+    pub fn new_recursive(parent: Arc<WidePath>) -> Self {
+        Self {
+            parent,
+            name_arena: Vec::new(),
+            entries: Vec::new(),
+            rel_dirs: Some(RelDirTable::new()),
+            is_complete: false,
+            truncated_reason: None,
+        }
+    }
+
+    pub fn is_recursive_search(&self) -> bool {
+        self.rel_dirs.is_some()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -108,9 +256,11 @@ impl DirSnapshot {
             .capacity()
             .saturating_mul(std::mem::size_of::<EntryRecord>());
         let parent_bytes = self.parent.as_slice().len().saturating_mul(2);
+        let rel_bytes = self.rel_dirs.as_ref().map_or(0, RelDirTable::memory_bytes);
         arena_bytes
             .saturating_add(rec_bytes)
             .saturating_add(parent_bytes)
+            .saturating_add(rel_bytes)
     }
 
     pub fn name_slice(&self, idx: usize) -> &[u16] {
@@ -118,6 +268,32 @@ impl DirSnapshot {
         let start = r.name_offset as usize;
         let end = start + r.name_len as usize;
         &self.name_arena[start..end]
+    }
+
+    pub fn entry_rel_dir(&self, idx: usize) -> &[u16] {
+        match self.rel_dirs {
+            Some(ref table) => table.entry_dir_slice(idx),
+            None => &[],
+        }
+    }
+
+    pub fn entry_parent_dir(&self, idx: usize) -> WidePath {
+        let rel = self.entry_rel_dir(idx);
+        if rel.is_empty() {
+            self.parent.as_ref().clone()
+        } else {
+            self.parent.join_child(rel)
+        }
+    }
+
+    pub fn entry_full_path(&self, idx: usize) -> WidePath {
+        let name = self.name_slice(idx);
+        let rel = self.entry_rel_dir(idx);
+        if rel.is_empty() {
+            self.parent.join_child(name)
+        } else {
+            self.parent.join_child(rel).join_child(name)
+        }
     }
 
     pub fn ext_slice(&self, idx: usize) -> &[u16] {
@@ -135,12 +311,123 @@ impl DirSnapshot {
     }
 
     pub fn entry_key(&self, idx: usize) -> EntryKey {
-        EntryKey::from_slice(self.name_slice(idx))
+        let name = self.name_slice(idx);
+        let rel = self.entry_rel_dir(idx);
+        if rel.is_empty() {
+            EntryKey::from_slice(name)
+        } else {
+            let mut key = Vec::with_capacity(rel.len() + 1 + name.len());
+            key.extend_from_slice(rel);
+            key.push(b'\\' as u16);
+            key.extend_from_slice(name);
+            EntryKey(key.into_boxed_slice())
+        }
     }
 
     pub fn find_by_key(&self, key: &EntryKey) -> Option<usize> {
         let target = key.as_slice();
-        (0..self.entries.len()).find(|&i| self.name_slice(i) == target)
+        if self.rel_dirs.is_none() {
+            return (0..self.entries.len()).find(|&i| self.name_slice(i) == target);
+        }
+        let slash = b'\\' as u16;
+        (0..self.entries.len()).find(|&i| {
+            let rel = self.entry_rel_dir(i);
+            let name = self.name_slice(i);
+            if rel.is_empty() {
+                name == target
+            } else {
+                target.len() == rel.len() + 1 + name.len()
+                    && target[rel.len()] == slash
+                    && &target[..rel.len()] == rel
+                    && &target[rel.len() + 1..] == name
+            }
+        })
+    }
+
+    /// Append a recursive search entry, interning `rel_dir` in `RelDirTable`.
+    /// Returns `false` if name offset/length exceeds `EntryRecord` capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_search_entry(
+        &mut self,
+        rel_dir: &[u16],
+        name: &[u16],
+        attrs: u32,
+        reparse_tag: u32,
+        size: u64,
+        modified_ft: u64,
+    ) -> bool {
+        let Ok(name_offset) = u32::try_from(self.name_arena.len()) else {
+            return false;
+        };
+        let Ok(name_len) = u16::try_from(name.len()) else {
+            return false;
+        };
+        let existing_len = self.entries.len();
+        let table = self.rel_dirs.get_or_insert_with(RelDirTable::new);
+        table.ensure_entry_len(existing_len);
+        let dir_id = table.intern(rel_dir);
+
+        let is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0;
+        let ext_offset = compute_ext_offset(name, is_dir);
+        self.name_arena.extend_from_slice(name);
+        self.entries.push(EntryRecord {
+            name_offset,
+            name_len,
+            ext_offset,
+            attrs,
+            reparse_tag,
+            size: if is_dir { 0 } else { size },
+            modified_ft,
+        });
+        table.push_entry_dir(dir_id);
+        true
+    }
+
+    /// Append a recursive search entry while enforcing `StorageLimits`.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn try_push_search_entry(
+        &mut self,
+        rel_dir: &[u16],
+        name: &[u16],
+        attrs: u32,
+        reparse_tag: u32,
+        size: u64,
+        modified_ft: u64,
+        limits: StorageLimits,
+    ) -> Result<(), String> {
+        if self.entries.len() >= limits.max_entries {
+            let msg = format!(
+                "Search limit reached ({} entries). Showing partial results.",
+                limits.max_entries
+            );
+            self.truncated_reason = Some(msg.clone());
+            return Err(msg);
+        }
+        let Some(new_arena_len) = self.name_arena.len().checked_add(name.len()) else {
+            let msg = "Name arena overflow.".to_string();
+            self.truncated_reason = Some(msg.clone());
+            return Err(msg);
+        };
+        let next_count = self.entries.len() + 1;
+        let rel_bytes = self.rel_dirs.as_ref().map_or(0, RelDirTable::memory_bytes);
+        let estimated_bytes = new_arena_len
+            .saturating_mul(2)
+            .saturating_add(next_count.saturating_mul(std::mem::size_of::<EntryRecord>() + 12))
+            .saturating_add(rel_bytes);
+        if estimated_bytes > limits.max_bytes {
+            let msg = format!(
+                "Search memory limit reached ({} MiB). Showing partial results.",
+                limits.max_bytes / (1024 * 1024)
+            );
+            self.truncated_reason = Some(msg.clone());
+            return Err(msg);
+        }
+        if !self.push_search_entry(rel_dir, name, attrs, reparse_tag, size, modified_ft) {
+            let msg = "Search name capacity reached.".to_string();
+            self.truncated_reason = Some(msg.clone());
+            return Err(msg);
+        }
+        Ok(())
     }
 
     /// Append a raw batch while checking integer overflow and storage caps.
@@ -196,6 +483,9 @@ impl DirSnapshot {
             let mut adjusted = *rec;
             adjusted.name_offset = new_offset;
             self.entries.push(adjusted);
+            if let Some(ref mut table) = self.rel_dirs {
+                table.push_entry_dir(0);
+            }
         }
         Ok(())
     }
@@ -222,6 +512,10 @@ pub fn compute_ext_offset(name: &[u16], is_dir: bool) -> u16 {
 mod tests {
     use super::*;
 
+    fn u16s(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
     #[test]
     fn storage_cap_truncates_cleanly() {
         let mut snap = DirSnapshot::new(Arc::new(WidePath::from_str_lossless(r"C:\Test")));
@@ -230,7 +524,7 @@ mod tests {
             entries: Vec::new(),
         };
         for i in 0..10 {
-            let name: Vec<u16> = format!("file_{i}.txt").encode_utf16().collect();
+            let name = u16s(&format!("file_{i}.txt"));
             let off = batch.name_arena.len() as u32;
             batch.name_arena.extend_from_slice(&name);
             batch.entries.push(EntryRecord {
@@ -251,5 +545,91 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(snap.len(), 5);
         assert!(snap.truncated_reason.is_some());
+    }
+
+    #[test]
+    fn rel_dir_table_interning_paths_and_unique_entry_keys() {
+        let mut snap = DirSnapshot::new_recursive(Arc::new(WidePath::from_str_lossless(r"D:\")));
+        assert!(snap.is_recursive_search());
+
+        // Root item
+        assert!(snap.push_search_entry(&[], &u16s("index.png"), 0x20, 0, 100, 10));
+        // Duplicate basename in Sub\Deep
+        assert!(snap.push_search_entry(&u16s(r"Sub\Deep"), &u16s("index.png"), 0x20, 0, 200, 20));
+        // Second item in same Sub\Deep (must share interned dir_id)
+        assert!(snap.push_search_entry(&u16s(r"\Sub\Deep\"), &u16s("other.png"), 0x20, 0, 300, 30));
+        // Duplicate basename in another folder
+        assert!(snap.push_search_entry(&u16s("Archive"), &u16s("index.png"), 0x20, 0, 400, 40));
+
+        let table = snap.rel_dirs.as_ref().unwrap();
+        // 0 = "", 1 = "Sub\Deep", 2 = "Archive"
+        assert_eq!(table.unique_dir_count(), 3);
+
+        // Paths for drive root
+        assert_eq!(snap.entry_rel_dir(0), &[] as &[u16]);
+        assert_eq!(snap.entry_parent_dir(0).to_string_lossy(), r"D:\");
+        assert_eq!(snap.entry_full_path(0).to_string_lossy(), r"D:\index.png");
+
+        assert_eq!(String::from_utf16_lossy(snap.entry_rel_dir(1)), r"Sub\Deep");
+        assert_eq!(snap.entry_parent_dir(1).to_string_lossy(), r"D:\Sub\Deep");
+        assert_eq!(
+            snap.entry_full_path(1).to_string_lossy(),
+            r"D:\Sub\Deep\index.png"
+        );
+
+        assert_eq!(snap.entry_parent_dir(2).to_string_lossy(), r"D:\Sub\Deep");
+        assert_eq!(
+            snap.entry_full_path(2).to_string_lossy(),
+            r"D:\Sub\Deep\other.png"
+        );
+
+        // Duplicate basenames produce distinct EntryKeys and resolve via find_by_key
+        let k0 = snap.entry_key(0);
+        let k1 = snap.entry_key(1);
+        let k3 = snap.entry_key(3);
+        assert_ne!(k0, k1);
+        assert_ne!(k1, k3);
+        assert_ne!(k0, k3);
+        assert_eq!(snap.find_by_key(&k0), Some(0));
+        assert_eq!(snap.find_by_key(&k1), Some(1));
+        assert_eq!(snap.find_by_key(&k3), Some(3));
+
+        // Non-drive-root parent joining
+        let mut sub_snap =
+            DirSnapshot::new_recursive(Arc::new(WidePath::from_str_lossless(r"C:\Users\Alex")));
+        assert!(sub_snap.push_search_entry(&u16s(r"Docs\2026"), &u16s("notes.md"), 0x20, 0, 50, 1));
+        assert_eq!(
+            sub_snap.entry_parent_dir(0).to_string_lossy(),
+            r"C:\Users\Alex\Docs\2026"
+        );
+        assert_eq!(
+            sub_snap.entry_full_path(0).to_string_lossy(),
+            r"C:\Users\Alex\Docs\2026\notes.md"
+        );
+
+        // try_push_search_entry enforces StorageLimits cleanly
+        let mut capped = DirSnapshot::new_recursive(Arc::new(WidePath::from_str_lossless(r"D:\")));
+        assert!(capped.is_empty());
+        let lim = StorageLimits {
+            max_entries: 2,
+            max_bytes: DEFAULT_MAX_STORAGE_BYTES,
+        };
+        assert!(
+            capped
+                .try_push_search_entry(&[], &u16s("a.txt"), 0x20, 0, 1, 1, lim)
+                .is_ok()
+        );
+        assert!(
+            capped
+                .try_push_search_entry(&u16s("sub"), &u16s("b.txt"), 0x20, 0, 1, 1, lim)
+                .is_ok()
+        );
+        assert!(
+            capped
+                .try_push_search_entry(&u16s("sub"), &u16s("c.txt"), 0x20, 0, 1, 1, lim)
+                .is_err()
+        );
+        assert_eq!(capped.len(), 2);
+        assert!(capped.truncated_reason.is_some());
     }
 }

@@ -1,13 +1,14 @@
 use crate::model::commands::{Command, CommandEligibility};
 use crate::model::location::{Location, WidePath};
-use crate::model::tab::TabState;
+use crate::model::tab::{SearchBackend, TabState};
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{format_thousands, format_total_size_human};
 use crate::ui::theme::ThemeResources;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, FrameRect,
-    HDC, HGDIOBJ, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawTextW, FillRect, FrameRect, HDC, HGDIOBJ, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +26,8 @@ pub enum ChromeTarget {
     BreadcrumbElided,
     BreadcrumbEmptySpace,
     NarrowSearchToggle,
+    FilterSubfolders,
+    FilterRegex,
     FilterClear,
     FilterMenu,
     CmdNewFolder,
@@ -95,8 +98,13 @@ pub struct ChromeLayout {
     pub elided_locations: Vec<(String, Location)>,
     pub filter_box: RECT,
     pub filter_edit_rect: RECT,
+    pub filter_subfolders_rect: Option<RECT>,
+    pub filter_regex_rect: Option<RECT>,
     pub filter_clear_rect: Option<RECT>,
     pub filter_menu_rect: Option<RECT>,
+    pub search_subfolders: bool,
+    pub search_regex: bool,
+    pub filter_error: bool,
     pub address_edit_rect: RECT,
     pub narrow_mode: bool,
     pub narrow_filter_swapped: bool,
@@ -122,6 +130,9 @@ impl ChromeLayout {
         address_editing: bool,
         narrow_filter_swapped: bool,
         filter_text: &str,
+        search_subfolders: bool,
+        search_regex: bool,
+        filter_error: bool,
         can_everything: bool,
         update_label: Option<&str>,
     ) -> Self {
@@ -130,6 +141,9 @@ impl ChromeLayout {
             status_top: (client_h - d.status_bar_h)
                 .max(d.tab_bar_h + d.nav_bar_h + d.cmd_bar_h + 20),
             narrow_filter_swapped,
+            search_subfolders,
+            search_regex,
+            filter_error,
             ..Default::default()
         };
 
@@ -283,8 +297,8 @@ impl ChromeLayout {
         let pad_r = d.scale(10);
 
         if !lay.narrow_mode {
-            let filter_w = (client_w / 4).clamp(d.scale(210), d.scale(270));
-            let f_left = (client_w - pad_r - filter_w).max(nx + d.scale(120));
+            let filter_w = (client_w / 3).clamp(d.scale(260), d.scale(330));
+            let f_left = (client_w - pad_r - filter_w).max(nx + d.scale(100));
             lay.filter_box = RECT {
                 left: f_left,
                 top: box_y,
@@ -313,16 +327,17 @@ impl ChromeLayout {
         } else {
             // Narrow normal: breadcrumb + search toggle button
             let search_btn_x = (client_w - pad_r - nav_btn_sz).max(nx + d.scale(60));
+            let search_active = !filter_text.is_empty() || search_subfolders || search_regex;
             lay.buttons.push(ChromeButton {
                 target: ChromeTarget::NarrowSearchToggle,
                 rect: rect_wh(search_btn_x, nav_btn_y, nav_btn_sz, nav_btn_sz),
                 glyph: 0xE721,
                 label: "",
-                tooltip: "Filter names (Ctrl+F)",
+                tooltip: "Search / filter (Ctrl+F)",
                 enabled: true,
-                accent_glyph: !filter_text.is_empty(),
+                accent_glyph: search_active,
                 has_dropdown: false,
-                active_badge: !filter_text.is_empty(),
+                active_badge: search_active,
             });
             lay.breadcrumb_box = RECT {
                 left: nx,
@@ -552,30 +567,59 @@ impl ChromeLayout {
             return;
         }
         let icon_w = d.scale(26);
-        let menu_w = d.scale(24);
+        let menu_w = d.scale(22);
         let clear_w = if filter_text.is_empty() {
             0
         } else {
-            d.scale(22)
+            d.scale(20)
         };
+        let toggle_w = d.scale(24);
+        let toggle_gap = d.scale(2);
+        let pad_v = d.scale(3).max(2);
+
+        let mut right_edge = fb.right - 1;
         self.filter_menu_rect = Some(RECT {
-            left: fb.right - menu_w,
+            left: right_edge - menu_w,
             top: fb.top + 1,
-            right: fb.right - 1,
+            right: right_edge,
             bottom: fb.bottom - 1,
         });
+        right_edge -= menu_w;
+
         if clear_w > 0 {
             self.filter_clear_rect = Some(RECT {
-                left: fb.right - menu_w - clear_w,
+                left: right_edge - clear_w,
                 top: fb.top + 1,
-                right: fb.right - menu_w,
+                right: right_edge,
                 bottom: fb.bottom - 1,
             });
+            right_edge -= clear_w;
         }
+
+        // Only place inline mode toggles if there is enough room for the text input
+        let min_edit_w = d.scale(72);
+        if right_edge - (toggle_w * 2 + toggle_gap * 2) >= fb.left + icon_w + min_edit_w {
+            right_edge -= toggle_gap;
+            self.filter_regex_rect = Some(RECT {
+                left: right_edge - toggle_w,
+                top: fb.top + pad_v,
+                right: right_edge,
+                bottom: fb.bottom - pad_v,
+            });
+            right_edge -= toggle_w + toggle_gap;
+            self.filter_subfolders_rect = Some(RECT {
+                left: right_edge - toggle_w,
+                top: fb.top + pad_v,
+                right: right_edge,
+                bottom: fb.bottom - pad_v,
+            });
+            right_edge -= toggle_w;
+        }
+
         self.filter_edit_rect = RECT {
             left: fb.left + icon_w + d.scale(4),
             top: fb.top + d.scale(5),
-            right: (fb.right - menu_w - clear_w - d.scale(2)).max(fb.left + icon_w + d.scale(16)),
+            right: (right_edge - d.scale(3)).max(fb.left + icon_w + d.scale(16)),
             bottom: fb.bottom - d.scale(4),
         };
     }
@@ -738,6 +782,16 @@ impl ChromeLayout {
         {
             return Some(ChromeTarget::StatusAction);
         }
+        if let Some(ref r) = self.filter_subfolders_rect
+            && pt_in_rect(x, y, r)
+        {
+            return Some(ChromeTarget::FilterSubfolders);
+        }
+        if let Some(ref r) = self.filter_regex_rect
+            && pt_in_rect(x, y, r)
+        {
+            return Some(ChromeTarget::FilterRegex);
+        }
         if let Some(ref r) = self.filter_clear_rect
             && pt_in_rect(x, y, r)
         {
@@ -770,6 +824,8 @@ impl ChromeLayout {
             ChromeTarget::NavForward => Some(Command::Forward),
             ChromeTarget::NavUp => Some(Command::Up),
             ChromeTarget::NavRefresh => Some(Command::Refresh),
+            ChromeTarget::FilterSubfolders => Some(Command::ToggleSearchSubfolders),
+            ChromeTarget::FilterRegex => Some(Command::ToggleSearchRegex),
             ChromeTarget::FilterClear => Some(Command::ClearFilter),
             ChromeTarget::FilterMenu => Some(Command::OpenFilterMenu),
             ChromeTarget::CmdNewFolder => Some(Command::NewFolder),
@@ -988,12 +1044,22 @@ impl ChromeLayout {
             // 4. Filter box
             if self.filter_box.right > self.filter_box.left {
                 FillRect(hdc, &self.filter_box, theme.brush_input);
-                let border_brush = if !filter_text.is_empty() || self.narrow_filter_swapped {
-                    theme.brush_focus
+                if self.filter_error {
+                    let danger_brush = CreateSolidBrush(p.danger);
+                    FrameRect(hdc, &self.filter_box, danger_brush);
+                    let _ = DeleteObject(HGDIOBJ(danger_brush.0));
                 } else {
-                    theme.brush_divider
-                };
-                FrameRect(hdc, &self.filter_box, border_brush);
+                    let border_brush = if !filter_text.is_empty()
+                        || self.narrow_filter_swapped
+                        || self.search_subfolders
+                        || self.search_regex
+                    {
+                        theme.brush_focus
+                    } else {
+                        theme.brush_divider
+                    };
+                    FrameRect(hdc, &self.filter_box, border_brush);
+                }
 
                 let mag_rc = RECT {
                     left: self.filter_box.left + d.scale(6),
@@ -1006,12 +1072,72 @@ impl ChromeLayout {
                     theme.font_icon,
                     0xE721,
                     &mag_rc,
-                    if filter_text.is_empty() {
+                    if self.filter_error {
+                        p.danger
+                    } else if filter_text.is_empty()
+                        && !self.search_subfolders
+                        && !self.search_regex
+                    {
                         p.secondary
                     } else {
                         p.focus
                     },
                 );
+
+                if let Some(ref sr) = self.filter_subfolders_rect {
+                    if self.search_subfolders {
+                        FillRect(hdc, sr, theme.brush_update_bg);
+                        FrameRect(hdc, sr, theme.brush_focus);
+                    } else if hover_target == Some(&ChromeTarget::FilterSubfolders) {
+                        FillRect(hdc, sr, theme.brush_sel);
+                    }
+                    draw_glyph(
+                        hdc,
+                        theme.font_icon_sm,
+                        0xE8B7,
+                        sr,
+                        if self.search_subfolders {
+                            p.focus
+                        } else {
+                            p.secondary
+                        },
+                    );
+                }
+
+                if let Some(ref rr) = self.filter_regex_rect {
+                    if self.search_regex {
+                        FillRect(hdc, rr, theme.brush_update_bg);
+                        FrameRect(hdc, rr, theme.brush_focus);
+                    } else if hover_target == Some(&ChromeTarget::FilterRegex) {
+                        FillRect(hdc, rr, theme.brush_sel);
+                    }
+                    SelectObject(
+                        hdc,
+                        HGDIOBJ(if self.search_regex {
+                            theme.font_semibold.0
+                        } else {
+                            theme.font_secondary.0
+                        }),
+                    );
+                    SetTextColor(
+                        hdc,
+                        if tab.search_error_is_regex {
+                            p.danger
+                        } else if self.search_regex {
+                            p.focus
+                        } else {
+                            p.secondary
+                        },
+                    );
+                    let mut r = *rr;
+                    let mut txt: Vec<u16> = ".*".encode_utf16().collect();
+                    DrawTextW(
+                        hdc,
+                        &mut txt,
+                        &mut r,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
 
                 if let Some(ref cr) = self.filter_clear_rect {
                     if hover_target == Some(&ChromeTarget::FilterClear) {
@@ -1224,13 +1350,52 @@ pub fn format_status_bar(tab: &TabState) -> String {
     {
         return "Folder unavailable".to_string();
     }
+    if let Some(ref serr) = tab.search_error {
+        return serr.clone();
+    }
     let Some(ref c) = tab.committed else {
+        if tab.search_in_progress {
+            return format_searching_status(tab);
+        }
         return "Ready".to_string();
     };
     let mut parts = Vec::new();
     let vis = c.ordered_indices.len();
     let total = c.stats.total_visible;
-    if !c.filter_text.is_empty() {
+    if tab.search_in_progress {
+        if vis > 0 {
+            let noun = if vis == 1 { "match" } else { "matches" };
+            parts.push(format!("{} {noun}", format_thousands(vis as u64)));
+        }
+        parts.push(format_searching_status(tab));
+    } else if c.snapshot.is_recursive_search() {
+        let backend = match tab.search_backend {
+            Some(SearchBackend::Everything) => "Everything",
+            Some(SearchBackend::Filesystem) | None => "Disk",
+        };
+        if tab.search_truncated {
+            if let Some(total_ev) = tab.search_total_matches
+                && (total_ev as usize) > vis
+            {
+                parts.push(format!(
+                    "{} of {} matches in subfolders ({backend}) — Ctrl+Shift+F for all",
+                    format_thousands(vis as u64),
+                    format_thousands(total_ev as u64)
+                ));
+            } else {
+                parts.push(format!(
+                    "{}+ matches in subfolders ({backend})",
+                    format_thousands(vis as u64)
+                ));
+            }
+        } else {
+            let noun = if vis == 1 { "match" } else { "matches" };
+            parts.push(format!(
+                "{} {noun} in subfolders ({backend})",
+                format_thousands(vis as u64)
+            ));
+        }
+    } else if !c.filter_text.is_empty() {
         parts.push(format!(
             "{} of {} items",
             format_thousands(vis as u64),
@@ -1260,14 +1425,32 @@ pub fn format_status_bar(tab: &TabState) -> String {
             parts.push(format!("{sel_count} selected"));
         }
     }
-    if c.is_streaming {
-        parts.push("Loading…".to_string());
-    } else if c.snapshot.truncated_reason.is_some() {
-        parts.push("Incomplete listing".to_string());
-    } else if c.is_dirty {
-        parts.push("May be out of date".to_string());
+    if !tab.search_in_progress {
+        if c.is_streaming {
+            parts.push("Loading…".to_string());
+        } else if c.snapshot.truncated_reason.is_some() {
+            parts.push("Incomplete listing".to_string());
+        } else if c.is_dirty {
+            parts.push("May be out of date".to_string());
+        }
     }
     parts.join("   |   ")
+}
+
+fn format_searching_status(tab: &TabState) -> String {
+    match tab.search_backend {
+        Some(SearchBackend::Everything) => "Searching subfolders (Everything)…".to_string(),
+        Some(SearchBackend::Filesystem) => {
+            if let Some(dirs) = tab.search_dirs_scanned
+                && dirs > 0
+            {
+                format!("Searching subfolders ({} folders)…", format_thousands(dirs))
+            } else {
+                "Searching subfolders…".to_string()
+            }
+        }
+        None => "Searching subfolders…".to_string(),
+    }
 }
 
 unsafe fn draw_glyph(
@@ -1313,8 +1496,13 @@ fn pt_in_rect(x: i32, y: i32, r: &RECT) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-pub fn filter_cue_for_location(loc: &Location) -> String {
-    format!("Filter names in {}", loc.title_name())
+pub fn filter_cue_for_location(loc: &Location, subfolders: bool, regex: bool) -> String {
+    match (subfolders, regex) {
+        (false, false) => format!("Filter names in {}", loc.title_name()),
+        (true, false) => format!("Search subfolders in {}", loc.title_name()),
+        (false, true) => format!("Regex in {}", loc.title_name()),
+        (true, true) => format!("Regex in subfolders of {}", loc.title_name()),
+    }
 }
 
 pub fn middle_click_folder_location(loc: &Location, name: &[u16]) -> Location {
@@ -1336,7 +1524,8 @@ mod tests {
             .collect();
         let elig = CommandEligibility::compute(&tabs[0], false, false);
         ChromeLayout::compute(
-            client_w, client_h, &d, &tabs, 0, &elig, false, false, "", false, None,
+            client_w, client_h, &d, &tabs, 0, &elig, false, false, "", false, false, false, false,
+            None,
         )
     }
 
@@ -1388,5 +1577,61 @@ mod tests {
         lay.set_status_action(1000, &d, None);
         assert_eq!(lay.status_action_rect, None);
         assert_eq!(lay.hit_test(cx, cy), None);
+    }
+
+    #[test]
+    fn filter_inline_toggles_hit_test_and_status_formatting() {
+        let lay = test_layout(1, 1200, 800);
+        let sr = lay.filter_subfolders_rect.expect("subfolders toggle rect");
+        let rr = lay.filter_regex_rect.expect("regex toggle rect");
+        assert_eq!(
+            lay.hit_test((sr.left + sr.right) / 2, (sr.top + sr.bottom) / 2),
+            Some(ChromeTarget::FilterSubfolders)
+        );
+        assert_eq!(
+            lay.hit_test((rr.left + rr.right) / 2, (rr.top + rr.bottom) / 2),
+            Some(ChromeTarget::FilterRegex)
+        );
+        assert_eq!(
+            ChromeLayout::target_command(&ChromeTarget::FilterSubfolders),
+            Some(Command::ToggleSearchSubfolders)
+        );
+        assert_eq!(
+            ChromeLayout::target_command(&ChromeTarget::FilterRegex),
+            Some(Command::ToggleSearchRegex)
+        );
+
+        let loc = Location::FsPath(WidePath::from_str_lossless(r"D:\"));
+        assert_eq!(
+            filter_cue_for_location(&loc, false, false),
+            "Filter names in D:"
+        );
+        assert_eq!(
+            filter_cue_for_location(&loc, true, false),
+            "Search subfolders in D:"
+        );
+        assert_eq!(filter_cue_for_location(&loc, false, true), "Regex in D:");
+        assert_eq!(
+            filter_cue_for_location(&loc, true, true),
+            "Regex in subfolders of D:"
+        );
+
+        let mut tab = TabState::new(1, loc, SortSpec::default(), false);
+        tab.search_in_progress = true;
+        tab.search_backend = Some(SearchBackend::Everything);
+        assert_eq!(
+            format_status_bar(&tab),
+            "Searching subfolders (Everything)…"
+        );
+
+        tab.search_backend = Some(SearchBackend::Filesystem);
+        tab.search_dirs_scanned = Some(1240);
+        assert_eq!(
+            format_status_bar(&tab),
+            "Searching subfolders (1,240 folders)…"
+        );
+
+        tab.search_error = Some("Invalid regular expression: unclosed group".to_string());
+        assert!(format_status_bar(&tab).contains("Invalid regular expression"));
     }
 }
