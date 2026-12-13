@@ -45,6 +45,9 @@ use crate::ui::listview::{
     IDC_LISTVIEW, ListViewController, SelectionSyncPlan, apply_column_widths, apply_sort_header,
     apply_virtual_count_and_selection, build_selection_sync_plan,
 };
+use crate::ui::popup_menu::{
+    AppIconCache, AppIconSlot, MenuTone, PopupMenuEntry, PopupMenuItem, show_popup_menu,
+};
 use crate::ui::properties_dialog::{PropertiesDialogAction, show_properties_dialog};
 use crate::ui::theme::{
     Palette, ThemeKind, ThemeResources, apply_immersive_dark_titlebar, load_app_icon,
@@ -92,17 +95,15 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyMenu, EN_CHANGE, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEWE, IDOK, IDYES, IsIconic, IsWindow,
-    IsZoomed, KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MAXIMIZED,
-    SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
+    BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
+    DefWindowProcW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, HWND_TOP,
+    IDC_ARROW, IDC_SIZEWE, IDOK, IDYES, IsIconic, IsWindow, IsZoomed, KillTimer, LoadCursorW,
+    MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MAXIMIZED, SIZE_RESTORED,
+    SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
     WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE,
@@ -310,7 +311,7 @@ struct UpdateCheckEvent {
 
 enum DeferredUiAction {
     PopupMenu {
-        hmenu_raw: isize,
+        items: Vec<PopupMenuEntry>,
         pt: POINT,
         kind: PopupKind,
         pin_path: Option<WidePath>,
@@ -409,6 +410,7 @@ struct WindowInner {
     everything_available: Option<bool>,
     lightpad_available: Option<bool>,
     lightframe_available: Option<bool>,
+    companion_icons: AppIconCache,
     checking_update: bool,
     installing_update: bool,
     available_update: Option<UpdateInfo>,
@@ -622,6 +624,7 @@ impl AppWindow {
             everything_available: None,
             lightpad_available: None,
             lightframe_available: None,
+            companion_icons: AppIconCache::default(),
             checking_update: false,
             installing_update: false,
             available_update: None,
@@ -1166,6 +1169,40 @@ impl WindowInner {
             CompanionApp::LightFrame => self.lightframe_available = Some(avail),
         }
         avail
+    }
+
+    fn companion_icon(&mut self, app: CompanionApp) -> Option<isize> {
+        if !self.is_companion_available(app) {
+            return None;
+        }
+        let (slot, mode, custom) = match app {
+            CompanionApp::LightPad => (
+                AppIconSlot::LightPad,
+                self.settings.lightpad_mode,
+                &self.settings.lightpad_custom_path,
+            ),
+            CompanionApp::LightFrame => (
+                AppIconSlot::LightFrame,
+                self.settings.lightframe_mode,
+                &self.settings.lightframe_custom_path,
+            ),
+        };
+        let exe = resolve_companion_exe(app, mode, custom);
+        let dpi = self.dpi.dpi;
+        self.companion_icons.icon_for(slot, exe.as_deref(), dpi)
+    }
+
+    fn everything_icon(&mut self) -> Option<isize> {
+        if !self.is_everything_available() {
+            return None;
+        }
+        let exe = resolve_everything_exe(
+            self.settings.everything_mode,
+            &self.settings.everything_custom_path,
+        );
+        let dpi = self.dpi.dpi;
+        self.companion_icons
+            .icon_for(AppIconSlot::Everything, exe.as_deref(), dpi)
     }
 
     fn current_update_pill_label(&self) -> Option<String> {
@@ -2959,36 +2996,25 @@ impl WindowInner {
     }
 
     fn prepare_everything_menu(&mut self) {
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
-        unsafe {
-            append_menu_item(
-                hmenu,
-                IDM_CMD_EV_AUTO,
-                "Auto-detect in Program Files",
-                self.settings.everything_mode == EverythingMode::Auto,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_CMD_EV_CHOOSE,
-                "Locate Everything.exe…",
-                self.settings.everything_mode == EverythingMode::Custom,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_CMD_EV_DISABLE,
-                "Disable Everything integration",
-                self.settings.everything_mode == EverythingMode::Disabled,
-                true,
-            );
-        }
+        let items = vec![
+            PopupMenuItem::new(IDM_CMD_EV_AUTO, "Auto-detect in Program Files")
+                .checked(self.settings.everything_mode == EverythingMode::Auto)
+                .into(),
+            PopupMenuItem::new(IDM_CMD_EV_CHOOSE, "Locate Everything.exe…")
+                .glyph(0xE8B7)
+                .checked(self.settings.everything_mode == EverythingMode::Custom)
+                .into(),
+            PopupMenuItem::new(IDM_CMD_EV_DISABLE, "Disable Everything integration")
+                .glyph(0xE711)
+                .checked(self.settings.everything_mode == EverythingMode::Disabled)
+                .into(),
+        ];
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
+            items,
             pt,
             kind: PopupKind::EverythingConfig,
             pin_path: None,
@@ -3157,36 +3183,25 @@ impl WindowInner {
             ),
         };
         let label = app.display_name();
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
-        unsafe {
-            append_menu_item(
-                hmenu,
-                auto_id,
-                &format!("Auto-detect {label}"),
-                mode == EverythingMode::Auto,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                choose_id,
-                &format!("Locate {label} executable…"),
-                mode == EverythingMode::Custom,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                disable_id,
-                &format!("Disable {label} integration"),
-                mode == EverythingMode::Disabled,
-                true,
-            );
-        }
+        let items = vec![
+            PopupMenuItem::new(auto_id, format!("Auto-detect {label}"))
+                .checked(mode == EverythingMode::Auto)
+                .into(),
+            PopupMenuItem::new(choose_id, format!("Locate {label} executable…"))
+                .glyph(0xE8B7)
+                .checked(mode == EverythingMode::Custom)
+                .into(),
+            PopupMenuItem::new(disable_id, format!("Disable {label} integration"))
+                .glyph(0xE711)
+                .checked(mode == EverythingMode::Disabled)
+                .into(),
+        ];
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
+            items,
             pt,
             kind,
             pin_path: None,
@@ -3396,19 +3411,24 @@ impl WindowInner {
         if self.chrome.elided_locations.is_empty() {
             return;
         }
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
-        for (i, (label, _)) in self.chrome.elided_locations.iter().enumerate() {
-            unsafe {
-                append_menu_item(hmenu, IDM_BASE_ELIDED + i as u32, label, false, true);
-            }
-        }
+        let items: Vec<PopupMenuEntry> = self
+            .chrome
+            .elided_locations
+            .iter()
+            .enumerate()
+            .map(|(i, (label, _))| {
+                PopupMenuItem::new(IDM_BASE_ELIDED + i as u32, label)
+                    .glyph(0xE8B7)
+                    .into()
+            })
+            .collect();
         let pt = client_pt_to_screen(
             self.hwnd,
             self.chrome.breadcrumb_box.left,
             self.chrome.breadcrumb_box.bottom,
         );
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
+            items,
             pt,
             kind: PopupKind::Elided,
             pin_path: None,
@@ -3416,27 +3436,26 @@ impl WindowInner {
     }
 
     fn prepare_tab_overflow_menu(&mut self) {
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
-        for (i, t) in self.tabs.iter().enumerate() {
-            let label = format!(
-                "{} — {}",
-                t.visible_location().title_name(),
-                t.visible_location().edit_string()
-            );
-            unsafe {
-                append_menu_item(
-                    hmenu,
-                    IDM_BASE_TAB + i as u32,
-                    &label,
-                    i == self.active_tab,
-                    true,
+        let items: Vec<PopupMenuEntry> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let label = format!(
+                    "{} — {}",
+                    t.visible_location().title_name(),
+                    t.visible_location().edit_string()
                 );
-            }
-        }
+                PopupMenuItem::new(IDM_BASE_TAB + i as u32, label)
+                    .glyph(0xE8B7)
+                    .checked(i == self.active_tab)
+                    .into()
+            })
+            .collect();
         let rect = self.chrome.tab_overflow_rect.unwrap_or_default();
         let pt = client_pt_to_screen(self.hwnd, rect.left, rect.bottom);
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
+            items,
             pt,
             kind: PopupKind::TabOverflow,
             pin_path: None,
@@ -3450,55 +3469,30 @@ impl WindowInner {
             .as_ref()
             .map(|c| c.sort)
             .unwrap_or(self.settings.default_sort);
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
-        unsafe {
-            append_menu_item(
-                hmenu,
-                IDM_SORT_NAME,
-                "Name",
-                sort.column == SortColumn::Name,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_SORT_DATE,
-                "Date modified",
-                sort.column == SortColumn::DateModified,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_SORT_TYPE,
-                "Type",
-                sort.column == SortColumn::Type,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_SORT_SIZE,
-                "Size",
-                sort.column == SortColumn::Size,
-                true,
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu_item(
-                hmenu,
-                IDM_SORT_ASC,
-                "Ascending",
-                sort.direction == SortDirection::Ascending,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_SORT_DESC,
-                "Descending",
-                sort.direction == SortDirection::Descending,
-                true,
-            );
-        }
+        let items = vec![
+            PopupMenuItem::new(IDM_SORT_NAME, "Name")
+                .checked(sort.column == SortColumn::Name)
+                .into(),
+            PopupMenuItem::new(IDM_SORT_DATE, "Date modified")
+                .checked(sort.column == SortColumn::DateModified)
+                .into(),
+            PopupMenuItem::new(IDM_SORT_TYPE, "Type")
+                .checked(sort.column == SortColumn::Type)
+                .into(),
+            PopupMenuItem::new(IDM_SORT_SIZE, "Size")
+                .checked(sort.column == SortColumn::Size)
+                .into(),
+            PopupMenuEntry::separator(),
+            PopupMenuItem::new(IDM_SORT_ASC, "Ascending")
+                .checked(sort.direction == SortDirection::Ascending)
+                .into(),
+            PopupMenuItem::new(IDM_SORT_DESC, "Descending")
+                .checked(sort.direction == SortDirection::Descending)
+                .into(),
+        ];
         let pt = button_menu_pt(self.hwnd, &self.chrome, ChromeTarget::CmdSort);
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
+            items,
             pt,
             kind: PopupKind::Sort,
             pin_path: None,
@@ -3528,33 +3522,20 @@ impl WindowInner {
     }
 
     fn prepare_view_menu(&mut self) {
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
-        unsafe {
-            append_menu_item(
-                hmenu,
-                IDM_VIEW_NAVPANE,
-                "Navigation pane\tAlt+N",
-                self.settings.nav_pane_visible,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_VIEW_HIDDEN,
-                "Show hidden items",
-                self.settings.show_hidden,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_VIEW_COMPACT,
-                "Compact rows",
-                self.settings.compact_rows,
-                true,
-            );
-        }
+        let items = vec![
+            PopupMenuItem::new(IDM_VIEW_NAVPANE, "Navigation pane\tAlt+N")
+                .checked(self.settings.nav_pane_visible)
+                .into(),
+            PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items")
+                .checked(self.settings.show_hidden)
+                .into(),
+            PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
+                .checked(self.settings.compact_rows)
+                .into(),
+        ];
         let pt = button_menu_pt(self.hwnd, &self.chrome, ChromeTarget::CmdView);
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
+            items,
             pt,
             kind: PopupKind::View,
             pin_path: None,
@@ -3567,32 +3548,29 @@ impl WindowInner {
             has_clipboard_files(),
             self.ops_is_busy(),
         );
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
         let can_ev = elig.can_open_in_everything;
         let has_filter = !self.active_tab().saved_filter.is_empty();
-        unsafe {
-            append_menu_item(
-                hmenu,
+        let ev_icon = if can_ev { self.everything_icon() } else { None };
+        let items = vec![
+            PopupMenuItem::new(
                 IDM_CMD_EVERYTHING,
                 "Open this folder in Everything\tCtrl+Shift+F",
-                false,
-                can_ev,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_CMD_CLEAR_FILTER,
-                "Clear filter\tEsc",
-                false,
-                has_filter,
-            );
-        }
+            )
+            .app_icon(ev_icon, 0xE721)
+            .enabled(can_ev)
+            .into(),
+            PopupMenuItem::new(IDM_CMD_CLEAR_FILTER, "Clear filter\tEsc")
+                .glyph(0xE711)
+                .enabled(has_filter)
+                .into(),
+        ];
         let r = self
             .chrome
             .filter_menu_rect
             .unwrap_or(self.chrome.filter_box);
         let pt = client_pt_to_screen(self.hwnd, r.left, r.bottom);
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
+            items,
             pt,
             kind: PopupKind::Filter,
             pin_path: None,
@@ -3618,149 +3596,187 @@ impl WindowInner {
                     .any(|p| p.path.eq_ignore_ascii_case(&s))
             });
         let has_fs = self.active_tab().visible_location().as_fs_path().is_some();
+        let ev_icon = if has_fs { self.everything_icon() } else { None };
+        let lp_icon = self.companion_icon(CompanionApp::LightPad);
+        let lf_icon = self.companion_icon(CompanionApp::LightFrame);
 
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
-        unsafe {
-            if ov.refresh_in_more {
-                append_menu_item(
-                    hmenu,
-                    IDM_CMD_REFRESH,
-                    "Refresh\tF5",
-                    false,
-                    elig.can_refresh,
-                );
-            }
-            if ov.forward_in_more {
-                append_menu_item(
-                    hmenu,
-                    IDM_CMD_FORWARD,
-                    "Forward\tAlt+Right",
-                    false,
-                    elig.can_forward,
-                );
-            }
-            if ov.sort_in_more {
-                append_menu_item(hmenu, IDM_SORT_NAME, "Sort by Name", false, true);
-            }
-            if ov.view_in_more {
-                append_menu_item(
-                    hmenu,
-                    IDM_VIEW_HIDDEN,
-                    "Show hidden items",
-                    self.settings.show_hidden,
-                    true,
-                );
-                append_menu_item(
-                    hmenu,
-                    IDM_VIEW_COMPACT,
-                    "Compact rows",
-                    self.settings.compact_rows,
-                    true,
-                );
-            }
-            if ov.rename_in_more {
-                append_menu_item(hmenu, IDM_CMD_RENAME, "Rename\tF2", false, elig.can_rename);
-            }
-            if ov.delete_in_more {
-                append_menu_item(hmenu, IDM_CMD_DELETE, "Delete\tDel", false, elig.can_delete);
-            }
-            if ov.cut_in_more {
-                append_menu_item(hmenu, IDM_CMD_CUT, "Cut\tCtrl+X", false, elig.can_cut);
-            }
-            if ov.copy_in_more {
-                append_menu_item(hmenu, IDM_CMD_COPY, "Copy\tCtrl+C", false, elig.can_copy);
-            }
-            if ov.paste_in_more {
-                append_menu_item(hmenu, IDM_CMD_PASTE, "Paste\tCtrl+V", false, elig.can_paste);
-            }
-            if ov.refresh_in_more || ov.forward_in_more || ov.sort_in_more || ov.view_in_more {
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            }
-            append_menu_item(
-                hmenu,
-                IDM_CMD_COPYPATH,
-                "Copy as path\tCtrl+Shift+C",
-                false,
-                elig.can_copy_as_path,
+        let mut items = Vec::new();
+        if ov.refresh_in_more {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_REFRESH, "Refresh\tF5")
+                    .glyph(0xE72C)
+                    .enabled(elig.can_refresh)
+                    .into(),
             );
-            append_menu_item(
-                hmenu,
-                IDM_CMD_PIN,
-                if is_pinned {
-                    "Unpin current folder"
-                } else {
-                    "Pin current folder"
-                },
-                false,
-                has_fs,
+        }
+        if ov.forward_in_more {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_FORWARD, "Forward\tAlt+Right")
+                    .glyph(0xE72A)
+                    .enabled(elig.can_forward)
+                    .into(),
             );
-            append_menu_item(
-                hmenu,
-                IDM_CMD_PROPS,
-                "Properties\tAlt+Enter",
-                false,
-                elig.can_properties,
+        }
+        if ov.sort_in_more {
+            items.push(
+                PopupMenuItem::new(IDM_SORT_NAME, "Sort by Name")
+                    .glyph(0xE8CB)
+                    .into(),
             );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu_item(
-                hmenu,
+        }
+        if ov.view_in_more {
+            items.push(
+                PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items")
+                    .checked(self.settings.show_hidden)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
+                    .checked(self.settings.compact_rows)
+                    .into(),
+            );
+        }
+        if ov.rename_in_more {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_RENAME, "Rename\tF2")
+                    .glyph(0xE8AC)
+                    .enabled(elig.can_rename)
+                    .into(),
+            );
+        }
+        if ov.delete_in_more {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_DELETE, "Delete\tDel")
+                    .glyph(0xE74D)
+                    .tone(MenuTone::Danger)
+                    .enabled(elig.can_delete)
+                    .into(),
+            );
+        }
+        if ov.cut_in_more {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_CUT, "Cut\tCtrl+X")
+                    .glyph(0xE8C6)
+                    .enabled(elig.can_cut)
+                    .into(),
+            );
+        }
+        if ov.copy_in_more {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_COPY, "Copy\tCtrl+C")
+                    .glyph(0xE8C8)
+                    .enabled(elig.can_copy)
+                    .into(),
+            );
+        }
+        if ov.paste_in_more {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_PASTE, "Paste\tCtrl+V")
+                    .glyph(0xE77F)
+                    .enabled(elig.can_paste)
+                    .into(),
+            );
+        }
+        if ov.refresh_in_more
+            || ov.forward_in_more
+            || ov.sort_in_more
+            || ov.view_in_more
+            || ov.rename_in_more
+            || ov.delete_in_more
+            || ov.cut_in_more
+            || ov.copy_in_more
+            || ov.paste_in_more
+        {
+            items.push(PopupMenuEntry::separator());
+        }
+        items.push(
+            PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy as path\tCtrl+Shift+C")
+                .glyph(0xE71B)
+                .enabled(elig.can_copy_as_path)
+                .into(),
+        );
+        items.push(
+            if is_pinned {
+                PopupMenuItem::new(IDM_CMD_PIN, "Unpin current folder").glyph(0xE77A)
+            } else {
+                PopupMenuItem::new(IDM_CMD_PIN, "Pin current folder")
+                    .glyph(0xE718)
+                    .tone(MenuTone::Warm)
+            }
+            .enabled(has_fs)
+            .into(),
+        );
+        items.push(
+            PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
+                .glyph(0xE946)
+                .enabled(elig.can_properties)
+                .into(),
+        );
+        items.push(PopupMenuEntry::separator());
+        items.push(
+            PopupMenuItem::new(
                 IDM_CMD_EVERYTHING,
                 "Open folder in Everything\tCtrl+Shift+F",
-                false,
-                has_fs,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_CMD_EV_CHOOSE,
-                "Everything settings…",
-                false,
-                true,
-            );
-            append_menu_item(hmenu, IDM_CMD_LP_CONFIG, "LightPad settings…", false, true);
-            append_menu_item(
-                hmenu,
-                IDM_CMD_LF_CONFIG,
-                "LightFrame settings…",
-                false,
-                true,
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            if let Some(ref info) = self.available_update {
-                append_menu_item(
-                    hmenu,
+            )
+            .app_icon(ev_icon, 0xE721)
+            .enabled(has_fs)
+            .into(),
+        );
+        items.push(
+            PopupMenuItem::new(IDM_CMD_EV_CHOOSE, "Everything settings…")
+                .glyph(0xE713)
+                .into(),
+        );
+        items.push(
+            PopupMenuItem::new(IDM_CMD_LP_CONFIG, "LightPad settings…")
+                .app_icon(lp_icon, 0xE713)
+                .into(),
+        );
+        items.push(
+            PopupMenuItem::new(IDM_CMD_LF_CONFIG, "LightFrame settings…")
+                .app_icon(lf_icon, 0xE713)
+                .into(),
+        );
+        items.push(PopupMenuEntry::separator());
+        if let Some(ref info) = self.available_update {
+            items.push(
+                PopupMenuItem::new(
                     IDM_CMD_UPDATE_INSTALL,
-                    &format!("Install update v{}…", info.version),
-                    false,
-                    !self.installing_update,
-                );
-            }
-            append_menu_item(
-                hmenu,
-                IDM_CMD_UPDATE_CHECK,
-                "Check for updates…",
-                false,
-                !self.checking_update && !self.installing_update,
+                    format!("Install update v{}…", info.version),
+                )
+                .glyph(0xE896)
+                .tone(MenuTone::Accent)
+                .default_action(true)
+                .enabled(!self.installing_update)
+                .into(),
             );
-            append_menu_item(
-                hmenu,
-                IDM_CMD_CHANNEL_STABLE,
-                "Update channel: Stable",
-                self.settings.update_channel == UpdateChannel::Stable,
-                true,
-            );
-            append_menu_item(
-                hmenu,
-                IDM_CMD_CHANNEL_PREVIEW,
-                "Update channel: Preview",
-                self.settings.update_channel == UpdateChannel::Preview,
-                true,
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu_item(hmenu, IDM_CMD_ABOUT, "About LightCommander", false, true);
         }
+        items.push(
+            PopupMenuItem::new(IDM_CMD_UPDATE_CHECK, "Check for updates…")
+                .glyph(0xE895)
+                .enabled(!self.checking_update && !self.installing_update)
+                .into(),
+        );
+        items.push(
+            PopupMenuItem::new(IDM_CMD_CHANNEL_STABLE, "Update channel: Stable")
+                .checked(self.settings.update_channel == UpdateChannel::Stable)
+                .into(),
+        );
+        items.push(
+            PopupMenuItem::new(IDM_CMD_CHANNEL_PREVIEW, "Update channel: Preview")
+                .checked(self.settings.update_channel == UpdateChannel::Preview)
+                .into(),
+        );
+        items.push(PopupMenuEntry::separator());
+        items.push(
+            PopupMenuItem::new(IDM_CMD_ABOUT, "About LightCommander")
+                .glyph(0xE946)
+                .into(),
+        );
+
         let pt = button_menu_pt(self.hwnd, &self.chrome, ChromeTarget::CmdMore);
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
+            items,
             pt,
             kind: PopupKind::MoreOrList,
             pin_path: None,
@@ -3786,190 +3802,219 @@ impl WindowInner {
         let has_fs = self.active_tab().visible_location().as_fs_path().is_some();
         let lp_avail = self.is_companion_available(CompanionApp::LightPad);
         let lf_avail = self.is_companion_available(CompanionApp::LightFrame);
+        let lp_icon = if lp_avail {
+            self.companion_icon(CompanionApp::LightPad)
+        } else {
+            None
+        };
+        let lf_icon = if lf_avail {
+            self.companion_icon(CompanionApp::LightFrame)
+        } else {
+            None
+        };
 
-        let hmenu = unsafe { CreatePopupMenu().unwrap() };
-        unsafe {
-            if has_sel {
-                append_menu_item(hmenu, IDM_CMD_OPEN, "Open\tEnter", false, elig.can_open);
-                if focused_is_dir {
-                    append_menu_item(
-                        hmenu,
-                        IDM_CMD_OPEN_TAB,
-                        "Open folder in new tab",
-                        false,
-                        true,
-                    );
-                    append_menu_item(
-                        hmenu,
-                        IDM_CMD_OPEN_WIN,
-                        "Open folder in new window",
-                        false,
-                        true,
-                    );
-                    if let Some((true, ref fp)) = focused_target {
-                        let focused_pinned = self.is_path_pinned(fp);
-                        append_menu_item(
-                            hmenu,
-                            IDM_CMD_PIN_FOCUSED,
-                            if focused_pinned {
-                                "Remove from Pinned"
-                            } else {
-                                "Pin to sidebar"
-                            },
-                            false,
-                            true,
-                        );
-                    }
-                    if lf_avail {
-                        append_menu_item(
-                            hmenu,
-                            IDM_CMD_LIGHTFRAME,
-                            "Open folder in LightFrame",
-                            false,
-                            true,
-                        );
-                    }
-                } else {
-                    if focused_is_image && lf_avail {
-                        append_menu_item(
-                            hmenu,
-                            IDM_CMD_LIGHTFRAME,
-                            "Open in LightFrame",
-                            false,
-                            true,
-                        );
-                    }
-                    if lp_avail {
-                        append_menu_item(hmenu, IDM_CMD_LIGHTPAD, "Open in LightPad", false, true);
-                    }
-                }
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                append_menu_item(hmenu, IDM_CMD_CUT, "Cut\tCtrl+X", false, elig.can_cut);
-                append_menu_item(hmenu, IDM_CMD_COPY, "Copy\tCtrl+C", false, elig.can_copy);
-                append_menu_item(hmenu, IDM_CMD_RENAME, "Rename\tF2", false, elig.can_rename);
-                append_menu_item(hmenu, IDM_CMD_DELETE, "Delete\tDel", false, elig.can_delete);
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                append_menu_item(
-                    hmenu,
-                    IDM_CMD_COPYPATH,
-                    "Copy as path\tCtrl+Shift+C",
-                    false,
-                    elig.can_copy_as_path,
+        let mut items = Vec::new();
+        if has_sel {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_OPEN, "Open\tEnter")
+                    .glyph(if focused_is_dir { 0xED25 } else { 0xE8E5 })
+                    .tone(MenuTone::Accent)
+                    .default_action(true)
+                    .enabled(elig.can_open)
+                    .into(),
+            );
+            if focused_is_dir {
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open folder in new tab")
+                        .glyph(0xE710)
+                        .into(),
                 );
-                append_menu_item(
-                    hmenu,
-                    IDM_CMD_PROPS,
-                    "Properties\tAlt+Enter",
-                    false,
-                    elig.can_properties,
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_OPEN_WIN, "Open folder in new window")
+                        .glyph(0xE8A7)
+                        .into(),
                 );
-            } else {
-                let sort = self
-                    .active_tab()
-                    .committed
-                    .as_ref()
-                    .map(|c| c.sort)
-                    .unwrap_or(self.settings.default_sort);
-                append_menu_item(hmenu, IDM_CMD_PASTE, "Paste\tCtrl+V", false, elig.can_paste);
-                append_menu_item(
-                    hmenu,
-                    IDM_CMD_NEWFOLDER,
-                    "New folder\tCtrl+Shift+N",
-                    false,
-                    elig.can_new_folder,
-                );
-                append_menu_item(
-                    hmenu,
-                    IDM_CMD_REFRESH,
-                    "Refresh\tF5",
-                    false,
-                    elig.can_refresh,
-                );
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                append_menu_item(
-                    hmenu,
-                    IDM_SORT_NAME,
-                    "Sort by Name",
-                    sort.column == SortColumn::Name,
-                    true,
-                );
-                append_menu_item(
-                    hmenu,
-                    IDM_SORT_DATE,
-                    "Sort by Date modified",
-                    sort.column == SortColumn::DateModified,
-                    true,
-                );
-                append_menu_item(
-                    hmenu,
-                    IDM_SORT_TYPE,
-                    "Sort by Type",
-                    sort.column == SortColumn::Type,
-                    true,
-                );
-                append_menu_item(
-                    hmenu,
-                    IDM_SORT_SIZE,
-                    "Sort by Size",
-                    sort.column == SortColumn::Size,
-                    true,
-                );
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                append_menu_item(
-                    hmenu,
-                    IDM_VIEW_HIDDEN,
-                    "Show hidden items",
-                    self.settings.show_hidden,
-                    true,
-                );
-                append_menu_item(
-                    hmenu,
-                    IDM_VIEW_COMPACT,
-                    "Compact rows",
-                    self.settings.compact_rows,
-                    true,
-                );
-                if has_fs {
-                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                    let cur_pinned = self
-                        .active_tab()
-                        .visible_location()
-                        .as_fs_path()
-                        .is_some_and(|p| self.is_path_pinned(p));
-                    append_menu_item(
-                        hmenu,
-                        IDM_CMD_PIN,
-                        if cur_pinned {
-                            "Unpin current folder"
+                if let Some((true, ref fp)) = focused_target {
+                    let focused_pinned = self.is_path_pinned(fp);
+                    items.push(
+                        if focused_pinned {
+                            PopupMenuItem::new(IDM_CMD_PIN_FOCUSED, "Remove from Pinned")
+                                .glyph(0xE77A)
                         } else {
-                            "Pin current folder"
-                        },
-                        false,
-                        true,
+                            PopupMenuItem::new(IDM_CMD_PIN_FOCUSED, "Pin to sidebar")
+                                .glyph(0xE718)
+                                .tone(MenuTone::Warm)
+                        }
+                        .into(),
                     );
-                    if lf_avail {
-                        append_menu_item(
-                            hmenu,
-                            IDM_CMD_LIGHTFRAME,
-                            "Open folder in LightFrame",
-                            false,
-                            true,
-                        );
+                }
+                if lf_avail {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open folder in LightFrame")
+                            .app_icon(lf_icon, 0xEB9F)
+                            .into(),
+                    );
+                }
+            } else {
+                if focused_is_image && lf_avail {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open in LightFrame")
+                            .app_icon(lf_icon, 0xEB9F)
+                            .into(),
+                    );
+                }
+                if lp_avail {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_LIGHTPAD, "Open in LightPad")
+                            .app_icon(lp_icon, 0xE70F)
+                            .into(),
+                    );
+                }
+            }
+            items.push(PopupMenuEntry::separator());
+            items.push(
+                PopupMenuItem::new(IDM_CMD_CUT, "Cut\tCtrl+X")
+                    .glyph(0xE8C6)
+                    .enabled(elig.can_cut)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_CMD_COPY, "Copy\tCtrl+C")
+                    .glyph(0xE8C8)
+                    .enabled(elig.can_copy)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_CMD_RENAME, "Rename\tF2")
+                    .glyph(0xE8AC)
+                    .enabled(elig.can_rename)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_CMD_DELETE, "Delete\tDel")
+                    .glyph(0xE74D)
+                    .tone(MenuTone::Danger)
+                    .enabled(elig.can_delete)
+                    .into(),
+            );
+            items.push(PopupMenuEntry::separator());
+            items.push(
+                PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy as path\tCtrl+Shift+C")
+                    .glyph(0xE71B)
+                    .enabled(elig.can_copy_as_path)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
+                    .glyph(0xE946)
+                    .enabled(elig.can_properties)
+                    .into(),
+            );
+        } else {
+            let sort = self
+                .active_tab()
+                .committed
+                .as_ref()
+                .map(|c| c.sort)
+                .unwrap_or(self.settings.default_sort);
+            items.push(
+                PopupMenuItem::new(IDM_CMD_PASTE, "Paste\tCtrl+V")
+                    .glyph(0xE77F)
+                    .enabled(elig.can_paste)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_CMD_NEWFOLDER, "New folder\tCtrl+Shift+N")
+                    .glyph(0xE8F4)
+                    .tone(MenuTone::Accent)
+                    .enabled(elig.can_new_folder)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_CMD_REFRESH, "Refresh\tF5")
+                    .glyph(0xE72C)
+                    .enabled(elig.can_refresh)
+                    .into(),
+            );
+            items.push(PopupMenuEntry::separator());
+            items.push(
+                PopupMenuItem::new(IDM_SORT_NAME, "Sort by Name")
+                    .checked(sort.column == SortColumn::Name)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_SORT_DATE, "Sort by Date modified")
+                    .checked(sort.column == SortColumn::DateModified)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_SORT_TYPE, "Sort by Type")
+                    .checked(sort.column == SortColumn::Type)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_SORT_SIZE, "Sort by Size")
+                    .checked(sort.column == SortColumn::Size)
+                    .into(),
+            );
+            items.push(PopupMenuEntry::separator());
+            items.push(
+                PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items")
+                    .checked(self.settings.show_hidden)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
+                    .checked(self.settings.compact_rows)
+                    .into(),
+            );
+            if has_fs {
+                let ev_icon = self.everything_icon();
+                items.push(PopupMenuEntry::separator());
+                let cur_pinned = self
+                    .active_tab()
+                    .visible_location()
+                    .as_fs_path()
+                    .is_some_and(|p| self.is_path_pinned(p));
+                items.push(
+                    if cur_pinned {
+                        PopupMenuItem::new(IDM_CMD_PIN, "Unpin current folder").glyph(0xE77A)
+                    } else {
+                        PopupMenuItem::new(IDM_CMD_PIN, "Pin current folder")
+                            .glyph(0xE718)
+                            .tone(MenuTone::Warm)
                     }
-                    append_menu_item(
-                        hmenu,
+                    .into(),
+                );
+                if lf_avail {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open folder in LightFrame")
+                            .app_icon(lf_icon, 0xEB9F)
+                            .into(),
+                    );
+                }
+                items.push(
+                    PopupMenuItem::new(
                         IDM_CMD_EVERYTHING,
                         "Open folder in Everything\tCtrl+Shift+F",
-                        false,
-                        true,
-                    );
-                    append_menu_item(hmenu, IDM_CMD_COPYPATH, "Copy folder path", false, true);
-                    append_menu_item(hmenu, IDM_CMD_PROPS, "Properties\tAlt+Enter", false, true);
-                }
+                    )
+                    .app_icon(ev_icon, 0xE721)
+                    .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy folder path")
+                        .glyph(0xE71B)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
+                        .glyph(0xE946)
+                        .into(),
+                );
             }
         }
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-            hmenu_raw: hmenu.0 as isize,
+            items,
             pt: screen_pt,
             kind: PopupKind::MoreOrList,
             pin_path: None,
@@ -3998,38 +4043,55 @@ impl WindowInner {
             return;
         };
         let lf_avail = self.is_companion_available(CompanionApp::LightFrame);
+        let lf_icon = if lf_avail {
+            self.companion_icon(CompanionApp::LightFrame)
+        } else {
+            None
+        };
         match meta.kind {
             TreeNodeKind::Pin { index, path } => {
-                let hmenu = unsafe { CreatePopupMenu().unwrap() };
-                unsafe {
-                    append_menu_item(hmenu, IDM_PIN_OPEN, "Open", false, true);
-                    append_menu_item(hmenu, IDM_PIN_OPEN_TAB, "Open in new tab", false, true);
-                    append_menu_item(hmenu, IDM_TREE_OPEN_WIN, "Open in new window", false, true);
-                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                    if lf_avail {
-                        append_menu_item(
-                            hmenu,
-                            IDM_TREE_LIGHTFRAME,
-                            "Open folder in LightFrame",
-                            false,
-                            true,
-                        );
-                    }
-                    append_menu_item(hmenu, IDM_TREE_PROPS, "Properties", false, true);
-                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                    let pin_count = self.settings.pins.len();
-                    append_menu_item(hmenu, IDM_PIN_MOVE_UP, "Move up", false, index > 0);
-                    append_menu_item(
-                        hmenu,
-                        IDM_PIN_MOVE_DOWN,
-                        "Move down",
-                        false,
-                        index + 1 < pin_count,
+                let mut items = vec![
+                    PopupMenuItem::new(IDM_PIN_OPEN, "Open")
+                        .glyph(0xED25)
+                        .tone(MenuTone::Accent)
+                        .default_action(true)
+                        .into(),
+                    PopupMenuItem::new(IDM_PIN_OPEN_TAB, "Open in new tab")
+                        .glyph(0xE710)
+                        .into(),
+                    PopupMenuItem::new(IDM_TREE_OPEN_WIN, "Open in new window")
+                        .glyph(0xE8A7)
+                        .into(),
+                    PopupMenuEntry::separator(),
+                ];
+                if lf_avail {
+                    items.push(
+                        PopupMenuItem::new(IDM_TREE_LIGHTFRAME, "Open folder in LightFrame")
+                            .app_icon(lf_icon, 0xEB9F)
+                            .into(),
                     );
-                    append_menu_item(hmenu, IDM_PIN_REMOVE, "Remove from Pinned", false, true);
                 }
+                let pin_count = self.settings.pins.len();
+                items.extend([
+                    PopupMenuItem::new(IDM_TREE_PROPS, "Properties")
+                        .glyph(0xE946)
+                        .into(),
+                    PopupMenuEntry::separator(),
+                    PopupMenuItem::new(IDM_PIN_MOVE_UP, "Move up")
+                        .glyph(0xE74A)
+                        .enabled(index > 0)
+                        .into(),
+                    PopupMenuItem::new(IDM_PIN_MOVE_DOWN, "Move down")
+                        .glyph(0xE74B)
+                        .enabled(index + 1 < pin_count)
+                        .into(),
+                    PopupMenuItem::new(IDM_PIN_REMOVE, "Remove from Pinned")
+                        .glyph(0xE77A)
+                        .tone(MenuTone::Danger)
+                        .into(),
+                ]);
                 self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-                    hmenu_raw: hmenu.0 as isize,
+                    items,
                     pt: screen_pt,
                     kind: PopupKind::TreePin(index),
                     pin_path: Some(path),
@@ -4042,49 +4104,60 @@ impl WindowInner {
                     .pins
                     .iter()
                     .any(|p| p.path.eq_ignore_ascii_case(&s));
-                let hmenu = unsafe { CreatePopupMenu().unwrap() };
-                unsafe {
-                    append_menu_item(hmenu, IDM_TREE_OPEN, "Open", false, true);
-                    append_menu_item(hmenu, IDM_TREE_OPEN_TAB, "Open in new tab", false, true);
-                    append_menu_item(hmenu, IDM_TREE_OPEN_WIN, "Open in new window", false, true);
-                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                    append_menu_item(
-                        hmenu,
-                        IDM_TREE_PIN_TOGGLE,
-                        if is_pinned {
-                            "Remove from Pinned"
-                        } else {
-                            "Pin to sidebar"
-                        },
-                        false,
-                        true,
-                    );
-                    if lf_avail {
-                        append_menu_item(
-                            hmenu,
-                            IDM_TREE_LIGHTFRAME,
-                            "Open folder in LightFrame",
-                            false,
-                            true,
-                        );
+                let mut items = vec![
+                    PopupMenuItem::new(IDM_TREE_OPEN, "Open")
+                        .glyph(0xED25)
+                        .tone(MenuTone::Accent)
+                        .default_action(true)
+                        .into(),
+                    PopupMenuItem::new(IDM_TREE_OPEN_TAB, "Open in new tab")
+                        .glyph(0xE710)
+                        .into(),
+                    PopupMenuItem::new(IDM_TREE_OPEN_WIN, "Open in new window")
+                        .glyph(0xE8A7)
+                        .into(),
+                    PopupMenuEntry::separator(),
+                    if is_pinned {
+                        PopupMenuItem::new(IDM_TREE_PIN_TOGGLE, "Remove from Pinned").glyph(0xE77A)
+                    } else {
+                        PopupMenuItem::new(IDM_TREE_PIN_TOGGLE, "Pin to sidebar")
+                            .glyph(0xE718)
+                            .tone(MenuTone::Warm)
                     }
-                    append_menu_item(hmenu, IDM_TREE_PROPS, "Properties", false, true);
+                    .into(),
+                ];
+                if lf_avail {
+                    items.push(
+                        PopupMenuItem::new(IDM_TREE_LIGHTFRAME, "Open folder in LightFrame")
+                            .app_icon(lf_icon, 0xEB9F)
+                            .into(),
+                    );
                 }
+                items.push(
+                    PopupMenuItem::new(IDM_TREE_PROPS, "Properties")
+                        .glyph(0xE946)
+                        .into(),
+                );
                 self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-                    hmenu_raw: hmenu.0 as isize,
+                    items,
                     pt: screen_pt,
                     kind: PopupKind::TreeNode(Location::FsPath(path.clone())),
                     pin_path: Some(path),
                 });
             }
             TreeNodeKind::ThisPc => {
-                let hmenu = unsafe { CreatePopupMenu().unwrap() };
-                unsafe {
-                    append_menu_item(hmenu, IDM_TREE_OPEN, "Open", false, true);
-                    append_menu_item(hmenu, IDM_TREE_OPEN_TAB, "Open in new tab", false, true);
-                }
+                let items = vec![
+                    PopupMenuItem::new(IDM_TREE_OPEN, "Open")
+                        .glyph(0xE7F8)
+                        .tone(MenuTone::Accent)
+                        .default_action(true)
+                        .into(),
+                    PopupMenuItem::new(IDM_TREE_OPEN_TAB, "Open in new tab")
+                        .glyph(0xE710)
+                        .into(),
+                ];
                 self.deferred_ui = Some(DeferredUiAction::PopupMenu {
-                    hmenu_raw: hmenu.0 as isize,
+                    items,
                     pt: screen_pt,
                     kind: PopupKind::TreeNode(Location::ThisPc),
                     pin_path: None,
@@ -4142,11 +4215,13 @@ impl WindowInner {
                     self.settings.everything_custom_path.clear();
                     self.dirty_settings.everything = true;
                     self.everything_available = None;
+                    self.companion_icons.invalidate(AppIconSlot::Everything);
                 }
                 IDM_CMD_EV_DISABLE => {
                     self.settings.everything_mode = EverythingMode::Disabled;
                     self.dirty_settings.everything = true;
                     self.everything_available = Some(false);
+                    self.companion_icons.invalidate(AppIconSlot::Everything);
                 }
                 IDM_CMD_EV_CHOOSE => {
                     self.deferred_ui = Some(DeferredUiAction::PickEverythingExe);
@@ -4159,11 +4234,13 @@ impl WindowInner {
                     self.settings.lightpad_custom_path.clear();
                     self.dirty_settings.companions = true;
                     self.lightpad_available = None;
+                    self.companion_icons.invalidate(AppIconSlot::LightPad);
                 }
                 IDM_CMD_LP_DISABLE => {
                     self.settings.lightpad_mode = EverythingMode::Disabled;
                     self.dirty_settings.companions = true;
                     self.lightpad_available = Some(false);
+                    self.companion_icons.invalidate(AppIconSlot::LightPad);
                 }
                 IDM_CMD_LP_CHOOSE => {
                     self.deferred_ui =
@@ -4177,11 +4254,13 @@ impl WindowInner {
                     self.settings.lightframe_custom_path.clear();
                     self.dirty_settings.companions = true;
                     self.lightframe_available = None;
+                    self.companion_icons.invalidate(AppIconSlot::LightFrame);
                 }
                 IDM_CMD_LF_DISABLE => {
                     self.settings.lightframe_mode = EverythingMode::Disabled;
                     self.dirty_settings.companions = true;
                     self.lightframe_available = Some(false);
+                    self.companion_icons.invalidate(AppIconSlot::LightFrame);
                 }
                 IDM_CMD_LF_CHOOSE => {
                     self.deferred_ui =
@@ -4799,18 +4878,6 @@ fn show_info_box(owner: HWND, title: &str, msg: &str) {
     }
 }
 
-unsafe fn append_menu_item(hmenu: HMENU, id: u32, text: &str, checked: bool, enabled: bool) {
-    let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let mut flags = MF_STRING;
-    flags |= if checked { MF_CHECKED } else { MF_UNCHECKED };
-    if !enabled {
-        flags |= MF_GRAYED;
-    }
-    unsafe {
-        let _ = AppendMenuW(hmenu, flags, id as usize, PCWSTR(w.as_ptr()));
-    }
-}
-
 fn button_menu_pt(hwnd: HWND, chrome: &ChromeLayout, target: ChromeTarget) -> POINT {
     if let Some(b) = chrome.buttons.iter().find(|b| b.target == target) {
         client_pt_to_screen(hwnd, b.rect.left, b.rect.bottom)
@@ -5019,30 +5086,21 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
         let hwnd = state.borrow().hwnd;
         match action {
             DeferredUiAction::PopupMenu {
-                hmenu_raw,
+                items,
                 pt,
                 kind,
                 pin_path,
             } => {
                 let _guard = ModalPromptGuard::enter(state);
-                let hmenu = HMENU(hmenu_raw as *mut _);
+                let (palette, dpi) = {
+                    let inner = state.borrow();
+                    (inner.theme.palette, inner.dpi.dpi)
+                };
                 unsafe {
                     let _ = SetForegroundWindow(hwnd);
                 }
-                let cmd = unsafe {
-                    TrackPopupMenu(
-                        hmenu,
-                        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                        pt.x,
-                        pt.y,
-                        Some(0),
-                        hwnd,
-                        None,
-                    )
-                    .0 as u32
-                };
+                let cmd = show_popup_menu(hwnd, pt, &items, palette, dpi);
                 unsafe {
-                    let _ = DestroyMenu(hmenu);
                     let _ = PostMessageW(Some(hwnd), 0, WPARAM(0), LPARAM(0));
                 }
                 drop(_guard);
@@ -5221,6 +5279,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     inner.settings.everything_custom_path = p;
                     inner.dirty_settings.everything = true;
                     inner.everything_available = None;
+                    inner.companion_icons.invalidate(AppIconSlot::Everything);
                     let _ = save_settings_merged(
                         &inner.settings_path,
                         &inner.settings,
@@ -5239,11 +5298,13 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                             inner.settings.lightpad_mode = EverythingMode::Custom;
                             inner.settings.lightpad_custom_path = p;
                             inner.lightpad_available = None;
+                            inner.companion_icons.invalidate(AppIconSlot::LightPad);
                         }
                         CompanionApp::LightFrame => {
                             inner.settings.lightframe_mode = EverythingMode::Custom;
                             inner.settings.lightframe_custom_path = p;
                             inner.lightframe_available = None;
+                            inner.companion_icons.invalidate(AppIconSlot::LightFrame);
                         }
                     }
                     inner.dirty_settings.companions = true;
@@ -5704,6 +5765,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 };
                 inner.dpi = DpiMetrics::from_dpi(new_dpi, compact, false);
                 inner.theme = ThemeResources::new(palette, new_dpi);
+                inner.companion_icons.clear();
                 let row_h = inner.dpi.row_h;
                 inner.listview.rebuild_image_list(row_h, new_dpi);
                 let WindowInner {

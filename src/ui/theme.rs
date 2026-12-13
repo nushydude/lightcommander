@@ -52,6 +52,10 @@ pub struct Palette {
     pub update_bg: COLORREF,
     pub update_hover: COLORREF,
     pub update_border: COLORREF,
+    pub menu_bg: COLORREF,
+    pub danger: COLORREF,
+    pub danger_hover: COLORREF,
+    pub warm_accent: COLORREF,
 }
 
 impl Palette {
@@ -74,6 +78,10 @@ impl Palette {
             update_bg: rgb_ref(221, 236, 224),
             update_hover: rgb_ref(206, 226, 210),
             update_border: rgb_ref(174, 202, 181),
+            menu_bg: rgb_ref(0xFF, 0xFF, 0xFD),
+            danger: rgb_ref(0xB8, 0x3B, 0x3B),
+            danger_hover: rgb_ref(0xF6, 0xE6, 0xE5),
+            warm_accent: rgb_ref(0xB8, 0x7D, 0x20),
         }
     }
 
@@ -96,6 +104,10 @@ impl Palette {
             update_bg: rgb_ref(36, 60, 45),
             update_hover: rgb_ref(46, 74, 56),
             update_border: rgb_ref(64, 108, 78),
+            menu_bg: rgb_ref(0x23, 0x27, 0x24),
+            danger: rgb_ref(0xE8, 0x7A, 0x7A),
+            danger_hover: rgb_ref(0x3B, 0x24, 0x25),
+            warm_accent: rgb_ref(0xE5, 0xAF, 0x52),
         }
     }
 
@@ -127,6 +139,10 @@ impl Palette {
                 update_bg: hi,
                 update_hover: hi,
                 update_border: btn_text,
+                menu_bg: win,
+                danger: win_text,
+                danger_hover: hi,
+                warm_accent: hi,
             }
         }
     }
@@ -364,7 +380,7 @@ impl Drop for ThemeResources {
     }
 }
 
-unsafe fn make_font(face: &str, height: i32, weight: i32) -> HFONT {
+pub(crate) unsafe fn make_font(face: &str, height: i32, weight: i32) -> HFONT {
     let face_w: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
     unsafe {
         CreateFontW(
