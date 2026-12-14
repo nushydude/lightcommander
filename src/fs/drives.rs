@@ -109,22 +109,26 @@ pub fn format_drive_bytes(bytes: u64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
-    if b >= 100.0 * TB {
-        format!("{} TB", (b / TB).round() as u64)
-    } else if b >= TB {
-        format!("{:.1} TB", b / TB)
-    } else if b >= 100.0 * GB {
-        format!("{} GB", (b / GB).round() as u64)
+    if b >= TB {
+        format_sig3(b / TB, "TB")
     } else if b >= GB {
-        format!("{:.1} GB", b / GB)
-    } else if b >= 100.0 * MB {
-        format!("{} MB", (b / MB).round() as u64)
+        format_sig3(b / GB, "GB")
     } else if b >= MB {
-        format!("{:.1} MB", b / MB)
+        format_sig3(b / MB, "MB")
     } else if b >= KB {
         format!("{} KB", (b / KB).round() as u64)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn format_sig3(val: f64, label: &str) -> String {
+    if val >= 100.0 {
+        format!("{} {label}", val.round() as u64)
+    } else if val >= 10.0 {
+        format!("{val:.1} {label}")
+    } else {
+        format!("{val:.2} {label}")
     }
 }
 
@@ -532,6 +536,18 @@ mod tests {
         assert!(!should_probe_media(DRIVE_REMOVABLE, 'A'));
         assert!(!should_probe_media(DRIVE_REMOVABLE, 'B'));
         assert!(!should_probe_media(DRIVE_FIXED, 'A'));
+    }
+
+    #[test]
+    fn format_drive_bytes_matches_explorer_three_significant_digits() {
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        const TB: f64 = 1024.0 * GB;
+        assert_eq!(format_drive_bytes((695.2 * GB) as u64), "695 GB");
+        assert_eq!(format_drive_bytes((1.814 * TB) as u64), "1.81 TB");
+        assert_eq!(format_drive_bytes((2.491 * TB) as u64), "2.49 TB");
+        assert_eq!(format_drive_bytes((14.52 * TB) as u64), "14.5 TB");
+        assert_eq!(format_drive_bytes((660.1 * GB) as u64), "660 GB");
+        assert_eq!(format_drive_bytes((12.34 * GB) as u64), "12.3 GB");
     }
 
     #[test]
