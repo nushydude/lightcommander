@@ -185,12 +185,29 @@ pub fn unique_archive_destination(
     WidePath::from_os_str(first.as_os_str())
 }
 
+pub fn sanitize_windows_fs_segment(seg: &str) -> String {
+    let mut sanitized = String::with_capacity(seg.len());
+    for ch in seg.chars() {
+        let illegal = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || (ch as u32) < 0x20;
+        sanitized.push(if illegal { '_' } else { ch });
+    }
+    let trimmed = sanitized.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        "_".to_string()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn sanitize_output_stem(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_end_matches([' ', '.']);
     if trimmed.is_empty() || trimmed.contains(':') || is_windows_reserved_name(trimmed) {
         "Archive".to_string()
     } else {
-        trimmed.to_string()
+        sanitize_windows_fs_segment(trimmed)
     }
 }
 
@@ -410,7 +427,7 @@ pub fn extract_archive_entry_to_temp(
         .join(PREVIEW_TEMP_SUBDIR)
         .join(format!("{hash:016x}"));
     for seg in &target_segs {
-        out_pb.push(seg);
+        out_pb.push(sanitize_windows_fs_segment(seg));
     }
     if out_pb.is_file() {
         return Ok(WidePath::from_os_str(out_pb.as_os_str()));
@@ -1470,7 +1487,7 @@ fn resolve_rel_path(dest_pb: &Path, segs: &[String]) -> Option<PathBuf> {
     }
     let mut pb = dest_pb.to_path_buf();
     for seg in segs {
-        pb.push(seg);
+        pb.push(sanitize_windows_fs_segment(seg));
     }
     Some(pb)
 }
@@ -1728,6 +1745,65 @@ mod tests {
             fs::read(out_dir.join("bundle").join("nested").join("deep.bin")).unwrap(),
             b"deep-binary-12345"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_and_preview_sanitize_trailing_spaces_dots_and_illegal_chars() {
+        let root = make_temp_test_dir("lc_zip_trailing_space");
+        let arch_path = root.join("google_photos.zip");
+        let arch_wp = WidePath::from_os_str(arch_path.as_os_str());
+
+        {
+            let file = File::create(&arch_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer
+                .start_file("Point Ormond Look out /sub. /photo?.jpg", opts)
+                .unwrap();
+            writer.write_all(b"photo-bytes-ok").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let root_batch = enumerate_archive_dir(&arch_wp, "", &cancel).expect("enum root");
+        assert_eq!(root_batch.entries.len(), 1);
+        let root_name = String::from_utf16_lossy(
+            &root_batch.name_arena[root_batch.entries[0].name_offset as usize
+                ..root_batch.entries[0].name_offset as usize
+                    + root_batch.entries[0].name_len as usize],
+        );
+        assert_eq!(root_name, "Point Ormond Look out ");
+
+        let nested_batch = enumerate_archive_dir(&arch_wp, "Point Ormond Look out /sub. ", &cancel)
+            .expect("enum nested");
+        assert_eq!(nested_batch.entries.len(), 1);
+
+        let preview_wp =
+            extract_archive_entry_to_temp(&arch_wp, "Point Ormond Look out /sub. /photo?.jpg")
+                .expect("preview extract");
+        assert_eq!(
+            fs::read(preview_wp.to_os_string()).expect("read preview"),
+            b"photo-bytes-ok"
+        );
+
+        let out_dir = root.join("extracted");
+        let out_wp = WidePath::from_os_str(out_dir.as_os_str());
+        let ctrl_ext = TransferControl::new(
+            WriteVerb::ExtractArchive,
+            arch_wp.to_string_lossy(),
+            out_wp.to_string_lossy(),
+        );
+        let (outcomes, _aff, err) =
+            extract_archive_sta(&arch_wp, &out_wp, &[], HWND::default(), &ctrl_ext);
+        assert!(err.is_none(), "extract err: {err:?}");
+        assert_eq!(outcomes.len(), 1);
+        let expected_file = out_dir
+            .join("Point Ormond Look out")
+            .join("sub")
+            .join("photo_.jpg");
+        assert_eq!(fs::read(expected_file).unwrap(), b"photo-bytes-ok");
 
         let _ = fs::remove_dir_all(&root);
     }
