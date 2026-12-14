@@ -149,14 +149,14 @@ pub fn decode_text_preview(bytes: &[u8]) -> Option<(String, usize, &'static str)
     }
     let (raw_text, encoding) = if bytes.starts_with(&[0xFF, 0xFE]) {
         let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
-        for chunk in bytes[2..].chunks_exact(2) {
-            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        for chunk in bytes[2..].as_chunks::<2>().0 {
+            units.push(u16::from_le_bytes(*chunk));
         }
         (String::from_utf16_lossy(&units), "UTF-16 LE")
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
         let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
-        for chunk in bytes[2..].chunks_exact(2) {
-            units.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+        for chunk in bytes[2..].as_chunks::<2>().0 {
+            units.push(u16::from_be_bytes(*chunk));
         }
         (String::from_utf16_lossy(&units), "UTF-16 BE")
     } else {

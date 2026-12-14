@@ -836,8 +836,8 @@ fn read_wide_string(buf: &[u8], cur: &mut usize) -> Result<Vec<u16>, EverythingI
         ));
     }
     let mut out = Vec::with_capacity(char_len);
-    for chunk in buf[*cur..*cur + char_len * 2].chunks_exact(2) {
-        out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    for chunk in buf[*cur..*cur + char_len * 2].as_chunks::<2>().0 {
+        out.push(u16::from_le_bytes(*chunk));
     }
     *cur = end;
     Ok(out)

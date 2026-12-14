@@ -157,8 +157,8 @@ pub fn parse_recycle_i_file(bytes: &[u8]) -> Option<ParsedRecycleI> {
 
 fn decode_utf16_until_nul(raw: &[u8]) -> Vec<u16> {
     let mut units = Vec::with_capacity(raw.len() / 2);
-    for chunk in raw.chunks_exact(2) {
-        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for chunk in raw.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*chunk);
         if u == 0 {
             break;
         }

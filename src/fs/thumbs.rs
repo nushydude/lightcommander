@@ -216,9 +216,9 @@ pub fn fix_zero_alpha_bgra(bgra: &mut [u8]) {
     if bgra.len() < 4 {
         return;
     }
-    let any_nonzero = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let any_nonzero = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
     if !any_nonzero {
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[3] = 0xFF;
         }
     }
