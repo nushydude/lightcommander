@@ -189,6 +189,9 @@ impl TransferProgressWindow {
         let init_title = match snap.verb {
             WriteVerb::Move => "Moving… — LightCommander",
             WriteVerb::PermanentDelete => "Deleting… — LightCommander",
+            WriteVerb::CompressZip => "Compressing to ZIP… — LightCommander",
+            WriteVerb::Compress7z => "Compressing to 7z… — LightCommander",
+            WriteVerb::ExtractArchive => "Extracting… — LightCommander",
             _ => "Copying… — LightCommander",
         };
         let title_w = wide_z(init_title);
@@ -356,6 +359,9 @@ unsafe extern "system" fn transfer_wnd_proc(
             let verb_noun = match snap.verb {
                 WriteVerb::Move => "Moving",
                 WriteVerb::PermanentDelete => "Deleting",
+                WriteVerb::CompressZip => "Compressing to ZIP",
+                WriteVerb::Compress7z => "Compressing to 7z",
+                WriteVerb::ExtractArchive => "Extracting",
                 _ => "Copying",
             };
             let pct_opt = if snap.verb == WriteVerb::PermanentDelete
@@ -500,12 +506,17 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
         match snap.verb {
             WriteVerb::Move => "Scanning items to move…",
             WriteVerb::PermanentDelete => "Scanning items to delete…",
+            WriteVerb::CompressZip | WriteVerb::Compress7z => "Scanning items to compress…",
+            WriteVerb::ExtractArchive => "Scanning archive…",
             _ => "Scanning items to copy…",
         }
     } else {
         match snap.verb {
             WriteVerb::Move => "Moving items…",
             WriteVerb::PermanentDelete => "Deleting items…",
+            WriteVerb::CompressZip => "Compressing to ZIP…",
+            WriteVerb::Compress7z => "Compressing to 7z…",
+            WriteVerb::ExtractArchive => "Extracting archive…",
             _ => "Copying items…",
         }
     };

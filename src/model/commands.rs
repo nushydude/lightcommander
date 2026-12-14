@@ -73,6 +73,17 @@ pub enum Command {
     OpenWithDialog,
     ShowInExplorer,
     ShowLastTransferFiles,
+    ScrollToTop,
+    RestoreSelectedFromRecycle,
+    RestoreAllFromRecycle,
+    DeleteSelectedFromRecycle,
+    EmptyRecycleBin,
+    ToggleQuickLook,
+    CompressToZip,
+    CompressTo7z,
+    ExtractHere,
+    ExtractToSubfolder,
+    ExtractToFolder,
 }
 
 /// Immutable captured target resolved before any dialog or worker dispatch (SPEC §4).
@@ -113,25 +124,43 @@ impl CommandEligibility {
         let pending = tab.pending.is_some();
         let has_err = tab.error.is_some();
 
-        let (is_fs_committed, is_complete_and_clean, sel_count, has_focus, has_valid_list_context) =
-            if let Some(ref c) = tab.committed {
-                let is_fs = matches!(c.location, Location::FsPath(_));
-                let clean = is_fs
-                    && !pending
-                    && !has_err
-                    && c.snapshot.is_complete
-                    && c.snapshot.truncated_reason.is_none();
-                let sel = c.selected_keys.len();
-                let foc = c
-                    .focused_key
-                    .as_ref()
-                    .is_some_and(|k| c.snapshot.find_by_key(k).is_some());
-                (is_fs, clean, sel, foc, !pending && !has_err)
-            } else {
-                (false, false, 0, false, false)
-            };
+        let (
+            is_fs_committed,
+            is_recycle_committed,
+            is_complete_and_clean,
+            is_recycle_clean,
+            sel_count,
+            has_focus,
+            has_valid_list_context,
+        ) = if let Some(ref c) = tab.committed {
+            let is_fs = matches!(c.location, Location::FsPath(_));
+            let is_rb = matches!(c.location, Location::RecycleBin);
+            let complete = !pending
+                && !has_err
+                && c.snapshot.is_complete
+                && c.snapshot.truncated_reason.is_none();
+            let clean = is_fs && complete;
+            let rb_clean = is_rb && complete;
+            let sel = c.selected_keys.len();
+            let foc = c
+                .focused_key
+                .as_ref()
+                .is_some_and(|k| c.snapshot.find_by_key(k).is_some());
+            (
+                is_fs,
+                is_rb,
+                clean,
+                rb_clean,
+                sel,
+                foc,
+                !pending && !has_err,
+            )
+        } else {
+            (false, false, false, false, 0, false, false)
+        };
 
         let can_mutate = is_complete_and_clean && !mutation_active;
+        let can_recycle_mutate = is_recycle_clean && !mutation_active;
         let has_targets = sel_count > 0 || has_focus;
 
         Self {
@@ -144,14 +173,14 @@ impl CommandEligibility {
             can_copy: can_mutate && sel_count > 0,
             can_paste: can_mutate && has_clipboard_files,
             can_rename: can_mutate && (sel_count == 1 || (sel_count == 0 && has_focus)),
-            can_delete: can_mutate && sel_count > 0,
+            can_delete: (can_mutate || can_recycle_mutate) && sel_count > 0,
             can_drag: can_mutate && sel_count > 0,
             can_drop: can_mutate,
             can_move_to: can_mutate && sel_count > 0,
             can_copy_to: can_mutate && sel_count > 0,
             can_open: has_valid_list_context && has_targets,
             can_properties: has_valid_list_context
-                && is_fs_committed
+                && (is_fs_committed || is_recycle_committed)
                 && (sel_count == 1 || (sel_count == 0 && has_focus)),
             can_copy_as_path: has_valid_list_context && is_fs_committed && sel_count > 0,
             can_open_in_everything: is_fs_committed && !pending,
@@ -197,6 +226,49 @@ pub fn capture_eligible_selection(
         return None;
     }
     Some(cap)
+}
+
+pub fn capture_recycle_selection(tab: &TabState) -> Vec<WidePath> {
+    if tab.pending.is_some() || tab.error.is_some() {
+        return Vec::new();
+    }
+    let Some(ref c) = tab.committed else {
+        return Vec::new();
+    };
+    if !matches!(c.location, Location::RecycleBin) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &entry_idx in &c.ordered_indices {
+        let idx = entry_idx as usize;
+        let key = c.snapshot.entry_key(idx);
+        if c.selected_keys.contains(&key) {
+            out.push(c.snapshot.entry_full_path(idx));
+        }
+    }
+    if out.is_empty()
+        && let Some(ref fk) = c.focused_key
+        && let Some(idx) = c.snapshot.find_by_key(fk)
+    {
+        out.push(c.snapshot.entry_full_path(idx));
+    }
+    out
+}
+
+pub fn capture_all_recycle_items(tab: &TabState) -> Vec<WidePath> {
+    if tab.pending.is_some() || tab.error.is_some() {
+        return Vec::new();
+    }
+    let Some(ref c) = tab.committed else {
+        return Vec::new();
+    };
+    if !matches!(c.location, Location::RecycleBin) {
+        return Vec::new();
+    }
+    c.ordered_indices
+        .iter()
+        .map(|&entry_idx| c.snapshot.entry_full_path(entry_idx as usize))
+        .collect()
 }
 
 #[cfg(test)]
@@ -417,5 +489,65 @@ mod tests {
             paths,
             vec![r"D:\Archive\img.png", r"D:\Photos\2026\img.png"]
         );
+    }
+
+    #[test]
+    fn recycle_bin_eligibility_and_capture_selection() {
+        use crate::model::entry::{RawBatch, RecycleItemMeta, StorageLimits, compute_ext_offset};
+
+        let mut snap = DirSnapshot::new_recycle_bin();
+        let name: Vec<u16> = "old.txt".encode_utf16().collect();
+        let batch = RawBatch {
+            name_arena: name.clone(),
+            entries: vec![EntryRecord {
+                name_offset: 0,
+                name_len: name.len() as u16,
+                ext_offset: compute_ext_offset(&name, false),
+                attrs: 0x20,
+                reparse_tag: 0,
+                size: 128,
+                modified_ft: 55,
+            }],
+            recycle_meta: Some(vec![RecycleItemMeta {
+                recycle_path: WidePath::from_str_lossless(r"C:\$Recycle.Bin\S-1\$R1.txt"),
+                original_dir: WidePath::from_str_lossless(r"C:\Temp"),
+            }]),
+        };
+        snap.append_batch(&batch, StorageLimits::default())
+            .expect("append");
+        snap.is_complete = true;
+        let snap = Arc::new(snap);
+        let (ordered_indices, stats) = build_projection(&snap, "", true, SortSpec::default());
+        let k0 = snap.entry_key(0);
+        let mut tab = TabState::new(1, Location::RecycleBin, SortSpec::default(), true);
+        tab.committed = Some(CommittedView {
+            location: Location::RecycleBin,
+            snapshot: Arc::clone(&snap),
+            ordered_indices,
+            base_sorted: None,
+            stats,
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: HashSet::from([k0]),
+            focused_key: None,
+            top_anchor_key: None,
+            is_streaming: false,
+            is_dirty: false,
+        });
+
+        let elig = CommandEligibility::compute(&tab, true, false);
+        assert!(elig.can_delete);
+        assert!(elig.can_properties);
+        assert!(!elig.can_cut);
+        assert!(!elig.can_copy);
+        assert!(!elig.can_paste);
+        assert!(!elig.can_rename);
+        assert!(!elig.can_new_folder);
+
+        let sel = capture_recycle_selection(&tab);
+        assert_eq!(sel.len(), 1);
+        assert_eq!(sel[0].to_string_lossy(), r"C:\$Recycle.Bin\S-1\$R1.txt");
+        assert_eq!(capture_all_recycle_items(&tab), sel);
     }
 }

@@ -29,20 +29,21 @@ use windows::Win32::UI::Controls::{
     LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS,
     LVIR_LABEL, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE,
     LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
-    LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
-    LVNI_FOCUSED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA,
-    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
-    LVSIL_NORMAL, LVSIL_SMALL, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW,
-    NMLVODSTATECHANGE, WC_LISTVIEWW,
+    LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SCROLL, LVM_SETCOLUMNW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT,
+    LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL,
+    LVSICF_NOSCROLL, LVSIL_NORMAL, LVSIL_SMALL, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW,
+    NMLVFINDITEMW, NMLVODSTATECHANGE, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
     SHGetFileInfoW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, HICON, SendMessageW, WM_SETFONT,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, GetScrollInfo, HICON, SB_HORZ,
+    SB_LEFT, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SendMessageW, WM_HSCROLL, WM_SETFONT,
+    WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -75,6 +76,7 @@ pub struct ListViewController {
     cache_rev: u64,
     pub col_widths: [i32; 5],
     pub visible_cols: [bool; 5],
+    headers_for_recycle: bool,
     pub row_height: i32,
     pub slot_w: i32,
     pub icon_size: i32,
@@ -140,6 +142,7 @@ impl ListViewController {
             cache_rev: 0,
             col_widths: [320, 190, 175, 110, 0],
             visible_cols: [true, true, true, true, false],
+            headers_for_recycle: false,
             row_height,
             slot_w: 18,
             icon_size: 16,
@@ -297,6 +300,12 @@ impl ListViewController {
         dpi: u32,
         show_folder_col: bool,
     ) -> [i32; 5] {
+        if self.view_mode == FolderViewMode::List {
+            let list_w = compute_list_column_width(total_width_px, dpi);
+            self.visible_cols = [true, false, false, false, false];
+            self.col_widths = [list_w, 0, 0, 0, 0];
+            return self.col_widths;
+        }
         let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
         let show_type = dip_width >= if show_folder_col { 820 } else { 680 };
         let show_size = dip_width >= if show_folder_col { 640 } else { 560 };
@@ -323,6 +332,39 @@ impl ListViewController {
         self.col_widths
     }
 
+    pub fn sync_column_headers(&mut self, is_recycle_bin: bool) {
+        if self.headers_for_recycle == is_recycle_bin {
+            return;
+        }
+        self.headers_for_recycle = is_recycle_bin;
+        let date_title = if is_recycle_bin {
+            "Date deleted"
+        } else {
+            "Date modified"
+        };
+        let folder_title = if is_recycle_bin {
+            "Original location"
+        } else {
+            "Folder"
+        };
+        for (idx, title) in [(1usize, date_title), (4usize, folder_title)] {
+            let mut title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+            let col = LVCOLUMNW {
+                mask: LVCF_TEXT,
+                pszText: windows::core::PWSTR(title_w.as_mut_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_SETCOLUMNW,
+                    Some(WPARAM(idx)),
+                    Some(LPARAM(&col as *const _ as isize)),
+                );
+            }
+        }
+    }
+
     pub fn invalidate_cache(&mut self, rev: u64) {
         self.cache_rev = rev;
         self.cell_cache.clear();
@@ -335,7 +377,7 @@ impl ListViewController {
         self.invalidate_cache(self.cache_rev.wrapping_add(1));
     }
 
-    pub fn set_view_mode(&mut self, mode: FolderViewMode, _dpi: u32) {
+    pub fn set_view_mode(&mut self, mode: FolderViewMode, dpi: u32) {
         if mode == FolderViewMode::Thumbnails {
             self.ensure_large_image_list();
         }
@@ -348,12 +390,24 @@ impl ListViewController {
         unsafe {
             SendMessageW(self.hwnd, LVM_SETVIEW, Some(WPARAM(view)), Some(LPARAM(0)));
             let spacing: isize = if mode == FolderViewMode::Thumbnails {
-                let gap = (THUMB_EDGE as i32) + 28;
-                (gap as isize) | (((gap + 18) as isize) << 16)
+                let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
+                let gap_x = (THUMB_EDGE as i32) + scale(44);
+                let gap_y = (THUMB_EDGE as i32) + scale(58);
+                (gap_x as isize & 0xFFFF) | ((gap_y as isize) << 16)
             } else {
                 -1
             };
             SendMessageW(self.hwnd, LVM_SETICONSPACING, None, Some(LPARAM(spacing)));
+            if mode == FolderViewMode::List {
+                let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
+                let list_w = compute_list_column_width(self.col_widths[0].max(scale(260)), dpi);
+                SendMessageW(
+                    self.hwnd,
+                    LVM_SETCOLUMNWIDTH,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(list_w as isize)),
+                );
+            }
         }
         self.view_mode = mode;
         self.invalidate_cache(self.cache_rev.wrapping_add(1));
@@ -368,9 +422,9 @@ impl ListViewController {
             FolderViewMode::Thumbnails | FolderViewMode::SmallIcons
         ) {
             if let Some((from, to)) = self.visible_hint {
-                return from.min(total)..(to.saturating_add(1)).min(total);
+                return from.min(total)..(to.saturating_add(17)).min(total);
             }
-            return 0..total.min(48);
+            return 0..total.min(96);
         }
         let top = self.top_visible_row().min(total.saturating_sub(1));
         let page = unsafe { SendMessageW(self.hwnd, LVM_GETCOUNTPERPAGE, None, None).0 };
@@ -489,7 +543,7 @@ impl ListViewController {
             192,
             edge,
             edge,
-            32,
+            64,
         );
         if folder_idx < 0
             && let Some(blank) = thumbnail_dib(edge, 1, 1, &[0, 0, 0, 0])
@@ -499,7 +553,7 @@ impl ListViewController {
                 let _ = DeleteObject(blank.into());
             }
         }
-        let file_idx = add_generic_icon(il, "file", FILE_ATTRIBUTE_NORMAL.0, 192, edge, edge, 32);
+        let file_idx = add_generic_icon(il, "file", FILE_ATTRIBUTE_NORMAL.0, 192, edge, edge, 64);
         if file_idx < 0
             && let Some(blank) = thumbnail_dib(edge, 1, 1, &[0, 0, 0, 0])
         {
@@ -545,6 +599,73 @@ impl ListViewController {
     pub fn top_visible_row(&self) -> usize {
         let idx = unsafe { SendMessageW(self.hwnd, LVM_GETTOPINDEX, None, None).0 };
         idx.max(0) as usize
+    }
+
+    pub fn count_per_page(&self) -> usize {
+        let page = unsafe { SendMessageW(self.hwnd, LVM_GETCOUNTPERPAGE, None, None).0 };
+        if page <= 0 { 16 } else { page as usize }
+    }
+
+    pub fn is_scrolled_down(&self, total_items: usize) -> bool {
+        if total_items == 0 {
+            return false;
+        }
+        match self.view_mode {
+            FolderViewMode::Detailed => {
+                self.top_visible_row() >= scroll_top_threshold(self.count_per_page())
+            }
+            FolderViewMode::List => self.top_visible_row() > 0,
+            FolderViewMode::SmallIcons | FolderViewMode::Thumbnails => {
+                let mut si = SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_POS | SIF_PAGE,
+                    ..Default::default()
+                };
+                if unsafe { GetScrollInfo(self.hwnd, SB_VERT, &mut si) }.is_ok() {
+                    let threshold = (si.nPage as i32 / 2).clamp(60, 240);
+                    si.nPos >= threshold
+                } else {
+                    self.visible_hint.is_some_and(|(from, _)| from >= 12)
+                }
+            }
+        }
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        if self.view_mode == FolderViewMode::List {
+            reset_listview_scroll_origin(self.hwnd);
+            self.visible_hint = None;
+            return;
+        }
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                LVM_ENSUREVISIBLE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        if matches!(
+            self.view_mode,
+            FolderViewMode::SmallIcons | FolderViewMode::Thumbnails
+        ) {
+            let mut si = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                ..Default::default()
+            };
+            if unsafe { GetScrollInfo(self.hwnd, SB_VERT, &mut si) }.is_ok() && si.nPos > 0 {
+                unsafe {
+                    SendMessageW(
+                        self.hwnd,
+                        LVM_SCROLL,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(-si.nPos as isize)),
+                    );
+                }
+            }
+        }
+        self.visible_hint = None;
     }
 
     pub fn read_selected_rows_into_model(&self, view: &mut CommittedView) {
@@ -1086,6 +1207,13 @@ pub(crate) fn eject_button_rect(item: &RECT, name_col_w: i32, mode: FolderViewMo
     }
 }
 
+pub(crate) fn compute_thumbnail_frame(edge: i32, width: u32, height: u32) -> (usize, usize) {
+    let e = edge.max(1) as u32;
+    let x0 = ((e.saturating_sub(width)) / 2) as usize;
+    let y0 = e.saturating_sub(height).saturating_sub(2) as usize;
+    (x0, y0)
+}
+
 fn thumbnail_dib(
     edge: i32,
     width: u32,
@@ -1129,13 +1257,27 @@ fn thumbnail_dib(
     let stride = edge as usize * 4;
     let dest = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), stride * edge as usize) };
     dest.fill(0);
-    let x0 = ((edge as u32 - width) / 2) as usize;
-    let y0 = ((edge as u32 - height) / 2) as usize;
+    let (x0, y0) = compute_thumbnail_frame(edge, width, height);
     for y in 0..height as usize {
         let src_off = y * width as usize * 4;
         let dst_off = (y0 + y) * stride + x0 * 4;
         let src = &pixels[src_off..src_off + width as usize * 4];
         dest[dst_off..dst_off + src.len()].copy_from_slice(src);
+    }
+    if width >= 4 && height >= 4 {
+        let w = width as usize;
+        let h = height as usize;
+        for y in 0..h {
+            for x in 0..w {
+                if x == 0 || x + 1 == w || y == 0 || y + 1 == h {
+                    let off = (y0 + y) * stride + (x0 + x) * 4;
+                    dest[off] = 158;
+                    dest[off + 1] = 158;
+                    dest[off + 2] = 158;
+                    dest[off + 3] = 255;
+                }
+            }
+        }
     }
     Some(bitmap)
 }
@@ -1418,7 +1560,26 @@ pub fn apply_sort_header(hwnd: HWND, sort: SortSpec) {
     }
 }
 
+pub fn compute_list_column_width(total_width_px: i32, dpi: u32) -> i32 {
+    let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
+    let min_w = scale(180);
+    let target_w = scale(260);
+    let max_w = (total_width_px - scale(24)).max(min_w);
+    target_w.clamp(min_w, max_w)
+}
+
 pub fn apply_column_widths(hwnd: HWND, widths: &[i32; 5]) {
+    if widths[1..].iter().all(|&w| w == 0) {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                LVM_SETCOLUMNWIDTH,
+                Some(WPARAM(0)),
+                Some(LPARAM(widths[0] as isize)),
+            );
+        }
+        return;
+    }
     for (idx, w) in widths.iter().enumerate() {
         unsafe {
             SendMessageW(
@@ -1426,6 +1587,43 @@ pub fn apply_column_widths(hwnd: HWND, widths: &[i32; 5]) {
                 LVM_SETCOLUMNWIDTH,
                 Some(WPARAM(idx)),
                 Some(LPARAM(*w as isize)),
+            );
+        }
+    }
+}
+
+fn reset_listview_scroll_origin(hwnd: HWND) {
+    unsafe {
+        SendMessageW(hwnd, WM_HSCROLL, Some(WPARAM(SB_LEFT.0 as usize)), None);
+        SendMessageW(hwnd, WM_VSCROLL, Some(WPARAM(SB_TOP.0 as usize)), None);
+        SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(0)), Some(LPARAM(0)));
+
+        let mut hsi = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_POS,
+            ..Default::default()
+        };
+        let dx = if GetScrollInfo(hwnd, SB_HORZ, &mut hsi).is_ok() && hsi.nPos > 0 {
+            -hsi.nPos
+        } else {
+            0
+        };
+        let mut vsi = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_POS,
+            ..Default::default()
+        };
+        let dy = if GetScrollInfo(hwnd, SB_VERT, &mut vsi).is_ok() && vsi.nPos > 0 {
+            -vsi.nPos
+        } else {
+            0
+        };
+        if dx != 0 || dy != 0 {
+            SendMessageW(
+                hwnd,
+                LVM_SCROLL,
+                Some(WPARAM(dx as usize)),
+                Some(LPARAM(dy as isize)),
             );
         }
     }
@@ -1486,6 +1684,10 @@ pub fn apply_virtual_count_and_selection(
     reset_scroll: bool,
     plan: Option<&SelectionSyncPlan>,
 ) {
+    let prev_top = unsafe { SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0.max(0) as usize };
+    if reset_scroll || count == 0 || (count > 0 && prev_top >= count) {
+        reset_listview_scroll_origin(hwnd);
+    }
     let mut flags = 0usize;
     if !invalidate {
         flags |= LVSICF_NOINVALIDATEALL as usize;
@@ -1504,6 +1706,24 @@ pub fn apply_virtual_count_and_selection(
     if let Some(p) = plan {
         apply_selection_sync_plan(hwnd, p);
     }
+    if count > 0
+        && plan.and_then(|p| p.ensure_visible_row).is_none()
+        && (reset_scroll
+            || unsafe { SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0.max(0) as usize }
+                >= count)
+    {
+        unsafe {
+            SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let mut hsi = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                ..Default::default()
+            };
+            if GetScrollInfo(hwnd, SB_HORZ, &mut hsi).is_ok() && hsi.nPos > 0 {
+                SendMessageW(hwnd, WM_HSCROLL, Some(WPARAM(SB_LEFT.0 as usize)), None);
+            }
+        }
+    }
     if invalidate {
         unsafe {
             if count > 0 {
@@ -1517,6 +1737,10 @@ pub fn apply_virtual_count_and_selection(
             let _ = InvalidateRect(Some(hwnd), None, true);
         }
     }
+}
+
+pub fn scroll_top_threshold(page: usize) -> usize {
+    (page / 2).clamp(5, 15)
 }
 
 #[cfg(test)]
@@ -1612,5 +1836,31 @@ mod tests {
         let thumb_btn = eject_button_rect(&thumb, 220, FolderViewMode::Thumbnails);
         assert_eq!(thumb_btn.right, 128);
         assert_eq!(thumb_btn.top, 22);
+    }
+
+    #[test]
+    fn scroll_top_threshold_scales_and_clamps() {
+        assert_eq!(scroll_top_threshold(0), 5);
+        assert_eq!(scroll_top_threshold(8), 5);
+        assert_eq!(scroll_top_threshold(10), 5);
+        assert_eq!(scroll_top_threshold(20), 10);
+        assert_eq!(scroll_top_threshold(30), 15);
+        assert_eq!(scroll_top_threshold(80), 15);
+    }
+
+    #[test]
+    fn thumbnail_frame_bottom_aligns_and_centers_horizontally() {
+        assert_eq!(compute_thumbnail_frame(128, 128, 72), (0, 54));
+        assert_eq!(compute_thumbnail_frame(128, 72, 128), (28, 0));
+        assert_eq!(compute_thumbnail_frame(128, 64, 64), (32, 62));
+    }
+
+    #[test]
+    fn list_column_width_scales_with_dpi_and_clamps_narrow_panes() {
+        assert_eq!(compute_list_column_width(1000, 96), 260);
+        assert_eq!(compute_list_column_width(1000, 144), 390);
+        assert_eq!(compute_list_column_width(1500, 192), 520);
+        assert_eq!(compute_list_column_width(220, 96), 196);
+        assert_eq!(compute_list_column_width(120, 96), 180);
     }
 }

@@ -1136,6 +1136,7 @@ pub fn spawn_windows_explorer_raw(raw_arg: &str) -> Result<(), String> {
 pub enum ExternalOpenTarget {
     DefaultStartup,
     ThisPc,
+    RecycleBin,
     FsPath(String),
 }
 
@@ -1152,7 +1153,12 @@ pub fn encode_external_open_payload(
     let target = match location {
         None => ExternalOpenTarget::DefaultStartup,
         Some(Location::ThisPc) => ExternalOpenTarget::ThisPc,
+        Some(Location::RecycleBin) => ExternalOpenTarget::RecycleBin,
         Some(Location::FsPath(wp)) => ExternalOpenTarget::FsPath(wp.to_string_lossy()),
+        Some(Location::Archive { archive, .. }) => match archive.parent() {
+            Some(parent) => ExternalOpenTarget::FsPath(parent.to_string_lossy()),
+            None => ExternalOpenTarget::ThisPc,
+        },
     };
     let select_name = select_entry.map(|k| String::from_utf16_lossy(k.as_slice()));
     let payload = ExternalOpenPayload {
@@ -1177,6 +1183,7 @@ pub fn decode_external_open_copydata(
     let loc = match payload.target {
         ExternalOpenTarget::DefaultStartup => None,
         ExternalOpenTarget::ThisPc => Some(Location::ThisPc),
+        ExternalOpenTarget::RecycleBin => Some(Location::RecycleBin),
         ExternalOpenTarget::FsPath(s) => Some(Location::FsPath(WidePath::from_str_lossless(&s))),
     };
     let select_entry = payload.select_name.map(|name| {

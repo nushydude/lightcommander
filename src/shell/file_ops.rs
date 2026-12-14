@@ -437,7 +437,7 @@ fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
     }
 }
 
-fn strip_extended_prefix_string(path: &WidePath) -> String {
+pub fn strip_extended_prefix_string(path: &WidePath) -> String {
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")

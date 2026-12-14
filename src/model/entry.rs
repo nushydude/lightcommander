@@ -55,11 +55,18 @@ impl EntryRecord {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecycleItemMeta {
+    pub recycle_path: WidePath,
+    pub original_dir: WidePath,
+}
+
 /// Raw batch emitted by the enumeration worker before committing into `DirSnapshot`.
 #[derive(Clone, Debug)]
 pub struct RawBatch {
     pub name_arena: Vec<u16>,
     pub entries: Vec<EntryRecord>,
+    pub recycle_meta: Option<Vec<RecycleItemMeta>>,
 }
 
 /// Storage limits (configurable in tests for N5).
@@ -209,6 +216,7 @@ pub struct DirSnapshot {
     pub name_arena: Vec<u16>,
     pub entries: Vec<EntryRecord>,
     pub rel_dirs: Option<RelDirTable>,
+    pub recycle_meta: Option<Vec<RecycleItemMeta>>,
     pub is_complete: bool,
     pub truncated_reason: Option<String>,
 }
@@ -220,6 +228,7 @@ impl DirSnapshot {
             name_arena: Vec::new(),
             entries: Vec::new(),
             rel_dirs: None,
+            recycle_meta: None,
             is_complete: false,
             truncated_reason: None,
         }
@@ -231,6 +240,19 @@ impl DirSnapshot {
             name_arena: Vec::new(),
             entries: Vec::new(),
             rel_dirs: Some(RelDirTable::new()),
+            recycle_meta: None,
+            is_complete: false,
+            truncated_reason: None,
+        }
+    }
+
+    pub fn new_recycle_bin() -> Self {
+        Self {
+            parent: Arc::new(WidePath::from_str_lossless("Recycle Bin")),
+            name_arena: Vec::new(),
+            entries: Vec::new(),
+            rel_dirs: None,
+            recycle_meta: Some(Vec::new()),
             is_complete: false,
             truncated_reason: None,
         }
@@ -238,6 +260,11 @@ impl DirSnapshot {
 
     pub fn is_recursive_search(&self) -> bool {
         self.rel_dirs.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_recycle_bin(&self) -> bool {
+        self.recycle_meta.is_some()
     }
 
     pub fn len(&self) -> usize {
@@ -257,10 +284,23 @@ impl DirSnapshot {
             .saturating_mul(std::mem::size_of::<EntryRecord>());
         let parent_bytes = self.parent.as_slice().len().saturating_mul(2);
         let rel_bytes = self.rel_dirs.as_ref().map_or(0, RelDirTable::memory_bytes);
+        let recycle_bytes = self.recycle_meta.as_ref().map_or(0, |meta| {
+            meta.capacity()
+                .saturating_mul(std::mem::size_of::<RecycleItemMeta>())
+                .saturating_add(
+                    meta.iter()
+                        .map(|m| {
+                            (m.recycle_path.as_slice().len() + m.original_dir.as_slice().len())
+                                .saturating_mul(2)
+                        })
+                        .sum::<usize>(),
+                )
+        });
         arena_bytes
             .saturating_add(rec_bytes)
             .saturating_add(parent_bytes)
             .saturating_add(rel_bytes)
+            .saturating_add(recycle_bytes)
     }
 
     pub fn name_slice(&self, idx: usize) -> &[u16] {
@@ -271,6 +311,9 @@ impl DirSnapshot {
     }
 
     pub fn entry_rel_dir(&self, idx: usize) -> &[u16] {
+        if let Some(ref meta) = self.recycle_meta {
+            return meta.get(idx).map_or(&[], |m| m.original_dir.as_slice());
+        }
         match self.rel_dirs {
             Some(ref table) => table.entry_dir_slice(idx),
             None => &[],
@@ -287,6 +330,12 @@ impl DirSnapshot {
     }
 
     pub fn entry_full_path(&self, idx: usize) -> WidePath {
+        if let Some(ref meta) = self.recycle_meta {
+            return meta
+                .get(idx)
+                .map(|m| m.recycle_path.clone())
+                .unwrap_or_else(|| self.parent.join_child(self.name_slice(idx)));
+        }
         let name = self.name_slice(idx);
         let rel = self.entry_rel_dir(idx);
         if rel.is_empty() {
@@ -311,6 +360,12 @@ impl DirSnapshot {
     }
 
     pub fn entry_key(&self, idx: usize) -> EntryKey {
+        if let Some(ref meta) = self.recycle_meta {
+            return meta
+                .get(idx)
+                .map(|m| EntryKey::from_slice(m.recycle_path.as_slice()))
+                .unwrap_or_else(|| EntryKey::from_slice(self.name_slice(idx)));
+        }
         let name = self.name_slice(idx);
         let rel = self.entry_rel_dir(idx);
         if rel.is_empty() {
@@ -326,6 +381,11 @@ impl DirSnapshot {
 
     pub fn find_by_key(&self, key: &EntryKey) -> Option<usize> {
         let target = key.as_slice();
+        if let Some(ref meta) = self.recycle_meta {
+            return meta
+                .iter()
+                .position(|m| m.recycle_path.as_slice() == target);
+        }
         if self.rel_dirs.is_none() {
             return (0..self.entries.len()).find(|&i| self.name_slice(i) == target);
         }
@@ -433,7 +493,7 @@ impl DirSnapshot {
     /// Append a raw batch while checking integer overflow and storage caps.
     /// Returns `Err(reason)` if the protection cap was hit (some or zero entries appended).
     pub fn append_batch(&mut self, batch: &RawBatch, limits: StorageLimits) -> Result<(), String> {
-        for rec in &batch.entries {
+        for (i, rec) in batch.entries.iter().enumerate() {
             if self.entries.len() >= limits.max_entries {
                 let msg = format!(
                     "Listing limit reached ({} entries). Showing partial results.",
@@ -486,6 +546,13 @@ impl DirSnapshot {
             if let Some(ref mut table) = self.rel_dirs {
                 table.push_entry_dir(0);
             }
+            if let Some(ref batch_meta) = batch.recycle_meta
+                && let Some(item_meta) = batch_meta.get(i)
+            {
+                self.recycle_meta
+                    .get_or_insert_with(Vec::new)
+                    .push(item_meta.clone());
+            }
         }
         Ok(())
     }
@@ -522,6 +589,7 @@ mod tests {
         let mut batch = RawBatch {
             name_arena: Vec::new(),
             entries: Vec::new(),
+            recycle_meta: None,
         };
         for i in 0..10 {
             let name = u16s(&format!("file_{i}.txt"));
@@ -631,5 +699,63 @@ mod tests {
         );
         assert_eq!(capped.len(), 2);
         assert!(capped.truncated_reason.is_some());
+    }
+
+    #[test]
+    fn recycle_bin_snapshot_keys_duplicate_names_uniquely_and_exposes_original_dir() {
+        let mut snap = DirSnapshot::new_recycle_bin();
+        assert!(snap.is_recycle_bin());
+
+        let mut batch = RawBatch {
+            name_arena: Vec::new(),
+            entries: Vec::new(),
+            recycle_meta: Some(Vec::new()),
+        };
+        let specs = [
+            (
+                "notes.txt",
+                r"C:\$Recycle.Bin\S-1-5-21\R1.txt",
+                r"C:\Docs\Work",
+            ),
+            (
+                "notes.txt",
+                r"C:\$Recycle.Bin\S-1-5-21\R2.txt",
+                r"C:\Docs\Personal",
+            ),
+        ];
+        for (name, rpath, orig_dir) in specs {
+            let n_u16 = u16s(name);
+            let off = batch.name_arena.len() as u32;
+            batch.name_arena.extend_from_slice(&n_u16);
+            batch.entries.push(EntryRecord {
+                name_offset: off,
+                name_len: n_u16.len() as u16,
+                ext_offset: compute_ext_offset(&n_u16, false),
+                attrs: 0x20,
+                reparse_tag: 0,
+                size: 42,
+                modified_ft: 1234,
+            });
+            batch.recycle_meta.as_mut().unwrap().push(RecycleItemMeta {
+                recycle_path: WidePath::from_str_lossless(rpath),
+                original_dir: WidePath::from_str_lossless(orig_dir),
+            });
+        }
+        snap.append_batch(&batch, StorageLimits::default())
+            .expect("append recycle batch");
+
+        let k0 = snap.entry_key(0);
+        let k1 = snap.entry_key(1);
+        assert_ne!(k0, k1);
+        assert_eq!(snap.find_by_key(&k0), Some(0));
+        assert_eq!(snap.find_by_key(&k1), Some(1));
+        assert_eq!(
+            String::from_utf16_lossy(snap.entry_rel_dir(0)),
+            r"C:\Docs\Work"
+        );
+        assert_eq!(
+            snap.entry_full_path(1).to_string_lossy(),
+            r"C:\$Recycle.Bin\S-1-5-21\R2.txt"
+        );
     }
 }

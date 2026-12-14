@@ -5,8 +5,9 @@ use crate::fs::drives::{
 use crate::fs::eject::eject_drive_root;
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::{FakeMode, run_fake_enumeration};
+use crate::fs::recycle_bin::enumerate_recycle_bin_batch;
 use crate::fs::search_dir::search_dir_recursive;
-use crate::fs::thumbs::{create_wic_factory, decode_thumbnail_with_factory};
+use crate::fs::thumbs::{THUMB_EDGE, create_wic_factory, decode_best_thumbnail};
 use crate::fs::tree_loader::{TREE_PAGE_SIZE, TreeChildrenResult, enumerate_tree_children};
 use crate::fs::watcher::{DirWatcher, WatcherSink};
 use crate::metrics::MetricsSink;
@@ -35,9 +36,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
     INVALID_FILE_ATTRIBUTES,
 };
-use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME,
     SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
@@ -316,7 +315,7 @@ struct IconRequest {
 struct ThumbBatch {
     tab_id: u64,
     nav_gen: u64,
-    paths: Vec<(String, WidePath)>,
+    paths: Vec<(String, WidePath, bool)>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -328,16 +327,16 @@ fn decode_thumb_batch(
     wp: &AtomicBool,
     shutdown: &AtomicBool,
 ) {
-    for (key, path) in &batch.paths {
+    for (key, path, cloud_or_offline) in &batch.paths {
         if batch.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             return;
         }
         if factory.is_none() {
             *factory = create_wic_factory().ok();
         }
-        let decoded = factory
-            .as_ref()
-            .and_then(|wic| decode_thumbnail_with_factory(wic, path).ok().flatten());
+        let decoded = decode_best_thumbnail(factory.as_ref(), path, THUMB_EDGE, *cloud_or_offline)
+            .ok()
+            .flatten();
         let (width, height, pixels) = match decoded {
             Some(bmp) => (bmp.width, bmp.height, Some(Arc::<[u8]>::from(bmp.bgra))),
             None => (0, 0, None),
@@ -661,7 +660,7 @@ impl JobRuntime {
                     .spawn(move || {
                         let _wg = wg;
                         let _com = ComAptGuard(
-                            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(),
+                            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok(),
                         );
                         let mut factory = create_wic_factory().ok();
                         loop {
@@ -783,7 +782,12 @@ impl JobRuntime {
         }
     }
 
-    pub fn request_thumbnails(&self, tab_id: u64, nav_gen: u64, paths: Vec<(String, WidePath)>) {
+    pub fn request_thumbnails(
+        &self,
+        tab_id: u64,
+        nav_gen: u64,
+        paths: Vec<(String, WidePath, bool)>,
+    ) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.thumb_cancel.lock() {
             if let Some((_, prev)) = guard.take() {
@@ -1013,7 +1017,7 @@ impl JobRuntime {
         }
 
         let is_local = match &location {
-            Location::ThisPc => false,
+            Location::ThisPc | Location::RecycleBin | Location::Archive { .. } => false,
             Location::FsPath(wp) => fake_mode.is_none() && is_likely_local_fixed(wp),
         };
 
@@ -1608,6 +1612,106 @@ fn execute_read_task(
                 shutdown,
             ) {
                 wake_ui(hwnd_raw, wake_pending);
+            }
+        }
+        Location::RecycleBin => match enumerate_recycle_bin_batch(&task.cancel) {
+            Ok(batch) => {
+                if task.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                let total_raw = batch.entries.len();
+                if total_raw > 0
+                    && !send_cancellable(
+                        tx,
+                        JobEvent::Read(ReadEvent::Batch {
+                            tab_id: task.tab_id,
+                            nav_gen: task.nav_gen,
+                            batch,
+                        }),
+                        &task.cancel,
+                        shutdown,
+                    )
+                {
+                    return;
+                }
+                if send_cancellable(
+                    tx,
+                    JobEvent::Read(ReadEvent::End {
+                        tab_id: task.tab_id,
+                        nav_gen: task.nav_gen,
+                        total_raw,
+                    }),
+                    &task.cancel,
+                    shutdown,
+                ) {
+                    wake_ui(hwnd_raw, wake_pending);
+                }
+            }
+            Err(detail) => {
+                if send_cancellable(
+                    tx,
+                    JobEvent::Read(ReadEvent::Failure {
+                        tab_id: task.tab_id,
+                        nav_gen: task.nav_gen,
+                        title: "Recycle Bin unavailable".to_string(),
+                        detail,
+                    }),
+                    &task.cancel,
+                    shutdown,
+                ) {
+                    wake_ui(hwnd_raw, wake_pending);
+                }
+            }
+        },
+        Location::Archive { archive, inner } => {
+            match crate::fs::archive::enumerate_archive_dir(archive, inner, &task.cancel) {
+                Ok(batch) => {
+                    if task.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let total_raw = batch.entries.len();
+                    if total_raw > 0
+                        && !send_cancellable(
+                            tx,
+                            JobEvent::Read(ReadEvent::Batch {
+                                tab_id: task.tab_id,
+                                nav_gen: task.nav_gen,
+                                batch,
+                            }),
+                            &task.cancel,
+                            shutdown,
+                        )
+                    {
+                        return;
+                    }
+                    if send_cancellable(
+                        tx,
+                        JobEvent::Read(ReadEvent::End {
+                            tab_id: task.tab_id,
+                            nav_gen: task.nav_gen,
+                            total_raw,
+                        }),
+                        &task.cancel,
+                        shutdown,
+                    ) {
+                        wake_ui(hwnd_raw, wake_pending);
+                    }
+                }
+                Err(detail) => {
+                    if send_cancellable(
+                        tx,
+                        JobEvent::Read(ReadEvent::Failure {
+                            tab_id: task.tab_id,
+                            nav_gen: task.nav_gen,
+                            title: "Archive unavailable".to_string(),
+                            detail,
+                        }),
+                        &task.cancel,
+                        shutdown,
+                    ) {
+                        wake_ui(hwnd_raw, wake_pending);
+                    }
+                }
             }
         }
         Location::FsPath(wp) => {

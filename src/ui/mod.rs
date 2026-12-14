@@ -5,6 +5,7 @@ pub mod listview;
 pub mod picker_dialog;
 pub mod popup_menu;
 pub mod properties_dialog;
+pub mod quicklook;
 pub mod theme;
 pub mod transfer_dialog;
 pub mod treeview;

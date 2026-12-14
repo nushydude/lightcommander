@@ -123,6 +123,7 @@ pub fn enumerate_directory_with_sink(
     let mut batch = RawBatch {
         name_arena: Vec::with_capacity(FIRST_BATCH_MAX * 24),
         entries: Vec::with_capacity(FIRST_BATCH_MAX),
+        recycle_meta: None,
     };
     let mut first_entry_qpc: Option<u64> = None;
 
@@ -176,6 +177,7 @@ pub fn enumerate_directory_with_sink(
                     RawBatch {
                         name_arena: Vec::with_capacity(STREAM_BATCH_MAX * 24),
                         entries: Vec::with_capacity(STREAM_BATCH_MAX),
+                        recycle_meta: None,
                     },
                 );
                 if cancel.load(Ordering::Acquire)

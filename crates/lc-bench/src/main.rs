@@ -920,10 +920,11 @@ fn run_s_in_window_nav(exe: &Path, root: &Path) -> Result<Vec<f64>, String> {
         if let (Some(tid), Some(gen_id)) = (ev.tab_id, ev.nav_gen) {
             if ev.event == "nav_start" && gen_id >= 2 {
                 nav_starts.insert((tid, gen_id), ev.since_start_us);
-            } else if ev.event == "first_page_painted" && gen_id >= 2 {
-                if let Some(st) = nav_starts.get(&(tid, gen_id)) {
-                    deltas.push(ev.since_start_us.saturating_sub(*st) as f64 / 1000.0);
-                }
+            } else if ev.event == "first_page_painted"
+                && gen_id >= 2
+                && let Some(st) = nav_starts.get(&(tid, gen_id))
+            {
+                deltas.push(ev.since_start_us.saturating_sub(*st) as f64 / 1000.0);
             }
         }
     }
@@ -981,10 +982,10 @@ fn run_l_filter_bench(exe: &Path, root: &Path) -> Result<Vec<f64>, String> {
     for ev in &events {
         if ev.event == "filter_start" {
             last_filter_start = Some(ev.since_start_us);
-        } else if ev.event == "final_sorted_paint" {
-            if let Some(fs_us) = last_filter_start.take() {
-                deltas.push(ev.since_start_us.saturating_sub(fs_us) as f64 / 1000.0);
-            }
+        } else if ev.event == "final_sorted_paint"
+            && let Some(fs_us) = last_filter_start.take()
+        {
+            deltas.push(ev.since_start_us.saturating_sub(fs_us) as f64 / 1000.0);
         }
     }
     Ok(deltas)
@@ -1208,10 +1209,10 @@ fn sample_ten_tabs_settled(exe: &Path, root: &Path) -> Result<(f64, f64, f64), S
             {
                 all_opened_at = Some(Instant::now());
             }
-            if let Some(oa) = all_opened_at {
-                if oa.elapsed() >= Duration::from_secs(5) {
-                    settled_pws_samples.push(s.private_ws_bytes);
-                }
+            if let Some(oa) = all_opened_at
+                && oa.elapsed() >= Duration::from_secs(5)
+            {
+                settled_pws_samples.push(s.private_ws_bytes);
             }
         }
         if let Ok(Some(st)) = child.try_wait() {
@@ -1351,10 +1352,10 @@ fn run_l_in_window_nav(exe: &Path, root: &Path) -> Result<Vec<f64>, String> {
             if gen_id >= 2 && gen_id % 2 == 0 {
                 if ev.event == "nav_start" {
                     nav_starts.insert((tid, gen_id), ev.since_start_us);
-                } else if ev.event == "first_page_painted" {
-                    if let Some(st) = nav_starts.get(&(tid, gen_id)) {
-                        deltas.push(ev.since_start_us.saturating_sub(*st) as f64 / 1000.0);
-                    }
+                } else if ev.event == "first_page_painted"
+                    && let Some(st) = nav_starts.get(&(tid, gen_id))
+                {
+                    deltas.push(ev.since_start_us.saturating_sub(*st) as f64 / 1000.0);
                 }
             }
         }
@@ -2318,29 +2319,29 @@ fn sum_explorer_memory() -> Result<(u64, u64), String> {
                     .position(|&c| c == 0)
                     .unwrap_or(pe.szExeFile.len());
                 let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
-                if name.eq_ignore_ascii_case("explorer.exe") {
-                    if let Ok(hp) = OpenProcess(
+                if name.eq_ignore_ascii_case("explorer.exe")
+                    && let Ok(hp) = OpenProcess(
                         PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
                         false,
                         pe.th32ProcessID,
-                    ) {
-                        let mut pmc = PROCESS_MEMORY_COUNTERS_EX2 {
-                            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-                            ..Default::default()
-                        };
-                        if GetProcessMemoryInfo(
-                            hp,
-                            &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
-                            pmc.cb,
-                        )
-                        .is_ok()
-                        {
-                            total_pws = total_pws.saturating_add(pmc.PrivateWorkingSetSize as u64);
-                            total_pb = total_pb.saturating_add(pmc.PrivateUsage as u64);
-                            count += 1;
-                        }
-                        let _ = CloseHandle(hp);
+                    )
+                {
+                    let mut pmc = PROCESS_MEMORY_COUNTERS_EX2 {
+                        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+                        ..Default::default()
+                    };
+                    if GetProcessMemoryInfo(
+                        hp,
+                        &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                        pmc.cb,
+                    )
+                    .is_ok()
+                    {
+                        total_pws = total_pws.saturating_add(pmc.PrivateWorkingSetSize as u64);
+                        total_pb = total_pb.saturating_add(pmc.PrivateUsage as u64);
+                        count += 1;
                     }
+                    let _ = CloseHandle(hp);
                 }
                 if Process32NextW(snap, &mut pe).is_err() {
                     break;

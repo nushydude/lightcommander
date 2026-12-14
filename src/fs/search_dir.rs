@@ -171,7 +171,7 @@ where
         let mut entries_in_dir = 0usize;
         loop {
             entries_in_dir += 1;
-            if entries_in_dir % CANCEL_CHECK_INTERVAL == 0 {
+            if entries_in_dir.is_multiple_of(CANCEL_CHECK_INTERVAL) {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(FsSearchSummary {
                         matched,

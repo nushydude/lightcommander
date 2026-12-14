@@ -1,3 +1,7 @@
+use crate::fs::archive::{ArchiveFormat, compress_to_archive_sta, extract_archive_sta};
+use crate::fs::recycle_bin::{
+    delete_recycle_items_sta, empty_recycle_bin_sta, restore_recycle_items_sta,
+};
 use crate::model::location::WidePath;
 pub use crate::shell::transfer::{ConflictPrompt, TransferControl, WM_APP_OPS_CONFLICT};
 use crate::shell::transfer::{execute_native_transfer, execute_permanent_delete};
@@ -31,6 +35,12 @@ pub enum WriteVerb {
     Move,
     Recycle,
     PermanentDelete,
+    RestoreRecycle,
+    DeleteFromRecycle,
+    EmptyRecycleBin,
+    CompressZip,
+    Compress7z,
+    ExtractArchive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,19 +469,34 @@ impl OpsStaHost {
         }
         self.cancel_requested.store(false, Ordering::Release);
         let ctrl_opt = match verb {
-            WriteVerb::Copy | WriteVerb::Move | WriteVerb::PermanentDelete => {
-                let src_dir = sources
-                    .first()
-                    .and_then(|p| p.parent())
-                    .map(|p| p.to_string_lossy())
-                    .unwrap_or_default();
+            WriteVerb::Copy
+            | WriteVerb::Move
+            | WriteVerb::PermanentDelete
+            | WriteVerb::CompressZip
+            | WriteVerb::Compress7z
+            | WriteVerb::ExtractArchive => {
+                let src_dir = if verb == WriteVerb::ExtractArchive {
+                    sources
+                        .first()
+                        .map(|p| p.to_string_lossy())
+                        .unwrap_or_default()
+                } else {
+                    sources
+                        .first()
+                        .and_then(|p| p.parent())
+                        .map(|p| p.to_string_lossy())
+                        .unwrap_or_default()
+                };
                 let dst_dir = destination
                     .as_ref()
                     .map(|d| d.to_string_lossy())
                     .unwrap_or_default();
                 Some(TransferControl::new(verb, src_dir, dst_dir))
             }
-            WriteVerb::Recycle => None,
+            WriteVerb::Recycle
+            | WriteVerb::RestoreRecycle
+            | WriteVerb::DeleteFromRecycle
+            | WriteVerb::EmptyRecycleBin => None,
         };
         if let Ok(mut g) = self.active_transfer.lock() {
             *g = ctrl_opt;
@@ -579,6 +604,145 @@ fn execute_on_sta_with_control(
         return execute_permanent_delete(req, &ctrl);
     }
 
+    if matches!(req.verb, WriteVerb::CompressZip | WriteVerb::Compress7z) {
+        let format = if req.verb == WriteVerb::CompressZip {
+            ArchiveFormat::Zip
+        } else {
+            ArchiveFormat::SevenZ
+        };
+        let Some(ref dest_archive) = req.destination else {
+            return WriteResult {
+                operation_id: req.operation_id,
+                verb: req.verb,
+                outcomes: Vec::new(),
+                aborted: false,
+                affected_locations: Vec::new(),
+                error_message: Some("Missing destination archive path.".to_string()),
+            };
+        };
+        let ctrl = transfer_control.unwrap_or_else(|| {
+            let src_dir = req
+                .sources
+                .first()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_string_lossy())
+                .unwrap_or_default();
+            TransferControl::new(req.verb, src_dir, dest_archive.to_string_lossy())
+        });
+        if cancel_requested.load(Ordering::Acquire) {
+            ctrl.request_cancel();
+        }
+        let (outcomes, affected_locations, error_message) =
+            compress_to_archive_sta(&req.sources, dest_archive, format, &ctrl);
+        return WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes,
+            aborted: ctrl.is_cancelled(),
+            affected_locations,
+            error_message,
+        };
+    }
+
+    if req.verb == WriteVerb::ExtractArchive {
+        let (Some(archive_path), Some(dest_dir)) = (req.sources.first(), req.destination.as_ref())
+        else {
+            return WriteResult {
+                operation_id: req.operation_id,
+                verb: req.verb,
+                outcomes: Vec::new(),
+                aborted: false,
+                affected_locations: Vec::new(),
+                error_message: Some("Missing archive or destination folder.".to_string()),
+            };
+        };
+        let inner_filter: Vec<String> = req
+            .sources
+            .iter()
+            .skip(1)
+            .map(|p| p.to_string_lossy())
+            .collect();
+        let ctrl = transfer_control.unwrap_or_else(|| {
+            TransferControl::new(
+                req.verb,
+                archive_path.to_string_lossy(),
+                dest_dir.to_string_lossy(),
+            )
+        });
+        if cancel_requested.load(Ordering::Acquire) {
+            ctrl.request_cancel();
+        }
+        let owner = HWND(req.owner_hwnd as *mut _);
+        let (outcomes, affected_locations, error_message) =
+            extract_archive_sta(archive_path, dest_dir, &inner_filter, owner, &ctrl);
+        return WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes,
+            aborted: ctrl.is_cancelled(),
+            affected_locations,
+            error_message,
+        };
+    }
+
+    if req.verb == WriteVerb::RestoreRecycle {
+        let owner = HWND(req.owner_hwnd as *mut _);
+        let (outcomes, affected_locations, error_message) =
+            restore_recycle_items_sta(&req.sources, owner, cancel_requested);
+        return WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes,
+            aborted: cancel_requested.load(Ordering::Acquire),
+            affected_locations,
+            error_message,
+        };
+    }
+
+    if req.verb == WriteVerb::DeleteFromRecycle {
+        let owner = HWND(req.owner_hwnd as *mut _);
+        let (outcomes, error_message) =
+            delete_recycle_items_sta(&req.sources, owner, cancel_requested);
+        return WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes,
+            aborted: cancel_requested.load(Ordering::Acquire),
+            affected_locations: Vec::new(),
+            error_message,
+        };
+    }
+
+    if req.verb == WriteVerb::EmptyRecycleBin {
+        let owner = HWND(req.owner_hwnd as *mut _);
+        let (outcomes, error_message) = match empty_recycle_bin_sta(owner) {
+            Ok(()) => (
+                vec![ItemOutcome {
+                    source: "Recycle Bin".to_string(),
+                    destination: None,
+                    status: ItemStatus::Completed,
+                }],
+                None,
+            ),
+            Err(err) => (
+                vec![ItemOutcome {
+                    source: "Recycle Bin".to_string(),
+                    destination: None,
+                    status: ItemStatus::Failed(-1),
+                }],
+                Some(err),
+            ),
+        };
+        return WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes,
+            aborted: false,
+            affected_locations: Vec::new(),
+            error_message,
+        };
+    }
+
     let mut affected = Vec::new();
     for s in &req.sources {
         if let Some(p) = s.parent()
@@ -662,7 +826,14 @@ unsafe fn run_ifileop(req: &WriteRequest, sink: &IFileOperationProgressSink) -> 
                 flags |= FOF_RENAMEONCOLLISION;
             }
         }
-        WriteVerb::Move | WriteVerb::PermanentDelete => {}
+        WriteVerb::Move
+        | WriteVerb::PermanentDelete
+        | WriteVerb::RestoreRecycle
+        | WriteVerb::DeleteFromRecycle
+        | WriteVerb::EmptyRecycleBin
+        | WriteVerb::CompressZip
+        | WriteVerb::Compress7z
+        | WriteVerb::ExtractArchive => {}
     }
     unsafe {
         op.SetOperationFlags(flags)?;
@@ -722,7 +893,13 @@ unsafe fn queue_items(op: &IFileOperation, req: &WriteRequest) -> Result<()> {
             WriteVerb::Recycle => unsafe {
                 op.DeleteItem(&src_item, None)?;
             },
-            WriteVerb::PermanentDelete => {}
+            WriteVerb::PermanentDelete
+            | WriteVerb::RestoreRecycle
+            | WriteVerb::DeleteFromRecycle
+            | WriteVerb::EmptyRecycleBin
+            | WriteVerb::CompressZip
+            | WriteVerb::Compress7z
+            | WriteVerb::ExtractArchive => {}
         }
     }
     Ok(())
