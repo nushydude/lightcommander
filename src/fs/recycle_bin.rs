@@ -751,6 +751,9 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        let root_canon = std::fs::canonicalize(&root).unwrap_or(root);
+        let root_wp = WidePath::from_os_str(root_canon.as_os_str());
+        let root = std::path::PathBuf::from(root_wp.to_os_string());
 
         let f_restore = root.join("restore_me.txt");
         let f_delete = root.join("purge_me.txt");
@@ -759,7 +762,6 @@ mod tests {
 
         let wp_restore = WidePath::from_os_str(f_restore.as_os_str());
         let wp_delete = WidePath::from_os_str(f_delete.as_os_str());
-        let root_wp = WidePath::from_os_str(root.as_os_str());
 
         let host = OpsStaHost::start();
         host.submit(

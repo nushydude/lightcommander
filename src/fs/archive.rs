@@ -278,7 +278,9 @@ pub fn enumerate_archive_dir(
                 let is_dir_entry = entry.is_dir();
                 let size = entry.size();
                 let mtime_ft = entry.last_modified().map(zip_datetime_to_ft).unwrap_or(0);
-                if let Some(segs) = sanitize_archive_member_path(entry.name()) {
+                if let Ok(name) = entry.name()
+                    && let Some(segs) = sanitize_archive_member_path(&name)
+                {
                     record_direct_child(
                         &mut children,
                         &target_segs,
@@ -448,7 +450,8 @@ pub fn extract_archive_entry_to_temp(
             for i in 0..zip.len() {
                 if let Ok(raw) = zip.by_index_raw(i)
                     && !raw.is_dir()
-                    && let Some(segs) = sanitize_archive_member_path(raw.name())
+                    && let Ok(name) = raw.name()
+                    && let Some(segs) = sanitize_archive_member_path(&name)
                     && segs_eq_ci(&segs, &target_segs)
                 {
                     found_idx = Some(i);
@@ -1032,7 +1035,10 @@ fn extract_zip_sta(
         let raw = zip
             .by_index_raw(i)
             .map_err(|e| format!("Failed reading ZIP header: {e}"))?;
-        let Some(segs) = sanitize_archive_member_path(raw.name()) else {
+        let Ok(name) = raw.name() else {
+            continue;
+        };
+        let Some(segs) = sanitize_archive_member_path(&name) else {
             continue;
         };
         if !member_matches_filters(&segs, filters) {
