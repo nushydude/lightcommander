@@ -3,7 +3,7 @@ use crate::model::location::WidePath;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::FileSystem::{
-    BusTypeUsb, CreateFileW, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    BusTypeUsb, CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -421,8 +421,8 @@ pub(crate) fn volume_is_usb(root: &WidePath) -> bool {
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path.as_ptr()),
-            FILE_GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
             Default::default(),
@@ -440,7 +440,7 @@ pub(crate) fn volume_is_usb(root: &WidePath) -> bool {
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
-    let mut out = vec![0u8; 512];
+    let mut out = [0u64; 64];
     let mut returned = 0u32;
     let ok = unsafe {
         DeviceIoControl(
@@ -449,7 +449,7 @@ pub(crate) fn volume_is_usb(root: &WidePath) -> bool {
             Some(&query as *const _ as *const _),
             std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
             Some(out.as_mut_ptr().cast()),
-            out.len() as u32,
+            (out.len() * std::mem::size_of::<u64>()) as u32,
             Some(&mut returned),
             None,
         )
@@ -458,7 +458,7 @@ pub(crate) fn volume_is_usb(root: &WidePath) -> bool {
     unsafe {
         let _ = CloseHandle(handle);
     }
-    if !ok || returned < 32 {
+    if !ok || (returned as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
         return false;
     }
     let desc = unsafe { &*(out.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };

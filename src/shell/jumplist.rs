@@ -185,7 +185,7 @@ pub fn format_jump_arguments(kind: JumpKind, path: &str) -> String {
         JumpKind::Unpin => "--unpin-folder",
         JumpKind::Drive | JumpKind::Folder => "--jump",
     };
-    let arg = if norm.contains(' ') {
+    let arg = if norm.chars().any(char::is_whitespace) {
         format!("\"{}\"", norm.trim_end_matches('\\'))
     } else {
         norm
@@ -199,10 +199,9 @@ pub fn parse_jump_arguments(args: &str) -> Option<(JumpKind, String)> {
         (JumpKind::PinOpen, rest)
     } else if let Some(rest) = args.strip_prefix("--unpin-folder") {
         (JumpKind::Unpin, rest)
-    } else if let Some(rest) = args.strip_prefix("--jump") {
-        (JumpKind::Drive, rest)
     } else {
-        return None;
+        let rest = args.strip_prefix("--jump")?;
+        (JumpKind::Drive, rest)
     };
     if !rest.is_empty() && !rest.starts_with(|c: char| c.is_whitespace()) {
         return None;
@@ -243,6 +242,54 @@ pub fn removed_unpin_tasks_need_reset(arguments: &[String], plan: &JumpListPlan)
             .iter()
             .any(|task| paths_equal_jump(&task.path, &path))
     })
+}
+
+/// Filter out any destinations (pins, drives, or known folders) that the user removed
+/// via Windows' "Remove from this list" action (`poaRemoved`).
+pub fn filter_removed_destinations(
+    input: &JumpListInput,
+    removed_args: &[String],
+) -> (JumpListInput, Vec<String>) {
+    let dropped_pins = unpin_paths_from_removed(removed_args, &input.pins);
+    let mut removed_jumps: Vec<String> = Vec::new();
+    for arg in removed_args {
+        if let Some((JumpKind::Drive | JumpKind::Folder, path)) = parse_jump_arguments(arg)
+            && !removed_jumps
+                .iter()
+                .any(|seen| paths_equal_jump(seen, &path))
+        {
+            removed_jumps.push(path);
+        }
+    }
+    let mut kept = input.clone();
+    kept.pins
+        .retain(|(_, path)| !dropped_pins.iter().any(|gone| paths_equal_jump(gone, path)));
+    kept.drives.retain(|(_, path)| {
+        !removed_jumps
+            .iter()
+            .any(|gone| paths_equal_jump(gone, path))
+    });
+    kept.folders.retain(|(_, path)| {
+        !removed_jumps
+            .iter()
+            .any(|gone| paths_equal_jump(gone, path))
+    });
+    (kept, dropped_pins)
+}
+
+struct ListAbortGuard<'a> {
+    list: &'a ICustomDestinationList,
+    active: bool,
+}
+
+impl Drop for ListAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = self.list.AbortList();
+            }
+        }
+    }
 }
 
 pub fn commit_jump_list(
@@ -288,14 +335,16 @@ fn commit_jump_list_for_app(
         list.BeginList(&mut slots)
             .map_err(|e| format!("Begin jump list: {e}"))?
     };
+    let mut abort_guard = ListAbortGuard {
+        list: &list,
+        active: true,
+    };
     let removed_args = removed_arguments(&removed);
-    let dropped = unpin_paths_from_removed(&removed_args, &input.pins);
-    let mut kept = input.clone();
-    kept.pins
-        .retain(|(_, path)| !dropped.iter().any(|gone| paths_equal_jump(gone, path)));
+    let (mut kept, dropped) = filter_removed_destinations(input, &removed_args);
     kept.max_slots = slots;
     let mut plan = plan_jump_list(&kept);
     if removed_unpin_tasks_need_reset(&removed_args, &plan) {
+        abort_guard.active = false;
         unsafe {
             list.AbortList()
                 .map_err(|e| format!("Abort jump list: {e}"))?;
@@ -309,6 +358,7 @@ fn commit_jump_list_for_app(
             list.BeginList(&mut slots)
                 .map_err(|e| format!("Begin jump list: {e}"))?
         };
+        abort_guard.active = true;
         kept.max_slots = slots;
         plan = plan_jump_list(&kept);
     }
@@ -326,6 +376,7 @@ fn commit_jump_list_for_app(
         list.CommitList()
             .map_err(|e| format!("Commit jump list: {e}"))?;
     }
+    abort_guard.active = false;
     Ok(dropped)
 }
 
@@ -619,6 +670,38 @@ mod tests {
     }
 
     #[test]
+    fn filter_removed_destinations_drops_pins_drives_and_folders() {
+        let input = JumpListInput {
+            pins: vec![
+                ("Docs".into(), "C:\\Docs".into()),
+                ("Pics".into(), "C:\\Pics".into()),
+            ],
+            drives: vec![
+                ("OS (C:)".into(), "C:\\".into()),
+                ("Data (D:)".into(), "D:\\".into()),
+            ],
+            folders: vec![
+                ("Desktop".into(), "C:\\Users\\A\\Desktop".into()),
+                ("Downloads".into(), "C:\\Users\\A\\Downloads".into()),
+            ],
+            max_slots: 12,
+        };
+        let removed = vec![
+            "--jump-pin C:\\Docs".to_string(),
+            "--jump D:\\".to_string(),
+            "--jump \"C:\\Users\\A\\Desktop\"".to_string(),
+        ];
+        let (kept, dropped_pins) = filter_removed_destinations(&input, &removed);
+        assert_eq!(dropped_pins, vec!["C:\\Docs".to_string()]);
+        assert_eq!(kept.pins.len(), 1);
+        assert_eq!(kept.pins[0].1, "C:\\Pics");
+        assert_eq!(kept.drives.len(), 1);
+        assert_eq!(kept.drives[0].1, "C:\\");
+        assert_eq!(kept.folders.len(), 1);
+        assert_eq!(kept.folders[0].1, "C:\\Users\\A\\Downloads");
+    }
+
+    #[test]
     fn duplicate_pins_and_known_folders_collapse() {
         let plan = plan_jump_list(&JumpListInput {
             pins: vec![
@@ -700,16 +783,26 @@ mod tests {
         Ok(())
     }
 
-    struct ComGuard;
+    struct ComGuard(bool);
     impl ComGuard {
         fn enter() -> Self {
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
+            let ok = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
                     None,
                     windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-                );
+                )
             }
-            Self
+            .is_ok();
+            Self(ok)
+        }
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
         }
     }
 }

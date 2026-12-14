@@ -4,7 +4,7 @@ use crate::fs::drives::{
 };
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::FakeMode;
-use crate::fs::thumbs::{THUMB_EDGE, thumbnail_candidate};
+use crate::fs::thumbs::{THUMB_EDGE, is_cloud_or_offline_attrs, thumbnail_candidate};
 use crate::fs::watcher::DirWatcher;
 use crate::jobs::{
     AddressProbeResult, IconCache, JobEvent, JobRuntime, SearchEvent, SearchTask, WM_APP_WAKE,
@@ -59,7 +59,7 @@ use crate::ui::default_explorer_dialog::show_default_explorer_dialog;
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{
     IDC_LISTVIEW, ListViewController, SelectionSyncPlan, apply_column_widths, apply_sort_header,
-    apply_virtual_count_and_selection, build_selection_sync_plan,
+    apply_virtual_count_and_selection, build_selection_sync_plan, thumb_cache_key,
 };
 use crate::ui::picker_dialog::{PickerDialogMode, PickerDisplayItem, show_folder_picker};
 use crate::ui::popup_menu::{
@@ -100,9 +100,9 @@ use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Controls::{
     LVHITTESTINFO, LVIR_LABEL, LVM_GETSUBITEMRECT, LVM_HITTEST, LVN_BEGINDRAG, LVN_COLUMNCLICK,
     LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ODCACHEHINT, LVN_ODFINDITEMW,
-    LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_RCLICK, NMHDR, NMLISTVIEW, NMLVCACHEHINT,
-    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, NMTREEVIEWW, NMTVCUSTOMDRAW,
-    TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW,
+    LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_RCLICK, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
+    NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, NMTREEVIEWW,
+    NMTVCUSTOMDRAW, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW,
     TTM_UPDATETIPTEXTW, TTTOOLINFOW, TVC_BYMOUSE, TVHITTESTINFO, TVHT_ONITEMBUTTON, TVM_HITTEST,
     TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
 };
@@ -117,18 +117,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
-    DefWindowProcW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, HWND_TOP,
-    IDC_ARROW, IDC_SIZEWE, IDOK, IDYES, IsIconic, IsWindow, IsZoomed, KillTimer, LoadCursorW,
-    MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW, SIZE_MAXIMIZED,
-    SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    DefWindowProcW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessagePos,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEWE, IDOK, IDYES, IsIconic, IsWindow, IsZoomed, KillTimer,
+    LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_OKCANCEL, MB_YESNO, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RemovePropW, SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
     WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CHILD,
     WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
     WS_TABSTOP, WS_VISIBLE,
@@ -505,7 +505,7 @@ struct WindowInner {
     pending_sync: PendingWinSync,
     drives: Vec<DriveInfo>,
     shell_integrations: bool,
-    last_pin_click: Option<(usize, Instant)>,
+    pending_unpin_paths: Vec<WidePath>,
     jump_list_posted: bool,
     jump_list_again: bool,
     jump_list_at: Option<Instant>,
@@ -750,7 +750,7 @@ impl AppWindow {
             pending_sync: PendingWinSync::default(),
             drives: Vec::new(),
             shell_integrations: opts.shell_integrations,
-            last_pin_click: None,
+            pending_unpin_paths: Vec::new(),
             jump_list_posted: false,
             jump_list_again: false,
             jump_list_at: None,
@@ -1743,8 +1743,11 @@ impl WindowInner {
         }
         tab.nav_gen += 1;
         let nav_gen = tab.nav_gen;
-        self.thumb_pending.clear();
-        self.thumb_failed.clear();
+        let is_active = tab_idx == self.active_tab;
+        if is_active {
+            self.thumb_pending.clear();
+            self.thumb_failed.clear();
+        }
         let tab_id = tab.tab_id;
         let focus_was_in_list = unsafe { GetFocus() == self.listview.hwnd };
 
@@ -1883,13 +1886,38 @@ impl WindowInner {
     }
 
     fn handle_drives_loaded(&mut self, drives: Vec<DriveInfo>) {
+        let had_drives = !self.drives.is_empty();
+        let old_tree: Vec<(WidePath, String)> = self
+            .drives
+            .iter()
+            .map(|d| (d.root.clone(), d.tree_label()))
+            .collect();
+        let old_jump: Vec<(WidePath, String)> = self
+            .drives
+            .iter()
+            .map(|d| (d.root.clone(), d.list_name()))
+            .collect();
         self.drives = merge_drive_lists(&self.drives, &drives);
-        self.treeview.set_drives(&self.drives);
+        let new_tree: Vec<(WidePath, String)> = self
+            .drives
+            .iter()
+            .map(|d| (d.root.clone(), d.tree_label()))
+            .collect();
+        let new_jump: Vec<(WidePath, String)> = self
+            .drives
+            .iter()
+            .map(|d| (d.root.clone(), d.list_name()))
+            .collect();
+        if !had_drives || new_tree != old_tree {
+            self.treeview.set_drives(&self.drives);
+        }
         self.listview.set_drives(self.drives.clone());
         if matches!(self.active_tab().visible_location(), Location::ThisPc) {
             self.pending_sync.repaint_lv = true;
         }
-        self.schedule_jump_list(true);
+        if !had_drives || new_jump != old_jump {
+            self.schedule_jump_list(true);
+        }
     }
 
     fn schedule_jump_list(&mut self, immediate: bool) {
@@ -1955,14 +1983,14 @@ impl WindowInner {
             }
             let mut found = Vec::new();
             for row in range {
-                if found.len() >= 24 {
+                if found.len() >= 48 {
                     break;
                 }
                 let Some(ei) = view.entry_index_at_row(row) else {
                     continue;
                 };
                 let rec = &view.snapshot.entries[ei];
-                if rec.is_dir() {
+                if rec.is_dir() || is_cloud_or_offline_attrs(rec.attrs) {
                     continue;
                 }
                 let ext = String::from_utf16_lossy(view.snapshot.ext_slice(ei));
@@ -1970,29 +1998,35 @@ impl WindowInner {
                     continue;
                 }
                 let path = view.snapshot.entry_full_path(ei);
-                let key = path.to_string_lossy().to_ascii_lowercase();
+                let key = thumb_cache_key(view, ei);
                 found.push((key, path));
             }
             found
         };
+        let mut visible_missing = HashSet::new();
         let mut want = Vec::new();
         for (key, path) in candidates {
-            if want.len() >= 16 {
-                break;
-            }
             if self.thumb_failed.contains(&key) || self.listview.has_thumbnail(&key) {
                 continue;
             }
-            want.push((key, path));
+            visible_missing.insert(key.clone());
+            if want.len() < 16 {
+                want.push((key, path));
+            }
         }
-        let next: HashSet<String> = want.iter().map(|(key, _)| key.clone()).collect();
-        if next == self.thumb_pending {
-            return;
-        }
-        self.thumb_pending = next;
         if want.is_empty() {
+            self.thumb_pending.clear();
             return;
         }
+        if !self.thumb_pending.is_empty()
+            && self
+                .thumb_pending
+                .iter()
+                .all(|key| visible_missing.contains(key))
+        {
+            return;
+        }
+        self.thumb_pending = want.iter().map(|(key, _)| key.clone()).collect();
         let tab_id = self.active_tab().tab_id;
         let nav_gen = self.active_tab().nav_gen;
         self.jobs.request_thumbnails(tab_id, nav_gen, want);
@@ -2010,43 +2044,65 @@ impl WindowInner {
         let current = self.active_tab().committed.as_ref().is_some_and(|_| {
             self.active_tab().tab_id == tab_id && self.active_tab().nav_gen == nav_gen
         });
-        if current {
-            self.thumb_pending.remove(key);
+        if !current {
+            return;
         }
+        self.thumb_pending.remove(key);
         let installed = pixels.is_some_and(|px| {
             width <= THUMB_EDGE
                 && height <= THUMB_EDGE
                 && self.listview.install_thumbnail(key, width, height, px)
         });
-        if current && !installed {
+        if !installed {
             self.thumb_failed.insert(key.to_string());
-        }
-        if installed {
+        } else {
             self.pending_sync.repaint_lv = true;
         }
-        if current {
-            self.request_visible_thumbnails();
-        }
+        self.request_visible_thumbnails();
     }
 
     fn handle_eject_finished(&mut self, root: &WidePath, message: Option<&str>) {
         self.eject_busy = false;
         if let Some(message) = message {
             self.status_banner_notice = Some(message.to_string());
+            self.attach_watcher_for_active_tab();
         } else {
             let letter = crate::fs::drives::drive_letter(root).unwrap_or('?');
             self.status_banner_notice = Some(format!("Ejected {letter}:"));
             self.jobs.spawn_drives_discovery();
-            let on_drive = self
-                .active_tab()
-                .visible_location()
-                .as_fs_path()
-                .is_some_and(|path| {
-                    path.is_same_or_descendant_of(root) || same_drive_letter(path, root)
-                });
-            if on_drive {
+            if matches!(self.active_tab().visible_location(), Location::ThisPc) {
                 let active = self.active_tab;
-                self.start_navigation(active, Location::ThisPc, None, None);
+                self.start_in_place_refresh(active, true);
+            } else {
+                let on_drive = self
+                    .active_tab()
+                    .visible_location()
+                    .as_fs_path()
+                    .is_some_and(|path| {
+                        path.is_same_or_descendant_of(root) || same_drive_letter(path, root)
+                    });
+                if on_drive {
+                    let active = self.active_tab;
+                    self.start_navigation(active, Location::ThisPc, None, None);
+                }
+            }
+            for idx in 0..self.tabs.len() {
+                if idx == self.active_tab {
+                    continue;
+                }
+                let dirty_tab = matches!(self.tabs[idx].visible_location(), Location::ThisPc)
+                    || self.tabs[idx]
+                        .visible_location()
+                        .as_fs_path()
+                        .is_some_and(|path| {
+                            path.is_same_or_descendant_of(root) || same_drive_letter(path, root)
+                        });
+                if dirty_tab {
+                    self.tabs[idx].last_dirty = true;
+                    if let Some(ref mut c) = self.tabs[idx].committed {
+                        c.is_dirty = true;
+                    }
+                }
             }
         }
         self.layout_children();
@@ -2060,16 +2116,34 @@ impl WindowInner {
         self.deferred_ui = Some(DeferredUiAction::ConfirmEject(root));
     }
 
-    fn note_pin_click(&mut self, index: usize) -> bool {
-        let now = Instant::now();
-        if let Some((prev, at)) = self.last_pin_click
-            && prev == index
-            && now.duration_since(at) < Duration::from_millis(400)
+    fn queue_unpin_path(&mut self, path: WidePath) {
+        let s = path.to_string_lossy();
+        if !self
+            .pending_unpin_paths
+            .iter()
+            .any(|p| crate::shell::jumplist::paths_equal_jump(&p.to_string_lossy(), &s))
         {
-            return false;
+            self.pending_unpin_paths.push(path);
         }
-        self.last_pin_click = Some((index, now));
-        true
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_APP_UNPIN, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn drain_pending_unpins(&mut self) {
+        let pending = std::mem::take(&mut self.pending_unpin_paths);
+        if pending.is_empty() {
+            return;
+        }
+        let before = self.settings.pins.len();
+        self.settings.pins.retain(|pin| {
+            !pending.iter().any(|path| {
+                crate::shell::jumplist::paths_equal_jump(&pin.path, &path.to_string_lossy())
+            })
+        });
+        if self.settings.pins.len() != before {
+            self.persist_pins();
+        }
     }
 
     fn handle_watcher_dirty(&mut self, path: &WidePath) {
@@ -3026,6 +3100,9 @@ impl WindowInner {
 
     fn activate_tab(&mut self, new_idx: usize) {
         self.active_tab = new_idx;
+        self.thumb_pending.clear();
+        self.thumb_failed.clear();
+        self.jobs.cancel_thumbnails();
         let tab_id = self.tabs[new_idx].tab_id;
         if self.tabs[new_idx].committed.is_none()
             && let Some(view) = self.inactive_cache.take_view(tab_id)
@@ -3726,20 +3803,27 @@ impl WindowInner {
         let old_str = String::from_utf16_lossy(&old_name_u16);
         let (sel_start, sel_end) = rename_stem_selection(&old_str, is_dir);
 
-        // Compute cell rect via LVM_GETSUBITEMRECT
-        let mut cell_rc = RECT {
-            top: 0,
-            left: LVIR_LABEL as i32,
-            ..Default::default()
-        };
-        let got_rect = unsafe {
-            SendMessageW(
-                self.listview.hwnd,
-                LVM_GETSUBITEMRECT,
-                Some(WPARAM(row_idx)),
-                Some(LPARAM(&mut cell_rc as *mut _ as isize)),
-            )
-            .0 != 0
+        // Compute cell rect via LVM_GETSUBITEMRECT in Details mode, or LVIR_LABEL item rect otherwise.
+        let (got_rect, cell_rc) = if self.settings.view_mode == FolderViewMode::Detailed {
+            let mut rc = RECT {
+                top: 0,
+                left: LVIR_LABEL as i32,
+                ..Default::default()
+            };
+            let ok = unsafe {
+                SendMessageW(
+                    self.listview.hwnd,
+                    LVM_GETSUBITEMRECT,
+                    Some(WPARAM(row_idx)),
+                    Some(LPARAM(&mut rc as *mut _ as isize)),
+                )
+                .0 != 0
+            };
+            (ok, rc)
+        } else if let Some(rc) = self.listview.label_rect(row_idx) {
+            (true, rc)
+        } else {
+            (false, RECT::default())
         };
         let (ex, ey, ew, eh) = if got_rect {
             (
@@ -7836,6 +7920,14 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         inner.layout_children();
                         inner.pending_sync.repaint_main = true;
                     } else if !inner.eject_busy {
+                        if inner
+                            .watched_dir
+                            .as_ref()
+                            .is_some_and(|w| same_drive_letter(w, &root))
+                        {
+                            inner.watcher.take();
+                            inner.watched_dir = None;
+                        }
                         inner.eject_busy = true;
                         inner.jobs.spawn_eject(root);
                     }
@@ -7943,10 +8035,14 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
             if let Some(path) = decode_unpin_copydata(cds) {
-                let Ok(mut inner) = state.try_borrow_mut() else {
-                    return LRESULT(0);
-                };
-                inner.apply_jump_list_removals(&[path]);
+                {
+                    let Ok(mut inner) = state.try_borrow_mut() else {
+                        return LRESULT(0);
+                    };
+                    inner.apply_jump_list_removals(&[path]);
+                    inner.schedule_jump_list(true);
+                }
+                flush_win_sync(&state);
                 return LRESULT(1);
             }
             let Some((opt_loc, select_key)) = decode_external_open_copydata(cds) else {
@@ -8666,8 +8762,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             return LRESULT(0);
         }
         WM_APP_UNPIN => {
-            let index = wparam.0;
-            state.borrow_mut().remove_pin_at(index);
+            state.borrow_mut().drain_pending_unpins();
             flush_win_sync(&state);
             return LRESULT(0);
         }
@@ -8946,14 +9041,9 @@ unsafe fn handle_treeview_notify(
                 return LRESULT(0);
             }
             if nmtv.action == TVC_BYMOUSE
-                && let Some(index) = inner.treeview.pin_index_at_point(pt.x, pt.y)
+                && let Some(path) = inner.treeview.pin_path_at_point(pt.x, pt.y)
             {
-                if inner.note_pin_click(index) {
-                    let hwnd = inner.hwnd;
-                    unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_APP_UNPIN, WPARAM(index), LPARAM(0));
-                    }
-                }
+                inner.queue_unpin_path(path);
                 return LRESULT(0);
             }
 
@@ -8987,18 +9077,17 @@ unsafe fn handle_treeview_notify(
             let Ok(mut inner) = state.try_borrow_mut() else {
                 return LRESULT(0);
             };
-            let mut pt = POINT::default();
+            let pos = unsafe { GetMessagePos() };
+            let mut pt = POINT {
+                x: (pos & 0xFFFF) as i16 as i32,
+                y: ((pos >> 16) & 0xFFFF) as i16 as i32,
+            };
             unsafe {
-                let _ = GetCursorPos(&mut pt);
                 let _ = ScreenToClient(inner.treeview.hwnd, &mut pt);
             }
-            if let Some(index) = inner.treeview.pin_index_at_point(pt.x, pt.y)
-                && inner.note_pin_click(index)
-            {
-                let hwnd = inner.hwnd;
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_APP_UNPIN, WPARAM(index), LPARAM(0));
-                }
+            if let Some(path) = inner.treeview.pin_path_at_point(pt.x, pt.y) {
+                inner.queue_unpin_path(path);
+                return LRESULT(1);
             }
             LRESULT(0)
         }
@@ -9167,15 +9256,14 @@ unsafe fn handle_listview_notify(
             LRESULT(0)
         }
         NM_CLICK => {
+            let nmia = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
             let Ok(mut inner) = state.try_borrow_mut() else {
                 return LRESULT(0);
             };
-            let mut pt = POINT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-                let _ = ScreenToClient(inner.listview.hwnd, &mut pt);
-            }
-            if let Some(root) = inner.listview.eject_root_at_point(pt.x, pt.y) {
+            if let Some(root) = inner
+                .listview
+                .eject_root_at_point(nmia.ptAction.x, nmia.ptAction.y)
+            {
                 inner.queue_eject(root);
                 drop(inner);
                 drain_deferred_ui(state);
@@ -9476,6 +9564,7 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
             lv_sync.selection.as_ref(),
         );
         state.borrow_mut().listview.suppressing_sel_events = false;
+        state.borrow_mut().request_visible_thumbnails();
     }
 
     if sync.inline_hide {

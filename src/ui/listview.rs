@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    FrameRect, GetDC, HGDIOBJ, InvalidateRect, PatBlt, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT, WHITENESS,
+    ETO_OPAQUE, ExtTextOutW, FrameRect, GetDC, HGDIOBJ, InvalidateRect, PatBlt, ReleaseDC,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, WHITENESS,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -27,13 +27,14 @@ use windows::Win32::UI::Controls::{
     HIMAGELIST, ILC_COLOR32, ILC_MASK, ImageList_Add, ImageList_Create, ImageList_Destroy,
     ImageList_Replace, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH,
     LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS,
-    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE, LVM_GETHEADER,
-    LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_HITTEST,
-    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS,
-    LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_NORMAL, LVSIL_SMALL,
-    NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, WC_LISTVIEWW,
+    LVIR_LABEL, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE,
+    LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
+    LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
+    LVNI_FOCUSED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA,
+    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
+    LVSIL_NORMAL, LVSIL_SMALL, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW,
+    NMLVODSTATECHANGE, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
@@ -82,6 +83,7 @@ pub struct ListViewController {
     drives: Vec<DriveInfo>,
     eject_roots: HashMap<usize, WidePath>,
     thumb_slots: ThumbSlotTable,
+    visible_hint: Option<(usize, usize)>,
 }
 
 impl ListViewController {
@@ -146,6 +148,7 @@ impl ListViewController {
             drives: Vec::new(),
             eject_roots: HashMap::new(),
             thumb_slots: ThumbSlotTable::new(THUMB_SLOT_CAP, 2),
+            visible_hint: None,
         };
 
         ctrl.insert_columns(dpi);
@@ -324,6 +327,7 @@ impl ListViewController {
         self.cache_rev = rev;
         self.cell_cache.clear();
         self.eject_roots.clear();
+        self.visible_hint = None;
     }
 
     pub fn set_drives(&mut self, drives: Vec<DriveInfo>) {
@@ -359,6 +363,15 @@ impl ListViewController {
         if total == 0 {
             return 0..0;
         }
+        if matches!(
+            self.view_mode,
+            FolderViewMode::Thumbnails | FolderViewMode::SmallIcons
+        ) {
+            if let Some((from, to)) = self.visible_hint {
+                return from.min(total)..(to.saturating_add(1)).min(total);
+            }
+            return 0..total.min(48);
+        }
         let top = self.top_visible_row().min(total.saturating_sub(1));
         let page = unsafe { SendMessageW(self.hwnd, LVM_GETCOUNTPERPAGE, None, None).0 };
         let page = if page <= 0 { 16 } else { page as usize };
@@ -384,10 +397,10 @@ impl ListViewController {
         if self.large_image_list.is_invalid() {
             return false;
         }
-        let index = self.thumb_slots.insert(key.to_string());
         let Some(bitmap) = thumbnail_dib(edge as i32, width, height, pixels) else {
             return false;
         };
+        let index = self.thumb_slots.insert(key.to_string());
         unsafe {
             let _ = ImageList_Replace(self.large_image_list, index, bitmap, None);
             let _ = DeleteObject(bitmap.into());
@@ -416,16 +429,29 @@ impl ListViewController {
         let row = hit as usize;
         let root = self.eject_roots.get(&row)?.clone();
         let rc = self.row_rect(row)?;
-        let button = eject_button_rect(
-            &rc,
-            self.col_widths[0],
-            self.view_mode == FolderViewMode::Detailed,
-        );
+        let button = eject_button_rect(&rc, self.col_widths[0], self.view_mode);
         if x >= button.left && x < button.right && y >= button.top && y < button.bottom {
             Some(root)
         } else {
             None
         }
+    }
+
+    pub fn label_rect(&self, row: usize) -> Option<RECT> {
+        let mut rc = RECT {
+            left: LVIR_LABEL as i32,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            SendMessageW(
+                self.hwnd,
+                LVM_GETITEMRECT,
+                Some(WPARAM(row)),
+                Some(LPARAM(&mut rc as *mut _ as isize)),
+            )
+            .0
+        };
+        if ok == 0 { None } else { Some(rc) }
     }
 
     fn row_rect(&self, row: usize) -> Option<RECT> {
@@ -451,11 +477,12 @@ impl ListViewController {
             return;
         }
         let edge = THUMB_EDGE as i32;
-        let il = unsafe { ImageList_Create(edge, edge, ILC_COLOR32, 8, 16) };
+        let il =
+            unsafe { ImageList_Create(edge, edge, ILC_COLOR32, (THUMB_SLOT_CAP + 2) as i32, 0) };
         if il.is_invalid() {
             return;
         }
-        let _ = add_generic_icon(
+        let folder_idx = add_generic_icon(
             il,
             "folder",
             FILE_ATTRIBUTE_DIRECTORY.0,
@@ -464,7 +491,23 @@ impl ListViewController {
             edge,
             32,
         );
-        let _ = add_generic_icon(il, "file", FILE_ATTRIBUTE_NORMAL.0, 192, edge, edge, 32);
+        if folder_idx < 0
+            && let Some(blank) = thumbnail_dib(edge, 1, 1, &[0, 0, 0, 0])
+        {
+            unsafe {
+                let _ = ImageList_Add(il, blank, None);
+                let _ = DeleteObject(blank.into());
+            }
+        }
+        let file_idx = add_generic_icon(il, "file", FILE_ATTRIBUTE_NORMAL.0, 192, edge, edge, 32);
+        if file_idx < 0
+            && let Some(blank) = thumbnail_dib(edge, 1, 1, &[0, 0, 0, 0])
+        {
+            unsafe {
+                let _ = ImageList_Add(il, blank, None);
+                let _ = DeleteObject(blank.into());
+            }
+        }
         if let Some(blank) = thumbnail_dib(edge, 1, 1, &[0, 0, 0, 0]) {
             for _ in 0..THUMB_SLOT_CAP {
                 unsafe {
@@ -574,6 +617,7 @@ impl ListViewController {
         if view.ordered_indices.is_empty() || from > to {
             return;
         }
+        self.visible_hint = Some((from, to));
         if self.cell_cache.len() > 512 {
             self.cell_cache.clear();
         }
@@ -721,11 +765,13 @@ impl ListViewController {
                     self.hwnd,
                     LVM_GETITEMSTATE,
                     Some(WPARAM(row)),
-                    Some(LPARAM(LVIS_FOCUSED.0 as isize)),
+                    Some(LPARAM((LVIS_FOCUSED.0 | LVIS_SELECTED.0) as isize)),
                 )
                 .0 as u32
             };
-            if (state & LVIS_FOCUSED.0) != 0 && list_has_focus {
+            let is_focused = (state & LVIS_FOCUSED.0) != 0;
+            let is_selected = (state & LVIS_SELECTED.0) != 0;
+            if is_focused && list_has_focus {
                 let rc = cd.nmcd.rc;
                 if rc.right > rc.left && rc.bottom > rc.top {
                     unsafe {
@@ -735,13 +781,29 @@ impl ListViewController {
             }
             if self.eject_roots.contains_key(&row) {
                 let rc = cd.nmcd.rc;
-                let button = eject_button_rect(
-                    &rc,
-                    self.col_widths[0],
-                    self.view_mode == FolderViewMode::Detailed,
-                );
+                let button = eject_button_rect(&rc, self.col_widths[0], self.view_mode);
                 if button.right > button.left + 8 && button.bottom > button.top + 8 {
+                    let bg_color = if is_selected {
+                        if list_has_focus {
+                            theme.palette.selection
+                        } else {
+                            theme.palette.inactive_selection
+                        }
+                    } else {
+                        theme.palette.page
+                    };
                     unsafe {
+                        SetBkColor(cd.nmcd.hdc, bg_color);
+                        let _ = ExtTextOutW(
+                            cd.nmcd.hdc,
+                            0,
+                            0,
+                            ETO_OPAQUE,
+                            Some(&button),
+                            PCWSTR::null(),
+                            0,
+                            None,
+                        );
                         let old = SelectObject(cd.nmcd.hdc, HGDIOBJ(theme.font_icon.0));
                         SetTextColor(cd.nmcd.hdc, theme.palette.warm_accent);
                         SetBkMode(cd.nmcd.hdc, TRANSPARENT);
@@ -991,21 +1053,31 @@ impl Drop for ListViewController {
     }
 }
 
-fn thumb_cache_key(view: &CommittedView, entry_index: usize) -> String {
-    view.snapshot
-        .entry_full_path(entry_index)
-        .to_string_lossy()
-        .to_ascii_lowercase()
+pub fn thumb_cache_key(view: &CommittedView, entry_index: usize) -> String {
+    let rec = &view.snapshot.entries[entry_index];
+    format!(
+        "{}|{}|{}",
+        view.snapshot
+            .entry_full_path(entry_index)
+            .to_string_lossy()
+            .to_ascii_lowercase(),
+        rec.modified_ft,
+        rec.size
+    )
 }
 
-fn eject_button_rect(item: &RECT, name_right: i32, details: bool) -> RECT {
+pub(crate) fn eject_button_rect(item: &RECT, name_col_w: i32, mode: FolderViewMode) -> RECT {
     let size = 18;
-    let right = if details {
-        name_right.min(item.right) - 4
+    let right = if mode == FolderViewMode::Detailed {
+        (item.left + name_col_w).min(item.right) - 4
     } else {
         item.right - 2
     };
-    let top = item.top + 2;
+    let top = if mode == FolderViewMode::Thumbnails {
+        item.top + 2
+    } else {
+        item.top + ((item.bottom - item.top) - size).max(0) / 2
+    };
     RECT {
         left: right - size,
         top,
@@ -1515,5 +1587,30 @@ mod tests {
         assert!(is_per_file_icon_ext(".ico"));
         assert!(!is_per_file_icon_ext(".png"));
         assert!(!is_per_file_icon_ext(".md"));
+    }
+
+    #[test]
+    fn eject_button_rect_tracks_horizontal_scroll_and_vertical_center() {
+        let scrolled = RECT {
+            left: -40,
+            top: 100,
+            right: 500,
+            bottom: 130,
+        };
+        let btn = eject_button_rect(&scrolled, 220, FolderViewMode::Detailed);
+        assert_eq!(btn.right, 176);
+        assert_eq!(btn.left, 158);
+        assert_eq!(btn.top, 106);
+        assert_eq!(btn.bottom, 124);
+
+        let thumb = RECT {
+            left: 10,
+            top: 20,
+            right: 130,
+            bottom: 160,
+        };
+        let thumb_btn = eject_button_rect(&thumb, 220, FolderViewMode::Thumbnails);
+        assert_eq!(thumb_btn.right, 128);
+        assert_eq!(thumb_btn.top, 22);
     }
 }

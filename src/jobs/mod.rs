@@ -1,12 +1,12 @@
 use crate::fs::drives::{
     DriveInfo, KnownFolderSeed, drives_to_raw_batch, enumerate_drives, is_likely_local_fixed,
-    probe_drive_details, query_default_pinned_folders,
+    probe_drive_details, query_default_pinned_folders, should_probe_media,
 };
 use crate::fs::eject::eject_drive_root;
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::{FakeMode, run_fake_enumeration};
 use crate::fs::search_dir::search_dir_recursive;
-use crate::fs::thumbs::decode_thumbnail;
+use crate::fs::thumbs::{create_wic_factory, decode_thumbnail_with_factory};
 use crate::fs::tree_loader::{TREE_PAGE_SIZE, TreeChildrenResult, enumerate_tree_children};
 use crate::fs::watcher::{DirWatcher, WatcherSink};
 use crate::metrics::MetricsSink;
@@ -30,6 +30,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
     INVALID_FILE_ATTRIBUTES,
@@ -320,6 +321,7 @@ struct ThumbBatch {
 }
 
 fn decode_thumb_batch(
+    factory: &mut Option<IWICImagingFactory>,
     batch: &ThumbBatch,
     tx: &SyncSender<JobEvent>,
     hw: &AtomicU64,
@@ -330,7 +332,12 @@ fn decode_thumb_batch(
         if batch.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             return;
         }
-        let decoded = decode_thumbnail(path).ok().flatten();
+        if factory.is_none() {
+            *factory = create_wic_factory().ok();
+        }
+        let decoded = factory
+            .as_ref()
+            .and_then(|wic| decode_thumbnail_with_factory(wic, path).ok().flatten());
         let (width, height, pixels) = match decoded {
             Some(bmp) => (bmp.width, bmp.height, Some(Arc::<[u8]>::from(bmp.bgra))),
             None => (0, 0, None),
@@ -656,6 +663,7 @@ impl JobRuntime {
                         let _com = ComAptGuard(
                             unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(),
                         );
+                        let mut factory = create_wic_factory().ok();
                         loop {
                             let batch = {
                                 let mut g = slot.state.lock().unwrap();
@@ -668,7 +676,7 @@ impl JobRuntime {
                                 g.take()
                             };
                             if let Some(batch) = batch {
-                                decode_thumb_batch(&batch, &tx, &hw, &wp, &sd);
+                                decode_thumb_batch(&mut factory, &batch, &tx, &hw, &wp, &sd);
                             }
                         }
                     })
@@ -745,7 +753,12 @@ impl JobRuntime {
                     if sd.load(Ordering::Acquire) {
                         return;
                     }
+                    let should_probe =
+                        should_probe_media(drives[index].drive_type, drives[index].letter());
                     probe_drive_details(&mut drives[index]);
+                    if !should_probe {
+                        continue;
+                    }
                     if !send_cancellable(
                         &tx,
                         JobEvent::DrivesLoaded(drives.clone()),
@@ -757,6 +770,17 @@ impl JobRuntime {
                     wake_ui(&hw, &wp);
                 }
             });
+    }
+
+    pub fn cancel_thumbnails(&self) {
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && let Some((_, prev)) = guard.take()
+        {
+            prev.store(true, Ordering::Release);
+        }
+        if let Ok(mut g) = self.thumb_slot.state.lock() {
+            *g = None;
+        }
     }
 
     pub fn request_thumbnails(&self, tab_id: u64, nav_gen: u64, paths: Vec<(String, WidePath)>) {

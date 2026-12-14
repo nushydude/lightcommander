@@ -14,6 +14,11 @@ use windows::core::PCWSTR;
 pub const THUMB_EDGE: u32 = 96;
 pub const THUMB_SLOT_CAP: usize = 48;
 pub const MAX_THUMB_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub const CLOUD_OR_OFFLINE_ATTRS: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000;
+
+pub fn is_cloud_or_offline_attrs(attrs: u32) -> bool {
+    (attrs & CLOUD_OR_OFFLINE_ATTRS) != 0
+}
 
 const RASTER_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "heif", "avif",
@@ -50,9 +55,25 @@ pub fn fit_edge(width: u32, height: u32, edge: u32) -> (u32, u32) {
     (out_w, out_h)
 }
 
+pub fn create_wic_factory() -> Result<IWICImagingFactory, String> {
+    unsafe {
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("WIC factory: {e}"))
+    }
+}
+
 /// Decode a scaled thumbnail. The caller must already be in a COM apartment.
 /// Returns `Ok(None)` when the file is not a bounded raster candidate.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn decode_thumbnail(path: &WidePath) -> Result<Option<ThumbBitmap>, String> {
+    let factory = create_wic_factory()?;
+    decode_thumbnail_with_factory(&factory, path)
+}
+
+pub fn decode_thumbnail_with_factory(
+    factory: &IWICImagingFactory,
+    path: &WidePath,
+) -> Result<Option<ThumbBitmap>, String> {
     let ext = path_ext(path);
     let Some(bytes) = file_size(path) else {
         return Ok(None);
@@ -60,10 +81,6 @@ pub fn decode_thumbnail(path: &WidePath) -> Result<Option<ThumbBitmap>, String> 
     if !thumbnail_candidate(&ext, bytes) {
         return Ok(None);
     }
-    let factory: IWICImagingFactory = unsafe {
-        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("WIC factory: {e}"))?
-    };
     let wide = path.to_extended_wide_z();
     let decoder = unsafe {
         factory
@@ -152,7 +169,7 @@ fn file_size(path: &WidePath) -> Option<u64> {
     if !ok {
         return None;
     }
-    if (data.dwFileAttributes & 0x10) != 0 {
+    if (data.dwFileAttributes & 0x10) != 0 || is_cloud_or_offline_attrs(data.dwFileAttributes) {
         return None;
     }
     Some(((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64)
@@ -197,6 +214,9 @@ impl ThumbSlotTable {
 
     /// Returns the image-list index and whether an older key was evicted.
     pub fn insert(&mut self, key: String) -> i32 {
+        if self.slots.is_empty() {
+            return self.first_index;
+        }
         if let Some(idx) = self.lookup(&key) {
             return idx;
         }
@@ -292,16 +312,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    struct ComGuard;
+    #[test]
+    fn cloud_and_offline_attributes_are_detected() {
+        assert!(!is_cloud_or_offline_attrs(0));
+        assert!(!is_cloud_or_offline_attrs(0x20));
+        assert!(is_cloud_or_offline_attrs(0x1000));
+        assert!(is_cloud_or_offline_attrs(0x0004_0000));
+        assert!(is_cloud_or_offline_attrs(0x0040_0000));
+    }
+
+    struct ComGuard(bool);
     impl ComGuard {
         fn enter() -> Self {
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
+            let ok = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
                     None,
                     windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-                );
+                )
             }
-            Self
+            .is_ok();
+            Self(ok)
+        }
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
         }
     }
 

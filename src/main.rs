@@ -408,6 +408,17 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
     }))
 }
 
+struct HeadlessComGuard(bool);
+impl Drop for HeadlessComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
 fn unpin_saved_folder(path: &crate::model::location::WidePath) -> Result<(), String> {
     let loaded = load_settings(None);
     let mut settings = loaded.settings;
@@ -419,11 +430,37 @@ fn unpin_saved_folder(path: &crate::model::location::WidePath) -> Result<(), Str
     if settings.pins.len() == before {
         return Ok(());
     }
+    settings.pins_seeded = true;
     let dirty = crate::settings::DirtyFields {
         pins: true,
         ..Default::default()
     };
-    crate::settings::save_settings_merged(&loaded.path, &settings, dirty)
+    crate::settings::save_settings_merged(&loaded.path, &settings, dirty)?;
+
+    let _com = HeadlessComGuard(
+        unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        }
+        .is_ok(),
+    );
+    let app_z: Vec<u16> = format!("{}\0", crate::shell::jumplist::APP_USER_MODEL_ID)
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            windows::core::PCWSTR(app_z.as_ptr()),
+        );
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_z = crate::model::location::WidePath::from_os_str(exe.as_os_str()).to_wide_z();
+        let drives = crate::fs::drives::enumerate_drives();
+        let folders = crate::fs::drives::query_default_pinned_folders();
+        let _ = crate::shell::jumplist::commit_jump_list(&exe_z, &settings.pins, &drives, &folders);
+    }
+    Ok(())
 }
 
 fn show_cli_error(msg: &str) {

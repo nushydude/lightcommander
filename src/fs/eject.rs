@@ -12,8 +12,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetDriveTypeW, OPEN_EXISTING,
+    CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetDriveTypeW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -51,6 +51,9 @@ pub fn eject_drive_root(root: &WidePath) -> Result<(), String> {
     if system_drive_letter() == Some(letter) {
         return Err("The system drive cannot be ejected.".to_string());
     }
+    if matches!(letter, 'A' | 'B') {
+        return Err("That drive cannot be ejected.".to_string());
+    }
     let drive_type = drive_type_of(letter);
     let usb = drive_type == DRIVE_FIXED && volume_is_usb(root);
     let route = classify_eject(drive_type, usb).map_err(str::to_string)?;
@@ -78,7 +81,7 @@ struct EjectError {
 }
 
 fn request_eject(start: u32) -> Result<(), EjectError> {
-    let target = highest_removable_node(start).unwrap_or(start);
+    let target = nearest_removable_node(start).unwrap_or(start);
     let mut veto_type = Default::default();
     let mut veto_name = [0u16; 256];
     let rc =
@@ -102,12 +105,11 @@ fn request_eject(start: u32) -> Result<(), EjectError> {
     })
 }
 
-fn highest_removable_node(start: u32) -> Option<u32> {
+fn nearest_removable_node(start: u32) -> Option<u32> {
     let mut current = start;
-    let mut found = None;
     for _ in 0..8 {
         if node_is_removable(current) {
-            found = Some(current);
+            return Some(current);
         }
         let mut parent = 0u32;
         let rc = unsafe { CM_Get_Parent(&mut parent, current, 0) };
@@ -116,7 +118,7 @@ fn highest_removable_node(start: u32) -> Option<u32> {
         }
         current = parent;
     }
-    found
+    None
 }
 
 fn node_is_removable(dev: u32) -> bool {
@@ -167,8 +169,8 @@ fn disk_devinst_for_letter(letter: char) -> Option<u32> {
         let Ok(handle) = (unsafe {
             CreateFileW(
                 PCWSTR(path_z.as_ptr()),
-                FILE_GENERIC_READ.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
                 Default::default(),
@@ -196,32 +198,30 @@ fn interface_path(
     iface: &SP_DEVICE_INTERFACE_DATA,
     info: &mut SP_DEVINFO_DATA,
 ) -> Option<String> {
-    let mut buf = vec![0u8; 2048];
-    unsafe {
-        let cb_size: u32 = if cfg!(target_pointer_width = "64") {
-            8
-        } else {
-            6
-        };
-        std::ptr::write_unaligned(buf.as_mut_ptr().cast::<u32>(), cb_size);
-    }
+    let mut buf = vec![0u32; 512];
+    let cb_size: u32 = if cfg!(target_pointer_width = "64") {
+        8
+    } else {
+        6
+    };
+    buf[0] = cb_size;
     unsafe {
         SetupDiGetDeviceInterfaceDetailW(
             set,
             iface,
             Some(buf.as_mut_ptr().cast()),
-            buf.len() as u32,
+            (buf.len() * std::mem::size_of::<u32>()) as u32,
             None,
             Some(info),
         )
         .ok()?;
     }
     let path =
-        wide_cstr(unsafe { std::slice::from_raw_parts(buf.as_ptr().add(4).cast::<u16>(), 1020) });
+        wide_cstr(unsafe { std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<u16>(), 1020) });
     if path.is_empty() { None } else { Some(path) }
 }
 
-fn volume_device_number(letter: char) -> Option<u32> {
+fn volume_device_number(letter: char) -> Option<(u32, u32)> {
     let handle = open_volume(letter, false)?;
     let number = device_number(handle);
     unsafe {
@@ -230,7 +230,7 @@ fn volume_device_number(letter: char) -> Option<u32> {
     number
 }
 
-fn device_number(handle: HANDLE) -> Option<u32> {
+fn device_number(handle: HANDLE) -> Option<(u32, u32)> {
     let mut number = STORAGE_DEVICE_NUMBER::default();
     let mut returned = 0u32;
     let ok = unsafe {
@@ -246,7 +246,11 @@ fn device_number(handle: HANDLE) -> Option<u32> {
         )
         .is_ok()
     };
-    if ok { Some(number.DeviceNumber) } else { None }
+    if ok {
+        Some((number.DeviceType, number.DeviceNumber))
+    } else {
+        None
+    }
 }
 
 fn eject_via_ioctl(letter: char) -> Result<(), String> {
@@ -283,13 +287,13 @@ fn open_volume(letter: char, write: bool) -> Option<HANDLE> {
     let access = if write {
         FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0
     } else {
-        FILE_GENERIC_READ.0
+        0
     };
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path.as_ptr()),
             access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
             Default::default(),
@@ -332,6 +336,15 @@ mod tests {
         let root = WidePath::from_str_lossless(&format!("{letter}:\\"));
         let err = eject_drive_root(&root).unwrap_err();
         assert!(err.contains("system drive"));
+    }
+
+    #[test]
+    fn floppy_drive_letters_are_refused_before_device_io() {
+        for letter in ['A', 'B'] {
+            let root = WidePath::from_str_lossless(&format!("{letter}:\\"));
+            let err = eject_drive_root(&root).unwrap_err();
+            assert!(err.contains("cannot be ejected"));
+        }
     }
 
     #[test]

@@ -432,7 +432,7 @@ impl TreeViewController {
             }
             if have_rect && is_pin {
                 let glyph = pin_glyph_rect(&item_rc);
-                if glyph.right > glyph.left + 8 {
+                if glyph.right > glyph.left + 8 && glyph.left > item_rc.left + 24 {
                     let brush = if is_active {
                         theme.brush_sel
                     } else {
@@ -463,7 +463,7 @@ impl TreeViewController {
         CDRF_DODEFAULT as isize
     }
 
-    pub fn pin_index_at_point(&self, x: i32, y: i32) -> Option<usize> {
+    pub fn pin_path_at_point(&self, x: i32, y: i32) -> Option<WidePath> {
         let mut ht = TVHITTESTINFO {
             pt: POINT { x, y },
             ..Default::default()
@@ -480,7 +480,7 @@ impl TreeViewController {
             return None;
         }
         let meta = self.node_by_hitem(ht.hItem.0)?;
-        let TreeNodeKind::Pin { index, .. } = meta.kind else {
+        let TreeNodeKind::Pin { path, .. } = &meta.kind else {
             return None;
         };
         let mut item_rc = RECT::default();
@@ -498,8 +498,14 @@ impl TreeViewController {
             return None;
         }
         let glyph = pin_glyph_rect(&item_rc);
-        if x >= glyph.left && x < glyph.right && y >= glyph.top && y < glyph.bottom {
-            Some(index)
+        if glyph.right > glyph.left + 8
+            && glyph.left > item_rc.left + 24
+            && x >= glyph.left
+            && x < glyph.right
+            && y >= glyph.top
+            && y < glyph.bottom
+        {
+            Some(path.clone())
         } else {
             None
         }
@@ -716,15 +722,45 @@ impl TreeViewController {
 }
 
 fn pin_glyph_rect(item: &RECT) -> RECT {
-    let height = (item.bottom - item.top).clamp(16, 32);
-    let size = (height - 6).max(14);
+    let row_h = (item.bottom - item.top).max(16);
+    let size = (row_h - 6).clamp(14, 28);
     let right = item.right - 8;
     let left = right - size;
-    let top = item.top + (height - size) / 2;
+    let top = item.top + (row_h - size) / 2;
     RECT {
         left,
         top,
         right,
         bottom: top + size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_glyph_rect_centers_at_standard_and_high_dpi() {
+        let rc_100 = RECT {
+            left: 0,
+            top: 0,
+            right: 212,
+            bottom: 30,
+        };
+        let g1 = pin_glyph_rect(&rc_100);
+        assert_eq!(g1.right, 204);
+        assert_eq!(g1.bottom - g1.top, 24);
+        assert_eq!(g1.top, 3);
+
+        let rc_200 = RECT {
+            left: 0,
+            top: 100,
+            right: 424,
+            bottom: 160,
+        };
+        let g2 = pin_glyph_rect(&rc_200);
+        assert_eq!(g2.right, 416);
+        assert_eq!(g2.bottom - g2.top, 28);
+        assert_eq!(g2.top, 116);
     }
 }
