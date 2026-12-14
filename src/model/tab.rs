@@ -28,6 +28,7 @@ pub struct HistoryEntry {
     pub sort: SortSpec,
     pub focused_key: Option<EntryKey>,
     pub top_anchor_key: Option<EntryKey>,
+    pub keep_focused_visible: bool,
     pub selection_sample: Vec<EntryKey>,
     pub selection_truncated: bool,
 }
@@ -40,6 +41,7 @@ pub struct InPlaceRefreshState {
     pub selected_keys: HashSet<EntryKey>,
     pub focused_key: Option<EntryKey>,
     pub top_anchor_key: Option<EntryKey>,
+    pub keep_focused_visible: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +85,7 @@ pub struct CommittedView {
     pub selected_keys: HashSet<EntryKey>,
     pub focused_key: Option<EntryKey>,
     pub top_anchor_key: Option<EntryKey>,
+    pub keep_focused_visible: bool,
     pub is_streaming: bool,
     pub is_dirty: bool,
 }
@@ -150,6 +153,7 @@ pub struct TabState {
     pub needs_reconcile: bool,
     pub saved_focused_key: Option<EntryKey>,
     pub saved_top_anchor_key: Option<EntryKey>,
+    pub saved_keep_focused_visible: bool,
     pub saved_selection_sample: Vec<EntryKey>,
     pub saved_selection_truncated: bool,
     pub search_regex: bool,
@@ -192,6 +196,7 @@ impl TabState {
             needs_reconcile: false,
             saved_focused_key: None,
             saved_top_anchor_key: None,
+            saved_keep_focused_visible: true,
             saved_selection_sample: Vec::new(),
             saved_selection_truncated: false,
             search_regex: false,
@@ -292,6 +297,7 @@ impl TabState {
             sort,
             focused_key: c.focused_key.clone(),
             top_anchor_key: c.top_anchor_key.clone(),
+            keep_focused_visible: c.keep_focused_visible,
             selection_sample,
             selection_truncated,
         })
@@ -426,6 +432,7 @@ mod tests {
             sort: SortSpec::default(),
             focused_key: None,
             top_anchor_key: None,
+            keep_focused_visible: true,
             selection_sample: Vec::new(),
             selection_truncated: false,
         }
@@ -463,6 +470,7 @@ mod tests {
             selected_keys: HashSet::new(),
             focused_key: None,
             top_anchor_key: None,
+            keep_focused_visible: true,
             is_streaming: false,
             is_dirty: false,
         }
@@ -552,6 +560,7 @@ mod tests {
             selected_keys: HashSet::from([first_key.clone()]),
             focused_key: Some(first_key),
             top_anchor_key: None,
+            keep_focused_visible: true,
         };
         tab.pending_refresh = Some(refresh);
         assert_eq!(tab.pending_refresh.as_ref().unwrap().filter_text, "entry");
@@ -617,6 +626,7 @@ mod tests {
             selected_keys: HashSet::new(),
             focused_key: None,
             top_anchor_key: None,
+            keep_focused_visible: true,
             is_streaming: false,
             is_dirty: false,
         });

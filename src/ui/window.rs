@@ -67,8 +67,8 @@ use crate::ui::default_explorer_dialog::show_default_explorer_dialog;
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{
     IDC_LISTVIEW, ListViewController, SelectionSyncPlan, apply_column_widths, apply_sort_header,
-    apply_virtual_count_and_selection, build_selection_sync_plan, format_total_size_human,
-    thumb_cache_key,
+    apply_virtual_count_and_selection, build_selection_only_plan, build_selection_sync_plan,
+    format_total_size_human, thumb_cache_key,
 };
 use crate::ui::picker_dialog::{PickerDialogMode, PickerDisplayItem, show_folder_picker};
 use crate::ui::popup_menu::{
@@ -1804,6 +1804,7 @@ impl WindowInner {
                 selected_keys: view.selected_keys.clone(),
                 focused_key: view.focused_key.clone(),
                 top_anchor_key: view.top_anchor_key.clone(),
+                keep_focused_visible: view.keep_focused_visible,
             };
             self.tabs[tab_idx].update_current_history_snapshot();
             r
@@ -1821,6 +1822,7 @@ impl WindowInner {
                 selected_keys: tab.saved_selection_sample.iter().cloned().collect(),
                 focused_key: tab.saved_focused_key.clone(),
                 top_anchor_key: tab.saved_top_anchor_key.clone(),
+                keep_focused_visible: tab.saved_keep_focused_visible,
             }
         };
         self.tabs[tab_idx].last_dirty = false;
@@ -1841,6 +1843,11 @@ impl WindowInner {
         let is_active = tab_idx == self.active_tab;
         if is_active && pending_refresh.is_none() {
             self.close_quicklook();
+            if let Some(ref mut view) = self.tabs[tab_idx].committed
+                && !view.snapshot.is_recursive_search()
+            {
+                self.listview.read_selected_rows_into_model(view);
+            }
         }
         let tab = &mut self.tabs[tab_idx];
         if pending_refresh.is_none() {
@@ -2361,6 +2368,7 @@ impl WindowInner {
                         selected_keys,
                         focused_key,
                         top_anchor_key,
+                        keep_focused_visible,
                         skip_history,
                     ) = if let Some(refresh) = refresh_opt {
                         let skip_h = should_skip_history_on_refresh(
@@ -2375,6 +2383,7 @@ impl WindowInner {
                             refresh.selected_keys,
                             refresh.focused_key,
                             refresh.top_anchor_key,
+                            refresh.keep_focused_visible,
                             skip_h,
                         )
                     } else if let Some(h_idx) = pending.is_history_move
@@ -2398,6 +2407,7 @@ impl WindowInner {
                             set,
                             he.focused_key,
                             he.top_anchor_key,
+                            he.keep_focused_visible,
                             true,
                         )
                     } else {
@@ -2410,7 +2420,8 @@ impl WindowInner {
                             String::new(),
                             set,
                             pending.reveal_key.clone(),
-                            pending.reveal_key.clone(),
+                            None,
+                            true,
                             false,
                         )
                     };
@@ -2434,6 +2445,7 @@ impl WindowInner {
                         selected_keys,
                         focused_key,
                         top_anchor_key,
+                        keep_focused_visible,
                         is_streaming: true,
                         is_dirty: false,
                     };
@@ -2583,6 +2595,7 @@ impl WindowInner {
                         selected_keys: HashSet::new(),
                         focused_key: None,
                         top_anchor_key: None,
+                        keep_focused_visible: true,
                         is_streaming: false,
                         is_dirty: false,
                     };
@@ -2892,6 +2905,7 @@ impl WindowInner {
                     selected_keys: HashSet::new(),
                     focused_key: None,
                     top_anchor_key: None,
+                    keep_focused_visible: true,
                     is_streaming: true,
                     is_dirty: false,
                 });
@@ -3084,6 +3098,18 @@ impl WindowInner {
         }
     }
 
+    fn sync_active_selection_only(&mut self) {
+        if let Some(ref view) = self.tabs[self.active_tab].committed {
+            self.pending_sync.lv_sync = Some(PendingLvSync {
+                count: view.ordered_indices.len(),
+                invalidate: false,
+                reset_scroll: false,
+                sort: None,
+                selection: Some(build_selection_only_plan(view)),
+            });
+        }
+    }
+
     fn refresh_chrome_and_overlays(&mut self) {
         let (
             vis_loc,
@@ -3194,6 +3220,7 @@ impl WindowInner {
             tab.saved_show_hidden = view.show_hidden;
             tab.saved_focused_key = view.focused_key.clone();
             tab.saved_top_anchor_key = view.top_anchor_key.clone();
+            tab.saved_keep_focused_visible = view.keep_focused_visible;
             tab.saved_selection_truncated = view.selected_keys.len() > MAX_HISTORY_SELECTION_KEYS;
             tab.saved_selection_sample = view
                 .selected_keys
@@ -3546,6 +3573,12 @@ impl WindowInner {
                     self.suppress_edit_change = true;
                     set_window_text_str(self.edit_filter, "");
                     self.suppress_edit_change = false;
+                    let idx = self.active_tab;
+                    if let Some(ref mut view) = self.tabs[idx].committed
+                        && !view.snapshot.is_recursive_search()
+                    {
+                        self.listview.read_selected_rows_into_model(view);
+                    }
                     {
                         let tab = self.active_tab_mut();
                         tab.update_current_history_snapshot();
@@ -3596,13 +3629,21 @@ impl WindowInner {
                 self.dirty_settings.show_hidden = true;
                 self.request_settings_save();
                 let sh = self.settings.show_hidden;
+                let idx = self.active_tab;
                 let rerun_search = {
-                    let tab = self.active_tab_mut();
+                    let WindowInner {
+                        ref listview,
+                        ref mut tabs,
+                        ref jobs,
+                        ..
+                    } = *self;
+                    let tab = &mut tabs[idx];
                     tab.saved_show_hidden = sh;
                     if tab.search_subfolders && !tab.saved_filter.trim().is_empty() {
                         Some(tab.saved_filter.clone())
                     } else {
                         if let Some(ref mut view) = tab.committed {
+                            listview.read_selected_rows_into_model(view);
                             view.show_hidden = sh;
                             tab.view_rev += 1;
                             let rev = tab.view_rev;
@@ -3616,8 +3657,7 @@ impl WindowInner {
                                     .unwrap_or_else(|_| CompiledQuery::empty())
                             };
                             let sort = view.sort;
-                            self.jobs
-                                .request_projection(tid, nav_gen, rev, snap, query, sh, sort);
+                            jobs.request_projection(tid, nav_gen, rev, snap, query, sh, sort);
                         }
                         None
                     }
@@ -3657,6 +3697,8 @@ impl WindowInner {
                 {
                     let tab = self.active_tab_mut();
                     if let Some(ref mut view) = tab.committed {
+                        view.top_anchor_key = None;
+                        view.keep_focused_visible = true;
                         if view.sort.column == col {
                             view.sort.direction = view.sort.direction.flipped();
                         } else {
@@ -4215,9 +4257,13 @@ impl WindowInner {
             };
             view.selected_keys.clear();
             view.selected_keys.insert(next_key.clone());
-            view.focused_key = Some(next_key.clone());
-            view.top_anchor_key = Some(next_key);
-            build_selection_sync_plan(view)
+            view.focused_key = Some(next_key);
+            SelectionSyncPlan {
+                selected_rows: vec![next_row],
+                focused_row: Some(next_row),
+                top_anchor_row: None,
+                ensure_visible_row: Some(next_row),
+            }
         };
         let count = self
             .active_tab()
@@ -4872,7 +4918,7 @@ impl WindowInner {
                 view.selected_keys
                     .insert(view.snapshot.entry_key(ei as usize));
             }
-            self.sync_active_view_to_listview(false, false);
+            self.sync_active_selection_only();
             self.refresh_chrome_only();
         }
     }
@@ -5160,6 +5206,7 @@ impl WindowInner {
         let plan = SelectionSyncPlan {
             selected_rows: vec![next],
             focused_row: Some(next),
+            top_anchor_row: None,
             ensure_visible_row: Some(next),
         };
         self.listview.suppressing_sel_events = true;
@@ -5533,8 +5580,9 @@ impl WindowInner {
             filter_text: filter_txt,
             sort: rec.sort,
             selected_keys: HashSet::new(),
-            focused_key: focused_key.clone(),
-            top_anchor_key: focused_key,
+            focused_key,
+            top_anchor_key: None,
+            keep_focused_visible: true,
         };
         self.start_navigation_inner(new_idx, target_loc, None, None, Some(refresh), true);
         self.pending_sync.focus_target = Some(self.listview.hwnd);
@@ -5544,7 +5592,7 @@ impl WindowInner {
         if let Some(ref mut view) = self.tabs[self.active_tab].committed {
             self.listview.read_selected_rows_into_model(view);
         }
-        let (loc, sort, filter_txt, show_hidden, focused_key) = {
+        let (loc, sort, filter_txt, show_hidden, focused_key, top_anchor_key, keep_focused_visible) = {
             let t = self.active_tab();
             if let Some(ref v) = t.committed {
                 (
@@ -5553,6 +5601,8 @@ impl WindowInner {
                     v.filter_text.clone(),
                     v.show_hidden,
                     v.focused_key.clone(),
+                    v.top_anchor_key.clone(),
+                    v.keep_focused_visible,
                 )
             } else {
                 (
@@ -5561,6 +5611,8 @@ impl WindowInner {
                     t.saved_filter.clone(),
                     t.saved_show_hidden,
                     t.saved_focused_key.clone(),
+                    t.saved_top_anchor_key.clone(),
+                    t.saved_keep_focused_visible,
                 )
             }
         };
@@ -5572,6 +5624,8 @@ impl WindowInner {
         let mut new_tab = TabState::new(id, loc.clone(), sort, show_hidden);
         new_tab.saved_filter = filter_txt.clone();
         new_tab.saved_focused_key = focused_key.clone();
+        new_tab.saved_top_anchor_key = top_anchor_key.clone();
+        new_tab.saved_keep_focused_visible = keep_focused_visible;
         let insert_idx = old_idx + 1;
         self.tabs.insert(insert_idx, new_tab);
         self.active_tab = insert_idx;
@@ -5586,8 +5640,9 @@ impl WindowInner {
             filter_text: filter_txt,
             sort,
             selected_keys: HashSet::new(),
-            focused_key: focused_key.clone(),
-            top_anchor_key: focused_key,
+            focused_key,
+            top_anchor_key,
+            keep_focused_visible,
         };
         self.start_navigation_inner(insert_idx, loc, None, None, Some(refresh), true);
         self.pending_sync.focus_target = Some(self.listview.hwnd);
@@ -5763,6 +5818,7 @@ impl WindowInner {
             view.top_anchor_key = view
                 .entry_index_at_row(0)
                 .map(|ei| view.snapshot.entry_key(ei));
+            view.keep_focused_visible = false;
         }
         self.scroll_top_visible = false;
         if self.hover_target == Some(ChromeTarget::ScrollToTop) {
@@ -5860,8 +5916,9 @@ impl WindowInner {
                 if let Some(ref mut refresh) = self.tabs[tab_idx].pending_refresh {
                     refresh.filter_text.clear();
                     refresh.selected_keys = key_set;
-                    refresh.focused_key = focus_key.clone();
-                    refresh.top_anchor_key = focus_key;
+                    refresh.focused_key = focus_key;
+                    refresh.top_anchor_key = None;
+                    refresh.keep_focused_visible = true;
                 }
                 return;
             }
@@ -5878,8 +5935,9 @@ impl WindowInner {
                     view.stats = stats;
                 }
                 view.selected_keys = key_set;
-                view.focused_key = focus_key.clone();
-                view.top_anchor_key = focus_key;
+                view.focused_key = focus_key;
+                view.top_anchor_key = None;
+                view.keep_focused_visible = true;
                 self.sync_active_view_to_listview(true, false);
                 self.refresh_chrome_and_overlays();
                 self.pending_sync.focus_target = Some(self.listview.hwnd);
@@ -5894,8 +5952,9 @@ impl WindowInner {
                     filter_text: String::new(),
                     sort,
                     selected_keys: key_set,
-                    focused_key: focus_key.clone(),
-                    top_anchor_key: focus_key,
+                    focused_key: focus_key,
+                    top_anchor_key: None,
+                    keep_focused_visible: true,
                 };
                 self.start_navigation_inner(tab_idx, target_loc, None, None, Some(refresh), false);
                 self.pending_sync.focus_target = Some(self.listview.hwnd);
@@ -5910,7 +5969,8 @@ impl WindowInner {
             let mut tab =
                 TabState::new(id, target_loc.clone(), eff_sort, self.settings.show_hidden);
             tab.saved_focused_key = focus_key.clone();
-            tab.saved_top_anchor_key = focus_key.clone();
+            tab.saved_top_anchor_key = None;
+            tab.saved_keep_focused_visible = true;
             self.tabs.push(tab);
             let new_idx = self.tabs.len() - 1;
             self.active_tab = new_idx;
@@ -5923,8 +5983,9 @@ impl WindowInner {
                 filter_text: String::new(),
                 sort: eff_sort,
                 selected_keys: key_set,
-                focused_key: focus_key.clone(),
-                top_anchor_key: focus_key,
+                focused_key: focus_key,
+                top_anchor_key: None,
+                keep_focused_visible: true,
             };
             self.start_navigation_inner(new_idx, target_loc, None, None, Some(refresh), true);
             self.pending_sync.focus_target = Some(self.listview.hwnd);
@@ -7646,6 +7707,13 @@ impl WindowInner {
             if !query.is_empty()
                 && let Some(root_dir) = self.active_tab().visible_location().as_fs_path().cloned()
             {
+                let idx = self.active_tab;
+                if self.tabs[idx].saved_base_view.is_none()
+                    && let Some(ref mut view) = self.tabs[idx].committed
+                    && !view.snapshot.is_recursive_search()
+                {
+                    self.listview.read_selected_rows_into_model(view);
+                }
                 let (search_gen, show_hidden) = {
                     let tab = self.active_tab_mut();
                     tab.saved_filter = text.clone();
@@ -7737,6 +7805,10 @@ impl WindowInner {
             tab.saved_filter = text.clone();
             tab.search_error = None;
             if let Some(ref mut view) = tab.committed {
+                if !text.is_empty() {
+                    view.top_anchor_key = None;
+                    view.keep_focused_visible = true;
+                }
                 view.filter_text = text;
                 tab.view_rev += 1;
                 let rev = tab.view_rev;
@@ -9591,14 +9663,14 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                                     view.selected_keys.clear();
                                     view.selected_keys.insert(key.clone());
                                     view.focused_key = Some(key);
-                                    inner.sync_active_view_to_listview(false, false);
+                                    inner.sync_active_selection_only();
                                 }
                             }
                         } else if let Some(ref mut view) = inner.tabs[idx].committed
                             && !view.selected_keys.is_empty()
                         {
                             view.selected_keys.clear();
-                            inner.sync_active_view_to_listview(false, false);
+                            inner.sync_active_selection_only();
                         }
                     }
                     state.borrow_mut().prepare_list_context_menu(pt);
@@ -11114,6 +11186,7 @@ mod window_helper_tests {
             selected_keys,
             focused_key: None,
             top_anchor_key: None,
+            keep_focused_visible: true,
             is_streaming: false,
             is_dirty: false,
         }
@@ -11173,6 +11246,7 @@ mod window_helper_tests {
             sort: SortSpec::default(),
             focused_key: None,
             top_anchor_key: None,
+            keep_focused_visible: true,
             selection_sample: Vec::new(),
             selection_truncated: false,
         });
@@ -11182,6 +11256,7 @@ mod window_helper_tests {
             sort: SortSpec::default(),
             focused_key: None,
             top_anchor_key: None,
+            keep_focused_visible: true,
             selection_sample: Vec::new(),
             selection_truncated: false,
         });
@@ -11200,6 +11275,7 @@ mod window_helper_tests {
             selected_keys: view.selected_keys.clone(),
             focused_key: Some(view.snapshot.entry_key(5)),
             top_anchor_key: Some(view.snapshot.entry_key(2)),
+            keep_focused_visible: true,
         };
         assert_eq!(refresh.selected_keys.len(), 280);
         assert!(should_skip_history_on_refresh(
