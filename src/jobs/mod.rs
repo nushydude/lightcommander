@@ -37,9 +37,10 @@ use windows::Win32::Storage::FileSystem::{
     INVALID_FILE_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME,
-    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_TYPENAME,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, PostMessageW, WM_APP};
 use windows::core::PCWSTR;
@@ -310,6 +311,7 @@ struct IconRequest {
     use_file_attrs: bool,
     is_dir: bool,
     dpi: u32,
+    extra_large: bool,
 }
 
 struct ThumbBatch {
@@ -1102,6 +1104,7 @@ impl JobRuntime {
             use_file_attrs: true,
             is_dir,
             dpi,
+            extra_large: false,
         });
     }
 
@@ -1112,6 +1115,24 @@ impl JobRuntime {
             use_file_attrs: false,
             is_dir,
             dpi,
+            extra_large: false,
+        });
+    }
+
+    pub fn request_extra_large_icon_path(
+        &self,
+        cache_key: &str,
+        real_path: &str,
+        is_dir: bool,
+        dpi: u32,
+    ) {
+        self.enqueue_icon_request(IconRequest {
+            cache_key: cache_key.to_string(),
+            query_path: real_path.to_string(),
+            use_file_attrs: false,
+            is_dir,
+            dpi,
+            extra_large: true,
         });
     }
 
@@ -1765,7 +1786,7 @@ fn enumerate_directory_streaming_cb(
 fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
     let mut sfi = SHFILEINFOW::default();
     let wide: Vec<u16> = req.query_path.encode_utf16().chain(Some(0)).collect();
-    let size_flag = if req.dpi >= 144 {
+    let size_flag = if req.extra_large || req.dpi >= 144 {
         SHGFI_LARGEICON
     } else {
         SHGFI_SMALLICON
@@ -1776,8 +1797,30 @@ fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
         FILE_ATTRIBUTE_NORMAL.0
     };
 
-    let mut res = if !req.use_file_attrs {
-        unsafe {
+    let mut res = 0usize;
+    if req.extra_large {
+        let idx_res = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut sfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX | SHGFI_TYPENAME,
+            )
+        };
+        if idx_res != 0
+            && let Ok(il) = unsafe { SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32) }
+            && let Ok(hicon) = unsafe { il.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0) }
+            && !hicon.0.is_null()
+        {
+            sfi.hIcon = hicon;
+            res = idx_res;
+        }
+    }
+
+    if (res == 0 || sfi.hIcon.0.is_null()) && !req.use_file_attrs {
+        sfi = SHFILEINFOW::default();
+        res = unsafe {
             SHGetFileInfoW(
                 PCWSTR(wide.as_ptr()),
                 FILE_FLAGS_AND_ATTRIBUTES(0),
@@ -1785,10 +1828,8 @@ fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
                 std::mem::size_of::<SHFILEINFOW>() as u32,
                 SHGFI_ICON | size_flag | SHGFI_TYPENAME,
             )
-        }
-    } else {
-        0
-    };
+        };
+    }
 
     if res == 0 || sfi.hIcon.0.is_null() {
         sfi = SHFILEINFOW::default();

@@ -6,7 +6,7 @@ LightCommander separates the Win32 UI thread from all filesystem, projection, ic
 
 | Thread / Pool | Purpose | Lifetime & Ordering |
 |---|---|---|
-| **UI Thread (STA)** (`src/main.rs`, `src/ui/window.rs`) | `OleInitialize`, main `HWND`, chrome custom paint, virtual `SysListView32`, `SysTreeView32`, modal dialogs via `DeferredUiAction` | Always responsive (`WM_NULL` p95 `<= 50 ms`). Never performs blocking disk or COM calls while holding `RefCell` borrows. |
+| **UI Thread (STA)** (`src/main.rs`, `src/ui/window.rs`) | `OleInitialize`, main `HWND`, chrome custom paint, virtual `SysListView32`, `ThisPcView` (`src/ui/this_pc_view.rs`), `SysTreeView32`, modal dialogs via `DeferredUiAction` | Always responsive (`WM_NULL` p95 `<= 50 ms`). Never performs blocking disk or COM calls while holding `RefCell` borrows. |
 | **Lane 1: Local Reader** (`src/jobs/mod.rs`) | Single-slot LIFO (`LatestSlot`) local fixed-volume directory enumeration (`FindFirstFileExW` / `FindNextFileW`) | Fast local loads (`S` / `L`) never queue behind stalled network/slow reads. |
 | **Lane 2: Remote / Slow Reader** (`src/jobs/mod.rs`) | 2-worker bounded queue (`BlockingQueue`, cap 16) for UNC/non-fixed/fake slow paths | Stalled 15 s paths never block parallel local tabs or `CancelPending`. |
 | **Projection Worker** (`src/jobs/mod.rs`) | Single-slot sort & filter (`src/model/sort.rs`, `src/model/filter.rs`) | Runs full sort/projection off UI thread when no base sort cache exists. |
@@ -32,7 +32,7 @@ LightCommander separates the Win32 UI thread from all filesystem, projection, ic
   - Every `TabState` increments `(tab_id, nav_gen, view_rev)` monotonically. Worker batches carrying stale generations are discarded and counted in `MetricsSink`.
   - First batch flushes at 64 entries or `20 ms` (`FIRST_BATCH_US`), painting the initial viewport before remaining entries stream in 4,096-entry batches.
 - **Deferred UI & Safe ComCtl Usage (`src/ui/window.rs`)**:
-  - Context menus, `MessageBoxW` prompts, `IFileOpenDialog`, and `DoDragDrop` are queued into `WindowInner::deferred_ui` and executed in `drain_deferred_ui` after dropping `RefCell<WindowInner>` borrows, preventing Win32 re-entrant borrow panics.
+  - Context menus, `MessageBoxW` prompts, `IFileOpenDialog`, `DoDragDrop`, and `ShellExecuteExW` (`OpenFileViaShell`) are queued into `WindowInner::deferred_ui` and executed in `drain_deferred_ui` after dropping `RefCell<WindowInner>` borrows, preventing Win32 re-entrant borrow panics and blank-row paint glitches.
   - `sync_tooltips` tracks `tooltip_count` so `TTM_ADDTOOLW` is called once per toolbar slot and updated via `TTM_NEWTOOLRECTW`/`TTM_UPDATETIPTEXTW` (preventing Win32 tooltip heap growth under heavy churn).
   - `AddClipboardFormatListener`, `RegisterDragDrop`, and drive/known-folder discovery are deferred past `first_page_painted` via `WM_APP_DEFER_INIT`.
 - **Safe File Mutations (`src/shell/{file_ops,transfer,clipboard,dnd,ops_sta}.rs`)**:

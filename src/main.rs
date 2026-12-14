@@ -31,7 +31,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GA_ROOT, GetAncestor, GetMessageW, IsDialogMessageW, MSG, TranslateMessage,
-    WM_KEYDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONUP,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONUP,
 };
 
 struct OleGuard;
@@ -93,6 +93,12 @@ fn main() {
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).into() {
+            if msg.message == WM_LBUTTONDOWN {
+                window.note_listview_lbutton_down(msg.hwnd, msg.lParam);
+            }
+            if msg.message == WM_LBUTTONDBLCLK {
+                window.note_listview_lbutton_dblclk(msg.hwnd);
+            }
             if msg.message == WM_MBUTTONUP
                 && try_handle_listview_middle_click(&window, msg.hwnd, msg.lParam)
             {

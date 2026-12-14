@@ -7,6 +7,7 @@ pub mod popup_menu;
 pub mod properties_dialog;
 pub mod quicklook;
 pub mod theme;
+pub mod this_pc_view;
 pub mod transfer_dialog;
 pub mod treeview;
 pub mod update_dialog;
