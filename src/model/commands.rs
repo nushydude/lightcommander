@@ -315,6 +315,7 @@ mod tests {
             selected_keys: sel,
             focused_key: Some(key),
             top_anchor_key: None,
+            keep_focused_visible: true,
             is_streaming: false,
             is_dirty: false,
         };
@@ -383,6 +384,7 @@ mod tests {
             selected_keys: HashSet::from([key]),
             focused_key: None,
             top_anchor_key: None,
+            keep_focused_visible: true,
             is_streaming: false,
             is_dirty: false,
         });
@@ -478,6 +480,7 @@ mod tests {
             selected_keys: HashSet::from([k0, k1]),
             focused_key: None,
             top_anchor_key: None,
+            keep_focused_visible: true,
             is_streaming: false,
             is_dirty: false,
         });
@@ -532,6 +535,7 @@ mod tests {
             selected_keys: HashSet::from([k0]),
             focused_key: None,
             top_anchor_key: None,
+            keep_focused_visible: true,
             is_streaming: false,
             is_dirty: false,
         });

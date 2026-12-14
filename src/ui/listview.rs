@@ -28,8 +28,8 @@ use windows::Win32::UI::Controls::{
     ImageList_Replace, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH,
     LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS,
     LVIR_LABEL, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE,
-    LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
-    LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SCROLL, LVM_SETCOLUMNW,
+    LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
+    LVM_GETTOPINDEX, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SCROLL, LVM_SETCOLUMNW,
     LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT,
     LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
     LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL,
@@ -41,14 +41,16 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, GetScrollInfo, HICON, SB_HORZ,
-    SB_LEFT, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SendMessageW, WM_HSCROLL, WM_SETFONT,
-    WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, GetClientRect, GetScrollInfo,
+    GetWindowRect, HICON, SB_HORZ, SB_LEFT, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS,
+    SendMessageW, WM_HSCROLL, WM_SETFONT, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
+    WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
 pub const IDC_LISTVIEW: usize = 1001;
 const LVM_SETVIEW: u32 = 4238;
+const LVM_GETVIEW: u32 = 4239;
 const LVM_SETICONSPACING: u32 = 4149;
 const LV_VIEW_ICON: usize = 0;
 const LV_VIEW_DETAILS: usize = 1;
@@ -509,21 +511,7 @@ impl ListViewController {
     }
 
     fn row_rect(&self, row: usize) -> Option<RECT> {
-        let mut rc = RECT {
-            left: LVIR_BOUNDS as i32,
-            top: row as i32,
-            ..Default::default()
-        };
-        let ok = unsafe {
-            SendMessageW(
-                self.hwnd,
-                LVM_GETITEMRECT,
-                Some(WPARAM(row)),
-                Some(LPARAM(&mut rc as *mut _ as isize)),
-            )
-            .0
-        };
-        if ok == 0 { None } else { Some(rc) }
+        item_bounds_rect(self.hwnd, row)
     }
 
     fn ensure_large_image_list(&mut self) {
@@ -599,6 +587,76 @@ impl ListViewController {
     pub fn top_visible_row(&self) -> usize {
         let idx = unsafe { SendMessageW(self.hwnd, LVM_GETTOPINDEX, None, None).0 };
         idx.max(0) as usize
+    }
+
+    pub fn top_visible_row_for_count(&self, total: usize) -> usize {
+        if total == 0 {
+            return 0;
+        }
+        match self.view_mode {
+            FolderViewMode::Detailed | FolderViewMode::List => {
+                self.top_visible_row().min(total - 1)
+            }
+            FolderViewMode::SmallIcons | FolderViewMode::Thumbnails => {
+                let mut si = SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_POS,
+                    ..Default::default()
+                };
+                if unsafe { GetScrollInfo(self.hwnd, SB_VERT, &mut si) }.is_ok() && si.nPos <= 0 {
+                    return 0;
+                }
+                let mut lo = 0usize;
+                let mut hi = total;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let Some(rc) = self.row_rect(mid) else {
+                        return self
+                            .visible_hint
+                            .map(|(from, _)| from.min(total - 1))
+                            .unwrap_or(0);
+                    };
+                    if rc.bottom > 0 {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                lo.min(total - 1)
+            }
+        }
+    }
+
+    pub fn is_row_visible(&self, row: usize) -> bool {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
+            return false;
+        }
+        let Some(rc) = self.row_rect(row) else {
+            return false;
+        };
+        let viewport_top = if self.view_mode == FolderViewMode::Detailed {
+            let hdr_raw = unsafe { SendMessageW(self.hwnd, LVM_GETHEADER, None, None).0 };
+            let hdr_h = if hdr_raw != 0 {
+                let mut hdr_rc = RECT::default();
+                if unsafe { GetWindowRect(HWND(hdr_raw as *mut _), &mut hdr_rc) }.is_ok() {
+                    (hdr_rc.bottom - hdr_rc.top).max(0)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            client.top + hdr_h
+        } else {
+            client.top
+        };
+        let vert_vis = rc.bottom > viewport_top && rc.top < client.bottom;
+        if self.view_mode == FolderViewMode::List {
+            vert_vis && rc.right > client.left && rc.left < client.right
+        } else {
+            vert_vis
+        }
     }
 
     pub fn count_per_page(&self) -> usize {
@@ -689,14 +747,15 @@ impl ListViewController {
                     .insert(view.snapshot.entry_key(entry_idx));
             }
         }
-        view.focused_key = self
-            .focused_row()
+        let focused_row = self.focused_row();
+        view.focused_key = focused_row
             .and_then(|r| view.entry_index_at_row(r))
             .map(|e| view.snapshot.entry_key(e));
-        let top = self.top_visible_row();
+        let top = self.top_visible_row_for_count(view.ordered_indices.len());
         view.top_anchor_key = view
             .entry_index_at_row(top)
             .map(|e| view.snapshot.entry_key(e));
+        view.keep_focused_visible = focused_row.is_some_and(|r| self.is_row_visible(r));
     }
 
     pub fn handle_od_state_changed(&self, nm: &NMLVODSTATECHANGE, view: &mut CommittedView) {
@@ -1489,6 +1548,7 @@ fn format_filetime_local_z(ft_u64: u64) -> Vec<u16> {
 pub struct SelectionSyncPlan {
     pub selected_rows: Vec<usize>,
     pub focused_row: Option<usize>,
+    pub top_anchor_row: Option<usize>,
     pub ensure_visible_row: Option<usize>,
 }
 
@@ -1511,7 +1571,32 @@ pub fn build_selection_sync_plan(view: &CommittedView) -> SelectionSyncPlan {
     SelectionSyncPlan {
         selected_rows,
         focused_row,
-        ensure_visible_row: anchor_row.or(focused_row),
+        top_anchor_row: anchor_row,
+        ensure_visible_row: if anchor_row.is_none() || view.keep_focused_visible {
+            focused_row
+        } else {
+            None
+        },
+    }
+}
+
+pub fn build_selection_only_plan(view: &CommittedView) -> SelectionSyncPlan {
+    let mut selected_rows = Vec::new();
+    let mut focused_row: Option<usize> = None;
+    for (row_idx, &entry_idx) in view.ordered_indices.iter().enumerate() {
+        let key = view.snapshot.entry_key(entry_idx as usize);
+        if view.selected_keys.contains(&key) {
+            selected_rows.push(row_idx);
+        }
+        if view.focused_key.as_ref() == Some(&key) {
+            focused_row = Some(row_idx);
+        }
+    }
+    SelectionSyncPlan {
+        selected_rows,
+        focused_row,
+        top_anchor_row: None,
+        ensure_visible_row: None,
     }
 }
 
@@ -1589,6 +1674,132 @@ pub fn apply_column_widths(hwnd: HWND, widths: &[i32; 5]) {
                 Some(LPARAM(*w as isize)),
             );
         }
+    }
+}
+
+fn item_bounds_rect(hwnd: HWND, row: usize) -> Option<RECT> {
+    let mut rc = RECT {
+        left: LVIR_BOUNDS as i32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SendMessageW(
+            hwnd,
+            LVM_GETITEMRECT,
+            Some(WPARAM(row)),
+            Some(LPARAM(&mut rc as *mut _ as isize)),
+        )
+        .0
+    };
+    if ok == 0 { None } else { Some(rc) }
+}
+
+fn scroll_row_to_top(hwnd: HWND, row: usize) {
+    let count = unsafe { SendMessageW(hwnd, LVM_GETITEMCOUNT, None, None).0.max(0) as usize };
+    if count == 0 || row >= count {
+        return;
+    }
+    if row == 0 {
+        reset_listview_scroll_origin(hwnd);
+        return;
+    }
+    let view = unsafe { SendMessageW(hwnd, LVM_GETVIEW, None, None).0 as usize };
+    match view {
+        LV_VIEW_DETAILS => {
+            let cur_top =
+                unsafe { SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0.max(0) as usize };
+            if cur_top == row {
+                return;
+            }
+            let row_h = item_bounds_rect(hwnd, cur_top)
+                .or_else(|| item_bounds_rect(hwnd, 0))
+                .map(|r| r.bottom - r.top)
+                .unwrap_or(0);
+            if row_h > 0 {
+                let dy = ((row as i64 - cur_top as i64) * row_h as i64)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                unsafe {
+                    SendMessageW(hwnd, LVM_SCROLL, Some(WPARAM(0)), Some(LPARAM(dy as isize)));
+                }
+                let after_top =
+                    unsafe { SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0.max(0) as usize };
+                if after_top != row && after_top != cur_top {
+                    let residual_dy = ((row as i64 - after_top as i64) * row_h as i64)
+                        .clamp(i32::MIN as i64, i32::MAX as i64)
+                        as i32;
+                    if residual_dy != 0 {
+                        unsafe {
+                            SendMessageW(
+                                hwnd,
+                                LVM_SCROLL,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(residual_dy as isize)),
+                            );
+                        }
+                    }
+                }
+            } else {
+                unsafe {
+                    SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(row)), Some(LPARAM(0)));
+                }
+            }
+        }
+        LV_VIEW_LIST => {
+            let cur_top =
+                unsafe { SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0.max(0) as usize };
+            if cur_top == row {
+                return;
+            }
+            if let (Some(cur_rc), Some(target_rc)) =
+                (item_bounds_rect(hwnd, cur_top), item_bounds_rect(hwnd, row))
+            {
+                let dx_px = target_rc.left - cur_rc.left;
+                if dx_px != 0 {
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            LVM_SCROLL,
+                            Some(WPARAM(dx_px as usize)),
+                            Some(LPARAM(0)),
+                        );
+                    }
+                }
+            } else {
+                unsafe {
+                    SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(row)), Some(LPARAM(0)));
+                }
+            }
+        }
+        LV_VIEW_ICON | LV_VIEW_SMALLICON => {
+            let mut si = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                ..Default::default()
+            };
+            let vpos = if unsafe { GetScrollInfo(hwnd, SB_VERT, &mut si) }.is_ok() {
+                si.nPos
+            } else {
+                0
+            };
+            if let (Some(first_rc), Some(target_rc)) =
+                (item_bounds_rect(hwnd, 0), item_bounds_rect(hwnd, row))
+            {
+                let top_origin = first_rc.top + vpos;
+                let dy = target_rc.top - top_origin;
+                if dy != 0 {
+                    unsafe {
+                        SendMessageW(hwnd, LVM_SCROLL, Some(WPARAM(0)), Some(LPARAM(dy as isize)));
+                    }
+                }
+            } else {
+                unsafe {
+                    SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(row)), Some(LPARAM(0)));
+                }
+            }
+        }
+        _ => unsafe {
+            SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(row)), Some(LPARAM(0)));
+        },
     }
 }
 
@@ -1671,6 +1882,10 @@ pub fn apply_selection_sync_plan(hwnd: HWND, plan: &SelectionSyncPlan) {
             );
         }
 
+        if let Some(top_row) = plan.top_anchor_row {
+            scroll_row_to_top(hwnd, top_row);
+        }
+
         if let Some(row) = plan.ensure_visible_row {
             SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(row)), Some(LPARAM(0)));
         }
@@ -1707,7 +1922,7 @@ pub fn apply_virtual_count_and_selection(
         apply_selection_sync_plan(hwnd, p);
     }
     if count > 0
-        && plan.and_then(|p| p.ensure_visible_row).is_none()
+        && plan.is_none_or(|p| p.top_anchor_row.is_none() && p.ensure_visible_row.is_none())
         && (reset_scroll
             || unsafe { SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0.max(0) as usize }
                 >= count)
@@ -1788,6 +2003,7 @@ mod tests {
             selected_keys: sel,
             focused_key: Some(beta),
             top_anchor_key: None,
+            keep_focused_visible: true,
             is_streaming: false,
             is_dirty: false,
         };
@@ -1795,6 +2011,7 @@ mod tests {
         let plan = build_selection_sync_plan(&view);
         assert_eq!(plan.selected_rows, vec![1, 2]);
         assert_eq!(plan.focused_row, Some(1));
+        assert_eq!(plan.top_anchor_row, None);
         assert_eq!(plan.ensure_visible_row, Some(1));
     }
 
@@ -1853,6 +2070,337 @@ mod tests {
         assert_eq!(compute_thumbnail_frame(128, 128, 72), (0, 54));
         assert_eq!(compute_thumbnail_frame(128, 72, 128), (28, 0));
         assert_eq!(compute_thumbnail_frame(128, 64, 64), (32, 62));
+    }
+
+    #[test]
+    fn selection_sync_plan_separates_top_anchor_and_keep_focused_visible() {
+        let wp = Arc::new(WidePath::from_str_lossless(r"C:\Temp"));
+        let mut snap = DirSnapshot::new(wp);
+        for name in ["alpha.txt", "beta.txt", "gamma.txt", "delta.txt"] {
+            let off = snap.name_arena.len() as u32;
+            snap.name_arena.extend(name.encode_utf16());
+            snap.entries.push(EntryRecord {
+                name_offset: off,
+                name_len: name.encode_utf16().count() as u16,
+                ext_offset: 0,
+                attrs: 0x20,
+                reparse_tag: 0,
+                size: 10,
+                modified_ft: 0,
+            });
+        }
+        snap.is_complete = true;
+        let snap = Arc::new(snap);
+        let (ordered_indices, stats) = build_projection(&snap, "", true, SortSpec::default());
+        let alpha = EntryKey::from_slice(&"alpha.txt".encode_utf16().collect::<Vec<u16>>());
+        let beta = EntryKey::from_slice(&"beta.txt".encode_utf16().collect::<Vec<u16>>());
+        let delta = EntryKey::from_slice(&"delta.txt".encode_utf16().collect::<Vec<u16>>());
+        let mut view = CommittedView {
+            location: Location::ThisPc,
+            snapshot: snap,
+            ordered_indices,
+            base_sorted: None,
+            stats,
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: HashSet::from([delta.clone()]),
+            focused_key: Some(delta),
+            top_anchor_key: Some(beta),
+            keep_focused_visible: true,
+            is_streaming: false,
+            is_dirty: false,
+        };
+
+        let plan_keep = build_selection_sync_plan(&view);
+        assert_eq!(plan_keep.selected_rows, vec![2]);
+        assert_eq!(plan_keep.focused_row, Some(2));
+        assert_eq!(plan_keep.top_anchor_row, Some(1));
+        assert_eq!(plan_keep.ensure_visible_row, Some(2));
+
+        view.keep_focused_visible = false;
+        let plan_nokeep = build_selection_sync_plan(&view);
+        assert_eq!(plan_nokeep.top_anchor_row, Some(1));
+        assert_eq!(plan_nokeep.ensure_visible_row, None);
+
+        // Missing top_anchor_key falls back to ensure_visible_row = focused_row even when keep_focused_visible == false
+        view.top_anchor_key = Some(EntryKey::from_slice(
+            &"missing.txt".encode_utf16().collect::<Vec<u16>>(),
+        ));
+        let plan_missing_anchor = build_selection_sync_plan(&view);
+        assert_eq!(plan_missing_anchor.top_anchor_row, None);
+        assert_eq!(plan_missing_anchor.ensure_visible_row, Some(2));
+
+        view.top_anchor_key = Some(alpha);
+        let plan_sel_only = build_selection_only_plan(&view);
+        assert_eq!(plan_sel_only.selected_rows, vec![2]);
+        assert_eq!(plan_sel_only.focused_row, Some(2));
+        assert_eq!(plan_sel_only.top_anchor_row, None);
+        assert_eq!(plan_sel_only.ensure_visible_row, None);
+    }
+
+    struct LiveListViewHarness {
+        parent: HWND,
+        ctrl: ListViewController,
+    }
+
+    impl LiveListViewHarness {
+        fn new(width: i32, height: i32) -> Self {
+            use std::sync::Once;
+            use windows::Win32::Foundation::LRESULT;
+            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::UI::Controls::{
+                ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DefWindowProcW, MoveWindow, RegisterClassExW, WNDCLASSEXW, WS_POPUP,
+            };
+
+            unsafe extern "system" fn test_wndproc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+
+            static INIT: Once = Once::new();
+            let class_name: Vec<u16> = "LcListViewTestHost\0".encode_utf16().collect();
+            let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
+            INIT.call_once(|| {
+                let icc = INITCOMMONCONTROLSEX {
+                    dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_LISTVIEW_CLASSES,
+                };
+                unsafe {
+                    let _ = InitCommonControlsEx(&icc);
+                    let wc = WNDCLASSEXW {
+                        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                        lpfnWndProc: Some(test_wndproc),
+                        hInstance: hinst,
+                        lpszClassName: PCWSTR(class_name.as_ptr()),
+                        ..Default::default()
+                    };
+                    RegisterClassExW(&wc);
+                }
+            });
+
+            let parent = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    width,
+                    height,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+                .expect("CreateWindowExW test host")
+            };
+            let ctrl = ListViewController::create(parent, hinst, 30, 96);
+            unsafe {
+                let _ = MoveWindow(ctrl.hwnd, 0, 0, width, height, false);
+            }
+            Self { parent, ctrl }
+        }
+    }
+
+    impl Drop for LiveListViewHarness {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.parent);
+            }
+        }
+    }
+
+    fn make_numbered_view(count: usize) -> CommittedView {
+        let wp = Arc::new(WidePath::from_str_lossless(r"I:\Music"));
+        let mut snap = DirSnapshot::new(wp);
+        for i in 0..count {
+            let name = format!("Artist_{i:04}");
+            let off = snap.name_arena.len() as u32;
+            snap.name_arena.extend(name.encode_utf16());
+            snap.entries.push(EntryRecord {
+                name_offset: off,
+                name_len: name.encode_utf16().count() as u16,
+                ext_offset: 0,
+                attrs: FILE_ATTRIBUTE_DIRECTORY.0,
+                reparse_tag: 0,
+                size: 0,
+                modified_ft: 0,
+            });
+        }
+        snap.is_complete = true;
+        let snap = Arc::new(snap);
+        let (ordered_indices, stats) = build_projection(&snap, "", true, SortSpec::default());
+        CommittedView {
+            location: Location::FsPath(WidePath::from_str_lossless(r"I:\Music")),
+            snapshot: snap,
+            ordered_indices,
+            base_sorted: None,
+            stats,
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: HashSet::new(),
+            focused_key: None,
+            top_anchor_key: None,
+            keep_focused_visible: true,
+            is_streaming: false,
+            is_dirty: false,
+        }
+    }
+
+    #[test]
+    fn live_listview_back_navigation_restores_exact_viewport_and_selection_in_details() {
+        let host = LiveListViewHarness::new(640, 360);
+        let mut view = make_numbered_view(190);
+        apply_virtual_count_and_selection(host.ctrl.hwnd, 190, true, true, None);
+
+        // Scroll row 75 to top and select/focus row 80 (inside ~10-row viewport)
+        let k80 = view.snapshot.entry_key(80);
+        let initial_plan = SelectionSyncPlan {
+            selected_rows: vec![80],
+            focused_row: Some(80),
+            top_anchor_row: Some(75),
+            ensure_visible_row: Some(80),
+        };
+        apply_selection_sync_plan(host.ctrl.hwnd, &initial_plan);
+        assert_eq!(host.ctrl.top_visible_row(), 75);
+        assert!(host.ctrl.is_row_visible(80));
+
+        host.ctrl.read_selected_rows_into_model(&mut view);
+        assert_eq!(
+            view.top_anchor_key,
+            Some(view.snapshot.entry_key(75)),
+            "top_anchor_key should capture row 75"
+        );
+        assert_eq!(view.focused_key, Some(k80.clone()));
+        assert!(view.selected_keys.contains(&k80));
+        assert!(view.keep_focused_visible);
+
+        // Simulate double-clicking into child folder with 1 item
+        apply_virtual_count_and_selection(host.ctrl.hwnd, 1, true, true, None);
+        assert_eq!(host.ctrl.top_visible_row(), 0);
+
+        // Simulate navigating Back: first streaming batch (64 items, rows 75/80 not present yet)
+        let first_batch_plan = SelectionSyncPlan {
+            selected_rows: Vec::new(),
+            focused_row: None,
+            top_anchor_row: None,
+            ensure_visible_row: None,
+        };
+        apply_virtual_count_and_selection(host.ctrl.hwnd, 64, true, true, Some(&first_batch_plan));
+
+        // Final projection arrives with all 190 items (reset_scroll = false)
+        let restore_plan = build_selection_sync_plan(&view);
+        apply_virtual_count_and_selection(host.ctrl.hwnd, 190, true, false, Some(&restore_plan));
+
+        assert_eq!(host.ctrl.top_visible_row(), 75);
+        assert!(host.ctrl.is_row_visible(80));
+        assert_eq!(host.ctrl.focused_row(), Some(80));
+    }
+
+    #[test]
+    fn live_listview_shrunk_viewport_keeps_focused_row_visible_and_respects_scrolled_away_focus() {
+        use windows::Win32::UI::WindowsAndMessaging::MoveWindow;
+
+        let host = LiveListViewHarness::new(640, 150);
+        apply_virtual_count_and_selection(host.ctrl.hwnd, 190, true, true, None);
+
+        // With ~4 rows visible, row 75 at top would put row 85 below the viewport,
+        // so keep_focused_visible safety net ensures row 85 is visible.
+        let shrunk_plan = SelectionSyncPlan {
+            selected_rows: vec![85],
+            focused_row: Some(85),
+            top_anchor_row: Some(75),
+            ensure_visible_row: Some(85),
+        };
+        apply_selection_sync_plan(host.ctrl.hwnd, &shrunk_plan);
+        assert!(host.ctrl.is_row_visible(85));
+
+        // Now resize back to 360px and restore a scrolled-away focus (keep_focused_visible = false -> ensure_visible_row = None)
+        unsafe {
+            let _ = MoveWindow(host.ctrl.hwnd, 0, 0, 640, 360, false);
+        }
+        apply_virtual_count_and_selection(host.ctrl.hwnd, 1, true, true, None);
+        let away_plan = SelectionSyncPlan {
+            selected_rows: vec![1],
+            focused_row: Some(1),
+            top_anchor_row: Some(75),
+            ensure_visible_row: None,
+        };
+        apply_virtual_count_and_selection(host.ctrl.hwnd, 190, true, false, Some(&away_plan));
+        assert_eq!(host.ctrl.top_visible_row(), 75);
+        assert!(!host.ctrl.is_row_visible(1));
+    }
+
+    #[test]
+    fn live_listview_restores_viewport_across_list_small_icons_and_thumbnails() {
+        let mut host = LiveListViewHarness::new(640, 360);
+        for mode in [
+            FolderViewMode::List,
+            FolderViewMode::SmallIcons,
+            FolderViewMode::Thumbnails,
+        ] {
+            host.ctrl.set_view_mode(mode, 96);
+            let mut view = make_numbered_view(190);
+            apply_virtual_count_and_selection(host.ctrl.hwnd, 190, true, true, None);
+
+            // Scroll to reveal row 85 and focus/select it
+            let seed_plan = SelectionSyncPlan {
+                selected_rows: vec![85],
+                focused_row: Some(85),
+                top_anchor_row: None,
+                ensure_visible_row: Some(85),
+            };
+            apply_selection_sync_plan(host.ctrl.hwnd, &seed_plan);
+            assert!(
+                host.ctrl.is_row_visible(85),
+                "row 85 should be visible after seed in {mode:?}"
+            );
+
+            host.ctrl.read_selected_rows_into_model(&mut view);
+            assert!(
+                view.top_anchor_key.is_some(),
+                "top_anchor_key should be captured in {mode:?}"
+            );
+            let captured_top = host.ctrl.top_visible_row_for_count(190);
+            assert!(
+                captured_top > 0,
+                "captured top row ({captured_top}) should be > 0 in {mode:?}"
+            );
+
+            // Navigate to 1-item folder, then restore 190 items using ONLY top_anchor_row
+            // (ensure_visible_row = None) to prove scroll_row_to_top works without ensure_visible fallback.
+            apply_virtual_count_and_selection(host.ctrl.hwnd, 1, true, true, None);
+            let mut anchor_only_view = view.clone();
+            anchor_only_view.keep_focused_visible = false;
+            let anchor_only_plan = build_selection_sync_plan(&anchor_only_view);
+            assert_eq!(anchor_only_plan.ensure_visible_row, None);
+            apply_virtual_count_and_selection(
+                host.ctrl.hwnd,
+                190,
+                true,
+                false,
+                Some(&anchor_only_plan),
+            );
+            let restored_top = host.ctrl.top_visible_row_for_count(190);
+            assert!(
+                restored_top > 0 && restored_top.abs_diff(captured_top) <= 1,
+                "top_anchor_row restore drifted in {mode:?}: captured={captured_top}, restored={restored_top}"
+            );
+            assert!(
+                host.ctrl.is_row_visible(85),
+                "row 85 should remain visible after Back restore in {mode:?}"
+            );
+        }
     }
 
     #[test]
