@@ -3644,6 +3644,7 @@ impl WindowInner {
                     self.request_settings_save();
                     let dpi = self.dpi.dpi;
                     self.listview.set_view_mode(mode, dpi);
+                    self.layout_children();
                     self.pending_sync.repaint_lv = true;
                     if mode == FolderViewMode::Thumbnails {
                         self.request_visible_thumbnails();

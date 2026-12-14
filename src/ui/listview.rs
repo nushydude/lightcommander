@@ -41,9 +41,9 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, GetScrollInfo, HICON, SB_VERT,
-    SCROLLINFO, SIF_PAGE, SIF_POS, SendMessageW, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
-    WS_VISIBLE,
+    CreateWindowExW, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, GetScrollInfo, HICON, SB_HORZ,
+    SB_LEFT, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SendMessageW, WM_HSCROLL, WM_SETFONT,
+    WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -300,6 +300,12 @@ impl ListViewController {
         dpi: u32,
         show_folder_col: bool,
     ) -> [i32; 5] {
+        if self.view_mode == FolderViewMode::List {
+            let list_w = compute_list_column_width(total_width_px, dpi);
+            self.visible_cols = [true, false, false, false, false];
+            self.col_widths = [list_w, 0, 0, 0, 0];
+            return self.col_widths;
+        }
         let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
         let show_type = dip_width >= if show_folder_col { 820 } else { 680 };
         let show_size = dip_width >= if show_folder_col { 640 } else { 560 };
@@ -392,6 +398,16 @@ impl ListViewController {
                 -1
             };
             SendMessageW(self.hwnd, LVM_SETICONSPACING, None, Some(LPARAM(spacing)));
+            if mode == FolderViewMode::List {
+                let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
+                let list_w = compute_list_column_width(self.col_widths[0].max(scale(260)), dpi);
+                SendMessageW(
+                    self.hwnd,
+                    LVM_SETCOLUMNWIDTH,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(list_w as isize)),
+                );
+            }
         }
         self.view_mode = mode;
         self.invalidate_cache(self.cache_rev.wrapping_add(1));
@@ -616,6 +632,11 @@ impl ListViewController {
     }
 
     pub fn scroll_to_top(&mut self) {
+        if self.view_mode == FolderViewMode::List {
+            reset_listview_scroll_origin(self.hwnd);
+            self.visible_hint = None;
+            return;
+        }
         unsafe {
             SendMessageW(
                 self.hwnd,
@@ -1539,7 +1560,26 @@ pub fn apply_sort_header(hwnd: HWND, sort: SortSpec) {
     }
 }
 
+pub fn compute_list_column_width(total_width_px: i32, dpi: u32) -> i32 {
+    let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
+    let min_w = scale(180);
+    let target_w = scale(260);
+    let max_w = (total_width_px - scale(24)).max(min_w);
+    target_w.clamp(min_w, max_w)
+}
+
 pub fn apply_column_widths(hwnd: HWND, widths: &[i32; 5]) {
+    if widths[1..].iter().all(|&w| w == 0) {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                LVM_SETCOLUMNWIDTH,
+                Some(WPARAM(0)),
+                Some(LPARAM(widths[0] as isize)),
+            );
+        }
+        return;
+    }
     for (idx, w) in widths.iter().enumerate() {
         unsafe {
             SendMessageW(
@@ -1547,6 +1587,43 @@ pub fn apply_column_widths(hwnd: HWND, widths: &[i32; 5]) {
                 LVM_SETCOLUMNWIDTH,
                 Some(WPARAM(idx)),
                 Some(LPARAM(*w as isize)),
+            );
+        }
+    }
+}
+
+fn reset_listview_scroll_origin(hwnd: HWND) {
+    unsafe {
+        SendMessageW(hwnd, WM_HSCROLL, Some(WPARAM(SB_LEFT.0 as usize)), None);
+        SendMessageW(hwnd, WM_VSCROLL, Some(WPARAM(SB_TOP.0 as usize)), None);
+        SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(0)), Some(LPARAM(0)));
+
+        let mut hsi = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_POS,
+            ..Default::default()
+        };
+        let dx = if GetScrollInfo(hwnd, SB_HORZ, &mut hsi).is_ok() && hsi.nPos > 0 {
+            -hsi.nPos
+        } else {
+            0
+        };
+        let mut vsi = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_POS,
+            ..Default::default()
+        };
+        let dy = if GetScrollInfo(hwnd, SB_VERT, &mut vsi).is_ok() && vsi.nPos > 0 {
+            -vsi.nPos
+        } else {
+            0
+        };
+        if dx != 0 || dy != 0 {
+            SendMessageW(
+                hwnd,
+                LVM_SCROLL,
+                Some(WPARAM(dx as usize)),
+                Some(LPARAM(dy as isize)),
             );
         }
     }
@@ -1607,6 +1684,10 @@ pub fn apply_virtual_count_and_selection(
     reset_scroll: bool,
     plan: Option<&SelectionSyncPlan>,
 ) {
+    let prev_top = unsafe { SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0.max(0) as usize };
+    if reset_scroll || count == 0 || (count > 0 && prev_top >= count) {
+        reset_listview_scroll_origin(hwnd);
+    }
     let mut flags = 0usize;
     if !invalidate {
         flags |= LVSICF_NOINVALIDATEALL as usize;
@@ -1624,6 +1705,24 @@ pub fn apply_virtual_count_and_selection(
     }
     if let Some(p) = plan {
         apply_selection_sync_plan(hwnd, p);
+    }
+    if count > 0
+        && plan.and_then(|p| p.ensure_visible_row).is_none()
+        && (reset_scroll
+            || unsafe { SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0.max(0) as usize }
+                >= count)
+    {
+        unsafe {
+            SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let mut hsi = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                ..Default::default()
+            };
+            if GetScrollInfo(hwnd, SB_HORZ, &mut hsi).is_ok() && hsi.nPos > 0 {
+                SendMessageW(hwnd, WM_HSCROLL, Some(WPARAM(SB_LEFT.0 as usize)), None);
+            }
+        }
     }
     if invalidate {
         unsafe {
@@ -1754,5 +1853,14 @@ mod tests {
         assert_eq!(compute_thumbnail_frame(128, 128, 72), (0, 54));
         assert_eq!(compute_thumbnail_frame(128, 72, 128), (28, 0));
         assert_eq!(compute_thumbnail_frame(128, 64, 64), (32, 62));
+    }
+
+    #[test]
+    fn list_column_width_scales_with_dpi_and_clamps_narrow_panes() {
+        assert_eq!(compute_list_column_width(1000, 96), 260);
+        assert_eq!(compute_list_column_width(1000, 144), 390);
+        assert_eq!(compute_list_column_width(1500, 192), 520);
+        assert_eq!(compute_list_column_width(220, 96), 196);
+        assert_eq!(compute_list_column_width(120, 96), 180);
     }
 }
