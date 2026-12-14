@@ -1,7 +1,18 @@
 use crate::model::entry::{EntryRecord, FILE_ATTR_DIRECTORY, RawBatch};
 use crate::model::location::WidePath;
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+use std::sync::OnceLock;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Storage::FileSystem::{
+    BusTypeUsb, CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::{
+    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
+    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+};
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Profile,
     KF_FLAG_DEFAULT, SHGetKnownFolderPath,
@@ -12,18 +23,170 @@ pub const DRIVE_REMOVABLE: u32 = 2;
 pub const DRIVE_FIXED: u32 = 3;
 pub const DRIVE_REMOTE: u32 = 4;
 pub const DRIVE_CDROM: u32 = 5;
+pub const DRIVE_RAMDISK: u32 = 6;
 
+/// Drive catalog row. Capacity and bus probes stay off the UI thread.
 #[derive(Clone, Debug)]
 pub struct DriveInfo {
     pub root: WidePath,
-    pub label: String,
+    pub volume_name: String,
     pub drive_type: u32,
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub ejectable: bool,
+    pub is_system: bool,
+    pub probed_label: bool,
+    pub probed_space: bool,
+    pub probed_bus: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct KnownFolderSeed {
     pub name: &'static str,
     pub path: WidePath,
+}
+
+impl DriveInfo {
+    pub fn letter(&self) -> char {
+        drive_letter(&self.root).unwrap_or('?')
+    }
+
+    pub fn tree_label(&self) -> String {
+        let kind = drive_kind_name(self.drive_type);
+        let name = if self.volume_name.trim().is_empty() {
+            kind
+        } else {
+            self.volume_name.trim()
+        };
+        format!("({}): {name}", self.letter())
+    }
+
+    pub fn list_name(&self) -> String {
+        format_drive_list_name(self.letter(), self.volume_name.trim(), self.drive_type)
+    }
+}
+
+pub fn drive_letter(root: &WidePath) -> Option<char> {
+    let s = root.as_slice();
+    if s.len() >= 2 && s[1] == b':' as u16 {
+        Some((s[0] as u8 as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+pub fn same_drive_letter(path: &WidePath, root: &WidePath) -> bool {
+    match (drive_letter(path), drive_letter(root)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub fn drive_kind_name(drive_type: u32) -> &'static str {
+    match drive_type {
+        DRIVE_FIXED => "Local Disk",
+        DRIVE_REMOVABLE => "Removable Drive",
+        DRIVE_REMOTE => "Network Drive",
+        DRIVE_CDROM => "Optical Drive",
+        DRIVE_RAMDISK => "RAM Disk",
+        _ => "Drive",
+    }
+}
+
+pub fn format_drive_list_name(letter: char, volume_name: &str, drive_type: u32) -> String {
+    let kind = drive_kind_name(drive_type);
+    let vol = volume_name.trim();
+    if vol.is_empty() || vol.eq_ignore_ascii_case(kind) {
+        format!("{kind} ({letter}:)")
+    } else {
+        format!("{vol} ({letter}:)")
+    }
+}
+
+pub fn format_drive_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= 100.0 * TB {
+        format!("{} TB", (b / TB).round() as u64)
+    } else if b >= TB {
+        format!("{:.1} TB", b / TB)
+    } else if b >= 100.0 * GB {
+        format!("{} GB", (b / GB).round() as u64)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= 100.0 * MB {
+        format!("{} MB", (b / MB).round() as u64)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{} KB", (b / KB).round() as u64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_drive_space(free: Option<u64>, total: Option<u64>) -> String {
+    match (free, total) {
+        (Some(free), Some(total)) if total > 0 => {
+            format!(
+                "{} free of {}",
+                format_drive_bytes(free),
+                format_drive_bytes(total)
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+pub fn format_free_suffix(free: Option<u64>) -> String {
+    match free {
+        Some(free) => format!("{} free", format_drive_bytes(free)),
+        None => String::new(),
+    }
+}
+
+/// Name, type, and size-column text for a This PC row.
+/// Non-detail views have no size column, so free space is appended to the name.
+pub fn this_pc_row_text(
+    letter: char,
+    drive_type: u32,
+    volume_name: &str,
+    free: Option<u64>,
+    total: Option<u64>,
+    space_in_name: bool,
+) -> (String, String, String) {
+    let mut name = format_drive_list_name(letter, volume_name, drive_type);
+    let kind = drive_kind_name(drive_type).to_string();
+    let space = format_drive_space(free, total);
+    if space_in_name {
+        let suffix = format_free_suffix(free);
+        if !suffix.is_empty() {
+            name = format!("{name} — {suffix}");
+        }
+    }
+    (name, kind, space)
+}
+
+/// Fixed and removable letters C–Z only. Network, optical, and floppy letters can stall.
+pub fn should_probe_media(drive_type: u32, letter: char) -> bool {
+    if matches!(letter, 'A' | 'B') {
+        return false;
+    }
+    matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE)
+}
+
+pub fn eject_allowed(info: &DriveInfo) -> bool {
+    if info.is_system || !info.ejectable {
+        return false;
+    }
+    let letter = info.letter();
+    if matches!(letter, 'A' | 'B' | '?') {
+        return false;
+    }
+    matches!(info.drive_type, DRIVE_REMOVABLE | DRIVE_FIXED)
 }
 
 pub fn query_known_folder(folder_id: &GUID) -> Option<WidePath> {
@@ -61,6 +224,22 @@ pub fn query_default_pinned_folders() -> Vec<KnownFolderSeed> {
     out
 }
 
+pub fn system_drive_letter() -> Option<char> {
+    static CACHED: OnceLock<Option<char>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let mut buf = [0u16; 260];
+        let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) };
+        if n == 0 || n as usize >= buf.len() {
+            return None;
+        }
+        if buf[1] == b':' as u16 {
+            Some((buf[0] as u8 as char).to_ascii_uppercase())
+        } else {
+            None
+        }
+    })
+}
+
 /// Fast drive type check without calling GetDiskFreeSpaceExW.
 pub fn is_likely_local_fixed(path: &WidePath) -> bool {
     if path.is_unc() {
@@ -75,9 +254,11 @@ pub fn is_likely_local_fixed(path: &WidePath) -> bool {
     false
 }
 
-/// Enumerate logical drives lazily (never querying drive capacity).
+/// Logical drives without capacity or removable-media I/O.
+/// Volume labels are read only for fixed drives, which the OS caches locally.
 pub fn enumerate_drives() -> Vec<DriveInfo> {
     let mask = unsafe { GetLogicalDrives() };
+    let system = system_drive_letter();
     let mut drives = Vec::new();
     for bit in 0..26u32 {
         if (mask & (1 << bit)) == 0 {
@@ -88,63 +269,210 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
         let root = WidePath::from_str_lossless(&root_str);
         let root_z = root.to_wide_z();
         let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_z.as_ptr())) };
-
-        // Query volume label only for local fixed drives; avoid stalling on sleeping network/optical drives
-        let mut vol_name_buf = [0u16; 128];
-        let got_vol = if drive_type == DRIVE_FIXED {
-            unsafe {
-                GetVolumeInformationW(
-                    PCWSTR(root_z.as_ptr()),
-                    Some(&mut vol_name_buf),
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .is_ok()
-            }
+        let is_system = system == Some(letter);
+        let (volume_name, probed_label) = if drive_type == DRIVE_FIXED {
+            (read_volume_label(&root), true)
         } else {
-            false
+            (String::new(), false)
         };
-        let vol_name = if got_vol {
-            let len = vol_name_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(vol_name_buf.len());
-            String::from_utf16_lossy(&vol_name_buf[..len])
-        } else {
-            String::new()
-        };
-
-        let label = if !vol_name.is_empty() {
-            format!("({letter}:) {vol_name}")
-        } else {
-            match drive_type {
-                DRIVE_FIXED => format!("({letter}:) Local Disk"),
-                DRIVE_REMOVABLE => format!("({letter}:) Removable Drive"),
-                DRIVE_REMOTE => format!("({letter}:) Network Drive"),
-                DRIVE_CDROM => format!("({letter}:) Optical Drive"),
-                _ => format!("({letter}:)"),
-            }
-        };
+        let ejectable =
+            drive_type == DRIVE_REMOVABLE && should_probe_media(drive_type, letter) && !is_system;
         drives.push(DriveInfo {
             root,
-            label,
+            volume_name,
             drive_type,
+            total_bytes: None,
+            free_bytes: None,
+            ejectable,
+            is_system,
+            probed_label,
+            probed_space: false,
+            probed_bus: false,
         });
     }
     drives
 }
 
+/// Fill label, free/total space, and USB ejectability. Caller must not be the UI thread.
+pub fn probe_drive_details(info: &mut DriveInfo) {
+    let letter = info.letter();
+    if info.is_system || system_drive_letter() == Some(letter) {
+        info.is_system = true;
+    }
+    if !should_probe_media(info.drive_type, letter) {
+        info.probed_label = true;
+        info.probed_space = true;
+        info.probed_bus = true;
+        info.ejectable = false;
+        return;
+    }
+    if !info.probed_label {
+        if info.volume_name.is_empty() {
+            info.volume_name = read_volume_label(&info.root);
+        }
+        info.probed_label = true;
+    }
+    if !info.probed_space {
+        if let Some((free, total)) = read_space(&info.root) {
+            info.free_bytes = Some(free);
+            info.total_bytes = Some(total);
+        }
+        info.probed_space = true;
+    }
+    if !info.probed_bus {
+        info.ejectable = if info.is_system {
+            false
+        } else if info.drive_type == DRIVE_REMOVABLE {
+            true
+        } else {
+            volume_is_usb(&info.root)
+        };
+        info.probed_bus = true;
+    }
+}
+
+pub fn merge_drive_lists(previous: &[DriveInfo], incoming: &[DriveInfo]) -> Vec<DriveInfo> {
+    incoming
+        .iter()
+        .map(|inc| {
+            previous
+                .iter()
+                .find(|prev| prev.letter() == inc.letter())
+                .map(|prev| merge_drive(prev, inc))
+                .unwrap_or_else(|| inc.clone())
+        })
+        .collect()
+}
+
+fn merge_drive(prev: &DriveInfo, inc: &DriveInfo) -> DriveInfo {
+    let mut out = inc.clone();
+    // A new device on the same letter must not inherit the previous volume's eject flag.
+    let same_kind = prev.drive_type == inc.drive_type;
+    if same_kind && !inc.probed_label && prev.probed_label {
+        out.volume_name = prev.volume_name.clone();
+        out.probed_label = true;
+    }
+    if same_kind && !inc.probed_space && prev.probed_space {
+        out.free_bytes = prev.free_bytes;
+        out.total_bytes = prev.total_bytes;
+        out.probed_space = true;
+    }
+    if same_kind && !inc.probed_bus && prev.probed_bus {
+        out.ejectable = prev.ejectable;
+        out.probed_bus = true;
+        out.is_system = prev.is_system || inc.is_system;
+    }
+    if inc.is_system || (same_kind && prev.is_system) {
+        out.is_system = true;
+        out.ejectable = false;
+    }
+    out
+}
+
+fn read_volume_label(root: &WidePath) -> String {
+    let root_z = root.to_wide_z();
+    let mut vol_name_buf = [0u16; 128];
+    let got = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root_z.as_ptr()),
+            Some(&mut vol_name_buf),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok()
+    };
+    if !got {
+        return String::new();
+    }
+    let len = vol_name_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_name_buf.len());
+    String::from_utf16_lossy(&vol_name_buf[..len])
+}
+
+fn read_space(root: &WidePath) -> Option<(u64, u64)> {
+    let root_z = root.to_wide_z();
+    let mut free = 0u64;
+    let mut total = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(root_z.as_ptr()),
+            Some(&mut free),
+            Some(&mut total),
+            None,
+        )
+        .is_ok()
+    };
+    if ok && total > 0 {
+        Some((free, total))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn volume_is_usb(root: &WidePath) -> bool {
+    let Some(letter) = drive_letter(root) else {
+        return false;
+    };
+    let path: Vec<u16> = format!("\\\\.\\{letter}:\0").encode_utf16().collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    };
+    let Ok(handle) = handle else {
+        return false;
+    };
+    if handle.is_invalid() {
+        return false;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut out = [0u64; 64];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const _ as *const _),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(out.as_mut_ptr().cast()),
+            (out.len() * std::mem::size_of::<u64>()) as u32,
+            Some(&mut returned),
+            None,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !ok || (returned as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return false;
+    }
+    let desc = unsafe { &*(out.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+    desc.BusType == BusTypeUsb
+}
+
 /// Convert logical drives into a RawBatch for the `This PC` virtual listing.
+/// The name arena keeps `C:\` so navigation stays a path, not a display label.
 pub fn drives_to_raw_batch(drives: &[DriveInfo]) -> RawBatch {
     let mut batch = RawBatch {
         name_arena: Vec::new(),
         entries: Vec::with_capacity(drives.len()),
     };
     for d in drives {
-        // Store actual root `C:\` in name_arena? Wait: for This PC we store `C:\` as the key,
-        // and ListView formats drive roots nicely! Keeping `C:\` makes navigation trivial.
         let u = d.root.as_slice();
         if let (Ok(off), Ok(len)) = (
             u32::try_from(batch.name_arena.len()),
@@ -163,4 +491,173 @@ pub fn drives_to_raw_batch(drives: &[DriveInfo]) -> RawBatch {
         }
     }
     batch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive(
+        letter: char,
+        drive_type: u32,
+        volume: &str,
+        free: Option<u64>,
+        total: Option<u64>,
+        probed_space: bool,
+        ejectable: bool,
+        is_system: bool,
+    ) -> DriveInfo {
+        DriveInfo {
+            root: WidePath::from_str_lossless(&format!("{letter}:\\")),
+            volume_name: volume.to_string(),
+            drive_type,
+            total_bytes: total,
+            free_bytes: free,
+            ejectable,
+            is_system,
+            probed_label: !volume.is_empty(),
+            probed_space,
+            probed_bus: ejectable || is_system,
+        }
+    }
+
+    #[test]
+    fn capacity_probe_skips_network_optical_and_floppy_letters() {
+        assert!(should_probe_media(DRIVE_FIXED, 'C'));
+        assert!(should_probe_media(DRIVE_REMOVABLE, 'E'));
+        assert!(!should_probe_media(DRIVE_REMOTE, 'Z'));
+        assert!(!should_probe_media(DRIVE_CDROM, 'D'));
+        assert!(!should_probe_media(DRIVE_REMOVABLE, 'A'));
+        assert!(!should_probe_media(DRIVE_REMOVABLE, 'B'));
+        assert!(!should_probe_media(DRIVE_FIXED, 'A'));
+    }
+
+    #[test]
+    fn this_pc_text_uses_volume_name_and_space_without_replacing_the_path_key() {
+        let (name, kind, space) = this_pc_row_text(
+            'F',
+            DRIVE_REMOVABLE,
+            "Elements",
+            Some(120 * 1024 * 1024 * 1024),
+            Some(1800 * 1024 * 1024 * 1024),
+            false,
+        );
+        assert_eq!(name, "Elements (F:)");
+        assert_eq!(kind, "Removable Drive");
+        assert!(space.contains("free of"));
+        assert!(space.contains("GB"));
+
+        let (icon_name, _, _) = this_pc_row_text(
+            'C',
+            DRIVE_FIXED,
+            "",
+            Some(10 * 1024 * 1024 * 1024),
+            Some(100 * 1024 * 1024 * 1024),
+            true,
+        );
+        assert!(icon_name.starts_with("Local Disk (C:)"));
+        assert!(icon_name.contains("free"));
+
+        let info = drive('C', DRIVE_FIXED, "OS", None, None, false, false, true);
+        let batch = drives_to_raw_batch(&[info]);
+        let stored = String::from_utf16_lossy(&batch.name_arena);
+        assert_eq!(stored, "C:\\");
+        assert_eq!(batch.entries[0].reparse_tag, DRIVE_FIXED);
+    }
+
+    #[test]
+    fn merge_keeps_probed_space_when_a_fast_rescan_arrives() {
+        let probed = drive(
+            'E',
+            DRIVE_REMOVABLE,
+            "Elements",
+            Some(10),
+            Some(20),
+            true,
+            true,
+            false,
+        );
+        let mut fast = drive('E', DRIVE_REMOVABLE, "", None, None, false, true, false);
+        fast.probed_label = false;
+        fast.probed_space = false;
+        fast.probed_bus = false;
+        fast.ejectable = true;
+        let merged = merge_drive_lists(&[probed], &[fast]);
+        assert_eq!(merged[0].volume_name, "Elements");
+        assert_eq!(merged[0].free_bytes, Some(10));
+        assert_eq!(merged[0].total_bytes, Some(20));
+        assert!(merged[0].ejectable);
+    }
+
+    #[test]
+    fn merge_drops_ejectable_when_the_letter_changes_drive_type() {
+        let prev = drive(
+            'E',
+            DRIVE_REMOVABLE,
+            "Stick",
+            Some(1),
+            Some(2),
+            true,
+            true,
+            false,
+        );
+        let fast = drive('E', DRIVE_FIXED, "Data", None, None, false, false, false);
+        let merged = merge_drive_lists(&[prev], &[fast]);
+        assert!(!merged[0].ejectable);
+        assert!(!merged[0].probed_bus);
+        assert_eq!(merged[0].volume_name, "Data");
+        assert!(merged[0].free_bytes.is_none());
+    }
+
+    #[test]
+    fn merge_drops_missing_letters_and_never_ejects_the_system_drive() {
+        let old_d = drive(
+            'D',
+            DRIVE_FIXED,
+            "Data",
+            Some(1),
+            Some(2),
+            true,
+            false,
+            false,
+        );
+        let c = drive('C', DRIVE_FIXED, "OS", Some(3), Some(4), true, true, true);
+        let merged = merge_drive_lists(&[old_d, c.clone()], std::slice::from_ref(&c));
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].is_system);
+        assert!(!eject_allowed(&merged[0]));
+        let usb = drive(
+            'E',
+            DRIVE_FIXED,
+            "Passport",
+            Some(1),
+            Some(2),
+            true,
+            true,
+            false,
+        );
+        assert!(eject_allowed(&usb));
+        let floppy = drive('A', DRIVE_REMOVABLE, "", None, None, false, true, false);
+        assert!(!eject_allowed(&floppy));
+    }
+
+    #[test]
+    fn fixed_system_drive_probe_reports_space_and_refuses_eject() {
+        let Some(letter) = system_drive_letter() else {
+            return;
+        };
+        let drives = enumerate_drives();
+        let Some(found) = drives.into_iter().find(|d| d.letter() == letter) else {
+            return;
+        };
+        assert!(found.is_system);
+        assert!(!eject_allowed(&found));
+        let mut probed = found;
+        probe_drive_details(&mut probed);
+        assert!(probed.probed_space);
+        assert!(probed.total_bytes.unwrap_or(0) > 0);
+        assert!(!probed.ejectable);
+        assert!(!eject_allowed(&probed));
+    }
 }

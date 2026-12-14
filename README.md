@@ -14,7 +14,7 @@ Portable, self-contained Windows 11 x64 native Win32 file browser written in Rus
 
 ## Download
 
-Download the latest portable Windows x64 executable from the [Releases page](https://github.com/nushydude/lightcommander/releases) and place it in any folder. No installer is required; LightCommander checks for updates automatically in the background and upgrades in place via SHA-256 verified WinHTTP downloads. Settings persist under `%LocalAppData%\LightCommander\settings.json` with `Local\LightCommander.SettingsLock` field-level merge, a 256 KiB cap, and automatic `.corrupt` backup recovery.
+Download the latest portable Windows x64 executable from the [Releases page](https://github.com/nushydude/lightcommander/releases) and place it in any folder. No installer is required; LightCommander checks for updates automatically in the background and upgrades in place via SHA-256 verified WinHTTP downloads. Settings persist under `%LocalAppData%\LightCommander\settings.json` with `Local\LightCommander.SettingsLock` field-level merge, a 256 KiB cap (a larger file is left unchanged), and automatic `.corrupt` backup recovery.
 
 ## Build & Verify
 
@@ -35,9 +35,13 @@ Output binaries:
 ```powershell
 LightCommander.exe [directory_or_file]
 LightCommander.exe --select <path_to_file>
+LightCommander.exe --jump <folder>
+LightCommander.exe --jump-pin <folder>
+LightCommander.exe --unpin-folder <folder>
 ```
 
 - Opening a directory navigates directly into it; opening or `--select`ing a file opens its parent folder and reveals/selects the entry.
+- `--jump` and `--jump-pin` open a taskbar jump-list destination in an existing window when one is already running. `--unpin-folder` removes that pin from the sidebar without bringing the window forward.
 - Extended-length Win32 paths (`>260` characters) use `\\?\` / `\\?\UNC\` internally while displaying normalized readable paths in the UI.
 - Shell URLs, Alternate Data Streams (`:stream`), unexpanded `%ENV%` strings, and device paths (`\\.\`) are rejected.
 
@@ -72,6 +76,9 @@ LightCommander.exe --select <path_to_file>
 - **Instant Folder Picker (`Ctrl+K`, `Ctrl+Shift+M`, `Copy to…`)**: Zero-I/O modal palette ranking open tabs, pinned folders, current directory ancestors & child folders, recent transfer destinations, and typed paths. `Enter` jumps to an existing tab or navigates in place; `Ctrl+Enter` opens in a new tab. `Move to…` (`Ctrl+Shift+M`) and `Copy to…` re-verify captured `FileIdentity` and dispatch native transfers without altering the active folder, filter, scroll, or clipboard, then surface a **"Show files"** status pill to reveal exact transferred items.
 - **Tab Productivity**: Drag tabs to reorder, `Ctrl+Shift+T` reopen closed tab (up to 10, falling back to the nearest existing ancestor if removed), `Ctrl+Shift+D` duplicate active tab (cloning sort, filter, hidden toggle, and focus), middle-click any tab to close or any breadcrumb segment to open in a background tab.
 - **Per-Folder Remembered Sort (`Sort` / `View` menus)**: Remember custom sort column and direction per folder (`folder_sorts`, capped at 64 entries) or reset back to `default_sort`.
+- **Folder views (`View` menu)**: Details, List, Small icons, and Thumbnails. The choice is one window setting (`view_mode`), saved with the other layout fields. Thumbnails are a fixed 96 px WIC decode of common raster images (JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF), capped at 48 slots and 32 MiB per file, and they never use the shell thumbnail cache.
+- **Pinned folders**: Each pinned row shows a pin. Click the pin to unpin it. The taskbar jump list keeps Pinned folders, Drives, and known folders in separate categories, and each pin has an Unpin task. Removing the pinned destination from the jump list unpins it in the app as well.
+- **This PC**: Rows show the volume name and free/total space. Removable drives and USB disks can be ejected from the row or the context menu, after a confirmation whose default is No. The Windows drive is never ejected. Capacity and eject checks run off the UI thread.
 - **Context Menu Tools & Batch Rename**: `Open with…`, `Copy relative path` (repo-root or current-folder anchored), `Open terminal here` (`wt.exe` / PowerShell / cmd), `Show in File Explorer` (`/select`), and `F2` inline rename `Tab` / `Shift+Tab` to commit and advance directly to the next or previous item.
 
 ## Keyboard Shortcuts

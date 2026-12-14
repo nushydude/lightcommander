@@ -5,17 +5,21 @@ use crate::model::location::{Location, WidePath};
 use crate::settings::PinEntry;
 use crate::ui::theme::ThemeResources;
 use std::collections::HashMap;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{FillRect, SetBkMode, TRANSPARENT};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, HGDIOBJ, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
+};
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NEWFONT,
     CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HTREEITEM, NMTREEVIEWW, NMTVCUSTOMDRAW, TV_FIRST,
-    TVE_COLLAPSE, TVE_COLLAPSERESET, TVE_EXPAND, TVGN_CHILD, TVGN_NEXT, TVI_LAST, TVI_ROOT,
-    TVIF_CHILDREN, TVIF_PARAM, TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW, TVIS_BOLD, TVIS_EXPANDED,
-    TVITEMEXW, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETITEMRECT, TVM_GETNEXTITEM,
-    TVM_INSERTITEMW, TVM_SETBKCOLOR, TVM_SETEXTENDEDSTYLE, TVM_SETITEMHEIGHT, TVM_SETITEMW,
-    TVM_SETTEXTCOLOR, TVS_EX_DOUBLEBUFFER, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_LINESATROOT,
-    TVS_NOHSCROLL, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
+    TVE_COLLAPSE, TVE_COLLAPSERESET, TVE_EXPAND, TVGN_CHILD, TVGN_NEXT, TVHITTESTINFO,
+    TVHT_ONITEMBUTTON, TVI_LAST, TVI_ROOT, TVIF_CHILDREN, TVIF_PARAM, TVIF_STATE, TVIF_TEXT,
+    TVINSERTSTRUCTW, TVIS_BOLD, TVIS_EXPANDED, TVITEMEXW, TVITEMW, TVM_DELETEITEM, TVM_EXPAND,
+    TVM_GETITEMRECT, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SETBKCOLOR,
+    TVM_SETEXTENDEDSTYLE, TVM_SETITEMHEIGHT, TVM_SETITEMW, TVM_SETTEXTCOLOR, TVS_EX_DOUBLEBUFFER,
+    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_NOHSCROLL, TVS_SHOWSELALWAYS,
+    WC_TREEVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HMENU, SendMessageW, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
@@ -232,7 +236,7 @@ impl TreeViewController {
         for d in drives {
             let h = self.insert_node(
                 self.this_pc_hitem,
-                &d.label,
+                &d.tree_label(),
                 1,
                 false,
                 false,
@@ -402,28 +406,54 @@ impl TreeViewController {
         if stage == CDDS_ITEMPOSTPAINT {
             let hitem = cd.nmcd.dwItemSpec as isize;
             let meta = self.node_by_hitem(hitem);
-            if meta.is_some_and(|m| self.is_node_active(&m.kind)) {
-                let mut item_rc = RECT {
-                    left: hitem as i32,
-                    ..Default::default()
+            let mut item_rc = RECT::default();
+            let have_rect = unsafe {
+                std::ptr::write_unaligned(&mut item_rc as *mut RECT as *mut isize, hitem);
+                SendMessageW(
+                    self.hwnd,
+                    TVM_GETITEMRECT,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut item_rc as *mut _ as isize)),
+                )
+                .0 != 0
+            };
+            let is_active = meta.is_some_and(|m| self.is_node_active(&m.kind));
+            let is_pin = matches!(meta.map(|m| &m.kind), Some(TreeNodeKind::Pin { .. }));
+            if have_rect && is_active {
+                let accent = RECT {
+                    left: item_rc.left + 4,
+                    top: item_rc.top + 3,
+                    right: item_rc.left + 7,
+                    bottom: item_rc.bottom - 3,
                 };
-                // TVM_GETITEMRECT takes HTREEITEM stored at rc.left on 32-bit or pointer-sized on 64-bit
                 unsafe {
-                    std::ptr::write_unaligned(&mut item_rc as *mut RECT as *mut isize, hitem);
-                    let ok = SendMessageW(
-                        self.hwnd,
-                        TVM_GETITEMRECT,
-                        Some(WPARAM(0)),
-                        Some(LPARAM(&mut item_rc as *mut _ as isize)),
-                    );
-                    if ok.0 != 0 {
-                        let accent = RECT {
-                            left: item_rc.left + 4,
-                            top: item_rc.top + 3,
-                            right: item_rc.left + 7,
-                            bottom: item_rc.bottom - 3,
-                        };
-                        FillRect(cd.nmcd.hdc, &accent, theme.brush_focus);
+                    FillRect(cd.nmcd.hdc, &accent, theme.brush_focus);
+                }
+            }
+            if have_rect && is_pin {
+                let glyph = pin_glyph_rect(&item_rc);
+                if glyph.right > glyph.left + 8 && glyph.left > item_rc.left + 24 {
+                    let brush = if is_active {
+                        theme.brush_sel
+                    } else {
+                        theme.brush_tree
+                    };
+                    unsafe {
+                        FillRect(cd.nmcd.hdc, &glyph, brush);
+                        let old = SelectObject(cd.nmcd.hdc, HGDIOBJ(theme.font_icon.0));
+                        SetTextColor(cd.nmcd.hdc, theme.palette.warm_accent);
+                        SetBkMode(cd.nmcd.hdc, TRANSPARENT);
+                        let mut buf = [0xE718u16];
+                        let mut text_rc = glyph;
+                        let _ = DrawTextW(
+                            cd.nmcd.hdc,
+                            &mut buf,
+                            &mut text_rc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                        if !old.is_invalid() {
+                            SelectObject(cd.nmcd.hdc, old);
+                        }
                     }
                 }
             }
@@ -431,6 +461,54 @@ impl TreeViewController {
             return CDRF_DODEFAULT as isize;
         }
         CDRF_DODEFAULT as isize
+    }
+
+    pub fn pin_path_at_point(&self, x: i32, y: i32) -> Option<WidePath> {
+        let mut ht = TVHITTESTINFO {
+            pt: POINT { x, y },
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_HITTEST,
+                None,
+                Some(LPARAM(&mut ht as *mut _ as isize)),
+            );
+        }
+        if (ht.flags & TVHT_ONITEMBUTTON) != Default::default() || ht.hItem.0 == 0 {
+            return None;
+        }
+        let meta = self.node_by_hitem(ht.hItem.0)?;
+        let TreeNodeKind::Pin { path, .. } = &meta.kind else {
+            return None;
+        };
+        let mut item_rc = RECT::default();
+        let have_rect = unsafe {
+            std::ptr::write_unaligned(&mut item_rc as *mut RECT as *mut isize, ht.hItem.0);
+            SendMessageW(
+                self.hwnd,
+                TVM_GETITEMRECT,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut item_rc as *mut _ as isize)),
+            )
+            .0 != 0
+        };
+        if !have_rect {
+            return None;
+        }
+        let glyph = pin_glyph_rect(&item_rc);
+        if glyph.right > glyph.left + 8
+            && glyph.left > item_rc.left + 24
+            && x >= glyph.left
+            && x < glyph.right
+            && y >= glyph.top
+            && y < glyph.bottom
+        {
+            Some(path.clone())
+        } else {
+            None
+        }
     }
 
     fn is_node_active(&self, kind: &TreeNodeKind) -> bool {
@@ -640,5 +718,49 @@ impl TreeViewController {
         if let Some(id) = self.hitem_to_id.remove(&root) {
             self.nodes.remove(&id);
         }
+    }
+}
+
+fn pin_glyph_rect(item: &RECT) -> RECT {
+    let row_h = (item.bottom - item.top).max(16);
+    let size = (row_h - 6).clamp(14, 28);
+    let right = item.right - 8;
+    let left = right - size;
+    let top = item.top + (row_h - size) / 2;
+    RECT {
+        left,
+        top,
+        right,
+        bottom: top + size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_glyph_rect_centers_at_standard_and_high_dpi() {
+        let rc_100 = RECT {
+            left: 0,
+            top: 0,
+            right: 212,
+            bottom: 30,
+        };
+        let g1 = pin_glyph_rect(&rc_100);
+        assert_eq!(g1.right, 204);
+        assert_eq!(g1.bottom - g1.top, 24);
+        assert_eq!(g1.top, 3);
+
+        let rc_200 = RECT {
+            left: 0,
+            top: 100,
+            right: 424,
+            bottom: 160,
+        };
+        let g2 = pin_glyph_rect(&rc_200);
+        assert_eq!(g2.right, 416);
+        assert_eq!(g2.bottom - g2.top, 28);
+        assert_eq!(g2.top, 116);
     }
 }

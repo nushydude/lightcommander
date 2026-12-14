@@ -17,7 +17,7 @@ use crate::settings::load_settings;
 use crate::shell::default_explorer::{
     DefaultExplorerOptions, ShellOpenDecision, classify_shell_open_target,
     register_default_explorer, restore_default_explorer, spawn_windows_explorer_raw,
-    try_handoff_to_existing_window,
+    try_handoff_to_existing_window, try_handoff_unpin,
 };
 use crate::ui::theme::ThemeKind;
 use crate::ui::window::{AppWindow, LaunchOptions, try_handle_listview_middle_click};
@@ -69,6 +69,17 @@ fn main() {
     };
     unsafe {
         let _ = InitCommonControlsEx(&icc);
+    }
+
+    if opts.shell_integrations {
+        let wide: Vec<u16> = format!("{}\0", crate::shell::jumplist::APP_USER_MODEL_ID)
+            .encode_utf16()
+            .collect();
+        unsafe {
+            let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+                windows::core::PCWSTR(wide.as_ptr()),
+            );
+        }
     }
 
     let window = match AppWindow::create_and_show(opts) {
@@ -137,6 +148,7 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
     let mut force_restore = false;
     let mut force_new_window = false;
     let mut shell_open_arg: Option<Option<String>> = None;
+    let mut unpin_folder: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -159,6 +171,19 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
             }
             "--new-window" => {
                 force_new_window = true;
+            }
+            "--jump" | "--jump-pin" => {
+                i += 1;
+                let target = args.get(i).ok_or("A jump list target requires a path")?;
+                if shell_open_arg.is_some() {
+                    return Err("Only one folder can be opened from the command line.".to_string());
+                }
+                shell_open_arg = Some(Some(target.clone()));
+            }
+            "--unpin-folder" => {
+                i += 1;
+                let target = args.get(i).ok_or("--unpin-folder requires a path")?;
+                unpin_folder = Some(target.clone());
             }
             "--shell-open" => {
                 if let Some(next) = args.get(i + 1)
@@ -293,6 +318,22 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
         return Ok(CliAction::ExitOk);
     }
 
+    if let Some(raw) = unpin_folder {
+        let is_bench_or_test = !bench_actions.is_empty()
+            || bench_exit_after_settled_ms.is_some()
+            || metrics_path.is_some()
+            || settings_override.is_some()
+            || fake_mode.is_some();
+        if !is_bench_or_test {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let wp = resolve_cli_path(&raw, &cwd).map_err(|e| e.user_message().to_string())?;
+            if !try_handoff_unpin(&wp) {
+                unpin_saved_folder(&wp)?;
+            }
+        }
+        return Ok(CliAction::ExitOk);
+    }
+
     if let Some(opt_raw) = shell_open_arg {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         match classify_shell_open_target(opt_raw.as_deref(), &cwd) {
@@ -345,6 +386,11 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
         Some(p) => Some(Arc::new(MetricsSink::open(p, start_qpc)?)),
         None => None,
     };
+    let shell_integrations = bench_actions.is_empty()
+        && bench_exit_after_settled_ms.is_none()
+        && metrics.is_none()
+        && settings_override.is_none()
+        && fake_mode.is_none();
 
     Ok(CliAction::Launch(LaunchOptions {
         initial_location,
@@ -358,7 +404,63 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
         theme_override,
         size_override,
         relaunch,
+        shell_integrations,
     }))
+}
+
+struct HeadlessComGuard(bool);
+impl Drop for HeadlessComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+fn unpin_saved_folder(path: &crate::model::location::WidePath) -> Result<(), String> {
+    let loaded = load_settings(None);
+    let mut settings = loaded.settings;
+    let target = path.to_string_lossy();
+    let before = settings.pins.len();
+    settings
+        .pins
+        .retain(|pin| !crate::shell::jumplist::paths_equal_jump(&pin.path, &target));
+    if settings.pins.len() == before {
+        return Ok(());
+    }
+    settings.pins_seeded = true;
+    let dirty = crate::settings::DirtyFields {
+        pins: true,
+        ..Default::default()
+    };
+    crate::settings::save_settings_merged(&loaded.path, &settings, dirty)?;
+
+    let _com = HeadlessComGuard(
+        unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        }
+        .is_ok(),
+    );
+    let app_z: Vec<u16> = format!("{}\0", crate::shell::jumplist::APP_USER_MODEL_ID)
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            windows::core::PCWSTR(app_z.as_ptr()),
+        );
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_z = crate::model::location::WidePath::from_os_str(exe.as_os_str()).to_wide_z();
+        let drives = crate::fs::drives::enumerate_drives();
+        let folders = crate::fs::drives::query_default_pinned_folders();
+        let _ = crate::shell::jumplist::commit_jump_list(&exe_z, &settings.pins, &drives, &folders);
+    }
+    Ok(())
 }
 
 fn show_cli_error(msg: &str) {
