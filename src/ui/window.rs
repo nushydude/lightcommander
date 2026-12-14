@@ -1,17 +1,25 @@
+use crate::fs::archive::{
+    ArchiveFormat, archive_stem, cleanup_archive_preview_temp, extract_archive_entry_to_temp,
+    is_archive_path, join_inner_path, unique_archive_destination, unique_extract_subfolder,
+};
 use crate::fs::drives::{
     DriveInfo, KnownFolderSeed, default_startup_downloads, default_user_profile, eject_allowed,
     merge_drive_lists, query_default_pinned_folders, same_drive_letter,
 };
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::FakeMode;
-use crate::fs::thumbs::{THUMB_EDGE, is_cloud_or_offline_attrs, thumbnail_candidate};
+use crate::fs::recycle_bin::{open_recycle_bin_in_explorer, query_recycle_bin_info};
+use crate::fs::thumbs::{
+    THUMB_EDGE, THUMB_SLOT_CAP, is_cloud_or_offline_attrs, shell_thumbnail_candidate,
+};
 use crate::fs::watcher::DirWatcher;
 use crate::jobs::{
     AddressProbeResult, IconCache, JobEvent, JobRuntime, SearchEvent, SearchTask, WM_APP_WAKE,
 };
 use crate::metrics::{MetricsSink, qpc_now};
 use crate::model::commands::{
-    Command, CommandEligibility, capture_eligible_selection, capture_selection,
+    Command, CommandEligibility, capture_all_recycle_items, capture_eligible_selection,
+    capture_recycle_selection, capture_selection,
 };
 use crate::model::entry::{DirSnapshot, EntryKey, StorageLimits};
 use crate::model::filter::{
@@ -59,13 +67,17 @@ use crate::ui::default_explorer_dialog::show_default_explorer_dialog;
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{
     IDC_LISTVIEW, ListViewController, SelectionSyncPlan, apply_column_widths, apply_sort_header,
-    apply_virtual_count_and_selection, build_selection_sync_plan, thumb_cache_key,
+    apply_virtual_count_and_selection, build_selection_sync_plan, format_total_size_human,
+    thumb_cache_key,
 };
 use crate::ui::picker_dialog::{PickerDialogMode, PickerDisplayItem, show_folder_picker};
 use crate::ui::popup_menu::{
     AppIconCache, AppIconSlot, MenuTone, PopupMenuEntry, PopupMenuItem, show_popup_menu,
 };
 use crate::ui::properties_dialog::{PropertiesDialogAction, show_properties_dialog};
+use crate::ui::quicklook::{
+    QuickLookWindow, WM_APP_QUICKLOOK_CLOSE, WM_APP_QUICKLOOK_OPEN, WM_APP_QUICKLOOK_STEP,
+};
 use crate::ui::theme::{
     Palette, ThemeKind, ThemeResources, apply_immersive_dark_titlebar, load_app_icon,
 };
@@ -99,21 +111,21 @@ use windows::Win32::System::Ole::{DROPEFFECT_MOVE, RegisterDragDrop, RevokeDragD
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Controls::{
     LVHITTESTINFO, LVIR_LABEL, LVM_GETSUBITEMRECT, LVM_HITTEST, LVN_BEGINDRAG, LVN_COLUMNCLICK,
-    LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ODCACHEHINT, LVN_ODFINDITEMW,
-    LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_RCLICK, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
-    NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, NMTREEVIEWW,
-    NMTVCUSTOMDRAW, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW,
-    TTM_UPDATETIPTEXTW, TTTOOLINFOW, TVC_BYMOUSE, TVHITTESTINFO, TVHT_ONITEMBUTTON, TVM_HITTEST,
-    TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
+    LVN_ENDSCROLL, LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ODCACHEHINT,
+    LVN_ODFINDITEMW, LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_RCLICK, NMHDR, NMITEMACTIVATE,
+    NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE,
+    NMTREEVIEWW, NMTVCUSTOMDRAW, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW,
+    TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW, TTTOOLINFOW, TVC_BYMOUSE, TVHITTESTINFO,
+    TVHT_ONITEMBUTTON, TVM_HITTEST, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_F3, VK_F5,
-    VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FileOpenDialog, IFileOpenDialog, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
-    SIGDN_FILESYSPATH, ShellExecuteExW,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
@@ -237,6 +249,21 @@ const IDM_TREE_OPEN_WIN: u32 = 12_312;
 const IDM_TREE_PIN_TOGGLE: u32 = 12_313;
 const IDM_TREE_LIGHTFRAME: u32 = 12_314;
 const IDM_TREE_PROPS: u32 = 12_315;
+const IDM_TREE_COPY_PATH: u32 = 12_316;
+const IDM_TREE_OPEN_TERMINAL: u32 = 12_317;
+const IDM_TREE_SHOW_EXPLORER: u32 = 12_318;
+const IDM_TREE_EVERYTHING: u32 = 12_319;
+const IDM_TREE_EMPTY_RECYCLE: u32 = 12_320;
+const IDM_CMD_RECYCLE_RESTORE: u32 = 12_321;
+const IDM_CMD_RECYCLE_RESTORE_ALL: u32 = 12_322;
+const IDM_CMD_RECYCLE_DELETE: u32 = 12_323;
+const IDM_CMD_RECYCLE_EMPTY: u32 = 12_324;
+const IDM_CMD_QUICKLOOK: u32 = 12_325;
+const IDM_CMD_COMPRESS_ZIP: u32 = 12_326;
+const IDM_CMD_COMPRESS_7Z: u32 = 12_327;
+const IDM_CMD_EXTRACT_HERE: u32 = 12_328;
+const IDM_CMD_EXTRACT_SUBFOLDER: u32 = 12_329;
+const IDM_CMD_EXTRACT_TO: u32 = 12_330;
 
 const EVENT_OBJECT_NAMECHANGE_ID: u32 = 0x800C;
 const OBJID_CLIENT_ID: i32 = -4;
@@ -421,6 +448,18 @@ enum DeferredUiAction {
     },
     ConfigureDefaultExplorer,
     ConfirmEject(WidePath),
+    ConfirmDeleteFromRecycle {
+        sources: Vec<WidePath>,
+    },
+    ConfirmEmptyRecycleBin {
+        item_count: u64,
+        total_bytes: u64,
+    },
+    OpenRecycleBinInExplorer,
+    PickExtractFolder {
+        archive: WidePath,
+        inner_filter: Vec<String>,
+    },
 }
 
 struct WindowInner {
@@ -460,6 +499,7 @@ struct WindowInner {
     last_transfer_reveal: Option<(WidePath, Vec<EntryKey>)>,
     pending_transfer_dest: Option<(u64, WidePath)>,
     status_action_label: Option<String>,
+    scroll_top_visible: bool,
     tab_drag: Option<TabDragState>,
     next_probe_gen: u64,
     pending_probes: HashMap<u64, u64>,
@@ -467,6 +507,7 @@ struct WindowInner {
     jobs: Rc<JobRuntime>,
     ops_sta: Option<Arc<OpsStaHost>>,
     transfer_win: Option<TransferProgressWindow>,
+    quicklook: Option<QuickLookWindow>,
     pending_paste_ole: Option<(u64, IDataObject, u32)>,
     close_after_ops: bool,
     self_clipboard_write: bool,
@@ -705,6 +746,7 @@ impl AppWindow {
             last_transfer_reveal: None,
             pending_transfer_dest: None,
             status_action_label: None,
+            scroll_top_visible: false,
             tab_drag: None,
             next_probe_gen: 0,
             pending_probes: HashMap::new(),
@@ -712,6 +754,7 @@ impl AppWindow {
             jobs,
             ops_sta: None,
             transfer_win: None,
+            quicklook: None,
             pending_paste_ole: None,
             close_after_ops: false,
             self_clipboard_write: false,
@@ -1039,6 +1082,10 @@ impl AppWindow {
 
         // File-level shortcuts when ListView has focus
         if focus == self.state.borrow().listview.hwnd {
+            if vk == VK_SPACE.0 && !ctrl && !alt && !shift {
+                self.dispatch_command(Command::ToggleQuickLook);
+                return true;
+            }
             if vk == VK_RETURN.0 {
                 self.dispatch_command(Command::OpenFocused);
                 return true;
@@ -1122,6 +1169,16 @@ impl AppWindow {
         };
         self.dispatch_command(cmd);
         true
+    }
+
+    pub fn handle_quicklook_keydown(&self, root: HWND, msg_hwnd: HWND, vk: u16) -> bool {
+        let inner = self.state.borrow();
+        if let Some(ref ql) = inner.quicklook
+            && ql.hwnd() == root
+        {
+            return ql.handle_keydown(msg_hwnd, vk);
+        }
+        false
     }
 
     fn adjust_tree_width(&self, delta_dip: i32) {
@@ -1212,6 +1269,23 @@ impl AppWindow {
                 let active = inner.active_tab;
                 inner.start_navigation(active, Location::ThisPc, None, None);
             }
+            Ok(Location::RecycleBin) => {
+                let mut inner = self.state.borrow_mut();
+                inner.set_address_editing(false);
+                let active = inner.active_tab;
+                inner.start_navigation(active, Location::RecycleBin, None, None);
+            }
+            Ok(Location::Archive { archive, inner }) => {
+                let mut loc_inner = self.state.borrow_mut();
+                loc_inner.set_address_editing(false);
+                let active = loc_inner.active_tab;
+                loc_inner.start_navigation(
+                    active,
+                    Location::Archive { archive, inner },
+                    None,
+                    None,
+                );
+            }
             Ok(Location::FsPath(wp)) => {
                 let mut inner = self.state.borrow_mut();
                 inner.set_address_editing(false);
@@ -1288,6 +1362,7 @@ impl AppWindow {
         if let Some(ops) = ops_sta {
             ops.shutdown();
         }
+        cleanup_archive_preview_temp();
     }
 }
 
@@ -1443,8 +1518,11 @@ impl WindowInner {
             filter_error,
             can_ev,
             update_label.as_deref(),
+            self.settings.view_mode,
         );
         let action_label = self.status_action_label.clone();
+        self.scroll_top_visible = self.should_show_scroll_top();
+        self.chrome.set_scroll_top(w, &d, self.scroll_top_visible);
         self.chrome
             .set_status_action(w, &d, action_label.as_deref());
         if let Some(drag) = self.tab_drag
@@ -1483,7 +1561,9 @@ impl WindowInner {
             tab_ref.search_subfolders,
             tab_ref.search_regex,
         );
-        let show_folder_col = tab_ref.is_showing_search_results();
+        let is_recycle_bin = matches!(tab_ref.visible_location(), Location::RecycleBin);
+        let show_folder_col = tab_ref.is_showing_search_results() || is_recycle_bin;
+        self.listview.sync_column_headers(is_recycle_bin);
         let addr_rect = if self.address_editing
             && self.chrome.address_edit_rect.right > self.chrome.address_edit_rect.left
         {
@@ -1597,6 +1677,15 @@ impl WindowInner {
         if let Some(r) = self.chrome.filter_menu_rect {
             buttons_for_tips.push((r, "Search options (Alt+Down)"));
         }
+        if let Some(r) = self.chrome.scroll_top_rect {
+            buttons_for_tips.push((r, "Scroll to top (Home)"));
+        }
+        if let Some(r) = self.chrome.status_view_details_rect {
+            buttons_for_tips.push((r, "Details view"));
+        }
+        if let Some(r) = self.chrome.status_view_thumbs_rect {
+            buttons_for_tips.push((r, "Thumbnails view"));
+        }
 
         self.pending_sync.layout = Some(PendingChildLayout {
             col_widths,
@@ -1635,6 +1724,18 @@ impl WindowInner {
         let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == probe.tab_id) else {
             return;
         };
+        if probe.reveal_key.is_some() && is_archive_path(&probe.input_path).is_some() {
+            self.start_navigation(
+                tab_idx,
+                Location::Archive {
+                    archive: probe.input_path,
+                    inner: String::new(),
+                },
+                None,
+                None,
+            );
+            return;
+        }
         self.start_navigation(
             tab_idx,
             Location::FsPath(probe.resolved_dir),
@@ -1737,22 +1838,25 @@ impl WindowInner {
         pending_refresh: Option<InPlaceRefreshState>,
         arm_overlay: bool,
     ) {
+        let is_active = tab_idx == self.active_tab;
+        if is_active && pending_refresh.is_none() {
+            self.close_quicklook();
+        }
         let tab = &mut self.tabs[tab_idx];
         if pending_refresh.is_none() {
             tab.update_current_history_snapshot();
         }
         tab.nav_gen += 1;
         let nav_gen = tab.nav_gen;
-        let is_active = tab_idx == self.active_tab;
-        if is_active {
-            self.thumb_pending.clear();
-            self.thumb_failed.clear();
-        }
         let tab_id = tab.tab_id;
         let focus_was_in_list = unsafe { GetFocus() == self.listview.hwnd };
 
         self.pending_probes.remove(&tab_id);
         self.jobs.cancel_tab(tab_id);
+        if is_active {
+            self.thumb_pending.clear();
+            self.thumb_failed.clear();
+        }
         let tab = &mut self.tabs[tab_idx];
         tab.error = None;
         tab.dirty_during_pending = false;
@@ -1983,35 +2087,36 @@ impl WindowInner {
             }
             let mut found = Vec::new();
             for row in range {
-                if found.len() >= 48 {
+                if found.len() >= THUMB_SLOT_CAP {
                     break;
                 }
                 let Some(ei) = view.entry_index_at_row(row) else {
                     continue;
                 };
                 let rec = &view.snapshot.entries[ei];
-                if rec.is_dir() || is_cloud_or_offline_attrs(rec.attrs) {
+                if rec.is_dir() {
                     continue;
                 }
                 let ext = String::from_utf16_lossy(view.snapshot.ext_slice(ei));
-                if !thumbnail_candidate(&ext, rec.size) {
+                if !shell_thumbnail_candidate(&ext, rec.size) {
                     continue;
                 }
+                let cloud_or_offline = is_cloud_or_offline_attrs(rec.attrs);
                 let path = view.snapshot.entry_full_path(ei);
                 let key = thumb_cache_key(view, ei);
-                found.push((key, path));
+                found.push((key, path, cloud_or_offline));
             }
             found
         };
         let mut visible_missing = HashSet::new();
         let mut want = Vec::new();
-        for (key, path) in candidates {
+        for (key, path, cloud_or_offline) in candidates {
             if self.thumb_failed.contains(&key) || self.listview.has_thumbnail(&key) {
                 continue;
             }
             visible_missing.insert(key.clone());
-            if want.len() < 16 {
-                want.push((key, path));
+            if want.len() < 32 {
+                want.push((key, path, cloud_or_offline));
             }
         }
         if want.is_empty() {
@@ -2026,7 +2131,7 @@ impl WindowInner {
         {
             return;
         }
-        self.thumb_pending = want.iter().map(|(key, _)| key.clone()).collect();
+        self.thumb_pending = want.iter().map(|(key, _, _)| key.clone()).collect();
         let tab_id = self.active_tab().tab_id;
         let nav_gen = self.active_tab().nav_gen;
         self.jobs.request_thumbnails(tab_id, nav_gen, want);
@@ -2237,11 +2342,15 @@ impl WindowInner {
                             let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
                         }
                     }
-                    let parent_arc = match &pending.target {
-                        Location::ThisPc => Arc::new(WidePath::from_str_lossless("This PC")),
-                        Location::FsPath(wp) => Arc::new(wp.clone()),
+                    let mut snap = match &pending.target {
+                        Location::ThisPc => {
+                            DirSnapshot::new(Arc::new(WidePath::from_str_lossless("This PC")))
+                        }
+                        Location::RecycleBin => DirSnapshot::new_recycle_bin(),
+                        Location::FsPath(wp) | Location::Archive { archive: wp, .. } => {
+                            DirSnapshot::new(Arc::new(wp.clone()))
+                        }
                     };
-                    let mut snap = DirSnapshot::new(parent_arc);
                     let _ = snap.append_batch(&batch, self.limits);
 
                     let refresh_opt = self.tabs[tab_idx].pending_refresh.take();
@@ -2452,11 +2561,15 @@ impl WindowInner {
                     } else {
                         (self.tabs[tab_idx].saved_sort, String::new(), false)
                     };
-                    let parent_arc = match &pending.target {
-                        Location::ThisPc => Arc::new(WidePath::from_str_lossless("This PC")),
-                        Location::FsPath(wp) => Arc::new(wp.clone()),
+                    let mut snap = match &pending.target {
+                        Location::ThisPc => {
+                            DirSnapshot::new(Arc::new(WidePath::from_str_lossless("This PC")))
+                        }
+                        Location::RecycleBin => DirSnapshot::new_recycle_bin(),
+                        Location::FsPath(wp) | Location::Archive { archive: wp, .. } => {
+                            DirSnapshot::new(Arc::new(wp.clone()))
+                        }
                     };
-                    let mut snap = DirSnapshot::new(parent_arc);
                     snap.is_complete = true;
                     let committed = CommittedView {
                         location: pending.target.clone(),
@@ -3167,6 +3280,7 @@ impl WindowInner {
         if new_idx >= self.tabs.len() || new_idx == self.active_tab {
             return;
         }
+        self.close_quicklook();
         let old_idx = self.active_tab;
         self.park_tab_in_inactive_cache(old_idx);
         self.activate_tab(new_idx);
@@ -3588,12 +3702,42 @@ impl WindowInner {
             Command::OpenViewMenu => self.prepare_view_menu(),
             Command::OpenMoreMenu => self.prepare_more_menu(),
             Command::OpenFocused => {
-                let action = self.focused_row_target();
-                if let Some((is_dir, target)) = action {
+                if matches!(self.active_tab().visible_location(), Location::RecycleBin) {
+                    self.open_properties();
+                } else if let Some((is_dir, archive, inner)) = self.focused_archive_entry() {
+                    if is_dir {
+                        self.start_navigation(
+                            self.active_tab,
+                            Location::Archive { archive, inner },
+                            None,
+                            None,
+                        );
+                    } else {
+                        match extract_archive_entry_to_temp(&archive, &inner) {
+                            Ok(temp_path) => self.open_file_smart(&temp_path),
+                            Err(msg) => {
+                                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                                    title: "Open Archive Item".to_string(),
+                                    msg,
+                                });
+                            }
+                        }
+                    }
+                } else if let Some((is_dir, target)) = self.focused_row_target() {
                     if is_dir {
                         self.start_navigation(
                             self.active_tab,
                             Location::FsPath(target),
+                            None,
+                            None,
+                        );
+                    } else if is_archive_path(&target).is_some() {
+                        self.start_navigation(
+                            self.active_tab,
+                            Location::Archive {
+                                archive: target,
+                                inner: String::new(),
+                            },
                             None,
                             None,
                         );
@@ -3603,8 +3747,20 @@ impl WindowInner {
                 }
             }
             Command::OpenFocusedFolderInNewTab => {
-                if let Some((true, target)) = self.focused_row_target() {
-                    self.open_tab(Location::FsPath(target), false);
+                if let Some((true, archive, inner)) = self.focused_archive_entry() {
+                    self.open_tab(Location::Archive { archive, inner }, false);
+                } else if let Some((is_dir, target)) = self.focused_row_target() {
+                    if is_dir {
+                        self.open_tab(Location::FsPath(target), false);
+                    } else if is_archive_path(&target).is_some() {
+                        self.open_tab(
+                            Location::Archive {
+                                archive: target,
+                                inner: String::new(),
+                            },
+                            false,
+                        );
+                    }
                 }
             }
             Command::OpenFocusedFolderInNewWindow => {
@@ -3697,6 +3853,17 @@ impl WindowInner {
             Command::OpenWithDialog => self.queue_open_with_dialog(),
             Command::ShowInExplorer => self.queue_show_in_explorer(),
             Command::ShowLastTransferFiles => self.show_last_transfer_files(),
+            Command::ScrollToTop => self.scroll_active_list_to_top(),
+            Command::RestoreSelectedFromRecycle => self.perform_restore_from_recycle(false),
+            Command::RestoreAllFromRecycle => self.perform_restore_from_recycle(true),
+            Command::DeleteSelectedFromRecycle => self.perform_delete_from_recycle(),
+            Command::EmptyRecycleBin => self.perform_empty_recycle_bin(),
+            Command::ToggleQuickLook => self.toggle_quicklook(),
+            Command::CompressToZip => self.perform_compress(ArchiveFormat::Zip),
+            Command::CompressTo7z => self.perform_compress(ArchiveFormat::SevenZ),
+            Command::ExtractHere => self.perform_extract_here(),
+            Command::ExtractToSubfolder => self.perform_extract_to_subfolder(),
+            Command::ExtractToFolder => self.perform_extract_to_folder(),
         }
     }
 
@@ -4227,6 +4394,10 @@ impl WindowInner {
     }
 
     fn perform_recycle_delete(&mut self) {
+        if matches!(self.active_tab().visible_location(), Location::RecycleBin) {
+            self.perform_delete_from_recycle();
+            return;
+        }
         let elig = CommandEligibility::compute(
             self.active_tab(),
             has_clipboard_files(),
@@ -4258,6 +4429,10 @@ impl WindowInner {
     }
 
     fn perform_permanent_delete(&mut self) {
+        if matches!(self.active_tab().visible_location(), Location::RecycleBin) {
+            self.perform_delete_from_recycle();
+            return;
+        }
         let elig = CommandEligibility::compute(
             self.active_tab(),
             has_clipboard_files(),
@@ -4354,6 +4529,60 @@ impl WindowInner {
                     self.last_transfer_reveal = Some((dest_dir, keys));
                     self.status_action_label = Some("Show files".to_string());
                 }
+            } else if matches!(
+                res.verb,
+                WriteVerb::CompressZip | WriteVerb::Compress7z | WriteVerb::ExtractArchive
+            ) && ok > 0
+            {
+                let noun = if ok == 1 { "item" } else { "items" };
+                if res.verb == WriteVerb::ExtractArchive {
+                    if let Some(dest_dir) =
+                        submitted_dest.or_else(|| res.affected_locations.first().cloned())
+                    {
+                        self.record_recent_destination(&dest_dir);
+                        let keys: Vec<EntryKey> = res
+                            .outcomes
+                            .iter()
+                            .filter(|o| o.status == ItemStatus::Completed)
+                            .filter_map(|o| o.destination.as_deref())
+                            .map(|dstr| {
+                                let wp = WidePath::from_str_lossless(dstr);
+                                EntryKey::from_slice(wp.file_name_u16())
+                            })
+                            .collect();
+                        self.status_banner_notice = Some(format!(
+                            "Extracted {ok} {noun} to \"{}\".",
+                            dest_dir.display_name()
+                        ));
+                        self.last_transfer_reveal = Some((dest_dir, keys));
+                        self.status_action_label = Some("Show files".to_string());
+                    }
+                } else {
+                    let arch_path = res
+                        .outcomes
+                        .iter()
+                        .find_map(|o| o.destination.as_deref())
+                        .map(WidePath::from_str_lossless);
+                    let arch_name = arch_path
+                        .as_ref()
+                        .map(|p| p.display_name())
+                        .unwrap_or_else(|| "archive".to_string());
+                    let reveal_dir = submitted_dest
+                        .or_else(|| arch_path.as_ref().and_then(|p| p.parent()))
+                        .or_else(|| res.affected_locations.first().cloned());
+                    self.status_banner_notice =
+                        Some(format!("Compressed {ok} {noun} into \"{arch_name}\"."));
+                    if let Some(dir) = reveal_dir {
+                        let keys = arch_path
+                            .map(|p| vec![EntryKey::from_slice(p.file_name_u16())])
+                            .unwrap_or_default();
+                        self.last_transfer_reveal = Some((dir, keys));
+                        self.status_action_label = Some("Show files".to_string());
+                    } else {
+                        self.last_transfer_reveal = None;
+                        self.status_action_label = None;
+                    }
+                }
             } else if res.verb == WriteVerb::PermanentDelete && ok > 0 {
                 let noun = if ok == 1 { "item" } else { "items" };
                 self.status_banner_notice = Some(format!("Permanently deleted {ok} {noun}."));
@@ -4364,17 +4593,40 @@ impl WindowInner {
                 self.status_banner_notice = Some(format!("Moved {ok} {noun} to Recycle Bin."));
                 self.last_transfer_reveal = None;
                 self.status_action_label = None;
+            } else if res.verb == WriteVerb::RestoreRecycle && ok > 0 {
+                let noun = if ok == 1 { "item" } else { "items" };
+                self.status_banner_notice = Some(format!("Restored {ok} {noun} from Recycle Bin."));
+                self.last_transfer_reveal = None;
+                self.status_action_label = None;
+            } else if res.verb == WriteVerb::DeleteFromRecycle && ok > 0 {
+                let noun = if ok == 1 { "item" } else { "items" };
+                self.status_banner_notice =
+                    Some(format!("Permanently deleted {ok} {noun} from Recycle Bin."));
+                self.last_transfer_reveal = None;
+                self.status_action_label = None;
+            } else if res.verb == WriteVerb::EmptyRecycleBin && ok > 0 {
+                self.status_banner_notice = Some("Emptied Recycle Bin.".to_string());
+                self.last_transfer_reveal = None;
+                self.status_action_label = None;
             }
 
             for loc in &res.affected_locations {
                 self.inactive_cache.mark_dirty_for_path(loc);
             }
 
+            let recycle_touched = matches!(
+                res.verb,
+                WriteVerb::Recycle
+                    | WriteVerb::RestoreRecycle
+                    | WriteVerb::DeleteFromRecycle
+                    | WriteVerb::EmptyRecycleBin
+            );
+
             // Refresh all open tabs matching affected locations without stealing focus
             for idx in 0..self.tabs.len() {
                 let is_search_tab =
                     self.tabs[idx].is_showing_search_results() || self.tabs[idx].search_in_progress;
-                let matches = self.tabs[idx]
+                let fs_matches = self.tabs[idx]
                     .visible_location()
                     .as_fs_path()
                     .is_some_and(|p| {
@@ -4386,6 +4638,9 @@ impl WindowInner {
                             }
                         })
                     });
+                let matches = fs_matches
+                    || (recycle_touched
+                        && matches!(self.tabs[idx].visible_location(), Location::RecycleBin));
                 if matches {
                     if idx == self.active_tab {
                         if self.tabs[idx].pending.is_some()
@@ -4435,10 +4690,15 @@ impl WindowInner {
                     msg.push_str("\n\nAffected items:\n• ");
                     msg.push_str(&failed_items.join("\n• "));
                 }
-                let title = if res.verb == WriteVerb::PermanentDelete {
-                    "Delete summary"
-                } else {
-                    "Operation summary"
+                let title = match res.verb {
+                    WriteVerb::PermanentDelete => "Delete summary",
+                    WriteVerb::RestoreRecycle => "Restore from Recycle Bin",
+                    WriteVerb::DeleteFromRecycle => "Delete from Recycle Bin",
+                    WriteVerb::EmptyRecycleBin => "Empty Recycle Bin",
+                    WriteVerb::CompressZip => "Compress to ZIP",
+                    WriteVerb::Compress7z => "Compress to 7z",
+                    WriteVerb::ExtractArchive => "Extract archive",
+                    _ => "Operation summary",
                 };
                 self.deferred_ui = Some(DeferredUiAction::MessageInfo {
                     title: title.to_string(),
@@ -4466,8 +4726,141 @@ impl WindowInner {
         let name_u16 = view.snapshot.name_slice(ei);
         match &view.location {
             Location::ThisPc => Some((true, WidePath::from_slice(name_u16))),
-            Location::FsPath(_) => Some((rec.is_dir(), view.snapshot.entry_full_path(ei))),
+            Location::RecycleBin | Location::FsPath(_) => {
+                Some((rec.is_dir(), view.snapshot.entry_full_path(ei)))
+            }
+            Location::Archive { .. } => None,
         }
+    }
+
+    fn focused_archive_entry(&self) -> Option<(bool, WidePath, String)> {
+        let tab = self.active_tab();
+        let view = tab.committed.as_ref()?;
+        let Location::Archive {
+            ref archive,
+            ref inner,
+        } = view.location
+        else {
+            return None;
+        };
+        let row = self.listview.focused_row()?;
+        let ei = view.entry_index_at_row(row)?;
+        let rec = &view.snapshot.entries[ei];
+        let name = String::from_utf16_lossy(view.snapshot.name_slice(ei));
+        Some((rec.is_dir(), archive.clone(), join_inner_path(inner, &name)))
+    }
+
+    fn collect_archive_inner_selection(&self) -> Vec<String> {
+        let Some(ref view) = self.active_tab().committed else {
+            return Vec::new();
+        };
+        let Location::Archive { ref inner, .. } = view.location else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &ei_u32 in &view.ordered_indices {
+            let ei = ei_u32 as usize;
+            let key = view.snapshot.entry_key(ei);
+            if view.selected_keys.contains(&key) {
+                let name = String::from_utf16_lossy(view.snapshot.name_slice(ei));
+                out.push(join_inner_path(inner, &name));
+            }
+        }
+        out
+    }
+
+    fn single_selected_or_focused_archive(&self) -> Option<WidePath> {
+        if let Location::Archive { ref archive, .. } = *self.active_tab().visible_location() {
+            return Some(archive.clone());
+        }
+        if let Some(cap) = capture_selection(self.active_tab())
+            && cap.sources.len() == 1
+            && is_archive_path(&cap.sources[0]).is_some()
+        {
+            return Some(cap.sources[0].clone());
+        }
+        if let Some((false, target)) = self.focused_row_target()
+            && is_archive_path(&target).is_some()
+        {
+            return Some(target);
+        }
+        None
+    }
+
+    fn submit_archive_op(
+        &mut self,
+        verb: WriteVerb,
+        sources: Vec<WidePath>,
+        destination: WidePath,
+        reveal_dir: WidePath,
+    ) {
+        let ops = self.ensure_ops_sta();
+        match ops.submit(verb, sources, Some(destination), false, self.hwnd) {
+            Ok(op_id) => {
+                self.pending_transfer_dest = Some((op_id, reveal_dir));
+                self.refresh_chrome_only();
+                unsafe {
+                    SetTimer(Some(self.hwnd), IDT_TRANSFER_SHOW, 180, None);
+                }
+            }
+            Err(e) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Operation busy".to_string(),
+                    msg: e.message(),
+                });
+            }
+        }
+    }
+
+    fn perform_compress(&mut self, format: ArchiveFormat) {
+        let busy = self.ops_is_busy();
+        let Some(cap) = capture_eligible_selection(self.active_tab(), busy) else {
+            return;
+        };
+        let dest = unique_archive_destination(&cap.sources, &cap.committed_dir, format);
+        let verb = match format {
+            ArchiveFormat::Zip => WriteVerb::CompressZip,
+            ArchiveFormat::SevenZ => WriteVerb::Compress7z,
+        };
+        self.submit_archive_op(verb, cap.sources, dest, cap.committed_dir);
+    }
+
+    fn perform_extract_here(&mut self) {
+        if self.ops_is_busy() {
+            return;
+        }
+        let Some(archive) = self.single_selected_or_focused_archive() else {
+            return;
+        };
+        let Some(dest) = archive.parent() else {
+            return;
+        };
+        self.submit_archive_op(WriteVerb::ExtractArchive, vec![archive], dest.clone(), dest);
+    }
+
+    fn perform_extract_to_subfolder(&mut self) {
+        if self.ops_is_busy() {
+            return;
+        }
+        let Some(archive) = self.single_selected_or_focused_archive() else {
+            return;
+        };
+        let dest = unique_extract_subfolder(&archive);
+        self.submit_archive_op(WriteVerb::ExtractArchive, vec![archive], dest.clone(), dest);
+    }
+
+    fn perform_extract_to_folder(&mut self) {
+        if self.ops_is_busy() {
+            return;
+        }
+        let Some(archive) = self.single_selected_or_focused_archive() else {
+            return;
+        };
+        let inner_filter = self.collect_archive_inner_selection();
+        self.deferred_ui = Some(DeferredUiAction::PickExtractFolder {
+            archive,
+            inner_filter,
+        });
     }
 
     fn select_all_visible(&mut self) {
@@ -4529,10 +4922,14 @@ impl WindowInner {
             });
             return;
         };
+        self.launch_everything_dir(&dir);
+    }
+
+    fn launch_everything_dir(&mut self, dir: &WidePath) {
         if let Err(e) = launch_everything_for_dir(
             self.settings.everything_mode,
             &self.settings.everything_custom_path,
-            &dir,
+            dir,
         ) {
             self.everything_available = Some(false);
             self.deferred_ui = Some(DeferredUiAction::MessageInfo {
@@ -4637,6 +5034,144 @@ impl WindowInner {
     fn toggle_pin_focused_folder(&mut self) {
         if let Some((true, path)) = self.focused_row_target() {
             self.toggle_pin_path(&path);
+        }
+    }
+
+    fn quicklook_open_label(&mut self, target: &WidePath, is_dir: bool) -> &'static str {
+        if is_dir {
+            return "Open folder";
+        }
+        let ext = file_ext_lower(target);
+        if is_lightframe_image_ext(&ext) && self.is_companion_available(CompanionApp::LightFrame) {
+            return "Open in LightFrame";
+        }
+        if is_lightpad_text_ext(&ext) && self.is_companion_available(CompanionApp::LightPad) {
+            return "Open in LightPad";
+        }
+        "Open"
+    }
+
+    fn toggle_quicklook(&mut self) {
+        if self.quicklook.is_some() {
+            self.close_quicklook();
+            return;
+        }
+        if matches!(
+            self.active_tab().visible_location(),
+            Location::ThisPc | Location::RecycleBin
+        ) {
+            return;
+        }
+        let (target, is_dir, label) =
+            if let Some((is_dir, archive, inner)) = self.focused_archive_entry() {
+                if is_dir {
+                    return;
+                }
+                match extract_archive_entry_to_temp(&archive, &inner) {
+                    Ok(temp_path) => (temp_path, false, "Open"),
+                    Err(msg) => {
+                        self.deferred_ui = Some(DeferredUiAction::MessageError {
+                            title: "Quick Look".to_string(),
+                            msg,
+                        });
+                        return;
+                    }
+                }
+            } else {
+                let Some((is_dir, target)) = self.focused_row_target() else {
+                    return;
+                };
+                let label = self.quicklook_open_label(&target, is_dir);
+                (target, is_dir, label)
+            };
+        match QuickLookWindow::create(self.hwnd, self.theme.palette) {
+            Ok(ql) => {
+                ql.show_item(&target, is_dir, label);
+                self.quicklook = Some(ql);
+            }
+            Err(msg) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Quick Look".to_string(),
+                    msg,
+                });
+            }
+        }
+    }
+
+    fn update_quicklook_for_focused(&mut self) {
+        if self.quicklook.is_none() {
+            return;
+        }
+        if matches!(
+            self.active_tab().visible_location(),
+            Location::ThisPc | Location::RecycleBin
+        ) {
+            self.close_quicklook();
+            return;
+        }
+        let (target, is_dir, label) =
+            if let Some((is_dir, archive, inner)) = self.focused_archive_entry() {
+                if is_dir {
+                    self.close_quicklook();
+                    return;
+                }
+                match extract_archive_entry_to_temp(&archive, &inner) {
+                    Ok(temp_path) => (temp_path, false, "Open"),
+                    Err(_) => {
+                        self.close_quicklook();
+                        return;
+                    }
+                }
+            } else {
+                let Some((is_dir, target)) = self.focused_row_target() else {
+                    return;
+                };
+                let label = self.quicklook_open_label(&target, is_dir);
+                (target, is_dir, label)
+            };
+        if let Some(ref ql) = self.quicklook {
+            ql.show_item(&target, is_dir, label);
+        }
+    }
+
+    fn step_quicklook(&mut self, delta: isize) {
+        let Some(ref view) = self.tabs[self.active_tab].committed else {
+            return;
+        };
+        let total = view.ordered_indices.len();
+        if total == 0 {
+            return;
+        }
+        let cur = self.listview.focused_row().unwrap_or(0);
+        let next = cur.checked_add_signed(delta).unwrap_or(0).min(total - 1);
+        if next == cur && self.listview.focused_row().is_some() {
+            return;
+        }
+        let Some(ei) = view.entry_index_at_row(next) else {
+            return;
+        };
+        let key = view.snapshot.entry_key(ei);
+        if let Some(ref mut v) = self.tabs[self.active_tab].committed {
+            v.selected_keys.clear();
+            v.selected_keys.insert(key.clone());
+            v.focused_key = Some(key);
+        }
+        let plan = SelectionSyncPlan {
+            selected_rows: vec![next],
+            focused_row: Some(next),
+            ensure_visible_row: Some(next),
+        };
+        self.listview.suppressing_sel_events = true;
+        crate::ui::listview::apply_selection_sync_plan(self.listview.hwnd, &plan);
+        self.listview.suppressing_sel_events = false;
+        self.refresh_chrome_only();
+        self.update_quicklook_for_focused();
+    }
+
+    fn close_quicklook(&mut self) {
+        if let Some(ql) = self.quicklook.take() {
+            ql.close();
+            self.pending_sync.focus_target = Some(self.listview.hwnd);
         }
     }
 
@@ -5194,6 +5729,106 @@ impl WindowInner {
         }
     }
 
+    fn should_show_scroll_top(&self) -> bool {
+        let tab = self.active_tab();
+        if tab.pending.as_ref().is_some_and(|p| p.show_overlay)
+            || tab.error.as_ref().is_some_and(|e| !e.after_partial)
+        {
+            return false;
+        }
+        let total = tab
+            .committed
+            .as_ref()
+            .map_or(0, |c| c.ordered_indices.len());
+        self.listview.is_scrolled_down(total)
+    }
+
+    fn sync_scroll_top_pill(&mut self) -> bool {
+        let show = self.should_show_scroll_top();
+        if show != self.scroll_top_visible {
+            self.scroll_top_visible = show;
+            if !show && self.hover_target == Some(ChromeTarget::ScrollToTop) {
+                self.hover_target = None;
+            }
+            self.refresh_chrome_only();
+            return true;
+        }
+        false
+    }
+
+    fn scroll_active_list_to_top(&mut self) {
+        self.listview.scroll_to_top();
+        if let Some(ref mut view) = self.tabs[self.active_tab].committed {
+            view.top_anchor_key = view
+                .entry_index_at_row(0)
+                .map(|ei| view.snapshot.entry_key(ei));
+        }
+        self.scroll_top_visible = false;
+        if self.hover_target == Some(ChromeTarget::ScrollToTop) {
+            self.hover_target = None;
+        }
+        self.pending_sync.focus_target = Some(self.listview.hwnd);
+        self.refresh_chrome_only();
+        self.request_visible_thumbnails();
+    }
+
+    fn perform_restore_from_recycle(&mut self, all: bool) {
+        if self.ops_is_busy() {
+            return;
+        }
+        let sources = if all {
+            capture_all_recycle_items(self.active_tab())
+        } else {
+            capture_recycle_selection(self.active_tab())
+        };
+        if sources.is_empty() {
+            return;
+        }
+        let hwnd_main = self.hwnd;
+        let ops = self.ensure_ops_sta();
+        match ops.submit(WriteVerb::RestoreRecycle, sources, None, false, hwnd_main) {
+            Ok(_) => self.refresh_chrome_only(),
+            Err(e) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Restore from Recycle Bin".to_string(),
+                    msg: e.message(),
+                });
+            }
+        }
+    }
+
+    fn perform_delete_from_recycle(&mut self) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        if !elig.can_delete {
+            return;
+        }
+        let sources = capture_recycle_selection(self.active_tab());
+        if sources.is_empty() {
+            return;
+        }
+        self.deferred_ui = Some(DeferredUiAction::ConfirmDeleteFromRecycle { sources });
+    }
+
+    fn perform_empty_recycle_bin(&mut self) {
+        if self.ops_is_busy() {
+            return;
+        }
+        let summary = query_recycle_bin_info();
+        if summary.item_count == 0 {
+            self.status_banner_notice = Some("Recycle Bin is already empty.".to_string());
+            self.refresh_chrome_only();
+            return;
+        }
+        self.deferred_ui = Some(DeferredUiAction::ConfirmEmptyRecycleBin {
+            item_count: summary.item_count,
+            total_bytes: summary.total_bytes,
+        });
+    }
+
     fn show_last_transfer_files(&mut self) {
         let Some((dest_dir, keys)) = self.last_transfer_reveal.take() else {
             return;
@@ -5324,6 +5959,7 @@ impl WindowInner {
             .or(self.active_tab().committed.as_ref());
         if let Some(view) = base_view_for_picker
             && !view.snapshot.is_recursive_search()
+            && !matches!(view.location, Location::RecycleBin)
         {
             for ei in 0..view.snapshot.entries.len() {
                 let rec = &view.snapshot.entries[ei];
@@ -5336,6 +5972,7 @@ impl WindowInner {
                 let name_u16 = view.snapshot.name_slice(ei);
                 let loc = match &view.location {
                     Location::ThisPc => Location::FsPath(WidePath::from_slice(name_u16)),
+                    Location::RecycleBin | Location::Archive { .. } => continue,
                     Location::FsPath(_) => Location::FsPath(view.snapshot.entry_full_path(ei)),
                 };
                 let key = loc.edit_string().to_lowercase();
@@ -5353,7 +5990,21 @@ impl WindowInner {
             }
         }
         if exclude_this_pc {
-            candidates.retain(|c| !matches!(c.location, Location::ThisPc));
+            candidates.retain(|c| {
+                !matches!(
+                    c.location,
+                    Location::ThisPc | Location::RecycleBin | Location::Archive { .. }
+                )
+            });
+        } else if seen_keys.insert("recycle bin".to_string()) {
+            candidates.push(PickerCandidate {
+                label: "Recycle Bin".to_string(),
+                detail: "Recycle Bin".to_string(),
+                location: Location::RecycleBin,
+                source: PickerSourceKind::Recent,
+                tab_index: None,
+                score: 5,
+            });
         }
         (Some(current_loc), candidates, child_dir_keys)
     }
@@ -5903,6 +6554,227 @@ impl WindowInner {
         };
 
         let mut items = Vec::new();
+        if let Location::Archive { ref archive, .. } = *self.active_tab().visible_location() {
+            let stem = archive_stem(archive);
+            let archive_entry = self.focused_archive_entry();
+            let entry_is_dir = archive_entry.as_ref().is_some_and(|(d, _, _)| *d);
+            if has_sel {
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_OPEN, "Open\tEnter")
+                        .glyph(if entry_is_dir { 0xED25 } else { 0xE8E5 })
+                        .tone(MenuTone::Accent)
+                        .default_action(true)
+                        .enabled(elig.can_open)
+                        .into(),
+                );
+                if entry_is_dir {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open folder in new tab")
+                            .glyph(0xE710)
+                            .into(),
+                    );
+                }
+                if sel_count == 1 && !entry_is_dir {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_QUICKLOOK, "Quick Look\tSpace")
+                            .glyph(0xE890)
+                            .into(),
+                    );
+                }
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract selected to…")
+                        .glyph(0xE8B7)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract all here")
+                        .glyph(0xE896)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(
+                        IDM_CMD_EXTRACT_SUBFOLDER,
+                        format!("Extract all to \"{stem}\\\""),
+                    )
+                    .glyph(0xE8F4)
+                    .enabled(!self.ops_is_busy())
+                    .into(),
+                );
+            } else {
+                let sort = self
+                    .active_tab()
+                    .committed
+                    .as_ref()
+                    .map(|c| c.sort)
+                    .unwrap_or(self.settings.default_sort);
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract all here")
+                        .glyph(0xE896)
+                        .tone(MenuTone::Accent)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(
+                        IDM_CMD_EXTRACT_SUBFOLDER,
+                        format!("Extract all to \"{stem}\\\""),
+                    )
+                    .glyph(0xE8F4)
+                    .enabled(!self.ops_is_busy())
+                    .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract all to…")
+                        .glyph(0xE8B7)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_REFRESH, "Refresh\tF5")
+                        .glyph(0xE72C)
+                        .enabled(elig.can_refresh)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_NAME, "Sort by Name")
+                        .checked(sort.column == SortColumn::Name)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_DATE, "Sort by Date modified")
+                        .checked(sort.column == SortColumn::DateModified)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_TYPE, "Sort by Type")
+                        .checked(sort.column == SortColumn::Type)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_SIZE, "Sort by Size")
+                        .checked(sort.column == SortColumn::Size)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.extend(self.view_mode_menu_items());
+                items.push(
+                    PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
+                        .checked(self.settings.compact_rows)
+                        .into(),
+                );
+            }
+            self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+                items,
+                pt: screen_pt,
+                kind: PopupKind::MoreOrList,
+                pin_path: None,
+            });
+            return;
+        }
+        if matches!(self.active_tab().visible_location(), Location::RecycleBin) {
+            if has_sel {
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_RECYCLE_RESTORE, "Restore")
+                        .glyph(0xE777)
+                        .tone(MenuTone::Accent)
+                        .default_action(true)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_RECYCLE_DELETE, "Delete permanently\tDel")
+                        .glyph(0xE74D)
+                        .tone(MenuTone::Danger)
+                        .enabled(elig.can_delete)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
+                        .glyph(0xE946)
+                        .enabled(elig.can_properties)
+                        .into(),
+                );
+            } else {
+                let total_items = self
+                    .active_tab()
+                    .committed
+                    .as_ref()
+                    .map_or(0, |c| c.ordered_indices.len());
+                let sort = self
+                    .active_tab()
+                    .committed
+                    .as_ref()
+                    .map(|c| c.sort)
+                    .unwrap_or(self.settings.default_sort);
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_RECYCLE_RESTORE_ALL, "Restore all items")
+                        .glyph(0xE777)
+                        .tone(MenuTone::Accent)
+                        .enabled(total_items > 0 && !self.ops_is_busy())
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_RECYCLE_EMPTY, "Empty Recycle Bin")
+                        .glyph(0xE74D)
+                        .tone(MenuTone::Danger)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_REFRESH, "Refresh\tF5")
+                        .glyph(0xE72C)
+                        .enabled(elig.can_refresh)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_NAME, "Sort by Name")
+                        .checked(sort.column == SortColumn::Name)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_DATE, "Sort by Date deleted")
+                        .checked(sort.column == SortColumn::DateModified)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_TYPE, "Sort by Type")
+                        .checked(sort.column == SortColumn::Type)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_SIZE, "Sort by Size")
+                        .checked(sort.column == SortColumn::Size)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_FOLDER, "Sort by Original location")
+                        .checked(sort.column == SortColumn::Folder)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.extend(self.view_mode_menu_items());
+                items.push(
+                    PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
+                        .checked(self.settings.compact_rows)
+                        .into(),
+                );
+            }
+            self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+                items,
+                pt: screen_pt,
+                kind: PopupKind::MoreOrList,
+                pin_path: None,
+            });
+            return;
+        }
         if has_sel {
             items.push(
                 PopupMenuItem::new(IDM_CMD_OPEN, "Open\tEnter")
@@ -5958,6 +6830,16 @@ impl WindowInner {
                     );
                 }
             } else {
+                if sel_count == 1
+                    && let Some((false, ref fp)) = focused_target
+                    && is_archive_path(fp).is_some()
+                {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open archive in new tab")
+                            .glyph(0xE710)
+                            .into(),
+                    );
+                }
                 if focused_is_image && lf_avail {
                     items.push(
                         PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open in LightFrame")
@@ -5973,10 +6855,61 @@ impl WindowInner {
                     );
                 }
             }
+            if has_fs
+                && sel_count == 1
+                && let Some((false, ref fp)) = focused_target
+                && is_archive_path(fp).is_some()
+            {
+                let stem = archive_stem(fp);
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract here")
+                        .glyph(0xE896)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(
+                        IDM_CMD_EXTRACT_SUBFOLDER,
+                        format!("Extract to \"{stem}\\\""),
+                    )
+                    .glyph(0xE8F4)
+                    .enabled(!self.ops_is_busy())
+                    .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract to…")
+                        .glyph(0xE8B7)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+            }
+            if has_fs && sel_count > 0 {
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COMPRESS_ZIP, "Compress to ZIP")
+                        .glyph(0xE7B8)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COMPRESS_7Z, "Compress to 7z")
+                        .glyph(0xE7B8)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+            }
             if has_fs && sel_count == 1 && !focused_is_dir {
                 items.push(
                     PopupMenuItem::new(IDM_CMD_OPEN_WITH, "Open with…")
                         .glyph(0xE7AC)
+                        .into(),
+                );
+            }
+            if has_fs && sel_count == 1 {
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_QUICKLOOK, "Quick Look\tSpace")
+                        .glyph(0xE890)
                         .into(),
                 );
             }
@@ -6209,6 +7142,12 @@ impl WindowInner {
         } else {
             None
         };
+        let ev_avail = self.is_everything_available();
+        let ev_icon = if ev_avail {
+            self.everything_icon()
+        } else {
+            None
+        };
         match meta.kind {
             TreeNodeKind::Pin { index, path } => {
                 let mut items = vec![
@@ -6225,18 +7164,9 @@ impl WindowInner {
                         .into(),
                     PopupMenuEntry::separator(),
                 ];
-                if lf_avail {
-                    items.push(
-                        PopupMenuItem::new(IDM_TREE_LIGHTFRAME, "Open folder in LightFrame")
-                            .app_icon(lf_icon, 0xEB9F)
-                            .into(),
-                    );
-                }
+                append_tree_folder_actions(&mut items, lf_avail, lf_icon, ev_avail, ev_icon);
                 let pin_count = self.settings.pins.len();
                 items.extend([
-                    PopupMenuItem::new(IDM_TREE_PROPS, "Properties")
-                        .glyph(0xE946)
-                        .into(),
                     PopupMenuEntry::separator(),
                     PopupMenuItem::new(IDM_PIN_MOVE_UP, "Move up")
                         .glyph(0xE74A)
@@ -6299,18 +7229,8 @@ impl WindowInner {
                             .into(),
                     );
                 }
-                if lf_avail {
-                    items.push(
-                        PopupMenuItem::new(IDM_TREE_LIGHTFRAME, "Open folder in LightFrame")
-                            .app_icon(lf_icon, 0xEB9F)
-                            .into(),
-                    );
-                }
-                items.push(
-                    PopupMenuItem::new(IDM_TREE_PROPS, "Properties")
-                        .glyph(0xE946)
-                        .into(),
-                );
+                items.push(PopupMenuEntry::separator());
+                append_tree_folder_actions(&mut items, lf_avail, lf_icon, ev_avail, ev_icon);
                 self.deferred_ui = Some(DeferredUiAction::PopupMenu {
                     items,
                     pt: screen_pt,
@@ -6333,6 +7253,36 @@ impl WindowInner {
                     items,
                     pt: screen_pt,
                     kind: PopupKind::TreeNode(Location::ThisPc),
+                    pin_path: None,
+                });
+            }
+            TreeNodeKind::RecycleBin => {
+                let items = vec![
+                    PopupMenuItem::new(IDM_TREE_OPEN, "Open")
+                        .glyph(0xE74D)
+                        .tone(MenuTone::Accent)
+                        .default_action(true)
+                        .into(),
+                    PopupMenuItem::new(IDM_TREE_OPEN_TAB, "Open in new tab")
+                        .glyph(0xE710)
+                        .into(),
+                    PopupMenuItem::new(IDM_TREE_OPEN_WIN, "Open in new window")
+                        .glyph(0xE8A7)
+                        .into(),
+                    PopupMenuEntry::separator(),
+                    PopupMenuItem::new(IDM_TREE_EMPTY_RECYCLE, "Empty Recycle Bin")
+                        .glyph(0xE74D)
+                        .tone(MenuTone::Danger)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                    PopupMenuItem::new(IDM_TREE_SHOW_EXPLORER, "Open in File Explorer")
+                        .glyph(0xEC50)
+                        .into(),
+                ];
+                self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+                    items,
+                    pt: screen_pt,
+                    kind: PopupKind::TreeNode(Location::RecycleBin),
                     pin_path: None,
                 });
             }
@@ -6485,6 +7435,30 @@ impl WindowInner {
                         );
                     }
                 }
+                IDM_TREE_EVERYTHING => {
+                    if let Some(p) = pin_path {
+                        self.launch_everything_dir(&p);
+                    }
+                }
+                IDM_TREE_OPEN_TERMINAL => {
+                    if let Some(p) = pin_path {
+                        self.deferred_ui = Some(DeferredUiAction::OpenTerminalHere(p));
+                    }
+                }
+                IDM_TREE_COPY_PATH => {
+                    if let Some(p) = pin_path {
+                        let text = format!("\"{}\"", p.to_string_lossy());
+                        copy_unicode_text_to_clipboard(self.hwnd, &text);
+                    }
+                }
+                IDM_TREE_SHOW_EXPLORER => {
+                    if let Some(p) = pin_path {
+                        self.deferred_ui = Some(DeferredUiAction::ShowInExplorer {
+                            path: p,
+                            select_item: false,
+                        });
+                    }
+                }
                 IDM_TREE_PROPS => {
                     if let Some(p) = pin_path {
                         self.deferred_ui = Some(DeferredUiAction::ShowProperties(p));
@@ -6519,6 +7493,35 @@ impl WindowInner {
                             &[p],
                         );
                     }
+                }
+                IDM_TREE_EVERYTHING => {
+                    if let Some(p) = pin_path {
+                        self.launch_everything_dir(&p);
+                    }
+                }
+                IDM_TREE_OPEN_TERMINAL => {
+                    if let Some(p) = pin_path {
+                        self.deferred_ui = Some(DeferredUiAction::OpenTerminalHere(p));
+                    }
+                }
+                IDM_TREE_COPY_PATH => {
+                    if let Some(p) = pin_path {
+                        let text = format!("\"{}\"", p.to_string_lossy());
+                        copy_unicode_text_to_clipboard(self.hwnd, &text);
+                    }
+                }
+                IDM_TREE_SHOW_EXPLORER => {
+                    if let Some(p) = pin_path {
+                        self.deferred_ui = Some(DeferredUiAction::ShowInExplorer {
+                            path: p,
+                            select_item: false,
+                        });
+                    } else if matches!(loc, Location::RecycleBin) {
+                        self.deferred_ui = Some(DeferredUiAction::OpenRecycleBinInExplorer);
+                    }
+                }
+                IDM_TREE_EMPTY_RECYCLE => {
+                    self.execute_command(Command::EmptyRecycleBin);
                 }
                 IDM_TREE_PROPS => {
                     if let Some(p) = pin_path {
@@ -6575,6 +7578,16 @@ impl WindowInner {
             IDM_CMD_OPEN_TERMINAL => self.execute_command(Command::OpenTerminalHere),
             IDM_CMD_SHOW_EXPLORER => self.execute_command(Command::ShowInExplorer),
             IDM_CMD_OPEN_FILE_LOCATION => self.execute_command(Command::OpenFileLocation),
+            IDM_CMD_RECYCLE_RESTORE => self.execute_command(Command::RestoreSelectedFromRecycle),
+            IDM_CMD_RECYCLE_RESTORE_ALL => self.execute_command(Command::RestoreAllFromRecycle),
+            IDM_CMD_RECYCLE_DELETE => self.execute_command(Command::DeleteSelectedFromRecycle),
+            IDM_CMD_RECYCLE_EMPTY => self.execute_command(Command::EmptyRecycleBin),
+            IDM_CMD_QUICKLOOK => self.execute_command(Command::ToggleQuickLook),
+            IDM_CMD_COMPRESS_ZIP => self.execute_command(Command::CompressToZip),
+            IDM_CMD_COMPRESS_7Z => self.execute_command(Command::CompressTo7z),
+            IDM_CMD_EXTRACT_HERE => self.execute_command(Command::ExtractHere),
+            IDM_CMD_EXTRACT_SUBFOLDER => self.execute_command(Command::ExtractToSubfolder),
+            IDM_CMD_EXTRACT_TO => self.execute_command(Command::ExtractToFolder),
             IDM_SORT_NAME => self.execute_command(Command::SortBy(SortColumn::Name)),
             IDM_SORT_DATE => self.execute_command(Command::SortBy(SortColumn::DateModified)),
             IDM_SORT_TYPE => self.execute_command(Command::SortBy(SortColumn::Type)),
@@ -7048,6 +8061,10 @@ impl WindowInner {
                             "This folder only contains hidden items.".to_string(),
                             "Enable Show hidden items in View to see them.".to_string(),
                         )
+                    } else if matches!(c.location, Location::RecycleBin) {
+                        ("Recycle Bin is empty.".to_string(), String::new())
+                    } else if matches!(c.location, Location::Archive { .. }) {
+                        ("This archive folder is empty.".to_string(), String::new())
                     } else {
                         ("This folder is empty.".to_string(), String::new())
                     }
@@ -7114,8 +8131,19 @@ fn launch_new_window_at(loc: &Location) {
         return;
     };
     let mut cmd = std::process::Command::new(exe);
-    if let Location::FsPath(wp) = loc {
-        cmd.arg(wp.to_os_string());
+    match loc {
+        Location::FsPath(wp) => {
+            cmd.arg(wp.to_os_string());
+        }
+        Location::RecycleBin => {
+            cmd.arg("Recycle Bin");
+        }
+        Location::Archive { archive, .. } => {
+            if let Some(parent) = archive.parent() {
+                cmd.arg(parent.to_os_string());
+            }
+        }
+        Location::ThisPc => {}
     }
     let _ = cmd.spawn();
 }
@@ -7157,6 +8185,26 @@ fn pick_exe_dialog(owner: HWND, title: &str) -> Option<String> {
 
 fn pick_everything_exe(owner: HWND) -> Option<String> {
     pick_exe_dialog(owner, "Locate Everything.exe")
+}
+
+fn pick_folder_dialog(owner: HWND, title: &str) -> Option<WidePath> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let wp = WidePath::from_slice(pwstr.as_wide());
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        Some(wp)
+    }
 }
 
 fn copy_unicode_text_to_clipboard(owner: HWND, text: &str) {
@@ -7722,7 +8770,12 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 let selection = show_folder_picker(hwnd, &picker_theme, &dpi, mode, |query| {
                     let mut ranked = filter_and_rank(&candidates, query, current_loc.as_ref());
                     if exclude_this_pc {
-                        ranked.retain(|c| !matches!(c.location, Location::ThisPc));
+                        ranked.retain(|c| {
+                            !matches!(
+                                c.location,
+                                Location::ThisPc | Location::RecycleBin | Location::Archive { .. }
+                            )
+                        });
                     }
                     let mut locs = loc_table.borrow_mut();
                     let mut ids = id_map.borrow_mut();
@@ -7931,6 +8984,119 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         inner.eject_busy = true;
                         inner.jobs.spawn_eject(root);
                     }
+                }
+            }
+            DeferredUiAction::ConfirmDeleteFromRecycle { sources } => {
+                let _guard = ModalPromptGuard::enter(state);
+                let desc = if sources.len() == 1 {
+                    "this item".to_string()
+                } else {
+                    format!("these {} items", sources.len())
+                };
+                let prompt = format!(
+                    "Are you sure you want to permanently delete {desc} from the Recycle Bin?\n\nThis cannot be undone."
+                );
+                let t: Vec<u16> = "Delete from Recycle Bin\0".encode_utf16().collect();
+                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
+                let res = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(m.as_ptr()),
+                        PCWSTR(t.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                drop(_guard);
+                if res == IDYES {
+                    let mut inner = state.borrow_mut();
+                    let hwnd_main = inner.hwnd;
+                    let ops = inner.ensure_ops_sta();
+                    match ops.submit(
+                        WriteVerb::DeleteFromRecycle,
+                        sources,
+                        None,
+                        false,
+                        hwnd_main,
+                    ) {
+                        Ok(_) => inner.refresh_chrome_only(),
+                        Err(e) => {
+                            inner.deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "Delete from Recycle Bin".to_string(),
+                                msg: e.message(),
+                            });
+                        }
+                    }
+                }
+            }
+            DeferredUiAction::ConfirmEmptyRecycleBin {
+                item_count,
+                total_bytes,
+            } => {
+                let _guard = ModalPromptGuard::enter(state);
+                let noun = if item_count == 1 { "item" } else { "items" };
+                let prompt = format!(
+                    "Are you sure you want to permanently delete {item_count} {noun} ({}) from the Recycle Bin?\n\nThis cannot be undone.",
+                    format_total_size_human(total_bytes)
+                );
+                let t: Vec<u16> = "Empty Recycle Bin\0".encode_utf16().collect();
+                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
+                let res = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(m.as_ptr()),
+                        PCWSTR(t.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                drop(_guard);
+                if res == IDYES {
+                    let mut inner = state.borrow_mut();
+                    let hwnd_main = inner.hwnd;
+                    let ops = inner.ensure_ops_sta();
+                    match ops.submit(
+                        WriteVerb::EmptyRecycleBin,
+                        Vec::new(),
+                        None,
+                        false,
+                        hwnd_main,
+                    ) {
+                        Ok(_) => inner.refresh_chrome_only(),
+                        Err(e) => {
+                            inner.deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "Empty Recycle Bin".to_string(),
+                                msg: e.message(),
+                            });
+                        }
+                    }
+                }
+            }
+            DeferredUiAction::OpenRecycleBinInExplorer => {
+                if let Err(msg) = open_recycle_bin_in_explorer() {
+                    state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Open in File Explorer".to_string(),
+                        msg,
+                    });
+                }
+            }
+            DeferredUiAction::PickExtractFolder {
+                archive,
+                inner_filter,
+            } => {
+                let _guard = ModalPromptGuard::enter(state);
+                let dest = pick_folder_dialog(hwnd, "Choose Destination Folder for Extraction");
+                drop(_guard);
+                if let Some(dest_dir) = dest {
+                    let mut sources = Vec::with_capacity(1 + inner_filter.len());
+                    sources.push(archive);
+                    for rel in inner_filter {
+                        sources.push(WidePath::from_str_lossless(&rel));
+                    }
+                    state.borrow_mut().submit_archive_op(
+                        WriteVerb::ExtractArchive,
+                        sources,
+                        dest_dir.clone(),
+                        dest_dir,
+                    );
                 }
             }
         }
@@ -8520,6 +9686,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 } = *inner;
                 listview.apply_theme(theme);
                 treeview.apply_theme(theme, row_h);
+                if let Some(ref ql) = inner.quicklook {
+                    ql.update_theme(palette);
+                }
                 inner.pending_sync.repaint_main = true;
                 inner.pending_sync.repaint_lv = true;
                 inner.pending_sync.repaint_tv = true;
@@ -8878,6 +10047,27 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             drain_deferred_ui(&state);
             return LRESULT(0);
         }
+        WM_APP_QUICKLOOK_STEP => {
+            let delta = if wparam.0 == 0 { -1 } else { 1 };
+            state.borrow_mut().step_quicklook(delta);
+            flush_win_sync(&state);
+            return LRESULT(0);
+        }
+        WM_APP_QUICKLOOK_OPEN => {
+            {
+                let mut inner = state.borrow_mut();
+                inner.close_quicklook();
+                inner.execute_command(Command::OpenFocused);
+            }
+            drain_deferred_ui(&state);
+            flush_win_sync(&state);
+            return LRESULT(0);
+        }
+        WM_APP_QUICKLOOK_CLOSE => {
+            state.borrow_mut().close_quicklook();
+            flush_win_sync(&state);
+            return LRESULT(0);
+        }
         WM_APP_OPS_DONE => {
             state.borrow_mut().handle_ops_done();
             drain_deferred_ui(&state);
@@ -8950,7 +10140,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             flush_settings_outside(&state);
         }
         WM_DESTROY => {
-            let (lv_hwnd, drop_reg, clip_reg, transfer_win) = {
+            let (lv_hwnd, drop_reg, clip_reg, transfer_win, quicklook_win) = {
                 let mut inner = state.borrow_mut();
                 inner.watcher.take();
                 if let Some(ref m) = inner.metrics {
@@ -8961,8 +10151,12 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     inner.drop_registered,
                     inner.clipboard_listener_registered,
                     inner.transfer_win.take(),
+                    inner.quicklook.take(),
                 )
             };
+            if let Some(ql) = quicklook_win {
+                ql.close();
+            }
             if let Some(tw) = transfer_win {
                 tw.close();
             }
@@ -9063,6 +10257,10 @@ unsafe fn handle_treeview_notify(
                     let active = inner.active_tab;
                     inner.start_navigation(active, Location::ThisPc, None, None);
                 }
+                TreeNodeKind::RecycleBin => {
+                    let active = inner.active_tab;
+                    inner.start_navigation(active, Location::RecycleBin, None, None);
+                }
                 TreeNodeKind::More {
                     parent_id,
                     dir,
@@ -9150,6 +10348,13 @@ unsafe fn handle_listview_notify(
                 }
             }
             inner.request_visible_thumbnails();
+            inner.sync_scroll_top_pill();
+            LRESULT(0)
+        }
+        LVN_ENDSCROLL => {
+            if let Ok(mut inner) = state.try_borrow_mut() {
+                inner.sync_scroll_top_pill();
+            }
             LRESULT(0)
         }
         LVN_ODFINDITEMW => {
@@ -9218,6 +10423,9 @@ unsafe fn handle_listview_notify(
                 }
             }
             inner.refresh_chrome_only();
+            if inner.quicklook.is_some() {
+                inner.update_quicklook_for_focused();
+            }
             LRESULT(0)
         }
         LVN_COLUMNCLICK => {
@@ -9322,7 +10530,7 @@ pub fn try_handle_listview_middle_click(app: &AppWindow, msg_hwnd: HWND, lparam:
         let Some(ei) = view.entry_index_at_row(row as usize) else {
             return false;
         };
-        if !view.snapshot.entries[ei].is_dir() {
+        if matches!(view.location, Location::RecycleBin) || !view.snapshot.entries[ei].is_dir() {
             return false;
         }
         if view.snapshot.is_recursive_search() {
@@ -9365,7 +10573,7 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
         hwnd_tooltip,
         old_tip_count,
         list_view_intended_visible,
-        sync,
+        mut sync,
     ) = {
         let mut inner = state.borrow_mut();
         if inner.pending_sync.is_empty() {
@@ -9565,6 +10773,9 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
         );
         state.borrow_mut().listview.suppressing_sel_events = false;
         state.borrow_mut().request_visible_thumbnails();
+        if state.borrow_mut().sync_scroll_top_pill() {
+            sync.repaint_main = true;
+        }
     }
 
     if sync.inline_hide {
@@ -9649,9 +10860,20 @@ fn push_unique_wide_path_ci(list: &mut Vec<WidePath>, path: WidePath) {
 fn locations_equal_ci(a: &Location, b: &Location) -> bool {
     match (a, b) {
         (Location::ThisPc, Location::ThisPc) => true,
+        (Location::RecycleBin, Location::RecycleBin) => true,
         (Location::FsPath(pa), Location::FsPath(pb)) => {
             eq_ignore_ascii_case_u16(pa.as_slice(), pb.as_slice())
         }
+        (
+            Location::Archive {
+                archive: aa,
+                inner: ia,
+            },
+            Location::Archive {
+                archive: ab,
+                inner: ib,
+            },
+        ) => eq_ignore_ascii_case_u16(aa.as_slice(), ab.as_slice()) && ia.eq_ignore_ascii_case(ib),
         _ => false,
     }
 }
@@ -9662,9 +10884,37 @@ fn is_existing_dir(wp: &WidePath) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
 }
 
+fn is_existing_file(wp: &WidePath) -> bool {
+    let ext = wp.to_extended_wide_z();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+}
+
 fn resolve_reopen_location(loc: &Location) -> (Location, Option<String>) {
+    match loc {
+        Location::RecycleBin => return (Location::RecycleBin, None),
+        Location::ThisPc => return (Location::ThisPc, None),
+        Location::Archive { archive, .. } => {
+            if is_existing_file(archive) {
+                return (loc.clone(), None);
+            }
+            if let Some(parent) = archive.parent()
+                && is_existing_dir(&parent)
+            {
+                return (
+                    Location::FsPath(parent),
+                    Some("Original archive missing; reopened parent folder.".to_string()),
+                );
+            }
+            return (
+                Location::ThisPc,
+                Some("Original archive missing; reopened This PC.".to_string()),
+            );
+        }
+        Location::FsPath(_) => {}
+    }
     let Location::FsPath(wp) = loc else {
-        return (Location::ThisPc, None);
+        unreachable!();
     };
     if is_existing_dir(wp) {
         return (Location::FsPath(wp.clone()), None);
@@ -9720,7 +10970,11 @@ fn history_truncation_notice(selection_truncated: bool) -> Option<&'static str> 
 fn resolve_folder_sort_for_target(settings: &Settings, target: &Location) -> SortSpec {
     match target {
         Location::FsPath(wp) => get_folder_sort(settings, wp).unwrap_or(settings.default_sort),
-        Location::ThisPc => settings.default_sort,
+        Location::RecycleBin => SortSpec {
+            column: SortColumn::DateModified,
+            direction: SortDirection::Descending,
+        },
+        Location::ThisPc | Location::Archive { .. } => settings.default_sort,
     }
 }
 
@@ -9771,6 +11025,49 @@ fn compute_tab_reorder(
         active
     };
     Some((insert_idx, new_active))
+}
+
+fn append_tree_folder_actions(
+    items: &mut Vec<PopupMenuEntry>,
+    lf_avail: bool,
+    lf_icon: Option<isize>,
+    ev_avail: bool,
+    ev_icon: Option<isize>,
+) {
+    if lf_avail {
+        items.push(
+            PopupMenuItem::new(IDM_TREE_LIGHTFRAME, "Open folder in LightFrame")
+                .app_icon(lf_icon, 0xEB9F)
+                .into(),
+        );
+    }
+    if ev_avail {
+        items.push(
+            PopupMenuItem::new(IDM_TREE_EVERYTHING, "Open folder in Everything")
+                .app_icon(ev_icon, 0xE721)
+                .into(),
+        );
+    }
+    items.push(
+        PopupMenuItem::new(IDM_TREE_OPEN_TERMINAL, "Open terminal here")
+            .glyph(0xE756)
+            .into(),
+    );
+    items.push(
+        PopupMenuItem::new(IDM_TREE_COPY_PATH, "Copy folder path")
+            .glyph(0xE71B)
+            .into(),
+    );
+    items.push(
+        PopupMenuItem::new(IDM_TREE_SHOW_EXPLORER, "Show in File Explorer")
+            .glyph(0xEC50)
+            .into(),
+    );
+    items.push(
+        PopupMenuItem::new(IDM_TREE_PROPS, "Properties")
+            .glyph(0xE946)
+            .into(),
+    );
 }
 
 #[cfg(test)]
@@ -10012,6 +11309,49 @@ mod window_helper_tests {
         assert_eq!(
             resolve_folder_sort_for_target(&settings, &Location::ThisPc),
             settings.default_sort
+        );
+    }
+
+    #[test]
+    fn tree_folder_actions_include_terminal_copy_explorer_and_optional_companions() {
+        let mut without_companions = Vec::new();
+        append_tree_folder_actions(&mut without_companions, false, None, false, None);
+        let ids_without: Vec<u32> = without_companions
+            .iter()
+            .filter_map(|entry| match entry {
+                PopupMenuEntry::Item(item) => Some(item.id),
+                PopupMenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            ids_without,
+            vec![
+                IDM_TREE_OPEN_TERMINAL,
+                IDM_TREE_COPY_PATH,
+                IDM_TREE_SHOW_EXPLORER,
+                IDM_TREE_PROPS,
+            ]
+        );
+
+        let mut with_companions = Vec::new();
+        append_tree_folder_actions(&mut with_companions, true, None, true, None);
+        let ids_with: Vec<u32> = with_companions
+            .iter()
+            .filter_map(|entry| match entry {
+                PopupMenuEntry::Item(item) => Some(item.id),
+                PopupMenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            ids_with,
+            vec![
+                IDM_TREE_LIGHTFRAME,
+                IDM_TREE_EVERYTHING,
+                IDM_TREE_OPEN_TERMINAL,
+                IDM_TREE_COPY_PATH,
+                IDM_TREE_SHOW_EXPLORER,
+                IDM_TREE_PROPS,
+            ]
         );
     }
 }

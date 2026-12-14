@@ -37,6 +37,7 @@ pub enum TreeNodeKind {
         path: WidePath,
     },
     ThisPc,
+    RecycleBin,
     Drive {
         path: WidePath,
     },
@@ -161,6 +162,14 @@ impl TreeViewController {
                 Some(LPARAM(pc_h)),
             );
         }
+        self.insert_node(
+            TVI_ROOT.0,
+            "Recycle Bin",
+            0,
+            false,
+            false,
+            TreeNodeKind::RecycleBin,
+        );
     }
 
     pub fn apply_theme(&self, theme: &ThemeResources, row_h: i32) {
@@ -517,6 +526,7 @@ impl TreeViewController {
         };
         match (kind, loc) {
             (TreeNodeKind::ThisPc, Location::ThisPc) => true,
+            (TreeNodeKind::RecycleBin, Location::RecycleBin) => true,
             (
                 TreeNodeKind::Pin { path, .. }
                 | TreeNodeKind::Drive { path, .. }

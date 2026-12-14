@@ -215,38 +215,71 @@ impl WidePath {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Location {
     ThisPc,
+    RecycleBin,
     FsPath(WidePath),
+    Archive { archive: WidePath, inner: String },
 }
 
 impl Location {
     pub fn title_name(&self) -> String {
         match self {
             Location::ThisPc => "This PC".to_string(),
+            Location::RecycleBin => "Recycle Bin".to_string(),
             Location::FsPath(p) => p.display_name(),
+            Location::Archive { archive, inner } => {
+                let norm = crate::fs::archive::normalize_inner_dir(inner);
+                if norm.is_empty() {
+                    archive.display_name()
+                } else {
+                    norm.rsplit('/').next().unwrap_or(&norm).to_string()
+                }
+            }
         }
     }
 
     pub fn edit_string(&self) -> String {
         match self {
             Location::ThisPc => "This PC".to_string(),
+            Location::RecycleBin => "Recycle Bin".to_string(),
             Location::FsPath(p) => p.to_string_lossy(),
+            Location::Archive { archive, inner } => {
+                let norm = crate::fs::archive::normalize_inner_dir(inner);
+                if norm.is_empty() {
+                    archive.to_string_lossy()
+                } else {
+                    format!("{}\\{}", archive.to_string_lossy(), norm.replace('/', "\\"))
+                }
+            }
         }
     }
 
     pub fn parent(&self) -> Option<Location> {
         match self {
-            Location::ThisPc => None,
+            Location::ThisPc | Location::RecycleBin => None,
             Location::FsPath(p) => match p.parent() {
                 Some(parent) => Some(Location::FsPath(parent)),
                 None => Some(Location::ThisPc),
             },
+            Location::Archive { archive, inner } => {
+                if let Some(parent_inner) = crate::fs::archive::parent_inner_dir(inner) {
+                    Some(Location::Archive {
+                        archive: archive.clone(),
+                        inner: parent_inner,
+                    })
+                } else {
+                    Some(match archive.parent() {
+                        Some(parent) => Location::FsPath(parent),
+                        None => Location::ThisPc,
+                    })
+                }
+            }
         }
     }
 
     pub fn as_fs_path(&self) -> Option<&WidePath> {
         match self {
             Location::FsPath(p) => Some(p),
-            Location::ThisPc => None,
+            Location::ThisPc | Location::RecycleBin | Location::Archive { .. } => None,
         }
     }
 }
@@ -302,6 +335,9 @@ pub fn parse_address_input(
     }
     if trimmed.eq_ignore_ascii_case("This PC") {
         return Ok(Location::ThisPc);
+    }
+    if trimmed.eq_ignore_ascii_case("Recycle Bin") {
+        return Ok(Location::RecycleBin);
     }
     // Reject device namespaces \\.\, \\?\, \??\
     if trimmed.starts_with(r"\\.\")
@@ -478,7 +514,9 @@ pub fn resolve_cli_path(arg: &str, cwd: &Path) -> Result<WidePath, AddressParseE
     let cwd_loc = Location::FsPath(cwd_wp);
     match parse_address_input(arg, Some(&cwd_loc))? {
         Location::FsPath(wp) => Ok(wp),
-        Location::ThisPc => Err(AddressParseError::InvalidPathSyntax),
+        Location::ThisPc | Location::RecycleBin | Location::Archive { .. } => {
+            Err(AddressParseError::InvalidPathSyntax)
+        }
     }
 }
 
@@ -565,6 +603,14 @@ mod tests {
             parse_address_input("This PC", Some(&base)),
             Ok(Location::ThisPc)
         );
+        assert_eq!(
+            parse_address_input("Recycle Bin", Some(&base)),
+            Ok(Location::RecycleBin)
+        );
+        assert_eq!(
+            parse_address_input("recycle bin", Some(&base)),
+            Ok(Location::RecycleBin)
+        );
     }
 
     #[test]
@@ -575,5 +621,42 @@ mod tests {
         assert!(parse_address_input(r"\\.\PhysicalDrive0", Some(&base)).is_err());
         assert!(parse_address_input(r"C:\Temp\file.txt:stream", Some(&base)).is_err());
         assert!(parse_address_input(r"%USERPROFILE%\Downloads", Some(&base)).is_err());
+    }
+
+    #[test]
+    fn archive_location_title_edit_and_parent_chain() {
+        let arch = WidePath::from_str_lossless(r"C:\Temp\bundle.zip");
+        let deep = Location::Archive {
+            archive: arch.clone(),
+            inner: "docs/nested".to_string(),
+        };
+        assert_eq!(deep.title_name(), "nested");
+        assert_eq!(deep.edit_string(), r"C:\Temp\bundle.zip\docs\nested");
+        assert!(deep.as_fs_path().is_none());
+
+        let docs = deep.parent().expect("docs parent");
+        assert_eq!(
+            docs,
+            Location::Archive {
+                archive: arch.clone(),
+                inner: "docs".to_string(),
+            }
+        );
+        assert_eq!(docs.title_name(), "docs");
+
+        let arch_root = docs.parent().expect("archive root");
+        assert_eq!(
+            arch_root,
+            Location::Archive {
+                archive: arch,
+                inner: String::new(),
+            }
+        );
+        assert_eq!(arch_root.title_name(), "bundle.zip");
+        assert_eq!(arch_root.edit_string(), r"C:\Temp\bundle.zip");
+        assert_eq!(
+            arch_root.parent(),
+            Some(Location::FsPath(WidePath::from_str_lossless(r"C:\Temp")))
+        );
     }
 }

@@ -1,5 +1,10 @@
 use crate::model::location::WidePath;
-use windows::Win32::Foundation::GENERIC_READ;
+use crate::shell::file_ops::strip_extended_prefix_string;
+use windows::Win32::Foundation::{GENERIC_READ, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
@@ -9,11 +14,16 @@ use windows::Win32::Storage::FileSystem::{
     GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::{
+    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT,
+    SIIGBF_THUMBNAILONLY,
+};
 use windows::core::PCWSTR;
 
-pub const THUMB_EDGE: u32 = 96;
-pub const THUMB_SLOT_CAP: usize = 48;
+pub const THUMB_EDGE: u32 = 128;
+pub const THUMB_SLOT_CAP: usize = 256;
 pub const MAX_THUMB_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_SHELL_THUMB_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const CLOUD_OR_OFFLINE_ATTRS: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000;
 
 pub fn is_cloud_or_offline_attrs(attrs: u32) -> bool {
@@ -22,6 +32,10 @@ pub fn is_cloud_or_offline_attrs(attrs: u32) -> bool {
 
 const RASTER_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "heif", "avif",
+];
+
+const SHELL_EXTRA_EXTS: &[&str] = &[
+    "mp4", "mkv", "mov", "avi", "wmv", "webm", "m4v", "pdf", "svg", "ico",
 ];
 
 #[derive(Clone, Debug)]
@@ -42,16 +56,32 @@ pub fn thumbnail_candidate(ext: &str, file_bytes: u64) -> bool {
     is_raster_thumbnail_ext(ext) && file_bytes > 0 && file_bytes <= MAX_THUMB_FILE_BYTES
 }
 
+pub fn shell_thumbnail_candidate(ext: &str, file_bytes: u64) -> bool {
+    if file_bytes == 0 {
+        return false;
+    }
+    if is_raster_thumbnail_ext(ext) {
+        return file_bytes <= MAX_THUMB_FILE_BYTES;
+    }
+    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    file_bytes <= MAX_SHELL_THUMB_FILE_BYTES && SHELL_EXTRA_EXTS.iter().any(|e| clean == *e)
+}
+
 pub fn fit_edge(width: u32, height: u32, edge: u32) -> (u32, u32) {
-    let edge = edge.max(1);
+    fit_bounds(width, height, edge, edge)
+}
+
+pub fn fit_bounds(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let max_w = max_w.max(1);
+    let max_h = max_h.max(1);
     if width == 0 || height == 0 {
-        return (edge, edge);
+        return (max_w, max_h);
     }
     let w = width as f64;
     let h = height as f64;
-    let scale = (edge as f64 / w).min(edge as f64 / h).min(1.0);
-    let out_w = ((w * scale).round() as u32).clamp(1, edge);
-    let out_h = ((h * scale).round() as u32).clamp(1, edge);
+    let scale = (max_w as f64 / w).min(max_h as f64 / h).min(1.0);
+    let out_w = ((w * scale).round() as u32).clamp(1, max_w);
+    let out_h = ((h * scale).round() as u32).clamp(1, max_h);
     (out_w, out_h)
 }
 
@@ -74,6 +104,14 @@ pub fn decode_thumbnail_with_factory(
     factory: &IWICImagingFactory,
     path: &WidePath,
 ) -> Result<Option<ThumbBitmap>, String> {
+    decode_thumbnail_with_factory_edge(factory, path, THUMB_EDGE)
+}
+
+pub fn decode_thumbnail_with_factory_edge(
+    factory: &IWICImagingFactory,
+    path: &WidePath,
+    edge: u32,
+) -> Result<Option<ThumbBitmap>, String> {
     let ext = path_ext(path);
     let Some(bytes) = file_size(path) else {
         return Ok(None);
@@ -81,6 +119,16 @@ pub fn decode_thumbnail_with_factory(
     if !thumbnail_candidate(&ext, bytes) {
         return Ok(None);
     }
+    decode_image_preview_with_factory(factory, path, edge, edge)
+        .map(|opt| opt.map(|(bmp, _, _)| bmp))
+}
+
+pub fn decode_image_preview_with_factory(
+    factory: &IWICImagingFactory,
+    path: &WidePath,
+    max_w: u32,
+    max_h: u32,
+) -> Result<Option<(ThumbBitmap, u32, u32)>, String> {
     let wide = path.to_extended_wide_z();
     let decoder = unsafe {
         factory
@@ -100,7 +148,7 @@ pub fn decode_thumbnail_with_factory(
             .GetSize(&mut src_w, &mut src_h)
             .map_err(|e| format!("WIC size: {e}"))?;
     }
-    let (dst_w, dst_h) = fit_edge(src_w, src_h, THUMB_EDGE);
+    let (dst_w, dst_h) = fit_bounds(src_w, src_h, max_w, max_h);
     let scaler = unsafe {
         factory
             .CreateBitmapScaler()
@@ -130,9 +178,11 @@ pub fn decode_thumbnail_with_factory(
     }
     let stride = dst_w.saturating_mul(4);
     let len = (stride as usize).saturating_mul(dst_h as usize);
-    let max = (THUMB_EDGE as usize) * (THUMB_EDGE as usize) * 4;
-    if dst_w == 0 || dst_h == 0 || dst_w > THUMB_EDGE || dst_h > THUMB_EDGE || len > max {
-        return Err("Thumbnail exceeded the memory cap.".to_string());
+    let max = (max_w.max(1) as usize)
+        .saturating_mul(max_h.max(1) as usize)
+        .saturating_mul(4);
+    if dst_w == 0 || dst_h == 0 || dst_w > max_w || dst_h > max_h || len > max {
+        return Err("Preview exceeded the memory cap.".to_string());
     }
     let mut bgra = vec![0u8; len];
     unsafe {
@@ -140,11 +190,197 @@ pub fn decode_thumbnail_with_factory(
             .CopyPixels(std::ptr::null(), stride, &mut bgra)
             .map_err(|e| format!("WIC copy: {e}"))?;
     }
-    Ok(Some(ThumbBitmap {
-        width: dst_w,
-        height: dst_h,
-        bgra,
-    }))
+    Ok(Some((
+        ThumbBitmap {
+            width: dst_w,
+            height: dst_h,
+            bgra,
+        },
+        src_w,
+        src_h,
+    )))
+}
+
+struct OwnedHbitmap(HBITMAP);
+impl Drop for OwnedHbitmap {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
+pub fn fix_zero_alpha_bgra(bgra: &mut [u8]) {
+    if bgra.len() < 4 {
+        return;
+    }
+    let any_nonzero = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    if !any_nonzero {
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 0xFF;
+        }
+    }
+}
+
+pub fn downscale_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Vec::new();
+    }
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    for dy in 0..dh {
+        let sy0 = (dy as u64 * sh as u64 / dh as u64) as u32;
+        let sy1 = (((dy as u64 + 1) * sh as u64).div_ceil(dh as u64) as u32)
+            .max(sy0 + 1)
+            .min(sh);
+        for dx in 0..dw {
+            let sx0 = (dx as u64 * sw as u64 / dw as u64) as u32;
+            let sx1 = (((dx as u64 + 1) * sw as u64).div_ceil(dw as u64) as u32)
+                .max(sx0 + 1)
+                .min(sw);
+            let mut b_sum = 0u64;
+            let mut g_sum = 0u64;
+            let mut r_sum = 0u64;
+            let mut a_sum = 0u64;
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                let row_off = (sy as usize) * (sw as usize) * 4;
+                for sx in sx0..sx1 {
+                    let off = row_off + (sx as usize) * 4;
+                    if off + 4 <= src.len() {
+                        b_sum += src[off] as u64;
+                        g_sum += src[off + 1] as u64;
+                        r_sum += src[off + 2] as u64;
+                        a_sum += src[off + 3] as u64;
+                        count += 1;
+                    }
+                }
+            }
+            let denom = count.max(1);
+            let dst_off = ((dy as usize) * (dw as usize) + (dx as usize)) * 4;
+            out[dst_off] = (b_sum / denom) as u8;
+            out[dst_off + 1] = (g_sum / denom) as u8;
+            out[dst_off + 2] = (r_sum / denom) as u8;
+            out[dst_off + 3] = (a_sum / denom) as u8;
+        }
+    }
+    out
+}
+
+pub fn decode_shell_thumbnail(
+    path: &WidePath,
+    edge: u32,
+    cache_only: bool,
+) -> Result<Option<ThumbBitmap>, String> {
+    let clean = strip_extended_prefix_string(path);
+    let wide: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
+    let factory: IShellItemImageFactory =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
+            .map_err(|e| format!("Shell item: {e}"))?;
+    let mut flags = SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT;
+    if cache_only {
+        flags |= SIIGBF_INCACHEONLY;
+    }
+    let size = SIZE {
+        cx: edge as i32,
+        cy: edge as i32,
+    };
+    let hbmp = match unsafe { factory.GetImage(size, flags) } {
+        Ok(b) if !b.is_invalid() => OwnedHbitmap(b),
+        Ok(_) => return Ok(None),
+        Err(e) => {
+            if cache_only {
+                return Ok(None);
+            }
+            return Err(format!("Shell thumbnail: {e}"));
+        }
+    };
+
+    let mut bm = BITMAP::default();
+    let obj_res = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbmp.0.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        )
+    };
+    if obj_res == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return Ok(None);
+    }
+    let w = bm.bmWidth as u32;
+    let h = bm.bmHeight as u32;
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.is_invalid() {
+        return Err("CreateCompatibleDC failed".to_string());
+    }
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            hbmp.0,
+            0,
+            h,
+            Some(bgra.as_mut_ptr() as *mut _),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    unsafe {
+        let _ = DeleteDC(hdc);
+    }
+    if lines == 0 {
+        return Ok(None);
+    }
+    fix_zero_alpha_bgra(&mut bgra);
+    if w > edge || h > edge {
+        let (dw, dh) = fit_edge(w, h, edge);
+        let scaled = downscale_bgra(&bgra, w, h, dw, dh);
+        Ok(Some(ThumbBitmap {
+            width: dw,
+            height: dh,
+            bgra: scaled,
+        }))
+    } else {
+        Ok(Some(ThumbBitmap {
+            width: w,
+            height: h,
+            bgra,
+        }))
+    }
+}
+
+pub fn decode_best_thumbnail(
+    factory: Option<&IWICImagingFactory>,
+    path: &WidePath,
+    edge: u32,
+    cloud_or_offline: bool,
+) -> Result<Option<ThumbBitmap>, String> {
+    if let Ok(Some(bmp)) = decode_shell_thumbnail(path, edge, cloud_or_offline) {
+        return Ok(Some(bmp));
+    }
+    if cloud_or_offline {
+        return Ok(None);
+    }
+    if let Some(wic) = factory {
+        return decode_thumbnail_with_factory_edge(wic, path, edge);
+    }
+    Ok(None)
 }
 
 fn path_ext(path: &WidePath) -> String {
@@ -319,6 +555,43 @@ mod tests {
         assert!(is_cloud_or_offline_attrs(0x1000));
         assert!(is_cloud_or_offline_attrs(0x0004_0000));
         assert!(is_cloud_or_offline_attrs(0x0040_0000));
+    }
+
+    #[test]
+    fn shell_candidates_and_pixel_helpers_work() {
+        assert!(shell_thumbnail_candidate("mp4", 1024));
+        assert!(shell_thumbnail_candidate(".PDF", 1024));
+        assert!(shell_thumbnail_candidate("png", 1024));
+        assert!(!shell_thumbnail_candidate("txt", 1024));
+        assert!(!shell_thumbnail_candidate("mp4", 0));
+
+        let mut zero_alpha = vec![10, 20, 30, 0, 40, 50, 60, 0];
+        fix_zero_alpha_bgra(&mut zero_alpha);
+        assert_eq!(zero_alpha, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        let mut has_alpha = vec![10, 20, 30, 0, 40, 50, 60, 128];
+        fix_zero_alpha_bgra(&mut has_alpha);
+        assert_eq!(has_alpha, vec![10, 20, 30, 0, 40, 50, 60, 128]);
+
+        let src = vec![
+            10, 20, 30, 255, 30, 40, 50, 255, 50, 60, 70, 255, 70, 80, 90, 255,
+        ];
+        let scaled = downscale_bgra(&src, 2, 2, 1, 1);
+        assert_eq!(scaled, vec![40, 50, 60, 255]);
+
+        let _com = ComGuard::enter();
+        let dir = std::env::temp_dir().join(format!("lc-thumb-best-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("pixel.png");
+        std::fs::write(&path, TINY_PNG).unwrap();
+        let wp = WidePath::from_os_str(path.as_os_str());
+        let wic = create_wic_factory().ok();
+        let bmp = decode_best_thumbnail(wic.as_ref(), &wp, THUMB_EDGE, false)
+            .unwrap()
+            .expect("best thumbnail decoded");
+        assert!(bmp.width >= 1 && bmp.width <= THUMB_EDGE);
+        assert!(bmp.height >= 1 && bmp.height <= THUMB_EDGE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct ComGuard(bool);

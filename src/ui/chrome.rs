@@ -1,6 +1,7 @@
 use crate::model::commands::{Command, CommandEligibility};
 use crate::model::location::{Location, WidePath};
 use crate::model::tab::{SearchBackend, TabState};
+use crate::settings::FolderViewMode;
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{format_thousands, format_total_size_human};
 use crate::ui::theme::ThemeResources;
@@ -41,6 +42,9 @@ pub enum ChromeTarget {
     CmdMore,
     CmdUpdate,
     StatusAction,
+    ScrollToTop,
+    StatusViewDetails,
+    StatusViewThumbnails,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +117,10 @@ pub struct ChromeLayout {
     pub update_pill_label: Option<String>,
     pub status_action_rect: Option<RECT>,
     pub status_action_label: Option<String>,
+    pub scroll_top_rect: Option<RECT>,
+    pub status_view_details_rect: Option<RECT>,
+    pub status_view_thumbs_rect: Option<RECT>,
+    pub active_view_mode: FolderViewMode,
     pub drag_indicator_x: Option<i32>,
     pub content_top: i32,
     pub status_top: i32,
@@ -135,6 +143,7 @@ impl ChromeLayout {
         filter_error: bool,
         can_everything: bool,
         update_label: Option<&str>,
+        view_mode: FolderViewMode,
     ) -> Self {
         let mut lay = Self {
             content_top: d.tab_bar_h + d.nav_bar_h + d.cmd_bar_h + 2,
@@ -144,6 +153,7 @@ impl ChromeLayout {
             search_subfolders,
             search_regex,
             filter_error,
+            active_view_mode: view_mode,
             ..Default::default()
         };
 
@@ -558,6 +568,28 @@ impl ChromeLayout {
             }
         }
 
+        let btn_w = d.scale(26);
+        let st_top = lay.status_top + d.scale(2);
+        let st_bot = (lay.status_top + d.status_bar_h - d.scale(2)).max(st_top + d.scale(14));
+        let thumbs_right = client_w - d.scale(8);
+        let thumbs_left = thumbs_right - btn_w;
+        let details_right = thumbs_left - d.scale(2);
+        let details_left = details_right - btn_w;
+        if details_left >= d.scale(140) {
+            lay.status_view_thumbs_rect = Some(RECT {
+                left: thumbs_left,
+                top: st_top,
+                right: thumbs_right,
+                bottom: st_bot,
+            });
+            lay.status_view_details_rect = Some(RECT {
+                left: details_left,
+                top: st_top,
+                right: details_right,
+                bottom: st_bot,
+            });
+        }
+
         lay
     }
 
@@ -630,10 +662,49 @@ impl ChromeLayout {
         let avail_w = (bb.right - bb.left - icon_pad - d.scale(12)).max(d.scale(40));
 
         let mut full_segs: Vec<(String, Location)> = Vec::new();
-        full_segs.push(("This PC".to_string(), Location::ThisPc));
-        if let Location::FsPath(wp) = loc {
-            for (label, path) in wp.segments() {
-                full_segs.push((label, Location::FsPath(path)));
+        if matches!(loc, Location::RecycleBin) {
+            full_segs.push(("Recycle Bin".to_string(), Location::RecycleBin));
+        } else {
+            full_segs.push(("This PC".to_string(), Location::ThisPc));
+            match loc {
+                Location::FsPath(wp) => {
+                    for (label, path) in wp.segments() {
+                        full_segs.push((label, Location::FsPath(path)));
+                    }
+                }
+                Location::Archive { archive, inner } => {
+                    let segs = archive.segments();
+                    if let Some((last, parents)) = segs.split_last() {
+                        for (label, path) in parents {
+                            full_segs.push((label.clone(), Location::FsPath(path.clone())));
+                        }
+                        full_segs.push((
+                            last.0.clone(),
+                            Location::Archive {
+                                archive: archive.clone(),
+                                inner: String::new(),
+                            },
+                        ));
+                    }
+                    let mut prefix = String::new();
+                    for part in crate::fs::archive::normalize_inner_dir(inner)
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(part);
+                        full_segs.push((
+                            part.to_string(),
+                            Location::Archive {
+                                archive: archive.clone(),
+                                inner: prefix.clone(),
+                            },
+                        ));
+                    }
+                }
+                Location::ThisPc | Location::RecycleBin => {}
             }
         }
 
@@ -694,10 +765,40 @@ impl ChromeLayout {
         }
     }
 
+    pub fn set_scroll_top(&mut self, client_w: i32, d: &DpiMetrics, visible: bool) {
+        if visible {
+            let pill_w = d.scale(62);
+            let pill_right = if let Some(ref dr) = self.status_view_details_rect {
+                dr.left - d.scale(8)
+            } else {
+                client_w - d.scale(48)
+            };
+            let pill_left = pill_right - pill_w;
+            if pill_left >= d.scale(140) {
+                let top = self.status_top + d.scale(3);
+                let bottom = (self.status_top + d.status_bar_h - d.scale(3)).max(top + d.scale(14));
+                self.scroll_top_rect = Some(RECT {
+                    left: pill_left,
+                    top,
+                    right: pill_right,
+                    bottom,
+                });
+                return;
+            }
+        }
+        self.scroll_top_rect = None;
+    }
+
     pub fn set_status_action(&mut self, client_w: i32, d: &DpiMetrics, label: Option<&str>) {
         if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
             let pill_w = d.scale((lbl.chars().count() as i32 * 7 + 26).clamp(72, 180));
-            let pill_right = client_w - d.scale(48);
+            let pill_right = if let Some(ref st) = self.scroll_top_rect {
+                st.left - d.scale(6)
+            } else if let Some(ref dr) = self.status_view_details_rect {
+                dr.left - d.scale(8)
+            } else {
+                client_w - d.scale(48)
+            };
             let pill_left = pill_right - pill_w;
             if pill_left >= d.scale(140) {
                 let top = self.status_top + d.scale(3);
@@ -782,6 +883,21 @@ impl ChromeLayout {
         {
             return Some(ChromeTarget::StatusAction);
         }
+        if let Some(ref st) = self.scroll_top_rect
+            && pt_in_rect(x, y, st)
+        {
+            return Some(ChromeTarget::ScrollToTop);
+        }
+        if let Some(ref dr) = self.status_view_details_rect
+            && pt_in_rect(x, y, dr)
+        {
+            return Some(ChromeTarget::StatusViewDetails);
+        }
+        if let Some(ref tr) = self.status_view_thumbs_rect
+            && pt_in_rect(x, y, tr)
+        {
+            return Some(ChromeTarget::StatusViewThumbnails);
+        }
         if let Some(ref r) = self.filter_subfolders_rect
             && pt_in_rect(x, y, r)
         {
@@ -838,6 +954,13 @@ impl ChromeLayout {
             ChromeTarget::CmdView => Some(Command::OpenViewMenu),
             ChromeTarget::CmdMore => Some(Command::OpenMoreMenu),
             ChromeTarget::CmdUpdate => Some(Command::InstallUpdate),
+            ChromeTarget::ScrollToTop => Some(Command::ScrollToTop),
+            ChromeTarget::StatusViewDetails => {
+                Some(Command::SetFolderView(FolderViewMode::Detailed))
+            }
+            ChromeTarget::StatusViewThumbnails => {
+                Some(Command::SetFolderView(FolderViewMode::Thumbnails))
+            }
             _ => None,
         }
     }
@@ -994,7 +1117,9 @@ impl ChromeLayout {
                     };
                     let glyph = match tab.visible_location() {
                         Location::ThisPc => 0xE7F8,
+                        Location::RecycleBin => 0xE74D,
                         Location::FsPath(_) => 0xE770,
+                        Location::Archive { .. } => 0xE7B8,
                     };
                     draw_glyph(hdc, theme.font_icon, glyph, &ico_rc, p.focus);
                 }
@@ -1276,11 +1401,17 @@ impl ChromeLayout {
                 status_text.push_str("   |   ");
                 status_text.push_str(notice);
             }
-            let status_right = if let Some(ref sr) = self.status_action_rect {
-                (sr.left - d.scale(10)).min(client_w - d.scale(48))
+            let mut status_right = if let Some(ref dr) = self.status_view_details_rect {
+                dr.left - d.scale(8)
             } else {
                 client_w - d.scale(48)
             };
+            if let Some(ref sr) = self.status_action_rect {
+                status_right = status_right.min(sr.left - d.scale(10));
+            }
+            if let Some(ref st) = self.scroll_top_rect {
+                status_right = status_right.min(st.left - d.scale(10));
+            }
             SelectObject(hdc, HGDIOBJ(theme.font_secondary.0));
             SetTextColor(hdc, p.secondary);
             let mut strc = RECT {
@@ -1327,14 +1458,80 @@ impl ChromeLayout {
                 );
             }
 
-            // Right-hand Details indicator
-            let det_rc = RECT {
-                left: client_w - d.scale(40),
-                top: self.status_top,
-                right: client_w - d.scale(10),
-                bottom: client_h,
-            };
-            draw_glyph(hdc, theme.font_icon, 0xE8FD, &det_rc, p.focus);
+            if let Some(ref st) = self.scroll_top_rect {
+                let bg_brush = if hover_target == Some(&ChromeTarget::ScrollToTop) {
+                    theme.brush_update_hover
+                } else {
+                    theme.brush_update_bg
+                };
+                let old_brush = SelectObject(hdc, HGDIOBJ(bg_brush.0));
+                let old_pen = SelectObject(hdc, HGDIOBJ(theme.pen_update_border.0));
+                let rad = d.scale(5);
+                let _ = RoundRect(hdc, st.left, st.top, st.right, st.bottom, rad, rad);
+                let _ = SelectObject(hdc, old_brush);
+                let _ = SelectObject(hdc, old_pen);
+
+                let ico_rc = RECT {
+                    left: st.left + d.scale(6),
+                    top: st.top,
+                    right: st.left + d.scale(22),
+                    bottom: st.bottom,
+                };
+                draw_glyph(hdc, theme.font_icon_sm, 0xE74A, &ico_rc, p.focus);
+
+                SelectObject(hdc, HGDIOBJ(theme.font_semibold.0));
+                SetTextColor(hdc, p.text);
+                let mut trc = RECT {
+                    left: st.left + d.scale(22),
+                    top: st.top,
+                    right: st.right - d.scale(6),
+                    bottom: st.bottom,
+                };
+                let mut lw: Vec<u16> = "Top".encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut lw,
+                    &mut trc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+
+            // Right-hand Details / Thumbnails view toggles
+            for (rect_opt, target_kind, glyph, is_active) in [
+                (
+                    self.status_view_details_rect,
+                    ChromeTarget::StatusViewDetails,
+                    0xE8FDu16,
+                    self.active_view_mode == FolderViewMode::Detailed,
+                ),
+                (
+                    self.status_view_thumbs_rect,
+                    ChromeTarget::StatusViewThumbnails,
+                    0xEB9Fu16,
+                    self.active_view_mode == FolderViewMode::Thumbnails,
+                ),
+            ] {
+                if let Some(ref rc) = rect_opt {
+                    if is_active {
+                        let old_brush = SelectObject(hdc, HGDIOBJ(theme.brush_update_bg.0));
+                        let old_pen = SelectObject(hdc, HGDIOBJ(theme.pen_update_border.0));
+                        let rad = d.scale(4);
+                        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+                        let _ = SelectObject(hdc, old_brush);
+                        let _ = SelectObject(hdc, old_pen);
+                    } else if hover_target == Some(&target_kind) {
+                        FillRect(hdc, rc, theme.brush_sel);
+                    }
+                    let fg = if is_active {
+                        p.focus
+                    } else if hover_target == Some(&target_kind) {
+                        p.text
+                    } else {
+                        p.secondary
+                    };
+                    draw_glyph(hdc, theme.font_icon, glyph, rc, fg);
+                }
+            }
         }
     }
 }
@@ -1497,6 +1694,20 @@ fn pt_in_rect(x: i32, y: i32, r: &RECT) -> bool {
 }
 
 pub fn filter_cue_for_location(loc: &Location, subfolders: bool, regex: bool) -> String {
+    if matches!(loc, Location::RecycleBin) {
+        return if regex {
+            "Regex in Recycle Bin".to_string()
+        } else {
+            "Filter items in Recycle Bin".to_string()
+        };
+    }
+    if matches!(loc, Location::Archive { .. }) {
+        return if regex {
+            format!("Regex in {}", loc.title_name())
+        } else {
+            format!("Filter names in {}", loc.title_name())
+        };
+    }
     match (subfolders, regex) {
         (false, false) => format!("Filter names in {}", loc.title_name()),
         (true, false) => format!("Search subfolders in {}", loc.title_name()),
@@ -1508,7 +1719,12 @@ pub fn filter_cue_for_location(loc: &Location, subfolders: bool, regex: bool) ->
 pub fn middle_click_folder_location(loc: &Location, name: &[u16]) -> Location {
     match loc {
         Location::ThisPc => Location::FsPath(WidePath::from_slice(name)),
+        Location::RecycleBin => Location::RecycleBin,
         Location::FsPath(dir) => Location::FsPath(dir.join_child(name)),
+        Location::Archive { archive, inner } => Location::Archive {
+            archive: archive.clone(),
+            inner: crate::fs::archive::join_inner_path(inner, &String::from_utf16_lossy(name)),
+        },
     }
 }
 
@@ -1524,8 +1740,21 @@ mod tests {
             .collect();
         let elig = CommandEligibility::compute(&tabs[0], false, false);
         ChromeLayout::compute(
-            client_w, client_h, &d, &tabs, 0, &elig, false, false, "", false, false, false, false,
+            client_w,
+            client_h,
+            &d,
+            &tabs,
+            0,
+            &elig,
+            false,
+            false,
+            "",
+            false,
+            false,
+            false,
+            false,
             None,
+            FolderViewMode::Detailed,
         )
     }
 
@@ -1577,6 +1806,69 @@ mod tests {
         lay.set_status_action(1000, &d, None);
         assert_eq!(lay.status_action_rect, None);
         assert_eq!(lay.hit_test(cx, cy), None);
+    }
+
+    #[test]
+    fn scroll_top_pill_hit_tests_and_coexists_with_status_action() {
+        let d = DpiMetrics::from_dpi(96, false, false);
+        let mut lay = test_layout(1, 1000, 700);
+        assert_eq!(lay.scroll_top_rect, None);
+
+        lay.set_scroll_top(1000, &d, true);
+        let st = lay.scroll_top_rect.expect("scroll top rect");
+        let st_cx = (st.left + st.right) / 2;
+        let st_cy = (st.top + st.bottom) / 2;
+        assert_eq!(lay.hit_test(st_cx, st_cy), Some(ChromeTarget::ScrollToTop));
+        assert_eq!(
+            ChromeLayout::target_command(&ChromeTarget::ScrollToTop),
+            Some(Command::ScrollToTop)
+        );
+
+        lay.set_status_action(1000, &d, Some("Show files"));
+        let sr = lay.status_action_rect.expect("status action rect");
+        assert!(sr.right < st.left);
+        assert_eq!(
+            lay.hit_test((sr.left + sr.right) / 2, (sr.top + sr.bottom) / 2),
+            Some(ChromeTarget::StatusAction)
+        );
+        assert_eq!(lay.hit_test(st_cx, st_cy), Some(ChromeTarget::ScrollToTop));
+
+        lay.set_scroll_top(1000, &d, false);
+        assert_eq!(lay.scroll_top_rect, None);
+        assert_eq!(lay.hit_test(st_cx, st_cy), None);
+    }
+
+    #[test]
+    fn status_view_toggles_hit_test_and_coexist_with_pills() {
+        let d = DpiMetrics::from_dpi(96, false, false);
+        let mut lay = test_layout(1, 1000, 700);
+        let dr = lay.status_view_details_rect.expect("details rect");
+        let tr = lay.status_view_thumbs_rect.expect("thumbs rect");
+        assert!(dr.right < tr.left);
+
+        assert_eq!(
+            lay.hit_test((dr.left + dr.right) / 2, (dr.top + dr.bottom) / 2),
+            Some(ChromeTarget::StatusViewDetails)
+        );
+        assert_eq!(
+            lay.hit_test((tr.left + tr.right) / 2, (tr.top + tr.bottom) / 2),
+            Some(ChromeTarget::StatusViewThumbnails)
+        );
+        assert_eq!(
+            ChromeLayout::target_command(&ChromeTarget::StatusViewDetails),
+            Some(Command::SetFolderView(FolderViewMode::Detailed))
+        );
+        assert_eq!(
+            ChromeLayout::target_command(&ChromeTarget::StatusViewThumbnails),
+            Some(Command::SetFolderView(FolderViewMode::Thumbnails))
+        );
+
+        lay.set_scroll_top(1000, &d, true);
+        lay.set_status_action(1000, &d, Some("Show files"));
+        let st = lay.scroll_top_rect.expect("scroll top rect");
+        let sr = lay.status_action_rect.expect("status action rect");
+        assert!(sr.right < st.left);
+        assert!(st.right < dr.left);
     }
 
     #[test]

@@ -471,6 +471,7 @@ pub fn drives_to_raw_batch(drives: &[DriveInfo]) -> RawBatch {
     let mut batch = RawBatch {
         name_arena: Vec::new(),
         entries: Vec::with_capacity(drives.len()),
+        recycle_meta: None,
     };
     for d in drives {
         let u = d.root.as_slice();

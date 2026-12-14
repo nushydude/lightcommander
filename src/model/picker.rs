@@ -25,7 +25,13 @@ pub struct PickerCandidate {
 fn location_dedup_key(loc: &Location) -> String {
     match loc {
         Location::ThisPc => "<this_pc>".to_string(),
+        Location::RecycleBin => "<recycle_bin>".to_string(),
         Location::FsPath(wp) => wp.to_string_lossy().to_lowercase(),
+        Location::Archive { archive, inner } => format!(
+            "<archive>::{}::{}",
+            archive.to_string_lossy().to_lowercase(),
+            inner.to_lowercase()
+        ),
     }
 }
 

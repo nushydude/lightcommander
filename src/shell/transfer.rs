@@ -274,7 +274,7 @@ impl TransferControl {
             })
     }
 
-    fn update_state(&self, f: impl FnOnce(&mut TransferSnapshot)) {
+    pub(crate) fn update_state(&self, f: impl FnOnce(&mut TransferSnapshot)) {
         if let Ok(mut g) = self.state_mu.lock() {
             f(&mut g);
         }

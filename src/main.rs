@@ -108,9 +108,11 @@ fn main() {
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
                 let focus = GetFocus();
                 let root = GetAncestor(msg.hwnd, GA_ROOT);
-                if root == window.hwnd()
-                    && window.handle_global_keydown((msg.wParam.0 & 0xFFFF) as u16, focus)
-                {
+                let vk = (msg.wParam.0 & 0xFFFF) as u16;
+                if root == window.hwnd() && window.handle_global_keydown(vk, focus) {
+                    continue;
+                }
+                if window.handle_quicklook_keydown(root, msg.hwnd, vk) {
                     continue;
                 }
             }
@@ -363,22 +365,28 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
             }
         }
     } else if let Some(pos) = positional {
-        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        let wp = resolve_cli_path(&pos, &cwd).map_err(|e| e.user_message().to_string())?;
-        let ext = wp.to_extended_wide_z();
-        let attrs = unsafe {
-            windows::Win32::Storage::FileSystem::GetFileAttributesW(windows::core::PCWSTR(
-                ext.as_ptr(),
-            ))
-        };
-        if attrs != windows::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES
-            && (attrs & 0x10) == 0
-            && let Some(parent) = wp.parent()
-        {
-            select_entry = Some(EntryKey::from_slice(wp.file_name_u16()));
-            initial_location = Some(Location::FsPath(parent));
+        if pos.eq_ignore_ascii_case("Recycle Bin") {
+            initial_location = Some(Location::RecycleBin);
+        } else if pos.eq_ignore_ascii_case("This PC") {
+            initial_location = Some(Location::ThisPc);
         } else {
-            initial_location = Some(Location::FsPath(wp));
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let wp = resolve_cli_path(&pos, &cwd).map_err(|e| e.user_message().to_string())?;
+            let ext = wp.to_extended_wide_z();
+            let attrs = unsafe {
+                windows::Win32::Storage::FileSystem::GetFileAttributesW(windows::core::PCWSTR(
+                    ext.as_ptr(),
+                ))
+            };
+            if attrs != windows::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES
+                && (attrs & 0x10) == 0
+                && let Some(parent) = wp.parent()
+            {
+                select_entry = Some(EntryKey::from_slice(wp.file_name_u16()));
+                initial_location = Some(Location::FsPath(parent));
+            } else {
+                initial_location = Some(Location::FsPath(wp));
+            }
         }
     }
 
