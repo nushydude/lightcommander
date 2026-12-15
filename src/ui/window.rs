@@ -3,7 +3,8 @@ use crate::fs::archive::{
     is_archive_path, join_inner_path, unique_archive_destination, unique_extract_subfolder,
 };
 use crate::fs::drives::{
-    DriveInfo, KnownFolderSeed, default_startup_downloads, default_user_profile, eject_allowed,
+    DRIVE_SPACE_CACHE_TTL, DriveInfo, KnownFolderSeed, default_startup_downloads,
+    default_user_profile, drive_space_cache_expired, eject_allowed, invalidate_drive_space_cache,
     merge_drive_lists, query_default_pinned_folders, same_drive_letter,
 };
 use crate::fs::enum_dir::ReadEvent;
@@ -187,6 +188,7 @@ const IDT_BENCH_EXIT: usize = 4;
 const IDT_DEFER_INIT: usize = 5;
 const IDT_TRANSFER_SHOW: usize = 6;
 const IDT_CLICK_RENAME: usize = 7;
+const IDT_DRIVE_SPACE_REFRESH: usize = 8;
 
 const IDM_BASE_ELIDED: u32 = 10_000;
 const IDM_BASE_TAB: u32 = 11_000;
@@ -623,6 +625,7 @@ struct WindowInner {
     deferred_ui: Option<DeferredUiAction>,
     pending_sync: PendingWinSync,
     drives: Vec<DriveInfo>,
+    drive_space_timer_armed: bool,
     shell_integrations: bool,
     pending_unpin_paths: Vec<WidePath>,
     jump_list_posted: bool,
@@ -876,6 +879,7 @@ impl AppWindow {
             deferred_ui: None,
             pending_sync: PendingWinSync::default(),
             drives: Vec::new(),
+            drive_space_timer_armed: false,
             shell_integrations: opts.shell_integrations,
             pending_unpin_paths: Vec::new(),
             jump_list_posted: false,
@@ -2091,6 +2095,9 @@ impl WindowInner {
             }
         }
 
+        if matches!(target, Location::ThisPc) {
+            self.maybe_refresh_drives(false);
+        }
         let fake = if self.fake_target.as_ref() == Some(&target) {
             self.fake_mode.clone()
         } else {
@@ -2224,6 +2231,28 @@ impl WindowInner {
         }
         if !had_drives || new_jump != old_jump {
             self.schedule_jump_list(true);
+        }
+    }
+
+    fn maybe_refresh_drives(&mut self, force: bool) {
+        if force || drive_space_cache_expired(&self.drives, Instant::now(), DRIVE_SPACE_CACHE_TTL) {
+            self.jobs.request_drives_discovery(force);
+        }
+    }
+
+    fn sync_drive_space_refresh_timer(&mut self) {
+        let want = self.window_active && self.this_pc_intended_visible;
+        if want && !self.drive_space_timer_armed {
+            let interval_ms = DRIVE_SPACE_CACHE_TTL.as_millis().min(u32::MAX as u128) as u32;
+            unsafe {
+                SetTimer(Some(self.hwnd), IDT_DRIVE_SPACE_REFRESH, interval_ms, None);
+            }
+            self.drive_space_timer_armed = true;
+        } else if !want && self.drive_space_timer_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDT_DRIVE_SPACE_REFRESH);
+            }
+            self.drive_space_timer_armed = false;
         }
     }
 
@@ -2377,7 +2406,7 @@ impl WindowInner {
         } else {
             let letter = crate::fs::drives::drive_letter(root).unwrap_or('?');
             self.status_banner_notice = Some(format!("Ejected {letter}:"));
-            self.jobs.spawn_drives_discovery();
+            self.jobs.request_drives_discovery(true);
             if matches!(self.active_tab().visible_location(), Location::ThisPc) {
                 let active = self.active_tab;
                 self.start_in_place_refresh(active, true);
@@ -3600,6 +3629,7 @@ impl WindowInner {
         let was_lv = self.list_view_intended_visible;
         self.list_view_intended_visible = !show_overlay && !show_this_pc;
         self.this_pc_intended_visible = show_this_pc;
+        self.sync_drive_space_refresh_timer();
         self.pending_sync.lv_visible = Some(self.list_view_intended_visible);
         self.pending_sync.this_pc_visible = Some(show_this_pc);
 
@@ -3735,6 +3765,9 @@ impl WindowInner {
             _ => self.active_list_hwnd(),
         };
         self.pending_sync.focus_target = Some(target_focus);
+        if matches!(self.tabs[new_idx].visible_location(), Location::ThisPc) {
+            self.maybe_refresh_drives(false);
+        }
     }
 
     fn switch_to_tab(&mut self, new_idx: usize) {
@@ -3890,6 +3923,9 @@ impl WindowInner {
                 }
             }
             Command::Refresh => {
+                if matches!(self.active_tab().visible_location(), Location::ThisPc) {
+                    self.maybe_refresh_drives(true);
+                }
                 self.start_in_place_refresh(self.active_tab, false);
             }
             Command::CancelPending => {
@@ -5120,6 +5156,27 @@ impl WindowInner {
                 self.status_banner_notice = Some("Emptied Recycle Bin.".to_string());
                 self.last_transfer_reveal = None;
                 self.status_action_label = None;
+            }
+
+            if ok > 0
+                && matches!(
+                    res.verb,
+                    WriteVerb::Copy
+                        | WriteVerb::Move
+                        | WriteVerb::PermanentDelete
+                        | WriteVerb::Recycle
+                        | WriteVerb::RestoreRecycle
+                        | WriteVerb::DeleteFromRecycle
+                        | WriteVerb::EmptyRecycleBin
+                        | WriteVerb::CompressZip
+                        | WriteVerb::Compress7z
+                        | WriteVerb::ExtractArchive
+                )
+            {
+                invalidate_drive_space_cache(&mut self.drives);
+                if matches!(self.active_tab().visible_location(), Location::ThisPc) {
+                    self.maybe_refresh_drives(true);
+                }
             }
 
             for loc in &res.affected_locations {
@@ -9870,10 +9927,14 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     inner.cancel_pending_click_rename();
                 }
                 inner.this_pc_view.set_window_active(active);
+                inner.sync_drive_space_refresh_timer();
                 inner.pending_sync.repaint_lv = true;
                 inner.pending_sync.repaint_main = true;
                 if active {
                     inner.schedule_jump_list(false);
+                    if matches!(inner.active_tab().visible_location(), Location::ThisPc) {
+                        inner.maybe_refresh_drives(false);
+                    }
                 }
             }
             flush_win_sync(&state);
@@ -10513,6 +10574,15 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 if should_begin {
                     drain_deferred_ui(&state);
                     flush_win_sync(&state);
+                }
+                return LRESULT(0);
+            } else if id == IDT_DRIVE_SPACE_REFRESH {
+                if let Ok(mut inner) = state.try_borrow_mut() {
+                    if inner.window_active && inner.this_pc_intended_visible {
+                        inner.maybe_refresh_drives(false);
+                    } else {
+                        inner.sync_drive_space_refresh_timer();
+                    }
                 }
                 return LRESULT(0);
             }

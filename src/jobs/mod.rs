@@ -402,6 +402,52 @@ impl Drop for WorkerGuard {
     }
 }
 
+#[derive(Default, Debug)]
+struct DrivesProbeState {
+    running: bool,
+    rerun_requested: bool,
+}
+
+impl DrivesProbeState {
+    fn begin(&mut self, force_rerun: bool) -> bool {
+        if self.running {
+            if force_rerun {
+                self.rerun_requested = true;
+            }
+            return false;
+        }
+        self.running = true;
+        self.rerun_requested = false;
+        true
+    }
+
+    fn finish_pass(&mut self, shutdown: bool) -> bool {
+        if !shutdown && self.rerun_requested {
+            self.rerun_requested = false;
+            return true;
+        }
+        self.running = false;
+        self.rerun_requested = false;
+        false
+    }
+}
+
+struct DrivesProbeGuard {
+    state: Arc<Mutex<DrivesProbeState>>,
+    completed: bool,
+}
+
+impl Drop for DrivesProbeGuard {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Ok(mut g) = self.state.lock()
+        {
+            g.running = false;
+            g.rerun_requested = false;
+        }
+    }
+}
+
 pub struct JobRuntime {
     shutdown: Arc<AtomicBool>,
     ui_hwnd: Arc<AtomicU64>,
@@ -424,6 +470,7 @@ pub struct JobRuntime {
     sticky_unavailable_paths: Arc<Mutex<Vec<WidePath>>>,
     active_workers: Arc<(Mutex<usize>, Condvar)>,
     pending_icon_keys: Mutex<HashMap<(String, u32), bool>>,
+    drives_probe_state: Arc<Mutex<DrivesProbeState>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -707,6 +754,7 @@ impl JobRuntime {
             sticky_unavailable_paths: Arc::new(Mutex::new(Vec::new())),
             active_workers,
             pending_icon_keys: Mutex::new(HashMap::new()),
+            drives_probe_state: Arc::new(Mutex::new(DrivesProbeState::default())),
             threads: Mutex::new(threads),
         })
     }
@@ -730,6 +778,27 @@ impl JobRuntime {
     }
 
     pub fn spawn_drives_discovery(&self) {
+        self.request_drives_discovery(false);
+    }
+
+    /// Probes drive labels, capacities, and USB bus status off the UI thread, coalescing concurrent callers.
+    pub fn request_drives_discovery(&self, force_rerun: bool) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut state) = self.drives_probe_state.lock() else {
+            return;
+        };
+        if !state.begin(force_rerun) {
+            return;
+        }
+        drop(state);
+
+        let probe_state = Arc::clone(&self.drives_probe_state);
+        let probe_guard = DrivesProbeGuard {
+            state: Arc::clone(&probe_state),
+            completed: false,
+        };
         let tx = self.ui_tx.clone();
         let hw = Arc::clone(&self.ui_hwnd);
         let wp = Arc::clone(&self.wake_pending);
@@ -738,37 +807,50 @@ impl JobRuntime {
         let _ = thread::Builder::new()
             .name("lc-drives".into())
             .spawn(move || {
+                let mut probe_guard = probe_guard;
                 let _wg = wg;
-                let mut drives = enumerate_drives();
-                let never_cancel = AtomicBool::new(false);
-                if !send_cancellable(
-                    &tx,
-                    JobEvent::DrivesLoaded(drives.clone()),
-                    &never_cancel,
-                    &sd,
-                ) {
-                    return;
-                }
-                wake_ui(&hw, &wp);
-                for index in 0..drives.len() {
+                'probe_loop: loop {
                     if sd.load(Ordering::Acquire) {
-                        return;
+                        break;
                     }
-                    let should_probe =
-                        should_probe_media(drives[index].drive_type, drives[index].letter());
-                    probe_drive_details(&mut drives[index]);
-                    if !should_probe {
-                        continue;
-                    }
+                    let mut drives = enumerate_drives();
+                    let never_cancel = AtomicBool::new(false);
                     if !send_cancellable(
                         &tx,
                         JobEvent::DrivesLoaded(drives.clone()),
                         &never_cancel,
                         &sd,
                     ) {
-                        return;
+                        break 'probe_loop;
                     }
                     wake_ui(&hw, &wp);
+                    for index in 0..drives.len() {
+                        if sd.load(Ordering::Acquire) {
+                            break 'probe_loop;
+                        }
+                        let should_probe =
+                            should_probe_media(drives[index].drive_type, drives[index].letter());
+                        probe_drive_details(&mut drives[index]);
+                        if !should_probe {
+                            continue;
+                        }
+                        if !send_cancellable(
+                            &tx,
+                            JobEvent::DrivesLoaded(drives.clone()),
+                            &never_cancel,
+                            &sd,
+                        ) {
+                            break 'probe_loop;
+                        }
+                        wake_ui(&hw, &wp);
+                    }
+                    let rerun = probe_state
+                        .lock()
+                        .is_ok_and(|mut g| g.finish_pass(sd.load(Ordering::Acquire)));
+                    if !rerun {
+                        probe_guard.completed = true;
+                        break;
+                    }
                 }
             });
     }
@@ -2207,5 +2289,37 @@ mod tests {
         rt.cancel_search(7);
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drives_probe_state_coalesces_concurrent_requests_and_honors_forced_rerun() {
+        let mut state = DrivesProbeState::default();
+        assert!(state.begin(false));
+        assert!(state.running);
+        assert!(!state.rerun_requested);
+
+        // Non-forced request while running coalesces without queuing another pass.
+        assert!(!state.begin(false));
+        assert!(!state.rerun_requested);
+
+        // Forced request while running queues one rerun pass after completion.
+        assert!(!state.begin(true));
+        assert!(state.rerun_requested);
+
+        assert!(state.finish_pass(false));
+        assert!(state.running);
+        assert!(!state.rerun_requested);
+
+        // No further rerun queued: transitions back to idle.
+        assert!(!state.finish_pass(false));
+        assert!(!state.running);
+        assert!(!state.rerun_requested);
+
+        // Shutdown suppresses queued reruns and clears state.
+        assert!(state.begin(false));
+        assert!(!state.begin(true));
+        assert!(!state.finish_pass(true));
+        assert!(!state.running);
+        assert!(!state.rerun_requested);
     }
 }

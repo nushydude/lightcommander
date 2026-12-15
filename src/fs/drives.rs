@@ -1,6 +1,7 @@
 use crate::model::entry::{EntryRecord, FILE_ATTR_DIRECTORY, RawBatch};
 use crate::model::location::WidePath;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::FileSystem::{
     BusTypeUsb, CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -25,6 +26,9 @@ pub const DRIVE_REMOTE: u32 = 4;
 pub const DRIVE_CDROM: u32 = 5;
 pub const DRIVE_RAMDISK: u32 = 6;
 
+/// How long probed free/total capacities remain fresh before a background refresh is needed.
+pub const DRIVE_SPACE_CACHE_TTL: Duration = Duration::from_secs(10);
+
 /// Drive catalog row. Capacity and bus probes stay off the UI thread.
 #[derive(Clone, Debug)]
 pub struct DriveInfo {
@@ -37,6 +41,7 @@ pub struct DriveInfo {
     pub is_system: bool,
     pub probed_label: bool,
     pub probed_space: bool,
+    pub probed_space_at: Option<Instant>,
     pub probed_bus: bool,
 }
 
@@ -291,6 +296,7 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
             is_system,
             probed_label,
             probed_space: false,
+            probed_space_at: None,
             probed_bus: false,
         });
     }
@@ -322,6 +328,7 @@ pub fn probe_drive_details(info: &mut DriveInfo) {
             info.total_bytes = Some(total);
         }
         info.probed_space = true;
+        info.probed_space_at = Some(Instant::now());
     }
     if !info.probed_bus {
         info.ejectable = if info.is_system {
@@ -360,6 +367,7 @@ fn merge_drive(prev: &DriveInfo, inc: &DriveInfo) -> DriveInfo {
         out.free_bytes = prev.free_bytes;
         out.total_bytes = prev.total_bytes;
         out.probed_space = true;
+        out.probed_space_at = prev.probed_space_at;
     }
     if same_kind && !inc.probed_bus && prev.probed_bus {
         out.ejectable = prev.ejectable;
@@ -371,6 +379,27 @@ fn merge_drive(prev: &DriveInfo, inc: &DriveInfo) -> DriveInfo {
         out.ejectable = false;
     }
     out
+}
+
+/// Returns true when the drive catalog is empty or any probeable drive's capacity cache has expired.
+pub fn drive_space_cache_expired(drives: &[DriveInfo], now: Instant, ttl: Duration) -> bool {
+    if drives.is_empty() {
+        return true;
+    }
+    drives
+        .iter()
+        .filter(|d| should_probe_media(d.drive_type, d.letter()))
+        .any(|d| {
+            d.probed_space_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= ttl)
+        })
+}
+
+/// Marks cached capacities stale so the next check re-probes without blanking existing bars.
+pub fn invalidate_drive_space_cache(drives: &mut [DriveInfo]) {
+    for drive in drives {
+        drive.probed_space_at = None;
+    }
 }
 
 fn read_volume_label(root: &WidePath) -> String {
@@ -523,6 +552,7 @@ mod tests {
             is_system,
             probed_label: !volume.is_empty(),
             probed_space,
+            probed_space_at: probed_space.then(Instant::now),
             probed_bus: ejectable || is_system,
         }
     }
@@ -673,8 +703,96 @@ mod tests {
         let mut probed = found;
         probe_drive_details(&mut probed);
         assert!(probed.probed_space);
+        assert!(probed.probed_space_at.is_some());
         assert!(probed.total_bytes.unwrap_or(0) > 0);
         assert!(!probed.ejectable);
         assert!(!eject_allowed(&probed));
+    }
+
+    #[test]
+    fn drive_space_cache_expires_after_ttl_and_skips_unprobeable_drives() {
+        let base = Instant::now();
+        assert!(drive_space_cache_expired(&[], base, DRIVE_SPACE_CACHE_TTL));
+
+        let mut c = drive(
+            'C',
+            DRIVE_FIXED,
+            "OS",
+            Some(50),
+            Some(100),
+            true,
+            false,
+            true,
+        );
+        c.probed_space_at = Some(base);
+        let mut net = drive('Z', DRIVE_REMOTE, "NAS", None, None, true, false, false);
+        net.probed_space_at = None;
+        let mut cd = drive('D', DRIVE_CDROM, "", None, None, true, false, false);
+        cd.probed_space_at = None;
+        let mut floppy = drive('A', DRIVE_REMOVABLE, "", None, None, true, false, false);
+        floppy.probed_space_at = None;
+
+        let mut drives = vec![c, net, cd, floppy];
+        assert!(!drive_space_cache_expired(
+            &drives,
+            base + Duration::from_secs(9),
+            DRIVE_SPACE_CACHE_TTL
+        ));
+        assert!(drive_space_cache_expired(
+            &drives,
+            base + DRIVE_SPACE_CACHE_TTL,
+            DRIVE_SPACE_CACHE_TTL
+        ));
+
+        invalidate_drive_space_cache(&mut drives);
+        assert_eq!(drives[0].free_bytes, Some(50));
+        assert_eq!(drives[0].total_bytes, Some(100));
+        assert!(drive_space_cache_expired(
+            &drives,
+            base,
+            DRIVE_SPACE_CACHE_TTL
+        ));
+    }
+
+    #[test]
+    fn merge_preserves_probed_space_timestamp_on_fast_rescan_and_updates_on_fresh_probe() {
+        let probed_at = Instant::now();
+        let mut prev = drive(
+            'C',
+            DRIVE_FIXED,
+            "OS",
+            Some(500),
+            Some(1000),
+            true,
+            false,
+            true,
+        );
+        prev.probed_space_at = Some(probed_at);
+
+        let mut fast = drive('C', DRIVE_FIXED, "OS", None, None, false, false, true);
+        fast.probed_space_at = None;
+
+        let after_fast = merge_drive_lists(&[prev], &[fast]);
+        assert_eq!(after_fast[0].free_bytes, Some(500));
+        assert_eq!(after_fast[0].total_bytes, Some(1000));
+        assert_eq!(after_fast[0].probed_space_at, Some(probed_at));
+
+        let fresh_at = probed_at + Duration::from_secs(20);
+        let mut fresh = drive(
+            'C',
+            DRIVE_FIXED,
+            "OS",
+            Some(420),
+            Some(1000),
+            true,
+            false,
+            true,
+        );
+        fresh.probed_space_at = Some(fresh_at);
+
+        let after_fresh = merge_drive_lists(&after_fast, &[fresh]);
+        assert_eq!(after_fresh[0].free_bytes, Some(420));
+        assert_eq!(after_fresh[0].total_bytes, Some(1000));
+        assert_eq!(after_fresh[0].probed_space_at, Some(fresh_at));
     }
 }
