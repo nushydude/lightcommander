@@ -1,0 +1,257 @@
+{
+  "schemaVersion": 1,
+  "areas": {
+    "app": {
+      "entryPoints": [
+        "src/main.rs",
+        "src/settings.rs",
+        "src/update.rs",
+        "src/metrics.rs",
+        "build.rs"
+      ],
+      "canonicalDocs": [
+        "README.md",
+        "ARCHITECTURE.md"
+      ],
+      "tests": [
+        "src/settings.rs",
+        "src/update.rs"
+      ],
+      "generated": [
+        "target/"
+      ],
+      "verify": [
+        "cargo test --locked --bin lightcommander settings:: -- --test-threads=1",
+        "cargo test --locked --bin lightcommander update:: -- --test-threads=1"
+      ]
+    },
+    "bench": {
+      "entryPoints": [
+        "crates/lc-bench/src/main.rs",
+        "crates/lc-bench/Cargo.toml"
+      ],
+      "canonicalDocs": [
+        "README.md",
+        "ARCHITECTURE.md"
+      ],
+      "tests": [
+        "crates/lc-bench/src/main.rs"
+      ],
+      "generated": [
+        "target/",
+        "reports/"
+      ],
+      "verify": [
+        "cargo test --locked -p lc-bench -- --test-threads=1"
+      ]
+    },
+    "docs": {
+      "entryPoints": [
+        "BACKLOG.md",
+        "AGENTS.md",
+        "README.md",
+        "ARCHITECTURE.md"
+      ],
+      "canonicalDocs": [
+        "AGENTS.md",
+        "BACKLOG.md",
+        "ARCHITECTURE.md",
+        "docs/agent-context.json"
+      ],
+      "tests": [
+        "test/backlog.test.js",
+        "test/agent-context.test.js"
+      ],
+      "generated": [],
+      "verify": [
+        "node scripts/backlog.js check",
+        "node --test test/backlog.test.js"
+      ]
+    },
+    "fs": {
+      "entryPoints": [
+        "src/fs/mod.rs",
+        "src/fs/enum_dir.rs",
+        "src/fs/drives.rs",
+        "src/fs/eject.rs",
+        "src/fs/watcher.rs",
+        "src/fs/thumbs.rs",
+        "src/fs/tree_loader.rs",
+        "src/fs/search_dir.rs",
+        "src/fs/archive.rs",
+        "src/fs/recycle_bin.rs",
+        "src/jobs/mod.rs"
+      ],
+      "canonicalDocs": [
+        "ARCHITECTURE.md",
+        "README.md"
+      ],
+      "tests": [
+        "src/fs/*.rs",
+        "src/jobs/mod.rs"
+      ],
+      "generated": [
+        "target/"
+      ],
+      "verify": [
+        "cargo test --locked --bin lightcommander fs:: -- --test-threads=1",
+        "cargo test --locked --bin lightcommander jobs:: -- --test-threads=1"
+      ]
+    },
+    "model": {
+      "entryPoints": [
+        "src/model/mod.rs",
+        "src/model/entry.rs",
+        "src/model/tab.rs",
+        "src/model/sort.rs",
+        "src/model/filter.rs",
+        "src/model/location.rs",
+        "src/model/commands.rs",
+        "src/model/picker.rs",
+        "src/model/undo.rs"
+      ],
+      "canonicalDocs": [
+        "ARCHITECTURE.md"
+      ],
+      "tests": [
+        "src/model/*.rs"
+      ],
+      "generated": [
+        "target/"
+      ],
+      "verify": [
+        "cargo test --locked --bin lightcommander model:: -- --test-threads=1"
+      ]
+    },
+    "quicklook": {
+      "entryPoints": [
+        "src/ui/quicklook.rs",
+        "src/ui/quicklook_media.rs",
+        "src/ui/quicklook_render.rs"
+      ],
+      "canonicalDocs": [
+        "ARCHITECTURE.md",
+        "README.md"
+      ],
+      "tests": [
+        "src/ui/quicklook.rs",
+        "src/ui/quicklook_media.rs",
+        "src/ui/quicklook_render.rs"
+      ],
+      "generated": [
+        "target/"
+      ],
+      "verify": [
+        "cargo test --locked --bin lightcommander ui::quicklook -- --test-threads=1"
+      ]
+    },
+    "release": {
+      "entryPoints": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "scripts/bump-version.mjs",
+        "scripts/generate-release-notes.mjs",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "canonicalDocs": [
+        "README.md"
+      ],
+      "tests": [],
+      "generated": [
+        "dist/",
+        "target/release/"
+      ],
+      "verify": [
+        "node scripts/bump-version.mjs --check"
+      ]
+    },
+    "scripts": {
+      "entryPoints": [
+        "scripts/backlog.js",
+        "scripts/agent-context.ps1",
+        "scripts/bump-version.mjs",
+        "scripts/generate-release-notes.mjs",
+        "scripts/set-default-explorer.ps1",
+        "scripts/restore-default-explorer.ps1",
+        "scripts/capture-screenshots.py",
+        "scripts/generate-app-icon.py"
+      ],
+      "canonicalDocs": [
+        "AGENTS.md",
+        "BACKLOG.md"
+      ],
+      "tests": [
+        "test/backlog.test.js",
+        "test/agent-context.test.js"
+      ],
+      "generated": [],
+      "verify": [
+        "node --test test/backlog.test.js test/agent-context.test.js",
+        "node scripts/bump-version.mjs --check"
+      ]
+    },
+    "shell": {
+      "entryPoints": [
+        "src/shell/mod.rs",
+        "src/shell/file_ops.rs",
+        "src/shell/transfer.rs",
+        "src/shell/ops_sta.rs",
+        "src/shell/clipboard.rs",
+        "src/shell/dnd.rs",
+        "src/shell/columns.rs",
+        "src/shell/companions.rs",
+        "src/shell/default_explorer.rs",
+        "src/shell/everything.rs",
+        "src/shell/everything_ipc.rs",
+        "src/shell/jumplist.rs"
+      ],
+      "canonicalDocs": [
+        "ARCHITECTURE.md",
+        "README.md"
+      ],
+      "tests": [
+        "src/shell/*.rs"
+      ],
+      "generated": [
+        "target/"
+      ],
+      "verify": [
+        "cargo test --locked --bin lightcommander shell:: -- --test-threads=1"
+      ]
+    },
+    "ui": {
+      "entryPoints": [
+        "src/ui/window.rs",
+        "src/ui/chrome.rs",
+        "src/ui/listview.rs",
+        "src/ui/treeview.rs",
+        "src/ui/this_pc_view.rs",
+        "src/ui/theme.rs",
+        "src/ui/dpi.rs",
+        "src/ui/popup_menu.rs",
+        "src/ui/message_dialog.rs",
+        "src/ui/columns_dialog.rs",
+        "src/ui/picker_dialog.rs",
+        "src/ui/multi_rename_dialog.rs",
+        "src/ui/properties_dialog.rs",
+        "src/ui/transfer_dialog.rs",
+        "src/ui/default_explorer_dialog.rs",
+        "src/ui/update_dialog.rs"
+      ],
+      "canonicalDocs": [
+        "ARCHITECTURE.md",
+        "README.md"
+      ],
+      "tests": [
+        "src/ui/*.rs"
+      ],
+      "generated": [
+        "target/"
+      ],
+      "verify": [
+        "cargo test --locked --bin lightcommander ui:: -- --test-threads=1"
+      ]
+    }
+  }
+}
