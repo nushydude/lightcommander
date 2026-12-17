@@ -1,17 +1,59 @@
-# LightCommander
+﻿<div align="center">
 
-Portable, self-contained Windows 11 x64 native Win32 file browser written in Rust (`edition = "2024"`, `windows = "0.62"`). Designed for predictable low memory usage, sub-second large-folder usability, non-blocking I/O, first-class **LightPad** and **LightFrame** integration, and native self-updating without relying on Windows File Explorer.
+# ⚡ LightCommander
+
+**The blazing-fast, tabbed file browser for Windows 11 — one tiny portable `.exe`, zero installer, zero bloat.**
+
+[![Latest release](https://img.shields.io/github/v/release/nushydude/lightcommander?style=for-the-badge&color=2ea043)](https://github.com/nushydude/lightcommander/releases/latest)
+![Platform](https://img.shields.io/badge/Windows%2011-x64-0078D4?style=for-the-badge&logo=windows11&logoColor=white)
+![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-DEA584?style=for-the-badge&logo=rust&logoColor=black)
+[![License](https://img.shields.io/github/license/nushydude/lightcommander?style=for-the-badge)](LICENSE)
+
+[**⬇️ Download the latest release**](https://github.com/nushydude/lightcommander/releases/latest)
+
+<img src="docs/screenshots/dark-mode.png" alt="LightCommander in dark mode" width="860">
+
+</div>
+
+## Why LightCommander?
+
+Windows File Explorer is everywhere, but it can feel slow, heavy, and cluttered. LightCommander is a native Win32 file browser written in Rust that stays fast and gets out of your way.
+
+- 🚀 **Instant** — huge folders feel usable in under a second, and the UI never freezes on disk I/O.
+- 🪶 **Featherweight & portable** — a single ~5 MB executable. Drop it in any folder and run. No installer, no runtime.
+- 🗂️ **Tabs done right** — drag to reorder, reopen closed tabs, duplicate, middle-click to close.
+- ⌨️ **Keyboard-first** — `Ctrl+K` Instant Folder Picker jumps anywhere in a keystroke.
+- 🛡️ **Safe by design** — Recycle Bin by default, atomic replace, and no silent permanent deletes.
+- 🔄 **Self-updating** — SHA-256 verified in-place updates with Stable and Preview channels.
+- 🌗 **Light & dark themes** — a clean, native Windows 11 look, with Per-Monitor V2 DPI support.
+- 🧩 **Plays well with friends** — opens text in **LightPad**, images in **LightFrame**, and searches with **Everything**.
 
 ## Screenshots
 
-### Light Mode
+| Light mode | Dark mode |
+|:---:|:---:|
+| ![LightCommander Light Mode](docs/screenshots/light-mode.png) | ![LightCommander Dark Mode](docs/screenshots/dark-mode.png) |
 
-![LightCommander Light Mode](docs/screenshots/light-mode.png)
+## Quick Start
 
-### Dark Mode
+1. Grab `LightCommander.exe` from the [Releases page](https://github.com/nushydude/lightcommander/releases/latest).
+2. Put it anywhere and double-click it.
+3. Press `Ctrl+K` to jump to any folder, `Ctrl+T` for a new tab, and `Space` to Quick Look a file.
 
-![LightCommander Dark Mode](docs/screenshots/dark-mode.png)
+Want it to replace Explorer for folders? See [Default File Explorer](#default-file-explorer-per-user-reversible) — it is per-user and fully reversible.
 
+## Highlights
+
+| | |
+|---|---|
+| **Instant Folder Picker** | Rank open tabs, pins, recents and typed paths; `Ctrl+Enter` opens in a new tab. |
+| **Quick Look** | Preview images, PDFs, video and rendered documents without leaving the list. |
+| **Archives** | Browse and extract zip and 7z natively, with password support. |
+| **This PC** | A Windows 11-style drive tile grid with capacity bars and safe eject. |
+| **Native high-speed copy/move** | Live throughput, ETA, pause/resume and conflict resolution. |
+| **Views** | Details, List, Small icons and Thumbnails, remembered per folder. |
+
+> The sections below are the full technical reference. Screenshots show an earlier build; the UI continues to evolve.
 ## Download
 
 Download the latest portable Windows x64 executable from the [Releases page](https://github.com/nushydude/lightcommander/releases) and place it in any folder. No installer is required; LightCommander checks for updates automatically in the background and upgrades in place via SHA-256 verified WinHTTP downloads. Settings persist under `%LocalAppData%\LightCommander\settings.json` with `Local\LightCommander.SettingsLock` field-level merge, a 256 KiB cap (a larger file is left unchanged), and automatic `.corrupt` backup recovery.
