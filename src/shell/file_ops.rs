@@ -1629,7 +1629,12 @@ mod tests {
         let dir_lnk = create_shortcut_lnk(&dir_wp, &base_wp).unwrap();
         let file_lnk = create_shortcut_lnk(&file_wp, &base_wp).unwrap();
 
-        assert_eq!(resolve_shortcut_target_dir(&dir_lnk), Some(dir_wp));
+        let resolved =
+            resolve_shortcut_target_dir(&dir_lnk).expect("folder shortcut should resolve");
+        assert_eq!(
+            std::fs::canonicalize(resolved.to_string_lossy()).unwrap(),
+            std::fs::canonicalize(&sub_dir).unwrap()
+        );
         assert_eq!(resolve_shortcut_target_dir(&file_lnk), None);
         assert_eq!(resolve_shortcut_target_dir(&file_wp), None);
 
