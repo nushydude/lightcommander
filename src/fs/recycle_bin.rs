@@ -1,28 +1,40 @@
+use crate::fs::drives::{DRIVE_FIXED, DRIVE_REMOVABLE, system_drive_letter};
+use crate::metrics::{qpc_now, ticks_to_us};
 use crate::model::entry::{
     EntryRecord, FILE_ATTR_DIRECTORY, RawBatch, RecycleItemMeta, compute_ext_offset,
 };
 use crate::model::location::WidePath;
 use crate::shell::file_ops::strip_extended_prefix_string;
 use crate::shell::ops_sta::{ItemOutcome, ItemStatus};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{HWND, PROPERTYKEY, S_OK};
-use windows::Win32::Storage::FileSystem::GetFileAttributesW;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, PROPERTYKEY, S_OK};
+use windows::Win32::Security::{
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+    FindFirstFileExW, FindNextFileW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
+    OPEN_EXISTING, ReadFile, WIN32_FIND_DATAW,
+};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_NORMAL, CMINVOKECOMMANDINFOEX, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     FOLDERID_RecycleBinFolder, FileOperation, IContextMenu, IEnumIDList, IFileOperation,
-    IShellFolder, IShellItem, IShellItem2, SEE_MASK_FLAG_NO_UI, SEE_MASK_UNICODE, SHBindToObject,
-    SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHCreateItemWithParent,
-    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW,
-    SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW, SIGDN_DESKTOPABSOLUTEPARSING,
-    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    IShellFolder, IShellItem, IShellItem2, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
+    SEE_MASK_UNICODE, SHBindToObject, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
+    SHCreateItemWithParent, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+    SHERB_NOSOUND, SHEmptyRecycleBinW, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 use windows::core::{GUID, PCSTR, PCWSTR, PWSTR, s, w};
@@ -176,6 +188,7 @@ fn read_companion_i_meta(recycle_path: &WidePath) -> Option<ParsedRecycleI> {
     parse_recycle_i_file(&bytes)
 }
 
+#[allow(dead_code)]
 pub fn query_recycle_bin_info() -> RecycleBinSummary {
     let _com = ComStaGuard::enter();
     let mut info = SHQUERYRBINFO {
@@ -191,6 +204,11 @@ pub fn query_recycle_bin_info() -> RecycleBinSummary {
     } else {
         RecycleBinSummary::default()
     }
+}
+
+#[allow(dead_code)]
+pub fn is_recycle_bin_empty() -> bool {
+    query_recycle_bin_info().item_count == 0
 }
 
 fn bind_recycle_bin_folder() -> Result<IShellFolder, String> {
@@ -233,11 +251,374 @@ unsafe fn item2_display_name(
     unsafe { take_pwstr_wide(pw) }
 }
 
-pub fn enumerate_recycle_bin_batch(cancel: &Arc<AtomicBool>) -> Result<RawBatch, String> {
+pub fn format_sid_parts(authority: [u8; 6], sub_authorities: &[u32]) -> String {
+    let auth_val = ((authority[0] as u64) << 40)
+        | ((authority[1] as u64) << 32)
+        | ((authority[2] as u64) << 24)
+        | ((authority[3] as u64) << 16)
+        | ((authority[4] as u64) << 8)
+        | (authority[5] as u64);
+    let mut out = format!("S-1-{auth_val}");
+    for sub in sub_authorities {
+        out.push('-');
+        out.push_str(&sub.to_string());
+    }
+    out
+}
+
+fn current_user_sid_string() -> Option<String> {
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+    let _token_guard = HandleGuard(token);
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed < std::mem::size_of::<TOKEN_USER>() as u32 || needed > 64 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut _),
+            needed,
+            &mut needed,
+        )
+    }
+    .ok()?;
+
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let psid = user.User.Sid;
+    if psid.0.is_null() {
+        return None;
+    }
+    let auth_ptr = unsafe { GetSidIdentifierAuthority(psid) };
+    let cnt_ptr = unsafe { GetSidSubAuthorityCount(psid) };
+    if auth_ptr.is_null() || cnt_ptr.is_null() {
+        return None;
+    }
+    let auth = unsafe { (*auth_ptr).Value };
+    let count = unsafe { *cnt_ptr } as u32;
+    let mut subs = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let sub_ptr = unsafe { GetSidSubAuthority(psid, idx) };
+        if sub_ptr.is_null() {
+            return None;
+        }
+        subs.push(unsafe { *sub_ptr });
+    }
+    Some(format_sid_parts(auth, &subs))
+}
+
+fn recycle_bin_candidate_drives() -> Vec<WidePath> {
+    let mask = unsafe { GetLogicalDrives() };
+    let sys_letter = system_drive_letter();
+    let mut sys_drives = Vec::new();
+    let mut fixed_drives = Vec::new();
+    let mut removable_drives = Vec::new();
+
+    for bit in 2..26u32 {
+        if (mask & (1 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root_str = format!("{letter}:\\");
+        let root = WidePath::from_str_lossless(&root_str);
+        let root_z = root.to_wide_z();
+        let dtype = unsafe { GetDriveTypeW(PCWSTR(root_z.as_ptr())) };
+        if sys_letter == Some(letter) && dtype == DRIVE_FIXED {
+            sys_drives.push(root);
+        } else if dtype == DRIVE_FIXED {
+            fixed_drives.push(root);
+        } else if dtype == DRIVE_REMOVABLE {
+            removable_drives.push(root);
+        }
+    }
+
+    sys_drives.extend(fixed_drives);
+    sys_drives.extend(removable_drives);
+    sys_drives
+}
+
+fn read_small_file_wide(path: &WidePath) -> Option<Vec<u8>> {
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    let wide = path.to_extended_wide_z();
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            None,
+        )
+    }
+    .ok()?;
+    let _guard = HandleGuard(h);
+
+    let mut out = Vec::with_capacity(640);
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut read = 0u32;
+        if unsafe { ReadFile(h, Some(&mut buf), Some(&mut read), None) }.is_err() {
+            return None;
+        }
+        if read == 0 {
+            break;
+        }
+        if out.len() + read as usize > 64 * 1024 {
+            return None;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+    }
+    Some(out)
+}
+
+fn lowercase_u16_key(units: &[u16]) -> Vec<u16> {
+    units
+        .iter()
+        .map(|&u| {
+            if u < 128 {
+                (u as u8 as char).to_ascii_lowercase() as u16
+            } else {
+                u
+            }
+        })
+        .collect()
+}
+
+fn find_data_file_name(data: &WIN32_FIND_DATAW) -> &[u16] {
+    let len = data
+        .cFileName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(data.cFileName.len());
+    &data.cFileName[..len]
+}
+
+const RECYCLE_FIRST_BATCH_MAX: usize = 64;
+const RECYCLE_FIRST_BATCH_US: u64 = 16_000;
+const RECYCLE_STREAM_BATCH_MAX: usize = 512;
+
+fn enumerate_single_recycle_dir_streaming<F>(
+    rb_dir: &WidePath,
+    cancel: &Arc<AtomicBool>,
+    first_batch: &mut bool,
+    total_emitted: &mut usize,
+    on_batch: &mut F,
+) -> bool
+where
+    F: FnMut(RawBatch) -> bool,
+{
+    struct FindGuard(HANDLE);
+    impl Drop for FindGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+
+    let mut pattern = rb_dir.to_extended_wide_z();
+    pattern.pop();
+    if pattern.last() != Some(&(b'\\' as u16)) {
+        pattern.push(b'\\' as u16);
+    }
+    pattern.push(b'*' as u16);
+    pattern.push(0);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    let Ok(handle) = (unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    }) else {
+        return true;
+    };
+    let _find_guard = FindGuard(handle);
+
+    let mut r_map: HashMap<Vec<u16>, (Vec<u16>, bool, u64)> = HashMap::new();
+    let mut i_list: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+    let dollar = b'$' as u16;
+    let i_lo = b'i' as u16;
+    let i_hi = b'I' as u16;
+    let r_lo = b'r' as u16;
+    let r_hi = b'R' as u16;
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let name = find_data_file_name(&data);
+        if name.len() >= 3 && name[0] == dollar {
+            let prefix = name[1];
+            if prefix == i_lo || prefix == i_hi {
+                i_list.push((lowercase_u16_key(&name[2..]), name.to_vec()));
+            } else if prefix == r_lo || prefix == r_hi {
+                let is_dir = (data.dwFileAttributes & FILE_ATTR_DIRECTORY) != 0;
+                let size = if is_dir {
+                    0
+                } else {
+                    ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+                };
+                r_map.insert(lowercase_u16_key(&name[2..]), (name.to_vec(), is_dir, size));
+            }
+        }
+        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+            break;
+        }
+    }
+
+    if i_list.is_empty() || r_map.is_empty() {
+        return true;
+    }
+
+    let mut batch_limit = if *first_batch {
+        RECYCLE_FIRST_BATCH_MAX
+    } else {
+        RECYCLE_STREAM_BATCH_MAX
+    };
+    let mut batch = RawBatch {
+        name_arena: Vec::with_capacity(batch_limit * 24),
+        entries: Vec::with_capacity(batch_limit),
+        created_ft: Vec::new(),
+        accessed_ft: Vec::new(),
+        recycle_meta: Some(Vec::with_capacity(batch_limit)),
+    };
+    let mut first_entry_qpc: Option<u64> = None;
+
+    for (key, i_name) in i_list {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some((r_exact, is_dir, r_size)) = r_map.get(&key) else {
+            continue;
+        };
+        let i_path = rb_dir.join_child(&i_name);
+        let Some(bytes) = read_small_file_wide(&i_path) else {
+            continue;
+        };
+        let Some(parsed) = parse_recycle_i_file(&bytes) else {
+            continue;
+        };
+        let fname = parsed.original_path.file_name_u16();
+        if fname.is_empty() {
+            continue;
+        }
+        let (Ok(off), Ok(len)) = (
+            u32::try_from(batch.name_arena.len()),
+            u16::try_from(fname.len()),
+        ) else {
+            continue;
+        };
+
+        if first_entry_qpc.is_none() {
+            first_entry_qpc = Some(qpc_now());
+        }
+        let is_dir = *is_dir;
+        let size = if is_dir {
+            0
+        } else if parsed.file_size > 0 {
+            parsed.file_size
+        } else {
+            *r_size
+        };
+        let original_dir = parsed
+            .original_path
+            .parent()
+            .unwrap_or_else(|| WidePath::from_str_lossless(""));
+
+        batch.name_arena.extend_from_slice(fname);
+        batch.entries.push(EntryRecord {
+            name_offset: off,
+            name_len: len,
+            ext_offset: compute_ext_offset(fname, is_dir),
+            attrs: if is_dir { FILE_ATTR_DIRECTORY } else { 0x20 },
+            reparse_tag: 0,
+            size,
+            modified_ft: parsed.deleted_ft,
+        });
+        if let Some(ref mut meta) = batch.recycle_meta {
+            meta.push(RecycleItemMeta {
+                recycle_path: rb_dir.join_child(r_exact),
+                original_dir,
+            });
+        }
+        *total_emitted += 1;
+
+        let time_flush = *first_batch
+            && first_entry_qpc.is_some_and(|t0| {
+                ticks_to_us(qpc_now().saturating_sub(t0)) >= RECYCLE_FIRST_BATCH_US
+            });
+        if batch.entries.len() >= batch_limit || time_flush {
+            let next_cap = if *total_emitted >= 2048 {
+                2048
+            } else {
+                RECYCLE_STREAM_BATCH_MAX
+            };
+            let to_send = std::mem::replace(
+                &mut batch,
+                RawBatch {
+                    name_arena: Vec::with_capacity(next_cap * 24),
+                    entries: Vec::with_capacity(next_cap),
+                    created_ft: Vec::new(),
+                    accessed_ft: Vec::new(),
+                    recycle_meta: Some(Vec::with_capacity(next_cap)),
+                },
+            );
+            if !on_batch(to_send) {
+                return false;
+            }
+            *first_batch = false;
+            batch_limit = next_cap;
+        }
+    }
+
+    if !batch.entries.is_empty() {
+        *first_batch = false;
+        if !on_batch(batch) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn enumerate_recycle_bin_shell_batch(cancel: &Arc<AtomicBool>) -> Result<RawBatch, String> {
     if cancel.load(Ordering::Acquire) {
         return Ok(RawBatch {
             name_arena: Vec::new(),
             entries: Vec::new(),
+            created_ft: Vec::new(),
+            accessed_ft: Vec::new(),
             recycle_meta: Some(Vec::new()),
         });
     }
@@ -254,6 +635,8 @@ pub fn enumerate_recycle_bin_batch(cancel: &Arc<AtomicBool>) -> Result<RawBatch,
         return Ok(RawBatch {
             name_arena: Vec::new(),
             entries: Vec::new(),
+            created_ft: Vec::new(),
+            accessed_ft: Vec::new(),
             recycle_meta: Some(Vec::new()),
         });
     };
@@ -261,6 +644,8 @@ pub fn enumerate_recycle_bin_batch(cancel: &Arc<AtomicBool>) -> Result<RawBatch,
     let mut batch = RawBatch {
         name_arena: Vec::new(),
         entries: Vec::new(),
+        created_ft: Vec::new(),
+        accessed_ft: Vec::new(),
         recycle_meta: Some(Vec::new()),
     };
 
@@ -372,17 +757,109 @@ pub fn enumerate_recycle_bin_batch(cancel: &Arc<AtomicBool>) -> Result<RawBatch,
     Ok(batch)
 }
 
+pub fn enumerate_recycle_bin_streaming<F>(
+    cancel: &Arc<AtomicBool>,
+    mut on_batch: F,
+) -> Result<usize, String>
+where
+    F: FnMut(RawBatch) -> bool,
+{
+    if cancel.load(Ordering::Acquire) {
+        return Ok(0);
+    }
+    if let Some(sid) = current_user_sid_string() {
+        let mut total = 0usize;
+        let mut first_batch = true;
+        let rb_name: Vec<u16> = "$Recycle.Bin".encode_utf16().collect();
+        let sid_u16: Vec<u16> = sid.encode_utf16().collect();
+        for drive_root in recycle_bin_candidate_drives() {
+            let rb_dir = drive_root.join_child(&rb_name).join_child(&sid_u16);
+            if !enumerate_single_recycle_dir_streaming(
+                &rb_dir,
+                cancel,
+                &mut first_batch,
+                &mut total,
+                &mut on_batch,
+            ) {
+                break;
+            }
+        }
+        return Ok(total);
+    }
+
+    let batch = enumerate_recycle_bin_shell_batch(cancel)?;
+    let total = batch.entries.len();
+    if total > 0 {
+        let _ = on_batch(batch);
+    }
+    Ok(total)
+}
+
+pub fn enumerate_recycle_bin_batch(cancel: &Arc<AtomicBool>) -> Result<RawBatch, String> {
+    let mut combined = RawBatch {
+        name_arena: Vec::new(),
+        entries: Vec::new(),
+        created_ft: Vec::new(),
+        accessed_ft: Vec::new(),
+        recycle_meta: Some(Vec::new()),
+    };
+    enumerate_recycle_bin_streaming(cancel, |batch| {
+        let base_off = combined.name_arena.len() as u32;
+        combined.name_arena.extend_from_slice(&batch.name_arena);
+        for mut rec in batch.entries {
+            rec.name_offset += base_off;
+            combined.entries.push(rec);
+        }
+        if let (Some(dst), Some(src)) = (&mut combined.recycle_meta, batch.recycle_meta) {
+            dst.extend(src);
+        }
+        true
+    })?;
+    Ok(combined)
+}
+
+fn try_parse_recycle_child_pidl(folder: &IShellFolder, target: &WidePath) -> Option<OwnedPidl> {
+    let clean = strip_extended_prefix_string(target);
+    let clean_z: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
+    let mut pidl_raw: *mut ITEMIDLIST = std::ptr::null_mut();
+    let hr = unsafe {
+        folder.ParseDisplayName(
+            HWND::default(),
+            None,
+            PCWSTR(clean_z.as_ptr()),
+            None,
+            &mut pidl_raw,
+            std::ptr::null_mut(),
+        )
+    };
+    if hr.is_ok() && !pidl_raw.is_null() {
+        Some(OwnedPidl(pidl_raw))
+    } else {
+        None
+    }
+}
+
 fn collect_matching_recycle_pidls(
     folder: &IShellFolder,
     targets: &[WidePath],
 ) -> Result<Vec<(WidePath, OwnedPidl)>, String> {
-    let want: HashSet<String> = targets
-        .iter()
-        .map(|p| strip_extended_prefix_string(p).to_ascii_lowercase())
-        .collect();
-    if want.is_empty() {
+    if targets.is_empty() {
         return Ok(Vec::new());
     }
+    let mut matched = Vec::with_capacity(targets.len());
+    let mut remaining: HashSet<String> = HashSet::new();
+    for t in targets {
+        let key = strip_extended_prefix_string(t).to_ascii_lowercase();
+        if let Some(pidl) = try_parse_recycle_child_pidl(folder, t) {
+            matched.push((t.clone(), pidl));
+        } else {
+            remaining.insert(key);
+        }
+    }
+    if remaining.is_empty() {
+        return Ok(matched);
+    }
+
     let mut enum_id: Option<IEnumIDList> = None;
     let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0) as u32;
     let hr = unsafe { folder.EnumObjects(HWND::default(), flags, &mut enum_id) };
@@ -390,10 +867,9 @@ fn collect_matching_recycle_pidls(
         return Err(format!("Failed to enumerate Recycle Bin: {}", hr.message()));
     }
     let Some(enum_id) = enum_id else {
-        return Ok(Vec::new());
+        return Ok(matched);
     };
 
-    let mut matched = Vec::new();
     loop {
         let mut pidl_raw: *mut ITEMIDLIST = std::ptr::null_mut();
         let mut fetched = 0u32;
@@ -414,8 +890,11 @@ fn collect_matching_recycle_pidls(
             continue;
         };
         let key = strip_extended_prefix_string(&rp).to_ascii_lowercase();
-        if want.contains(&key) {
+        if remaining.remove(&key) {
             matched.push((rp, guard));
+            if remaining.is_empty() {
+                break;
+            }
         }
     }
     Ok(matched)
@@ -428,13 +907,13 @@ fn path_exists_on_disk(path: &WidePath) -> bool {
 }
 
 pub fn restore_recycle_items_sta(
-    recycle_paths: &[WidePath],
+    input_paths: &[WidePath],
     owner: HWND,
     cancel: &Arc<AtomicBool>,
 ) -> (Vec<ItemOutcome>, Vec<WidePath>, Option<String>) {
     let _com = ComStaGuard::enter();
     if cancel.load(Ordering::Acquire) {
-        let outcomes = recycle_paths
+        let outcomes = input_paths
             .iter()
             .map(|p| ItemOutcome {
                 source: p.to_string_lossy(),
@@ -444,6 +923,74 @@ pub fn restore_recycle_items_sta(
             .collect();
         return (outcomes, Vec::new(), None);
     }
+
+    // Resolve any original paths (from Undo fallback when `$R...` path wasn't captured)
+    // on this STA thread rather than ever enumerating the Recycle Bin on the UI thread.
+    let mut recycle_paths: Vec<WidePath> = Vec::with_capacity(input_paths.len());
+    let mut unresolved_originals: Vec<String> = Vec::new();
+    for p in input_paths {
+        if read_companion_i_meta(p).is_some() {
+            recycle_paths.push(p.clone());
+        } else {
+            unresolved_originals.push(strip_extended_prefix_string(p).to_ascii_lowercase());
+        }
+    }
+    if !unresolved_originals.is_empty() {
+        match enumerate_recycle_bin_batch(cancel) {
+            Ok(batch) => {
+                if let Some(ref meta) = batch.recycle_meta {
+                    // For each requested original path, pick the most recently deleted match.
+                    for want_orig in &unresolved_originals {
+                        let mut best: Option<(u64, WidePath)> = None;
+                        for (i, m) in meta.iter().enumerate() {
+                            let e = &batch.entries[i];
+                            let name_slice = &batch.name_arena[e.name_offset as usize
+                                ..(e.name_offset as usize + e.name_len as usize)];
+                            let reconstructed = m.original_dir.join_child(name_slice);
+                            let key =
+                                strip_extended_prefix_string(&reconstructed).to_ascii_lowercase();
+                            if &key == want_orig {
+                                let ts = e.modified_ft;
+                                if best.as_ref().is_none_or(|(b_ts, _)| ts >= *b_ts) {
+                                    best = Some((ts, m.recycle_path.clone()));
+                                }
+                            }
+                        }
+                        if let Some((_, rp)) = best {
+                            recycle_paths.push(rp);
+                        }
+                    }
+                }
+            }
+            Err(msg) => {
+                let outcomes = input_paths
+                    .iter()
+                    .map(|p| ItemOutcome {
+                        source: p.to_string_lossy(),
+                        destination: None,
+                        status: ItemStatus::Failed(-1),
+                    })
+                    .collect();
+                return (outcomes, Vec::new(), Some(msg));
+            }
+        }
+    }
+    if recycle_paths.is_empty() {
+        let outcomes = input_paths
+            .iter()
+            .map(|p| ItemOutcome {
+                source: p.to_string_lossy(),
+                destination: None,
+                status: ItemStatus::Failed(-1),
+            })
+            .collect();
+        return (
+            outcomes,
+            Vec::new(),
+            Some("Deleted item(s) could not be found in the Recycle Bin.".to_string()),
+        );
+    }
+    let recycle_paths = recycle_paths.as_slice();
 
     let mut affected_dirs = Vec::new();
     let mut restored_destinations: Vec<Option<WidePath>> = Vec::with_capacity(recycle_paths.len());
@@ -678,6 +1225,88 @@ pub fn empty_recycle_bin_sta(owner: HWND) -> Result<(), String> {
     }
 }
 
+fn invoke_recycle_item_properties_on_pidls(
+    folder: &IShellFolder,
+    owner: HWND,
+    pidl_ptrs: &[*const ITEMIDLIST],
+) -> Result<(), String> {
+    let invoke_res: windows::core::Result<()> = (|| unsafe {
+        let ctx: IContextMenu = folder.GetUIObjectOf(owner, pidl_ptrs, None)?;
+        let hmenu = CreatePopupMenu()?;
+        let q_res = ctx.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL);
+        let res = if q_res.is_err() {
+            Err(windows::core::Error::from(q_res))
+        } else {
+            let mut fmask = SEE_MASK_UNICODE;
+            if owner.0.is_null() {
+                fmask |= SEE_MASK_FLAG_NO_UI;
+            }
+            let ici = CMINVOKECOMMANDINFOEX {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                fMask: fmask,
+                hwnd: owner,
+                lpVerb: PCSTR(s!("properties").as_ptr()),
+                lpVerbW: w!("properties"),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            ctx.InvokeCommand(&ici as *const _ as *const _)
+        };
+        let _ = DestroyMenu(hmenu);
+        res
+    })();
+    invoke_res.map_err(|e| {
+        format!(
+            "Failed to open Recycle Bin item properties: {}",
+            e.message()
+        )
+    })
+}
+
+/// Fast O(1) direct properties invocation via `IShellFolder::ParseDisplayName`.
+/// Never enumerates the Recycle Bin; returns `Err` if direct binding is unsupported.
+pub fn try_open_recycle_item_properties_direct(
+    owner: HWND,
+    meta: &RecycleItemMeta,
+) -> Result<(), String> {
+    let _com = ComStaGuard::enter();
+    let folder = bind_recycle_bin_folder()?;
+    let pidl = try_parse_recycle_child_pidl(&folder, &meta.recycle_path)
+        .ok_or_else(|| "Direct Recycle Bin PIDL lookup unavailable.".to_string())?;
+    let pidl_ptr = pidl.0 as *const ITEMIDLIST;
+    invoke_recycle_item_properties_on_pidls(&folder, owner, &[pidl_ptr])
+}
+
+pub fn open_recycle_item_properties_sta(owner: HWND, meta: &RecycleItemMeta) -> Result<(), String> {
+    let _com = ComStaGuard::enter();
+    let folder = bind_recycle_bin_folder()?;
+    let matched =
+        collect_matching_recycle_pidls(&folder, std::slice::from_ref(&meta.recycle_path))?;
+    if matched.is_empty() {
+        return Err("Selected item could not be found in the Recycle Bin.".to_string());
+    }
+    let pidl_ptrs: Vec<*const ITEMIDLIST> = matched.iter().map(|(_, p)| p.0 as *const _).collect();
+    invoke_recycle_item_properties_on_pidls(&folder, owner, &pidl_ptrs)
+}
+
+pub fn open_recycle_bin_properties(owner: HWND) -> Result<(), String> {
+    let _com = ComStaGuard::enter();
+    let pidl_rb = unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None) }
+        .map_err(|e| format!("Failed to locate Recycle Bin: {}", e.message()))?;
+    let _pidl_guard = OwnedPidl(pidl_rb);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd: owner,
+        lpVerb: w!("properties"),
+        lpIDList: pidl_rb as *mut _,
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut sei) }
+        .map_err(|e| format!("Failed to open Recycle Bin properties: {}", e.message()))
+}
+
 pub fn open_recycle_bin_in_explorer() -> Result<(), String> {
     std::process::Command::new("explorer.exe")
         .arg("shell:RecycleBinFolder")
@@ -737,6 +1366,89 @@ mod tests {
             parsed_v1.original_path.to_string_lossy(),
             r"D:\Data\old.csv"
         );
+    }
+
+    #[test]
+    fn formats_sid_and_streams_direct_recycle_dir_pairs() {
+        assert_eq!(
+            format_sid_parts([0, 0, 0, 0, 0, 5], &[21, 100, 200, 300, 1001]),
+            "S-1-5-21-100-200-300-1001"
+        );
+        let sid = current_user_sid_string().expect("current user sid");
+        assert!(sid.starts_with("S-1-"), "unexpected sid: {sid}");
+
+        let root = std::env::temp_dir().join(format!(
+            "lc-rb-direct-stream-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let make_v2 = |orig: &str, size: u64, ft: u64| -> Vec<u8> {
+            let orig_u16: Vec<u16> = orig.encode_utf16().chain(Some(0)).collect();
+            let mut v2 = Vec::new();
+            v2.extend_from_slice(&2u64.to_le_bytes());
+            v2.extend_from_slice(&size.to_le_bytes());
+            v2.extend_from_slice(&ft.to_le_bytes());
+            v2.extend_from_slice(&(orig_u16.len() as u32).to_le_bytes());
+            for u in &orig_u16 {
+                v2.extend_from_slice(&u.to_le_bytes());
+            }
+            v2
+        };
+
+        std::fs::write(
+            root.join("$IAAA111.txt"),
+            make_v2(r"C:\Temp\notes.txt", 123, 999),
+        )
+        .unwrap();
+        std::fs::write(root.join("$RAAA111.txt"), b"hello").unwrap();
+
+        std::fs::write(root.join("$IBBB222"), make_v2(r"C:\Temp\MyFolder", 0, 888)).unwrap();
+        std::fs::create_dir_all(root.join("$RBBB222")).unwrap();
+
+        // Orphaned $I without matching $R must be skipped.
+        std::fs::write(
+            root.join("$IORPHAN.log"),
+            make_v2(r"C:\Temp\ghost.log", 50, 777),
+        )
+        .unwrap();
+
+        let rb_wp = WidePath::from_os_str(root.as_os_str());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut first_batch = true;
+        let mut total = 0usize;
+        let mut names = Vec::new();
+        let mut is_dirs = Vec::new();
+        let mut recycle_paths = Vec::new();
+        let cont = enumerate_single_recycle_dir_streaming(
+            &rb_wp,
+            &cancel,
+            &mut first_batch,
+            &mut total,
+            &mut |batch| {
+                let meta = batch.recycle_meta.as_ref().unwrap();
+                for (i, rec) in batch.entries.iter().enumerate() {
+                    let s = rec.name_offset as usize;
+                    let e = s + rec.name_len as usize;
+                    names.push(String::from_utf16_lossy(&batch.name_arena[s..e]));
+                    is_dirs.push(rec.is_dir());
+                    recycle_paths.push(meta[i].recycle_path.to_string_lossy());
+                }
+                true
+            },
+        );
+        assert!(cont);
+        assert_eq!(total, 2);
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"notes.txt".to_string()));
+        assert!(names.contains(&"MyFolder".to_string()));
+        let folder_idx = names.iter().position(|n| n == "MyFolder").unwrap();
+        assert!(is_dirs[folder_idx]);
+        assert!(recycle_paths[folder_idx].ends_with("$RBBB222"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

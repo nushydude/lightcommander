@@ -20,18 +20,23 @@ use crate::shell::default_explorer::{
     try_handoff_to_existing_window, try_handoff_unpin,
 };
 use crate::ui::theme::ThemeKind;
-use crate::ui::window::{AppWindow, LaunchOptions, try_handle_listview_middle_click};
+use crate::ui::window::{
+    AppWindow, LaunchOptions, try_handle_ctrl_mousewheel, try_handle_listview_middle_click,
+    try_handle_treeview_middle_click,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Controls::{
-    ICC_LISTVIEW_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GA_ROOT, GetAncestor, GetMessageW, IsDialogMessageW, MSG, TranslateMessage,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONUP,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_SYSKEYDOWN,
+    WM_XBUTTONUP,
 };
 
 struct OleGuard;
@@ -65,7 +70,7 @@ fn main() {
 
     let icc = INITCOMMONCONTROLSEX {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES,
     };
     unsafe {
         let _ = InitCommonControlsEx(&icc);
@@ -100,7 +105,13 @@ fn main() {
                 window.note_listview_lbutton_dblclk(msg.hwnd);
             }
             if msg.message == WM_MBUTTONUP
-                && try_handle_listview_middle_click(&window, msg.hwnd, msg.lParam)
+                && (try_handle_listview_middle_click(&window, msg.hwnd, msg.lParam)
+                    || try_handle_treeview_middle_click(&window, msg.hwnd, msg.lParam))
+            {
+                continue;
+            }
+            if msg.message == WM_MOUSEWHEEL
+                && try_handle_ctrl_mousewheel(&window, msg.hwnd, msg.wParam)
             {
                 continue;
             }

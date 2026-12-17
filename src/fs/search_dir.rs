@@ -1,7 +1,7 @@
 use crate::fs::enum_dir::classify_win32_error;
 use crate::metrics::{qpc_now, ticks_to_us};
 use crate::model::entry::{
-    EntryRecord, FILE_ATTR_DIRECTORY, FILE_ATTR_HIDDEN, FILE_ATTR_SYSTEM, StorageLimits,
+    EntryRecord, FILE_ATTR_DIRECTORY, StorageLimits, is_entry_visible, is_name_surrogate_reparse,
 };
 use crate::model::location::WidePath;
 use std::collections::VecDeque;
@@ -29,6 +29,8 @@ pub struct FsSearchItem {
     pub reparse_tag: u32,
     pub size: u64,
     pub modified_ft: u64,
+    pub created_ft: u64,
+    pub accessed_ft: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -56,20 +58,23 @@ impl Drop for FindHandleGuard {
     }
 }
 
-/// Iteratively (BFS) search `root` and all visible, non-reparse subdirectories.
+/// Iteratively (BFS) search `root` and all visible, non-name-surrogate subdirectories.
 ///
+/// Cloud placeholder directories (`IO_REPARSE_TAG_CLOUD*`, e.g. OneDrive) are descended into,
+/// while symlinks/junctions/mount points (`IsReparseTagNameSurrogate`) are NEVER followed.
 /// Matches are streamed to `on_batch` in chunks so early results surface quickly.
 /// Returning `false` from `on_batch` or setting `cancel` stops the walk cleanly.
 pub fn search_dir_recursive<M, F>(
     root: &WidePath,
-    matches_name: M,
+    matches_entry: M,
     show_hidden: bool,
+    show_protected_system: bool,
     limits: StorageLimits,
     cancel: &AtomicBool,
     mut on_batch: F,
 ) -> Result<FsSearchSummary, String>
 where
-    M: Fn(&[u16]) -> bool,
+    M: Fn(&[u16], bool, u64) -> bool,
     F: FnMut(FsSearchBatch) -> bool,
 {
     if cancel.load(Ordering::Relaxed) {
@@ -199,15 +204,19 @@ where
             let name_u16 = extract_c_file_name(&data.cFileName);
             if !is_dot_entry(name_u16) {
                 let attrs = data.dwFileAttributes;
-                let is_protected_system = (attrs & (FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM))
-                    == (FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM);
-                let is_hidden = (attrs & FILE_ATTR_HIDDEN) != 0;
 
-                if !is_protected_system && (show_hidden || !is_hidden) {
+                if is_entry_visible(attrs, show_hidden, show_protected_system) {
                     let is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0;
                     let is_reparse = (attrs & FILE_ATTR_REPARSE_POINT) != 0;
+                    let reparse_tag = if is_reparse { data.dwReserved0 } else { 0 };
+                    let is_name_surrogate = is_reparse && is_name_surrogate_reparse(reparse_tag);
+                    let size = if is_dir {
+                        0
+                    } else {
+                        ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+                    };
 
-                    if matches_name(name_u16) {
+                    if matches_entry(name_u16, is_dir, size) {
                         let item_bytes = name_u16
                             .len()
                             .saturating_mul(2)
@@ -232,14 +241,12 @@ where
                             });
                         }
 
-                        let reparse_tag = if is_reparse { data.dwReserved0 } else { 0 };
-                        let size = if is_dir {
-                            0
-                        } else {
-                            ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
-                        };
                         let modified_ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
                             | (data.ftLastWriteTime.dwLowDateTime as u64);
+                        let created_ft = ((data.ftCreationTime.dwHighDateTime as u64) << 32)
+                            | (data.ftCreationTime.dwLowDateTime as u64);
+                        let accessed_ft = ((data.ftLastAccessTime.dwHighDateTime as u64) << 32)
+                            | (data.ftLastAccessTime.dwLowDateTime as u64);
 
                         batch.push(FsSearchItem {
                             name: name_u16.to_vec(),
@@ -248,6 +255,8 @@ where
                             reparse_tag,
                             size,
                             modified_ft,
+                            created_ft,
+                            accessed_ft,
                         });
                         matched += 1;
                         used_bytes = used_bytes.saturating_add(item_bytes);
@@ -267,8 +276,9 @@ where
                         }
                     }
 
-                    // NEVER descend into reparse points / junctions / symlinks.
-                    if is_dir && !is_reparse {
+                    // NEVER descend into name-surrogate reparse points (symlinks/junctions/mounts),
+                    // but DO descend into non-surrogate cloud placeholder dirs (e.g. OneDrive).
+                    if is_dir && !is_name_surrogate {
                         let child_rel = if rel_dir.is_empty() {
                             name_u16.to_vec()
                         } else {
@@ -410,6 +420,7 @@ fn extract_win32_error(err: &windows::core::Error) -> WIN32_ERROR {
 mod tests {
     use super::*;
     use crate::model::entry::DEFAULT_MAX_STORAGE_BYTES;
+    use crate::model::entry::{FILE_ATTR_HIDDEN, FILE_ATTR_SYSTEM};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
     use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
@@ -493,7 +504,8 @@ mod tests {
         let mut last_batch_dirs = 0u64;
         let summary = search_dir_recursive(
             &tree.wide_path(),
-            |_| true,
+            |_, _, _| true,
+            false,
             false,
             StorageLimits::default(),
             &cancel,
@@ -588,11 +600,12 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
 
-        // show_hidden = false: only visible.txt
+        // show_hidden = false, show_protected_system = false: only visible.txt
         let mut names_no_hidden = Vec::new();
         let sum_no_hidden = search_dir_recursive(
             &tree.wide_path(),
-            |_| true,
+            |_, _, _| true,
+            false,
             false,
             StorageLimits::default(),
             &cancel,
@@ -605,13 +618,14 @@ mod tests {
         assert_eq!(names_no_hidden, vec!["visible.txt"]);
         assert_eq!(sum_no_hidden.dirs_scanned, 1);
 
-        // show_hidden = true: visible.txt, secret.txt, hidden_dir, nested_in_hidden.txt
-        // protected system file and directory (and its child) remain excluded
+        // show_hidden = true, show_protected_system = false:
+        // visible.txt, secret.txt, hidden_dir, nested_in_hidden.txt
         let mut names_with_hidden = Vec::new();
         let sum_with_hidden = search_dir_recursive(
             &tree.wide_path(),
-            |_| true,
+            |_, _, _| true,
             true,
+            false,
             StorageLimits::default(),
             &cancel,
             |b| {
@@ -631,6 +645,36 @@ mod tests {
             ]
         );
         assert_eq!(sum_with_hidden.dirs_scanned, 2);
+
+        // show_hidden = true, show_protected_system = true: also includes protected system entries
+        let mut names_with_sys = Vec::new();
+        let sum_with_sys = search_dir_recursive(
+            &tree.wide_path(),
+            |_, _, _| true,
+            true,
+            true,
+            StorageLimits::default(),
+            &cancel,
+            |b| {
+                names_with_sys.extend(b.items.iter().map(item_name));
+                true
+            },
+        )
+        .unwrap();
+        names_with_sys.sort();
+        assert_eq!(
+            names_with_sys,
+            vec![
+                "hidden_dir",
+                "nested_in_hidden.txt",
+                "nested_in_sys.txt",
+                "os_protected.sys",
+                "secret.txt",
+                "system_dir",
+                "visible.txt",
+            ]
+        );
+        assert_eq!(sum_with_sys.dirs_scanned, 3);
     }
 
     #[test]
@@ -647,7 +691,8 @@ mod tests {
         let mut pre_items = 0usize;
         let pre_sum = search_dir_recursive(
             &tree.wide_path(),
-            |_| true,
+            |_, _, _| true,
+            false,
             false,
             StorageLimits::default(),
             &pre_cancel,
@@ -667,12 +712,13 @@ mod tests {
         let seen = AtomicUsize::new(0);
         let mid_sum = search_dir_recursive(
             &tree.wide_path(),
-            |_| {
+            |_, _, _| {
                 if seen.fetch_add(1, Ordering::Relaxed) >= 5 {
                     mid_cancel.store(true, Ordering::Relaxed);
                 }
                 true
             },
+            false,
             false,
             StorageLimits::default(),
             &mid_cancel,
@@ -698,7 +744,8 @@ mod tests {
         };
         let summary = search_dir_recursive(
             &tree.wide_path(),
-            |_| true,
+            |_, _, _| true,
+            false,
             false,
             limits,
             &cancel,
@@ -720,7 +767,8 @@ mod tests {
         };
         let byte_sum = search_dir_recursive(
             &tree.wide_path(),
-            |_| true,
+            |_, _, _| true,
+            false,
             false,
             byte_limits,
             &cancel,
@@ -750,11 +798,12 @@ mod tests {
         let mut matches = Vec::new();
         let summary = search_dir_recursive(
             &tree.wide_path(),
-            |name| {
+            |name, _, _| {
                 String::from_utf16_lossy(name)
                     .to_ascii_lowercase()
                     .contains("report")
             },
+            false,
             false,
             StorageLimits::default(),
             &cancel,
@@ -824,7 +873,8 @@ mod tests {
         let mut items = Vec::new();
         let summary = search_dir_recursive(
             &tree.wide_path(),
-            |_| true,
+            |_, _, _| true,
+            false,
             false,
             StorageLimits::default(),
             &cancel,
@@ -861,7 +911,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let res = search_dir_recursive(
             &missing,
-            |_| true,
+            |_, _, _| true,
+            false,
             false,
             StorageLimits::default(),
             &cancel,

@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, ReleaseCapture, SetCapture, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_HOME, VK_MENU,
-    VK_RETURN, VK_SPACE, VK_UP,
+    GetCapture, ReleaseCapture, SetCapture, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_HOME, VK_LEFT,
+    VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGetFileInfoW,
@@ -112,17 +112,72 @@ impl PopupMenuItem {
         self.is_default = is_default;
         self
     }
+
+    #[allow(dead_code)]
+    pub fn submenu(label: impl Into<String>, children: Vec<PopupMenuEntry>) -> PopupSubmenu {
+        PopupSubmenu::new(label, children)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PopupSubmenu {
+    pub label: String,
+    pub icon: MenuIcon,
+    pub tone: MenuTone,
+    pub enabled: bool,
+    pub children: Vec<PopupMenuEntry>,
+}
+
+impl PopupSubmenu {
+    pub fn new(label: impl Into<String>, children: Vec<PopupMenuEntry>) -> Self {
+        Self {
+            label: label.into(),
+            icon: MenuIcon::None,
+            tone: MenuTone::Normal,
+            enabled: true,
+            children,
+        }
+    }
+
+    pub fn glyph(mut self, code: u16) -> Self {
+        self.icon = MenuIcon::Glyph(code);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn app_icon(mut self, hicon: Option<isize>, fallback: u16) -> Self {
+        self.icon = MenuIcon::AppOrGlyph { hicon, fallback };
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn tone(mut self, tone: MenuTone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum PopupMenuEntry {
     Separator,
     Item(PopupMenuItem),
+    Submenu(PopupSubmenu),
 }
 
 impl PopupMenuEntry {
     pub fn separator() -> Self {
         Self::Separator
+    }
+
+    #[allow(dead_code)]
+    pub fn submenu(label: impl Into<String>, children: Vec<PopupMenuEntry>) -> PopupSubmenu {
+        PopupSubmenu::new(label, children)
     }
 }
 
@@ -130,6 +185,58 @@ impl From<PopupMenuItem> for PopupMenuEntry {
     fn from(item: PopupMenuItem) -> Self {
         Self::Item(item)
     }
+}
+
+impl From<PopupSubmenu> for PopupMenuEntry {
+    fn from(submenu: PopupSubmenu) -> Self {
+        Self::Submenu(submenu)
+    }
+}
+
+/// Remove leading, trailing, and consecutive separators, and recursively sanitize submenus.
+/// Empty submenus are dropped so hiding inapplicable items never leaves orphan dividers.
+pub fn sanitize_menu_entries(entries: &[PopupMenuEntry]) -> Vec<PopupMenuEntry> {
+    let mut out: Vec<PopupMenuEntry> = Vec::with_capacity(entries.len());
+    let mut pending_sep = false;
+
+    for entry in entries {
+        match entry {
+            PopupMenuEntry::Separator => {
+                if !out.is_empty() {
+                    pending_sep = true;
+                }
+            }
+            PopupMenuEntry::Item(item) => {
+                if pending_sep {
+                    out.push(PopupMenuEntry::Separator);
+                    pending_sep = false;
+                }
+                out.push(PopupMenuEntry::Item(item.clone()));
+            }
+            PopupMenuEntry::Submenu(sub) => {
+                // Only 1-level submenus are supported; flatten/ignore nested submenus safely.
+                let flat_children: Vec<PopupMenuEntry> = sub
+                    .children
+                    .iter()
+                    .filter(|c| !matches!(c, PopupMenuEntry::Submenu(_)))
+                    .cloned()
+                    .collect();
+                let clean_children = sanitize_menu_entries(&flat_children);
+                if clean_children.is_empty() {
+                    continue;
+                }
+                if pending_sep {
+                    out.push(PopupMenuEntry::Separator);
+                    pending_sep = false;
+                }
+                let mut clean_sub = sub.clone();
+                clean_sub.children = clean_children;
+                out.push(PopupMenuEntry::Submenu(clean_sub));
+            }
+        }
+    }
+
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,7 +348,11 @@ struct RowBand {
 }
 
 fn is_enabled_item(entry: &PopupMenuEntry) -> bool {
-    matches!(entry, PopupMenuEntry::Item(item) if item.enabled)
+    match entry {
+        PopupMenuEntry::Item(item) => item.enabled,
+        PopupMenuEntry::Submenu(sub) => sub.enabled && first_enabled_index(&sub.children).is_some(),
+        PopupMenuEntry::Separator => false,
+    }
 }
 
 fn place_menu_on_monitor(anchor: POINT, width: i32, height: i32, work_area: RECT) -> POINT {
@@ -257,6 +368,40 @@ fn place_menu_on_monitor(anchor: POINT, width: i32, height: i32, work_area: RECT
     };
     let max_x = (work_area.right - width).max(work_area.left);
     let max_y = (work_area.bottom - height).max(work_area.top);
+    POINT {
+        x: x.clamp(work_area.left, max_x),
+        y: y.clamp(work_area.top, max_y),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_submenu_on_monitor(
+    parent_pos: POINT,
+    parent_w: i32,
+    row_top: i32,
+    pad_y: i32,
+    overlap: i32,
+    sub_w: i32,
+    sub_h: i32,
+    work_area: RECT,
+) -> POINT {
+    let right_x = parent_pos.x + parent_w - overlap;
+    let left_x = parent_pos.x - sub_w + overlap;
+    let x = if right_x + sub_w <= work_area.right {
+        right_x
+    } else if left_x >= work_area.left {
+        left_x
+    } else {
+        right_x
+    };
+    let desired_y = parent_pos.y + row_top - pad_y;
+    let y = if desired_y + sub_h <= work_area.bottom {
+        desired_y
+    } else {
+        work_area.bottom - sub_h
+    };
+    let max_x = (work_area.right - sub_w).max(work_area.left);
+    let max_y = (work_area.bottom - sub_h).max(work_area.top);
     POINT {
         x: x.clamp(work_area.left, max_x),
         y: y.clamp(work_area.top, max_y),
@@ -309,16 +454,18 @@ fn next_mnemonic_index(
     let target = ch.to_ascii_lowercase();
     let start = current.map_or(0, |i| (i + 1) % entries.len());
     (start..entries.len()).chain(0..start).find(|&idx| {
-        matches!(
-            &entries[idx],
-            PopupMenuEntry::Item(item)
-                if item.enabled
-                    && item
-                        .label
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.to_ascii_lowercase() == target)
-        )
+        if !is_enabled_item(&entries[idx]) {
+            return false;
+        }
+        let label = match &entries[idx] {
+            PopupMenuEntry::Item(item) => item.label.as_str(),
+            PopupMenuEntry::Submenu(sub) => sub.label.as_str(),
+            PopupMenuEntry::Separator => return false,
+        };
+        label
+            .chars()
+            .next()
+            .is_some_and(|c| c.to_ascii_lowercase() == target)
     })
 }
 
@@ -414,6 +561,7 @@ struct PopupLayout {
     width: i32,
     height: i32,
     pad_x: i32,
+    pad_y: i32,
     label_offset: i32,
     shortcut_w: i32,
     shortcut_gap: i32,
@@ -421,7 +569,21 @@ struct PopupLayout {
     rows: Vec<RowBand>,
 }
 
+struct OpenSubmenu {
+    parent_row: usize,
+    hwnd: HWND,
+    pos: POINT,
+    layout: PopupLayout,
+    dwm_rounded: bool,
+    active_index: Option<usize>,
+}
+
 struct PopupRuntimeState<'a> {
+    owner: HWND,
+    hinst: HINSTANCE,
+    parent_hwnd: HWND,
+    pos: POINT,
+    work_area: RECT,
     entries: &'a [PopupMenuEntry],
     layout: PopupLayout,
     palette: Palette,
@@ -429,14 +591,105 @@ struct PopupRuntimeState<'a> {
     dpi: u32,
     dwm_rounded: bool,
     active_index: Option<usize>,
+    open_sub: Option<OpenSubmenu>,
     last_mouse_pt: Option<POINT>,
     pressed_in_menu: bool,
     chosen: u32,
     done: bool,
 }
 
+impl PopupRuntimeState<'_> {
+    fn close_open_submenu(&mut self) {
+        if let Some(sub) = self.open_sub.take() {
+            unsafe {
+                SetWindowLongPtrW(sub.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(sub.hwnd);
+            }
+        }
+    }
+
+    fn open_submenu_for_row(&mut self, row_idx: usize, select_first: bool) {
+        if let Some(ref mut sub) = self.open_sub
+            && sub.parent_row == row_idx
+        {
+            if select_first
+                && sub.active_index.is_none()
+                && let Some(PopupMenuEntry::Submenu(sm)) = self.entries.get(row_idx)
+            {
+                sub.active_index = first_enabled_index(&sm.children);
+                unsafe {
+                    let _ = InvalidateRect(Some(sub.hwnd), None, false);
+                }
+            }
+            return;
+        }
+        self.close_open_submenu();
+        let Some(PopupMenuEntry::Submenu(sm)) = self.entries.get(row_idx) else {
+            return;
+        };
+        if !sm.enabled || first_enabled_index(&sm.children).is_none() {
+            return;
+        }
+        let Some(band) = self.layout.rows.get(row_idx) else {
+            return;
+        };
+        let sub_layout = compute_layout(&sm.children, &self.res, self.dpi);
+        let overlap = scale_dip(4, self.dpi);
+        let sub_pos = place_submenu_on_monitor(
+            self.pos,
+            self.layout.width,
+            band.top,
+            self.layout.pad_y,
+            overlap,
+            sub_layout.width,
+            sub_layout.height,
+            self.work_area,
+        );
+        let cls: Vec<u16> = SUBMENU_CLASS_NAME.encode_utf16().chain(Some(0)).collect();
+        let Ok(sub_hwnd) = (unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPSIBLINGS,
+                sub_pos.x,
+                sub_pos.y,
+                sub_layout.width,
+                sub_layout.height,
+                Some(self.owner),
+                None,
+                Some(self.hinst),
+                None,
+            )
+        }) else {
+            return;
+        };
+        let dwm_rounded = apply_popup_dwm_attrs(sub_hwnd, self.palette);
+        let initial_idx = if select_first {
+            first_enabled_index(&sm.children)
+        } else {
+            None
+        };
+        self.open_sub = Some(OpenSubmenu {
+            parent_row: row_idx,
+            hwnd: sub_hwnd,
+            pos: sub_pos,
+            layout: sub_layout,
+            dwm_rounded,
+            active_index: initial_idx,
+        });
+        unsafe {
+            SetWindowLongPtrW(sub_hwnd, GWLP_USERDATA, self as *mut _ as isize);
+            let _ =
+                windows::Win32::UI::WindowsAndMessaging::ShowWindow(sub_hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(self.parent_hwnd), None, false);
+        }
+    }
+}
+
 static REGISTER_POPUP_CLASS: Once = Once::new();
 const POPUP_CLASS_NAME: &str = "LightCommanderPopupMenu";
+const SUBMENU_CLASS_NAME: &str = "LightCommanderPopupSubmenu";
 
 fn ensure_popup_class(hinst: HINSTANCE) {
     REGISTER_POPUP_CLASS.call_once(|| {
@@ -453,7 +706,52 @@ fn ensure_popup_class(hinst: HINSTANCE) {
         unsafe {
             RegisterClassExW(&wc);
         }
+
+        let sub_cls: Vec<u16> = SUBMENU_CLASS_NAME.encode_utf16().chain(Some(0)).collect();
+        let sub_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DROPSHADOW | CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(submenu_wnd_proc),
+            hInstance: hinst,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+            lpszClassName: PCWSTR(sub_cls.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassExW(&sub_wc);
+        }
     });
+}
+
+fn apply_popup_dwm_attrs(popup: HWND, palette: Palette) -> bool {
+    unsafe {
+        let dark: i32 = i32::from(palette.kind == ThemeKind::Dark);
+        let _ = DwmSetWindowAttribute(
+            popup,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let border = if palette.kind == ThemeKind::HighContrast {
+            palette.text.0
+        } else {
+            palette.divider.0
+        };
+        let _ = DwmSetWindowAttribute(
+            popup,
+            DWMWA_BORDER_COLOR,
+            &border as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let corner = DWMWCP_ROUND.0 as u32;
+        DwmSetWindowAttribute(
+            popup,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+    }
 }
 
 fn measure_text_width(hdc: HDC, font: HFONT, text: &str) -> i32 {
@@ -482,28 +780,40 @@ fn compute_layout(entries: &[PopupMenuEntry], res: &MenuPaintResources, dpi: u32
 
     let mut max_label_w = 0i32;
     let mut max_shortcut_w = 0i32;
+    let mut has_submenu = false;
     unsafe {
         let hdc = GetDC(None);
         for entry in entries {
-            if let PopupMenuEntry::Item(item) = entry {
-                let font = if item.is_default {
-                    res.font_semibold
-                } else {
-                    res.font_body
-                };
-                max_label_w = max_label_w.max(measure_text_width(hdc, font, &item.label));
-                if !item.shortcut.is_empty() {
-                    max_shortcut_w = max_shortcut_w.max(measure_text_width(
-                        hdc,
-                        res.font_secondary,
-                        &item.shortcut,
-                    ));
+            match entry {
+                PopupMenuEntry::Item(item) => {
+                    let font = if item.is_default {
+                        res.font_semibold
+                    } else {
+                        res.font_body
+                    };
+                    max_label_w = max_label_w.max(measure_text_width(hdc, font, &item.label));
+                    if !item.shortcut.is_empty() {
+                        max_shortcut_w = max_shortcut_w.max(measure_text_width(
+                            hdc,
+                            res.font_secondary,
+                            &item.shortcut,
+                        ));
+                    }
                 }
+                PopupMenuEntry::Submenu(sub) => {
+                    has_submenu = true;
+                    max_label_w =
+                        max_label_w.max(measure_text_width(hdc, res.font_body, &sub.label));
+                }
+                PopupMenuEntry::Separator => {}
             }
         }
         if !hdc.is_invalid() {
             let _ = ReleaseDC(None, hdc);
         }
+    }
+    if has_submenu {
+        max_shortcut_w = max_shortcut_w.max(scale_dip(16, dpi));
     }
 
     let shortcut_section = if max_shortcut_w > 0 {
@@ -519,7 +829,7 @@ fn compute_layout(entries: &[PopupMenuEntry], res: &MenuPaintResources, dpi: u32
     for entry in entries {
         let h = match entry {
             PopupMenuEntry::Separator => sep_h,
-            PopupMenuEntry::Item(_) => row_h,
+            PopupMenuEntry::Item(_) | PopupMenuEntry::Submenu(_) => row_h,
         };
         rows.push(RowBand {
             top: y,
@@ -532,6 +842,7 @@ fn compute_layout(entries: &[PopupMenuEntry], res: &MenuPaintResources, dpi: u32
         width,
         height: y + pad_y,
         pad_x,
+        pad_y,
         label_offset,
         shortcut_w: max_shortcut_w,
         shortcut_gap,
@@ -547,7 +858,8 @@ pub fn show_popup_menu(
     palette: Palette,
     dpi: u32,
 ) -> u32 {
-    if first_enabled_index(entries).is_none() {
+    let clean_entries = sanitize_menu_entries(entries);
+    if first_enabled_index(&clean_entries).is_none() {
         return 0;
     }
 
@@ -555,7 +867,7 @@ pub fn show_popup_menu(
     ensure_popup_class(hinst);
 
     let res = MenuPaintResources::new(palette, dpi);
-    let layout = compute_layout(entries, &res, dpi);
+    let layout = compute_layout(&clean_entries, &res, dpi);
 
     let monitor = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
@@ -594,43 +906,22 @@ pub fn show_popup_menu(
         return 0;
     };
 
-    let dwm_rounded = unsafe {
-        let dark: i32 = i32::from(palette.kind == ThemeKind::Dark);
-        let _ = DwmSetWindowAttribute(
-            popup,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
-        let border = if palette.kind == ThemeKind::HighContrast {
-            palette.text.0
-        } else {
-            palette.divider.0
-        };
-        let _ = DwmSetWindowAttribute(
-            popup,
-            DWMWA_BORDER_COLOR,
-            &border as *const _ as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let corner = DWMWCP_ROUND.0 as u32;
-        DwmSetWindowAttribute(
-            popup,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-    };
+    let dwm_rounded = apply_popup_dwm_attrs(popup, palette);
 
     let mut state = PopupRuntimeState {
-        entries,
+        owner,
+        hinst,
+        parent_hwnd: popup,
+        pos,
+        work_area,
+        entries: &clean_entries,
         layout,
         palette,
         res,
         dpi,
         dwm_rounded,
         active_index: None,
+        open_sub: None,
         last_mouse_pt: None,
         pressed_in_menu: false,
         chosen: 0,
@@ -674,37 +965,91 @@ pub fn show_popup_menu(
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = msg.wParam.0 as u16;
-                if vk == VK_ESCAPE.0 || vk == VK_MENU.0 || vk == VK_F10.0 {
+                if vk == VK_MENU.0 || vk == VK_F10.0 {
                     state.chosen = 0;
                     state.done = true;
-                } else if vk == VK_DOWN.0 {
-                    state.active_index = next_enabled_index(state.entries, state.active_index);
-                    unsafe {
-                        let _ = InvalidateRect(Some(popup), None, false);
+                } else if vk == VK_ESCAPE.0 {
+                    if state.open_sub.is_some() {
+                        state.close_open_submenu();
+                        unsafe {
+                            let _ = InvalidateRect(Some(popup), None, false);
+                        }
+                    } else {
+                        state.chosen = 0;
+                        state.done = true;
                     }
-                } else if vk == VK_UP.0 {
-                    state.active_index = prev_enabled_index(state.entries, state.active_index);
-                    unsafe {
-                        let _ = InvalidateRect(Some(popup), None, false);
+                } else if vk == VK_LEFT.0 {
+                    if state.open_sub.is_some() {
+                        state.close_open_submenu();
+                        unsafe {
+                            let _ = InvalidateRect(Some(popup), None, false);
+                        }
                     }
-                } else if vk == VK_HOME.0 {
-                    state.active_index = first_enabled_index(state.entries);
-                    unsafe {
-                        let _ = InvalidateRect(Some(popup), None, false);
+                } else if vk == VK_RIGHT.0 {
+                    if state.open_sub.is_none()
+                        && let Some(idx) = state.active_index
+                        && matches!(state.entries.get(idx), Some(PopupMenuEntry::Submenu(_)))
+                    {
+                        state.open_submenu_for_row(idx, true);
                     }
-                } else if vk == VK_END.0 {
-                    state.active_index = last_enabled_index(state.entries);
-                    unsafe {
-                        let _ = InvalidateRect(Some(popup), None, false);
+                } else if vk == VK_DOWN.0 || vk == VK_UP.0 || vk == VK_HOME.0 || vk == VK_END.0 {
+                    if let Some(ref mut sub) = state.open_sub {
+                        if let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row)
+                        {
+                            sub.active_index = if vk == VK_DOWN.0 {
+                                next_enabled_index(&sm.children, sub.active_index)
+                            } else if vk == VK_UP.0 {
+                                prev_enabled_index(&sm.children, sub.active_index)
+                            } else if vk == VK_HOME.0 {
+                                first_enabled_index(&sm.children)
+                            } else {
+                                last_enabled_index(&sm.children)
+                            };
+                            let sub_hwnd = sub.hwnd;
+                            unsafe {
+                                let _ = InvalidateRect(Some(sub_hwnd), None, false);
+                            }
+                        }
+                    } else {
+                        state.active_index = if vk == VK_DOWN.0 {
+                            next_enabled_index(state.entries, state.active_index)
+                        } else if vk == VK_UP.0 {
+                            prev_enabled_index(state.entries, state.active_index)
+                        } else if vk == VK_HOME.0 {
+                            first_enabled_index(state.entries)
+                        } else {
+                            last_enabled_index(state.entries)
+                        };
+                        unsafe {
+                            let _ = InvalidateRect(Some(popup), None, false);
+                        }
                     }
                 } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
-                    if let Some(idx) = state.active_index
-                        && let Some(PopupMenuEntry::Item(item)) = state.entries.get(idx)
-                        && item.enabled
-                    {
-                        state.chosen = item.id;
+                    if let Some(ref sub) = state.open_sub {
+                        if let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row)
+                            && let Some(cidx) = sub.active_index
+                            && let Some(PopupMenuEntry::Item(item)) = sm.children.get(cidx)
+                            && item.enabled
+                        {
+                            state.chosen = item.id;
+                            state.done = true;
+                        }
+                    } else if let Some(idx) = state.active_index {
+                        match state.entries.get(idx) {
+                            Some(PopupMenuEntry::Item(item)) if item.enabled => {
+                                state.chosen = item.id;
+                                state.done = true;
+                            }
+                            Some(PopupMenuEntry::Submenu(_)) => {
+                                state.open_submenu_for_row(idx, true);
+                            }
+                            _ => {
+                                state.done = true;
+                            }
+                        }
+                    } else {
+                        state.done = true;
                     }
-                    state.done = true;
                 } else {
                     unsafe {
                         let _ = TranslateMessage(&msg);
@@ -714,11 +1059,25 @@ pub fn show_popup_menu(
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(msg.wParam.0 as u32)
                     && ch.is_ascii_alphanumeric()
-                    && let Some(next) = next_mnemonic_index(state.entries, state.active_index, ch)
                 {
-                    state.active_index = Some(next);
-                    unsafe {
-                        let _ = InvalidateRect(Some(popup), None, false);
+                    if let Some(ref mut sub) = state.open_sub {
+                        if let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row)
+                            && let Some(next) =
+                                next_mnemonic_index(&sm.children, sub.active_index, ch)
+                        {
+                            sub.active_index = Some(next);
+                            let sub_hwnd = sub.hwnd;
+                            unsafe {
+                                let _ = InvalidateRect(Some(sub_hwnd), None, false);
+                            }
+                        }
+                    } else if let Some(next) =
+                        next_mnemonic_index(state.entries, state.active_index, ch)
+                    {
+                        state.active_index = Some(next);
+                        unsafe {
+                            let _ = InvalidateRect(Some(popup), None, false);
+                        }
                     }
                 }
             }
@@ -729,6 +1088,7 @@ pub fn show_popup_menu(
         }
     }
 
+    state.close_open_submenu();
     unsafe {
         if GetCapture() == popup {
             let _ = ReleaseCapture();
@@ -775,16 +1135,100 @@ unsafe extern "system" fn popup_wnd_proc(
                 return LRESULT(0);
             }
             state.last_mouse_pt = Some(pt);
-            let next = hit_test_row(
-                &state.layout.rows,
-                state.entries,
-                pt.x,
-                pt.y,
-                state.layout.width,
-                state.layout.pad_x,
-            );
-            if next != state.active_index {
-                state.active_index = next;
+            let screen_pt = POINT {
+                x: state.pos.x + pt.x,
+                y: state.pos.y + pt.y,
+            };
+
+            // Check open submenu first
+            if let Some(ref mut sub) = state.open_sub {
+                let sub_pt = POINT {
+                    x: screen_pt.x - sub.pos.x,
+                    y: screen_pt.y - sub.pos.y,
+                };
+                if sub_pt.x >= 0
+                    && sub_pt.y >= 0
+                    && sub_pt.x < sub.layout.width
+                    && sub_pt.y < sub.layout.height
+                {
+                    if let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row) {
+                        let next_sub = hit_test_row(
+                            &sub.layout.rows,
+                            &sm.children,
+                            sub_pt.x,
+                            sub_pt.y,
+                            sub.layout.width,
+                            sub.layout.pad_x,
+                        );
+                        if next_sub != sub.active_index {
+                            sub.active_index = next_sub;
+                            let sub_hwnd = sub.hwnd;
+                            unsafe {
+                                let _ = InvalidateRect(Some(sub_hwnd), None, false);
+                            }
+                        }
+                    }
+                    if state.active_index != Some(sub.parent_row) {
+                        state.active_index = Some(sub.parent_row);
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
+
+            let in_parent =
+                pt.x >= 0 && pt.y >= 0 && pt.x < state.layout.width && pt.y < state.layout.height;
+            if in_parent {
+                let next = hit_test_row(
+                    &state.layout.rows,
+                    state.entries,
+                    pt.x,
+                    pt.y,
+                    state.layout.width,
+                    state.layout.pad_x,
+                );
+                if let Some(idx) = next {
+                    if matches!(state.entries.get(idx), Some(PopupMenuEntry::Submenu(_))) {
+                        state.active_index = Some(idx);
+                        state.open_submenu_for_row(idx, false);
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    } else {
+                        state.close_open_submenu();
+                        if state.active_index != Some(idx) {
+                            state.active_index = Some(idx);
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                    }
+                } else if let Some(ref mut sub) = state.open_sub {
+                    if sub.active_index.is_some() {
+                        sub.active_index = None;
+                        let sub_hwnd = sub.hwnd;
+                        unsafe {
+                            let _ = InvalidateRect(Some(sub_hwnd), None, false);
+                        }
+                    }
+                } else if state.active_index.is_some() {
+                    state.active_index = None;
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            } else if let Some(ref mut sub) = state.open_sub {
+                if sub.active_index.is_some() {
+                    sub.active_index = None;
+                    let sub_hwnd = sub.hwnd;
+                    unsafe {
+                        let _ = InvalidateRect(Some(sub_hwnd), None, false);
+                    }
+                }
+            } else if state.active_index.is_some() {
+                state.active_index = None;
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -793,6 +1237,41 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let pt = decode_client_pt(lparam);
+            let screen_pt = POINT {
+                x: state.pos.x + pt.x,
+                y: state.pos.y + pt.y,
+            };
+            if let Some(ref mut sub) = state.open_sub {
+                let sub_pt = POINT {
+                    x: screen_pt.x - sub.pos.x,
+                    y: screen_pt.y - sub.pos.y,
+                };
+                if sub_pt.x >= 0
+                    && sub_pt.y >= 0
+                    && sub_pt.x < sub.layout.width
+                    && sub_pt.y < sub.layout.height
+                {
+                    state.pressed_in_menu = true;
+                    if let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row) {
+                        let hit = hit_test_row(
+                            &sub.layout.rows,
+                            &sm.children,
+                            sub_pt.x,
+                            sub_pt.y,
+                            sub.layout.width,
+                            sub.layout.pad_x,
+                        );
+                        if hit != sub.active_index {
+                            sub.active_index = hit;
+                            let sub_hwnd = sub.hwnd;
+                            unsafe {
+                                let _ = InvalidateRect(Some(sub_hwnd), None, false);
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
             if pt.x < 0 || pt.y < 0 || pt.x >= state.layout.width || pt.y >= state.layout.height {
                 state.done = true;
                 return LRESULT(0);
@@ -812,11 +1291,47 @@ unsafe extern "system" fn popup_wnd_proc(
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
+            if let Some(idx) = hit
+                && matches!(state.entries.get(idx), Some(PopupMenuEntry::Submenu(_)))
+            {
+                state.open_submenu_for_row(idx, false);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             if state.pressed_in_menu {
+                state.pressed_in_menu = false;
                 let pt = decode_client_pt(lparam);
+                let screen_pt = POINT {
+                    x: state.pos.x + pt.x,
+                    y: state.pos.y + pt.y,
+                };
+                if let Some(ref sub) = state.open_sub {
+                    let sub_pt = POINT {
+                        x: screen_pt.x - sub.pos.x,
+                        y: screen_pt.y - sub.pos.y,
+                    };
+                    if sub_pt.x >= 0
+                        && sub_pt.y >= 0
+                        && sub_pt.x < sub.layout.width
+                        && sub_pt.y < sub.layout.height
+                        && let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row)
+                        && let Some(cidx) = hit_test_row(
+                            &sub.layout.rows,
+                            &sm.children,
+                            sub_pt.x,
+                            sub_pt.y,
+                            sub.layout.width,
+                            sub.layout.pad_x,
+                        )
+                        && let Some(PopupMenuEntry::Item(item)) = sm.children.get(cidx)
+                        && item.enabled
+                    {
+                        state.chosen = item.id;
+                        state.done = true;
+                        return LRESULT(0);
+                    }
+                }
                 if let Some(idx) = hit_test_row(
                     &state.layout.rows,
                     state.entries,
@@ -830,7 +1345,6 @@ unsafe extern "system" fn popup_wnd_proc(
                     state.chosen = item.id;
                     state.done = true;
                 }
-                state.pressed_in_menu = false;
             }
             LRESULT(0)
         }
@@ -847,7 +1361,17 @@ unsafe extern "system" fn popup_wnd_proc(
                 let mem_dc = CreateCompatibleDC(Some(hdc));
                 let bmp = CreateCompatibleBitmap(hdc, state.layout.width, state.layout.height);
                 let old_bmp = SelectObject(mem_dc, HGDIOBJ(bmp.0));
-                paint_menu(mem_dc, state);
+                paint_menu_surface(
+                    mem_dc,
+                    state.entries,
+                    &state.layout,
+                    &state.palette,
+                    &state.res,
+                    state.dpi,
+                    state.dwm_rounded,
+                    state.active_index,
+                    state.open_sub.as_ref().map(|s| s.parent_row),
+                );
                 let _ = BitBlt(
                     hdc,
                     0,
@@ -862,6 +1386,72 @@ unsafe extern "system" fn popup_wnd_proc(
                 let _ = SelectObject(mem_dc, old_bmp);
                 let _ = DeleteObject(HGDIOBJ(bmp.0));
                 let _ = DeleteDC(mem_dc);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn submenu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PopupRuntimeState<'_>;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &*ptr };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            unsafe {
+                if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                    SetCursor(Some(cur));
+                }
+            }
+            LRESULT(1)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if let Some(ref sub) = state.open_sub
+                    && sub.hwnd == hwnd
+                    && let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row)
+                {
+                    let mem_dc = CreateCompatibleDC(Some(hdc));
+                    let bmp = CreateCompatibleBitmap(hdc, sub.layout.width, sub.layout.height);
+                    let old_bmp = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+                    paint_menu_surface(
+                        mem_dc,
+                        &sm.children,
+                        &sub.layout,
+                        &state.palette,
+                        &state.res,
+                        state.dpi,
+                        sub.dwm_rounded,
+                        sub.active_index,
+                        None,
+                    );
+                    let _ = BitBlt(
+                        hdc,
+                        0,
+                        0,
+                        sub.layout.width,
+                        sub.layout.height,
+                        Some(mem_dc),
+                        0,
+                        0,
+                        SRCCOPY,
+                    );
+                    let _ = SelectObject(mem_dc, old_bmp);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(mem_dc);
+                }
                 let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
@@ -907,11 +1497,18 @@ fn glyph_color(tone: MenuTone, enabled: bool, hovered: bool, palette: &Palette) 
     }
 }
 
-unsafe fn paint_menu(hdc: HDC, state: &PopupRuntimeState<'_>) {
-    let p = &state.palette;
-    let r = &state.res;
-    let lay = &state.layout;
-    let dpi = state.dpi;
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_menu_surface(
+    hdc: HDC,
+    entries: &[PopupMenuEntry],
+    lay: &PopupLayout,
+    p: &Palette,
+    r: &MenuPaintResources,
+    dpi: u32,
+    dwm_rounded: bool,
+    active_index: Option<usize>,
+    open_sub_row: Option<usize>,
+) {
     let is_hc = p.kind == ThemeKind::HighContrast;
 
     unsafe {
@@ -923,7 +1520,7 @@ unsafe fn paint_menu(hdc: HDC, state: &PopupRuntimeState<'_>) {
             bottom: lay.height,
         };
         FillRect(hdc, &full, r.brush_bg);
-        if !state.dwm_rounded {
+        if !dwm_rounded {
             FrameRect(hdc, &full, r.brush_divider);
         }
 
@@ -936,7 +1533,7 @@ unsafe fn paint_menu(hdc: HDC, state: &PopupRuntimeState<'_>) {
         let ico_sz = scale_dip(16, dpi);
         let sep_inset = lay.pad_x + scale_dip(10, dpi);
 
-        for (idx, (band, entry)) in lay.rows.iter().zip(state.entries.iter()).enumerate() {
+        for (idx, (band, entry)) in lay.rows.iter().zip(entries.iter()).enumerate() {
             match entry {
                 PopupMenuEntry::Separator => {
                     let mid_y = (band.top + band.bottom) / 2;
@@ -955,7 +1552,7 @@ unsafe fn paint_menu(hdc: HDC, state: &PopupRuntimeState<'_>) {
                         right: lay.width - lay.pad_x,
                         bottom: band.bottom,
                     };
-                    let hovered = state.active_index == Some(idx) && item.enabled;
+                    let hovered = active_index == Some(idx) && item.enabled;
 
                     if hovered {
                         let (fill_brush, border_pen, accent_brush) =
@@ -1094,6 +1691,125 @@ unsafe fn paint_menu(hdc: HDC, state: &PopupRuntimeState<'_>) {
                         let _ = SelectObject(hdc, old_sf);
                     }
                 }
+                PopupMenuEntry::Submenu(sub) => {
+                    let pill = RECT {
+                        left: lay.pad_x,
+                        top: band.top,
+                        right: lay.width - lay.pad_x,
+                        bottom: band.bottom,
+                    };
+                    let enabled = sub.enabled && first_enabled_index(&sub.children).is_some();
+                    let hovered =
+                        enabled && (active_index == Some(idx) || open_sub_row == Some(idx));
+
+                    if hovered {
+                        let (fill_brush, border_pen, accent_brush) =
+                            if sub.tone == MenuTone::Danger && !is_hc {
+                                (r.brush_danger_hover, r.pen_danger_hover, r.brush_danger)
+                            } else if is_hc {
+                                (r.brush_sel, r.pen_sel, r.brush_sel_text)
+                            } else {
+                                (r.brush_sel, r.pen_sel, r.brush_focus)
+                            };
+                        let old_b = SelectObject(hdc, HGDIOBJ(fill_brush.0));
+                        let old_p = SelectObject(hdc, HGDIOBJ(border_pen.0));
+                        let _ =
+                            RoundRect(hdc, pill.left, pill.top, pill.right, pill.bottom, rad, rad);
+                        let _ = SelectObject(hdc, old_b);
+                        let _ = SelectObject(hdc, old_p);
+
+                        let bar = RECT {
+                            left: pill.left + accent_inset_x,
+                            top: pill.top + accent_inset_y,
+                            right: pill.left + accent_inset_x + accent_w,
+                            bottom: pill.bottom - accent_inset_y,
+                        };
+                        FillRect(hdc, &bar, accent_brush);
+                    }
+
+                    let ico_rc = RECT {
+                        left: pill.left + ico_left_off,
+                        top: pill.top,
+                        right: pill.left + ico_right_off,
+                        bottom: pill.bottom,
+                    };
+                    match sub.icon {
+                        MenuIcon::AppOrGlyph {
+                            hicon: Some(raw), ..
+                        } => {
+                            let ix = ico_rc.left + ((ico_rc.right - ico_rc.left) - ico_sz) / 2;
+                            let iy = ico_rc.top + ((ico_rc.bottom - ico_rc.top) - ico_sz) / 2;
+                            let _ = DrawIconEx(
+                                hdc,
+                                ix,
+                                iy,
+                                HICON(raw as *mut _),
+                                ico_sz,
+                                ico_sz,
+                                0,
+                                None,
+                                DI_NORMAL,
+                            );
+                        }
+                        MenuIcon::Glyph(code)
+                        | MenuIcon::AppOrGlyph {
+                            hicon: None,
+                            fallback: code,
+                        } => {
+                            let c = glyph_color(sub.tone, enabled, hovered, p);
+                            draw_glyph_centered(hdc, r.font_icon, code, &ico_rc, c);
+                        }
+                        MenuIcon::None => {}
+                    }
+
+                    let shortcut_reserve = if lay.shortcut_w > 0 {
+                        lay.shortcut_w + lay.shortcut_gap
+                    } else {
+                        0
+                    };
+                    let mut label_rc = RECT {
+                        left: pill.left + lay.label_offset,
+                        top: pill.top,
+                        right: (pill.right - lay.right_inner_pad - shortcut_reserve)
+                            .max(pill.left + lay.label_offset + 8),
+                        bottom: pill.bottom,
+                    };
+                    let text_color = if !enabled {
+                        p.disabled
+                    } else if is_hc && hovered {
+                        p.selection_text
+                    } else if sub.tone == MenuTone::Danger && hovered {
+                        p.danger
+                    } else {
+                        p.text
+                    };
+                    let old_f = SelectObject(hdc, HGDIOBJ(r.font_body.0));
+                    SetTextColor(hdc, text_color);
+                    let mut label_w: Vec<u16> = sub.label.encode_utf16().collect();
+                    DrawTextW(
+                        hdc,
+                        &mut label_w,
+                        &mut label_rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let _ = SelectObject(hdc, old_f);
+
+                    let chev_w = scale_dip(14, dpi);
+                    let chev_rc = RECT {
+                        left: pill.right - lay.right_inner_pad - chev_w,
+                        top: pill.top,
+                        right: pill.right - lay.right_inner_pad,
+                        bottom: pill.bottom,
+                    };
+                    let chev_color = if !enabled {
+                        p.disabled
+                    } else if is_hc && hovered {
+                        p.selection_text
+                    } else {
+                        p.secondary
+                    };
+                    draw_glyph_centered(hdc, r.font_icon, 0xE76C, &chev_rc, chev_color);
+                }
             }
         }
     }
@@ -1220,5 +1936,89 @@ mod tests {
         assert_eq!(hit_test_row(&rows, &entries, 40, 74, 240, 5), None);
         // Enabled item below separator hits
         assert_eq!(hit_test_row(&rows, &entries, 40, 90, 240, 5), Some(3));
+    }
+
+    #[test]
+    fn sanitize_strips_leading_trailing_consecutive_separators_and_empty_submenus() {
+        let raw = vec![
+            PopupMenuEntry::separator(),
+            PopupMenuEntry::separator(),
+            PopupMenuItem::new(1, "Open").into(),
+            PopupMenuEntry::separator(),
+            PopupMenuEntry::separator(),
+            PopupSubmenu::new("Empty sub", vec![PopupMenuEntry::separator()]).into(),
+            PopupMenuEntry::separator(),
+            PopupSubmenu::new(
+                "Sort by",
+                vec![
+                    PopupMenuEntry::separator(),
+                    PopupMenuItem::new(10, "Name").into(),
+                    PopupMenuEntry::separator(),
+                    PopupMenuEntry::separator(),
+                    PopupMenuItem::new(11, "Size").into(),
+                    PopupMenuEntry::separator(),
+                ],
+            )
+            .into(),
+            PopupMenuEntry::separator(),
+        ];
+        let clean = sanitize_menu_entries(&raw);
+        assert_eq!(clean.len(), 3);
+        assert!(matches!(clean[0], PopupMenuEntry::Item(ref i) if i.id == 1));
+        assert!(matches!(clean[1], PopupMenuEntry::Separator));
+        match &clean[2] {
+            PopupMenuEntry::Submenu(sub) => {
+                assert_eq!(sub.label, "Sort by");
+                assert_eq!(sub.children.len(), 3);
+                assert!(matches!(sub.children[0], PopupMenuEntry::Item(ref i) if i.id == 10));
+                assert!(matches!(sub.children[1], PopupMenuEntry::Separator));
+                assert!(matches!(sub.children[2], PopupMenuEntry::Item(ref i) if i.id == 11));
+            }
+            _ => panic!("expected sanitized submenu"),
+        }
+    }
+
+    #[test]
+    fn place_submenu_opens_right_flips_left_and_clamps_vertically() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        // Room on right
+        assert_eq!(
+            place_submenu_on_monitor(POINT { x: 100, y: 100 }, 220, 40, 6, 4, 200, 180, work),
+            POINT { x: 316, y: 134 }
+        );
+        // Flip to left near right monitor edge
+        assert_eq!(
+            place_submenu_on_monitor(POINT { x: 760, y: 100 }, 220, 40, 6, 4, 200, 180, work),
+            POINT { x: 564, y: 134 }
+        );
+        // Clamp bottom edge
+        assert_eq!(
+            place_submenu_on_monitor(POINT { x: 100, y: 450 }, 220, 80, 6, 4, 200, 180, work),
+            POINT { x: 316, y: 420 }
+        );
+    }
+
+    #[test]
+    fn submenu_is_navigable_and_matchable_by_mnemonic() {
+        let entries = vec![
+            PopupMenuItem::new(1, "Refresh").into(),
+            PopupSubmenu::new("Sort by", vec![PopupMenuItem::new(2, "Name").into()]).into(),
+            PopupSubmenu::new(
+                "Disabled sub",
+                vec![PopupMenuItem::new(3, "Noop").enabled(false).into()],
+            )
+            .into(),
+        ];
+        assert!(is_enabled_item(&entries[1]));
+        assert!(!is_enabled_item(&entries[2]));
+        assert_eq!(next_enabled_index(&entries, Some(0)), Some(1));
+        assert_eq!(next_enabled_index(&entries, Some(1)), Some(0));
+        assert_eq!(next_mnemonic_index(&entries, None, 's'), Some(1));
+        assert_eq!(next_mnemonic_index(&entries, None, 'd'), None);
     }
 }

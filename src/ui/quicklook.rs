@@ -3,52 +3,74 @@ use crate::fs::thumbs::{
     is_cloud_or_offline_attrs, is_raster_thumbnail_ext,
 };
 use crate::model::location::WidePath;
-use crate::settings::clamp_rect_to_monitor;
+use crate::settings::{center_and_clamp_dialog, center_and_clamp_dialog_in_work_area};
 use crate::shell::companions::{file_ext_lower, is_lightpad_text_ext};
 use crate::shell::file_ops::strip_extended_prefix_string;
 use crate::ui::listview::format_thousands;
+use crate::ui::quicklook_media::{PdfRenderResult, PdfSession, VideoPlayer};
+use crate::ui::quicklook_render::{
+    TextFormatKind, classify_text_format, format_duration_mmss, is_pdf_ext, is_video_ext,
+    render_text_to_rtf,
+};
 use crate::ui::theme::{
     Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
+    read_text_scale_factor,
 };
 use std::cell::RefCell;
 use std::io::Read;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread;
 use windows::Win32::Foundation::{
     FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection,
-    CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FillRect, FrameRect, GetDC, HALFTONE, HBITMAP,
-    HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, ReleaseDC, SRCCOPY, SelectObject, SetBkColor,
-    SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BitBlt, CLEARTYPE_QUALITY,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FillRect,
+    FrameRect, GetDC, GetMonitorInfoW, GetStockObject, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ReleaseDC,
+    SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor,
+    StretchBlt, TRANSPARENT,
 };
+use windows::Win32::Media::MediaFoundation::MFP_MEDIAPLAYER_STATE_PLAYING;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FileTimeToLocalFileTime, FindClose, FindFirstFileW, FindNextFileW,
     GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::Win32::UI::Controls::RichEdit::{
+    EDITSTREAM, EM_SETBKGNDCOLOR, EM_STREAMIN, MSFTEDIT_CLASS, SF_RTF,
+};
+use windows::Win32::UI::Controls::{
+    TB_ENDTRACK, TB_THUMBPOSITION, TB_THUMBTRACK, TBM_SETPOS, TBM_SETRANGEMAX, TBS_HORZ,
+    TBS_NOTICKS, TRACKBAR_CLASSW,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
-    GetWindowRect, HMENU, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+    BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
+    GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IsIconic, IsZoomed, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassExW, SB_ENDSCROLL, SB_TOP, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
+
+const TBM_GETPOS_MSG: u32 = 1024; // WM_USER
+const EM_SETSEL_MSG: u32 = 177;
 
 const WM_APP_QUICKLOOK_READY: u32 = WM_APP + 70;
 pub const WM_APP_QUICKLOOK_STEP: u32 = WM_APP + 71;
@@ -58,14 +80,86 @@ pub const WM_APP_QUICKLOOK_CLOSE: u32 = WM_APP + 73;
 const ID_QL_TEXT: usize = 2601;
 const ID_QL_OPEN: u16 = 2602;
 const ID_QL_CLOSE: u16 = 2603;
+const ID_QL_RICH: usize = 2604;
+const ID_QL_TOGGLE_VIEW: u16 = 2605;
+const ID_QL_PDF_PREV: u16 = 2606;
+const ID_QL_PDF_NEXT: u16 = 2607;
+const ID_QL_VIDEO_HOST: usize = 2608;
+const ID_QL_VIDEO_PLAY: u16 = 2609;
+const ID_QL_VIDEO_MUTE: u16 = 2610;
+const ID_QL_VIDEO_SCRUB: usize = 2611;
+const IDT_QL_VIDEO_TIMER: usize = 2620;
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
 const QUICKLOOK_CLASS: &str = "LightCommanderQuickLookWnd";
+const QUICKLOOK_VIDEO_CLASS: &str = "LightCommanderQlVideoHost";
+static LAST_QUICKLOOK_BOUNDS: Mutex<Option<RECT>> = Mutex::new(None);
+static MSFTEDIT_LOADED: OnceLock<bool> = OnceLock::new();
+
+fn remember_quicklook_bounds(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            return;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok()
+            && rc.right - rc.left >= 240
+            && rc.bottom - rc.top >= 180
+            && let Ok(mut g) = LAST_QUICKLOOK_BOUNDS.lock()
+        {
+            *g = Some(rc);
+        }
+    }
+}
+
+fn saved_quicklook_bounds(owner: HWND, default_w: i32, default_h: i32) -> RECT {
+    if let Ok(g) = LAST_QUICKLOOK_BOUNDS.lock()
+        && let Some(saved) = *g
+    {
+        let w = (saved.right - saved.left).max(240);
+        let h = (saved.bottom - saved.top).max(180);
+        let mon = unsafe { MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
+            let work = mi.rcWork;
+            let cw = w.min((work.right - work.left).max(240));
+            let ch = h.min((work.bottom - work.top).max(180));
+            let x = saved.left.clamp(work.left, work.right - cw);
+            let y = saved.top.clamp(work.top, work.bottom - ch);
+            return RECT {
+                left: x,
+                top: y,
+                right: x + cw,
+                bottom: y + ch,
+            };
+        }
+        return center_and_clamp_dialog_in_work_area(
+            None,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            w,
+            h,
+        );
+    }
+    center_and_clamp_dialog(owner, default_w, default_h)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickLookKind {
     Image,
     Text,
+    Pdf,
+    Video,
     Folder,
     Other,
 }
@@ -127,6 +221,12 @@ pub fn classify_quicklook_kind(path: &WidePath, is_dir: bool) -> QuickLookKind {
     }
     let ext = file_ext_lower(path);
     let clean = ext.trim_start_matches('.');
+    if is_pdf_ext(clean) {
+        return QuickLookKind::Pdf;
+    }
+    if is_video_ext(clean) {
+        return QuickLookKind::Video;
+    }
     if is_raster_thumbnail_ext(clean) || clean == "ico" {
         return QuickLookKind::Image;
     }
@@ -219,8 +319,19 @@ enum PreviewContent {
         height: u32,
         bgra: Vec<u8>,
     },
+    PdfPage {
+        page_index: u32,
+        page_count: u32,
+        width: u32,
+        height: u32,
+        bgra: Arc<Vec<u8>>,
+    },
     Text {
         body: String,
+        format: TextFormatKind,
+    },
+    Video {
+        path: WidePath,
     },
     Info {
         headline: String,
@@ -248,12 +359,33 @@ struct QuickLookInner {
     brush_input: HBRUSH,
     brush_divider: HBRUSH,
     hwnd_text: HWND,
+    hwnd_rich: Option<HWND>,
+    hwnd_video_host: HWND,
+    btn_toggle_view: HWND,
+    btn_pdf_prev: HWND,
+    btn_pdf_next: HWND,
+    btn_video_play: HWND,
+    hwnd_video_scrub: HWND,
+    btn_video_mute: HWND,
     btn_open: HWND,
     btn_close: HWND,
     gen_counter: Arc<AtomicU64>,
     pending_payload: Arc<Mutex<Option<QuickLookPayload>>>,
     current_hbmp: Option<(HBITMAP, u32, u32)>,
+    zoom_actual_size: bool,
     current_text_active: bool,
+    text_raw: String,
+    text_format: TextFormatKind,
+    text_rendered_mode: bool,
+    pdf_path: Option<WidePath>,
+    pdf_page_index: u32,
+    pdf_page_count: u32,
+    pdf_session: Option<PdfSession>,
+    video_player: Option<VideoPlayer>,
+    video_active: bool,
+    video_duration_100ns: i64,
+    video_pos_100ns: i64,
+    video_scrubbing: bool,
     headline: String,
     subline: String,
     footer_text: String,
@@ -262,6 +394,8 @@ struct QuickLookInner {
 
 impl Drop for QuickLookInner {
     fn drop(&mut self) {
+        self.stop_pdf();
+        self.stop_video();
         self.clear_bitmap();
         unsafe {
             for f in [self.font_ui, self.font_title, self.font_mono] {
@@ -294,12 +428,70 @@ impl QuickLookInner {
         }
     }
 
+    fn stop_pdf(&mut self) {
+        if let Some(session) = self.pdf_session.take() {
+            session.shutdown();
+        }
+    }
+
+    fn pdf_render_edge(&self) -> u32 {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(0);
+        let h = (rc.bottom - rc.top - self.footer_height()).max(0);
+        (w.max(h) as u32).clamp(900, 1440)
+    }
+
+    fn stop_video(&mut self) {
+        unsafe {
+            if !self.hwnd.0.is_null() {
+                let _ = KillTimer(Some(self.hwnd), IDT_QL_VIDEO_TIMER);
+            }
+        }
+        if let Some(player) = self.video_player.take() {
+            player.shutdown();
+        }
+        self.video_active = false;
+        self.video_duration_100ns = 0;
+        self.video_pos_100ns = 0;
+        self.video_scrubbing = false;
+        unsafe {
+            let _ = ShowWindow(self.hwnd_video_host, SW_HIDE);
+            let _ = ShowWindow(self.btn_video_play, SW_HIDE);
+            let _ = ShowWindow(self.hwnd_video_scrub, SW_HIDE);
+            let _ = ShowWindow(self.btn_video_mute, SW_HIDE);
+        }
+    }
+
     fn scale(&self, dip: i32) -> i32 {
         (dip * self.dpi as i32) / 96
     }
 
     fn footer_height(&self) -> i32 {
         self.scale(48)
+    }
+
+    fn video_bar_height(&self) -> i32 {
+        self.scale(38)
+    }
+
+    fn video_time_rect(&self, client: &RECT) -> RECT {
+        let fh = self.footer_height();
+        let vbh = self.video_bar_height();
+        let bar_top = (client.bottom - fh - vbh).max(0);
+        let pad = self.scale(14);
+        let mute_w = self.scale(68);
+        let time_w = self.scale(108);
+        let mute_x = client.right - pad - mute_w;
+        let time_right = mute_x - self.scale(8);
+        RECT {
+            left: (time_right - time_w).max(pad),
+            top: bar_top,
+            right: time_right.max(pad),
+            bottom: (client.bottom - fh).max(bar_top),
+        }
     }
 
     fn layout_controls(&self) {
@@ -313,10 +505,26 @@ impl QuickLookInner {
         let pad = self.scale(14);
         let btn_w = self.scale(132);
         let close_w = self.scale(84);
+        let toggle_w = self.scale(116);
+        let nav_w = self.scale(76);
         let btn_h = self.scale(28);
         let btn_y = h - fh + (fh - btn_h) / 2;
         let close_x = w - pad - close_w;
         let open_x = close_x - self.scale(8) - btn_w;
+        let toggle_x = open_x - self.scale(8) - toggle_w;
+        let next_x = open_x - self.scale(8) - nav_w;
+        let prev_x = next_x - self.scale(6) - nav_w;
+
+        let vbh = self.video_bar_height();
+        let canvas_h = (h - fh).max(40);
+        let video_host_h = (canvas_h - vbh).max(40);
+        let vbar_y = canvas_h - vbh + (vbh - btn_h) / 2;
+        let play_w = self.scale(72);
+        let mute_w = self.scale(68);
+        let time_w = self.scale(114);
+        let scrub_x = pad + play_w + self.scale(10);
+        let scrub_right =
+            (w - pad - mute_w - self.scale(8) - time_w - self.scale(8)).max(scrub_x + 40);
 
         unsafe {
             let _ = SetWindowPos(
@@ -338,12 +546,86 @@ impl QuickLookInner {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             let _ = SetWindowPos(
+                self.btn_toggle_view,
+                None,
+                toggle_x,
+                btn_y,
+                toggle_w,
+                btn_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.btn_pdf_prev,
+                None,
+                prev_x,
+                btn_y,
+                nav_w,
+                btn_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.btn_pdf_next,
+                None,
+                next_x,
+                btn_y,
+                nav_w,
+                btn_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
                 self.hwnd_text,
                 None,
                 pad,
                 pad,
                 (w - pad * 2).max(40),
                 (h - fh - pad * 2).max(40),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Some(hrich) = self.hwnd_rich {
+                let _ = SetWindowPos(
+                    hrich,
+                    None,
+                    pad,
+                    pad,
+                    (w - pad * 2).max(40),
+                    (h - fh - pad * 2).max(40),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.hwnd_video_host,
+                None,
+                0,
+                0,
+                w,
+                video_host_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.btn_video_play,
+                None,
+                pad,
+                vbar_y,
+                play_w,
+                btn_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.hwnd_video_scrub,
+                None,
+                scrub_x,
+                vbar_y + self.scale(2),
+                (scrub_right - scrub_x).max(40),
+                btn_h - self.scale(4),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.btn_video_mute,
+                None,
+                w - pad - mute_w,
+                vbar_y,
+                mute_w,
+                btn_h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
@@ -357,9 +639,15 @@ impl QuickLookInner {
                 }
             }
         }
-        self.font_ui = create_font(-self.scale(13), 400, "Segoe UI");
-        self.font_title = create_font(-self.scale(16), 600, "Segoe UI");
-        self.font_mono = create_font(-self.scale(13), 400, "Consolas");
+        let text_scale = read_text_scale_factor();
+        let dpi = self.dpi;
+        let sf = |dip: i32| {
+            let px = ((dip * dpi as i32 + 48) / 96).max(1);
+            ((px * text_scale as i32 + 50) / 100).max(1)
+        };
+        self.font_ui = create_font(-sf(13), 400, "Segoe UI");
+        self.font_title = create_font(-sf(16), 600, "Segoe UI");
+        self.font_mono = create_font(-sf(13), 400, "Consolas");
         unsafe {
             let _ = SendMessageW(
                 self.hwnd_text,
@@ -367,28 +655,107 @@ impl QuickLookInner {
                 Some(WPARAM(self.font_mono.0 as usize)),
                 Some(LPARAM(1)),
             );
-            let _ = SendMessageW(
+            for ctrl in [
                 self.btn_open,
-                WM_SETFONT,
-                Some(WPARAM(self.font_ui.0 as usize)),
-                Some(LPARAM(1)),
-            );
-            let _ = SendMessageW(
                 self.btn_close,
-                WM_SETFONT,
-                Some(WPARAM(self.font_ui.0 as usize)),
-                Some(LPARAM(1)),
-            );
+                self.btn_toggle_view,
+                self.btn_pdf_prev,
+                self.btn_pdf_next,
+                self.btn_video_play,
+                self.btn_video_mute,
+            ] {
+                let _ = SendMessageW(
+                    ctrl,
+                    WM_SETFONT,
+                    Some(WPARAM(self.font_ui.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
         }
     }
 
-    fn apply_payload(&mut self, payload: QuickLookPayload) {
+    fn sync_text_view(&self) {
+        let show_rendered = self.text_rendered_mode
+            && self.text_format != TextFormatKind::Plain
+            && self.hwnd_rich.is_some();
+        let show_toggle = self.text_format != TextFormatKind::Plain && self.hwnd_rich.is_some();
+        if show_rendered && let Some(hrich) = self.hwnd_rich {
+            let base_pt = (10 * read_text_scale_factor() as i32 + 50) / 100;
+            let rtf = render_text_to_rtf(self.text_format, &self.text_raw, &self.palette, base_pt);
+            unsafe {
+                let _ = SendMessageW(
+                    hrich,
+                    EM_SETBKGNDCOLOR,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(self.palette.input_bg.0 as isize)),
+                );
+            }
+            stream_rtf_into_richedit(hrich, &rtf);
+            unsafe {
+                let _ = SendMessageW(hrich, EM_SETSEL_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
+                let _ = SendMessageW(hrich, WM_VSCROLL, Some(WPARAM(SB_TOP.0 as usize)), None);
+                let _ = ShowWindow(self.hwnd_text, SW_HIDE);
+                let _ = ShowWindow(hrich, SW_SHOW);
+            }
+        } else {
+            let w = wide_z(&self.text_raw);
+            unsafe {
+                if let Some(hrich) = self.hwnd_rich {
+                    let _ = ShowWindow(hrich, SW_HIDE);
+                }
+                let _ = SetWindowTextW(self.hwnd_text, PCWSTR(w.as_ptr()));
+                let _ = ShowWindow(self.hwnd_text, SW_SHOW);
+            }
+        }
+        if show_toggle {
+            let label = if show_rendered {
+                "Raw (R)"
+            } else {
+                "Rendered (R)"
+            };
+            let w = wide_z(label);
+            unsafe {
+                let _ = SetWindowTextW(self.btn_toggle_view, PCWSTR(w.as_ptr()));
+                let _ = ShowWindow(self.btn_toggle_view, SW_SHOW);
+            }
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.btn_toggle_view, SW_HIDE);
+            }
+        }
+    }
+
+    fn hide_all_mode_controls(&self, keep_pdf_nav: bool) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd_text, SW_HIDE);
+            if let Some(hrich) = self.hwnd_rich {
+                let _ = ShowWindow(hrich, SW_HIDE);
+            }
+            let _ = ShowWindow(self.btn_toggle_view, SW_HIDE);
+            if !keep_pdf_nav {
+                let _ = ShowWindow(self.btn_pdf_prev, SW_HIDE);
+                let _ = ShowWindow(self.btn_pdf_next, SW_HIDE);
+            }
+            let _ = ShowWindow(self.hwnd_video_host, SW_HIDE);
+            let _ = ShowWindow(self.btn_video_play, SW_HIDE);
+            let _ = ShowWindow(self.hwnd_video_scrub, SW_HIDE);
+            let _ = ShowWindow(self.btn_video_mute, SW_HIDE);
+        }
+    }
+
+    fn apply_payload(&mut self, payload: QuickLookPayload) -> bool {
         if payload.generation != self.gen_counter.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         self.loading = false;
         self.footer_text = payload.footer;
         self.clear_bitmap();
+        self.stop_video();
+        let keep_pdf_nav = matches!(
+            payload.content,
+            PreviewContent::PdfPage { page_count, .. } if page_count > 1
+        );
+        self.hide_all_mode_controls(keep_pdf_nav);
 
         match payload.content {
             PreviewContent::Image {
@@ -397,9 +764,7 @@ impl QuickLookInner {
                 bgra,
             } => {
                 self.current_text_active = false;
-                unsafe {
-                    let _ = ShowWindow(self.hwnd_text, SW_HIDE);
-                }
+                self.pdf_page_count = 0;
                 if let Some(hb) = create_bgra_bitmap(width, height, &bgra) {
                     self.current_hbmp = Some((hb, width, height));
                     self.headline.clear();
@@ -409,28 +774,156 @@ impl QuickLookInner {
                     self.subline.clear();
                 }
             }
-            PreviewContent::Text { body } => {
-                self.current_text_active = true;
-                let w: Vec<u16> = body.encode_utf16().chain(Some(0)).collect();
-                unsafe {
-                    let _ = SetWindowTextW(self.hwnd_text, PCWSTR(w.as_ptr()));
-                    let _ = ShowWindow(self.hwnd_text, SW_SHOW);
+            PreviewContent::PdfPage {
+                page_index,
+                page_count,
+                width,
+                height,
+                bgra,
+            } => {
+                self.current_text_active = false;
+                self.pdf_page_index = page_index;
+                self.pdf_page_count = page_count;
+                if let Some(hb) = create_bgra_bitmap(width, height, &bgra) {
+                    self.current_hbmp = Some((hb, width, height));
+                    self.headline.clear();
+                    self.subline.clear();
+                } else {
+                    self.headline = "Unable to render PDF page".to_string();
+                    self.subline.clear();
                 }
+                if page_count > 1 {
+                    unsafe {
+                        let _ = ShowWindow(self.btn_pdf_prev, SW_SHOW);
+                        let _ = ShowWindow(self.btn_pdf_next, SW_SHOW);
+                        let _ = EnableWindow(self.btn_pdf_prev, page_index > 0);
+                        let _ = EnableWindow(self.btn_pdf_next, page_index + 1 < page_count);
+                    }
+                }
+            }
+            PreviewContent::Text { body, format } => {
+                self.current_text_active = true;
+                self.pdf_page_count = 0;
+                self.text_raw = body;
+                self.text_format = format;
+                self.text_rendered_mode =
+                    format != TextFormatKind::Plain && self.hwnd_rich.is_some();
                 self.headline.clear();
                 self.subline.clear();
+                self.sync_text_view();
+            }
+            PreviewContent::Video { path } => {
+                self.current_text_active = false;
+                self.pdf_page_count = 0;
+                self.layout_controls();
+                unsafe {
+                    let _ = ShowWindow(self.hwnd_video_host, SW_SHOW);
+                }
+                match VideoPlayer::open(self.hwnd_video_host, &path) {
+                    Ok(player) => {
+                        player.update_video();
+                        let dur = player.duration_100ns().unwrap_or(0);
+                        let play_lbl = wide_z("Pause");
+                        let mute_lbl = wide_z(if player.is_muted() { "Unmute" } else { "Mute" });
+                        self.video_duration_100ns = dur;
+                        self.video_pos_100ns = 0;
+                        self.video_active = true;
+                        self.video_player = Some(player);
+                        self.headline.clear();
+                        self.subline.clear();
+                        unsafe {
+                            let _ = SendMessageW(
+                                self.hwnd_video_scrub,
+                                TBM_SETRANGEMAX,
+                                Some(WPARAM(1)),
+                                Some(LPARAM(1000)),
+                            );
+                            let _ = SendMessageW(
+                                self.hwnd_video_scrub,
+                                TBM_SETPOS,
+                                Some(WPARAM(1)),
+                                Some(LPARAM(0)),
+                            );
+                            let _ = SetWindowTextW(self.btn_video_play, PCWSTR(play_lbl.as_ptr()));
+                            let _ = SetWindowTextW(self.btn_video_mute, PCWSTR(mute_lbl.as_ptr()));
+                            let _ = ShowWindow(self.btn_video_play, SW_SHOW);
+                            let _ = ShowWindow(self.hwnd_video_scrub, SW_SHOW);
+                            let _ = ShowWindow(self.btn_video_mute, SW_SHOW);
+                            SetTimer(Some(self.hwnd), IDT_QL_VIDEO_TIMER, 250, None);
+                        }
+                    }
+                    Err(err) => {
+                        unsafe {
+                            let _ = ShowWindow(self.hwnd_video_host, SW_HIDE);
+                        }
+                        self.headline = path.display_name();
+                        self.subline = err;
+                    }
+                }
             }
             PreviewContent::Info { headline, subline } => {
                 self.current_text_active = false;
-                unsafe {
-                    let _ = ShowWindow(self.hwnd_text, SW_HIDE);
-                }
+                self.pdf_page_count = 0;
                 self.headline = headline;
                 self.subline = subline;
             }
         }
+        true
+    }
+}
+
+fn ensure_msftedit_loaded() -> bool {
+    *MSFTEDIT_LOADED.get_or_init(|| unsafe { LoadLibraryW(w!("Msftedit.dll")).is_ok() })
+}
+
+struct RtfStreamState<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+unsafe extern "system" fn rtf_stream_in_cb(
+    dwcookie: usize,
+    pbbuff: *mut u8,
+    cb: i32,
+    pcb: *mut i32,
+) -> u32 {
+    if dwcookie == 0 || cb < 0 {
+        return 1;
+    }
+    let st = unsafe { &mut *(dwcookie as *mut RtfStreamState<'_>) };
+    let rem = st.bytes.len().saturating_sub(st.pos);
+    let take = rem.min(cb as usize);
+    if take > 0 && !pbbuff.is_null() {
         unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, true);
+            std::ptr::copy_nonoverlapping(st.bytes[st.pos..].as_ptr(), pbbuff, take);
         }
+        st.pos += take;
+    }
+    if !pcb.is_null() {
+        unsafe {
+            *pcb = take as i32;
+        }
+    }
+    0
+}
+
+fn stream_rtf_into_richedit(hwnd_rich: HWND, rtf: &str) {
+    let mut state = RtfStreamState {
+        bytes: rtf.as_bytes(),
+        pos: 0,
+    };
+    let mut es = EDITSTREAM {
+        dwCookie: &mut state as *mut _ as usize,
+        dwError: 0,
+        pfnCallback: Some(rtf_stream_in_cb),
+    };
+    unsafe {
+        let _ = SendMessageW(
+            hwnd_rich,
+            EM_STREAMIN,
+            Some(WPARAM(SF_RTF as usize)),
+            Some(LPARAM(&mut es as *mut _ as isize)),
+        );
     }
 }
 
@@ -442,18 +935,17 @@ pub struct QuickLookWindow {
 impl QuickLookWindow {
     pub fn create(owner: HWND, palette: Palette) -> Result<Self, String> {
         register_quicklook_class();
+        register_video_host_class();
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
         let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
         let win_w = scale(860);
         let win_h = scale(640);
 
-        let mut orc = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(owner, &mut orc);
-        }
-        let raw_x = orc.left + ((orc.right - orc.left) - win_w) / 2;
-        let raw_y = orc.top + ((orc.bottom - orc.top) - win_h) / 2;
-        let (x, y, cw, ch) = clamp_rect_to_monitor(raw_x, raw_y, win_w, win_h);
+        let placed = saved_quicklook_bounds(owner, win_w, win_h);
+        let x = placed.left;
+        let y = placed.top;
+        let cw = placed.right - placed.left;
+        let ch = placed.bottom - placed.top;
 
         let hinst: HINSTANCE =
             unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
@@ -525,53 +1017,125 @@ impl QuickLookWindow {
         };
         apply_control_theme(hwnd_text, palette.kind == ThemeKind::Dark);
 
+        let hwnd_rich = if ensure_msftedit_loaded() {
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    MSFTEDIT_CLASS,
+                    PCWSTR::null(),
+                    WS_CHILD
+                        | WS_VSCROLL
+                        | WS_TABSTOP
+                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                            ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32,
+                        ),
+                    0,
+                    0,
+                    100,
+                    100,
+                    Some(hwnd),
+                    Some(HMENU(ID_QL_RICH as *mut _)),
+                    Some(hinst),
+                    None,
+                )
+            }
+            .ok()
+        } else {
+            None
+        };
+        if let Some(hrich) = hwnd_rich {
+            apply_control_theme(hrich, palette.kind == ThemeKind::Dark);
+            unsafe {
+                let _ = SendMessageW(
+                    hrich,
+                    EM_SETBKGNDCOLOR,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(palette.input_bg.0 as isize)),
+                );
+            }
+        }
+
+        let vhost_cls = wide_z(QUICKLOOK_VIDEO_CLASS);
+        let hwnd_video_host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(vhost_cls.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD | WS_CLIPSIBLINGS,
+                0,
+                0,
+                100,
+                100,
+                Some(hwnd),
+                Some(HMENU(ID_QL_VIDEO_HOST as *mut _)),
+                Some(hinst),
+                None,
+            )
+            .map_err(|e| format!("Failed to create Quick Look video host: {e}"))?
+        };
+
         let btn_cls = wide_z("BUTTON");
-        let open_txt = wide_z("Open");
-        let btn_open = unsafe {
+        let make_btn = |id: u16, label: &str, def: bool, visible: bool| -> Result<HWND, String> {
+            let txt = wide_z(label);
+            let mut style = WS_CHILD
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(if def {
+                    BS_DEFPUSHBUTTON as u32
+                } else {
+                    BS_PUSHBUTTON as u32
+                });
+            if visible {
+                style |= WS_VISIBLE;
+            }
+            let b = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(btn_cls.as_ptr()),
+                    PCWSTR(txt.as_ptr()),
+                    style,
+                    0,
+                    0,
+                    100,
+                    28,
+                    Some(hwnd),
+                    Some(HMENU(id as usize as *mut _)),
+                    Some(hinst),
+                    None,
+                )
+                .map_err(|e| format!("Failed to create Quick Look button: {e}"))?
+            };
+            apply_control_theme(b, palette.kind == ThemeKind::Dark);
+            Ok(b)
+        };
+
+        let btn_open = make_btn(ID_QL_OPEN, "Open", true, true)?;
+        let btn_close = make_btn(ID_QL_CLOSE, "Close", false, true)?;
+        let btn_toggle_view = make_btn(ID_QL_TOGGLE_VIEW, "Raw (R)", false, false)?;
+        let btn_pdf_prev = make_btn(ID_QL_PDF_PREV, "◀ Prev", false, false)?;
+        let btn_pdf_next = make_btn(ID_QL_PDF_NEXT, "Next ▶", false, false)?;
+        let btn_video_play = make_btn(ID_QL_VIDEO_PLAY, "Pause", false, false)?;
+        let btn_video_mute = make_btn(ID_QL_VIDEO_MUTE, "Mute", false, false)?;
+
+        let hwnd_video_scrub = unsafe {
             CreateWindowExW(
                 Default::default(),
-                PCWSTR(btn_cls.as_ptr()),
-                PCWSTR(open_txt.as_ptr()),
+                TRACKBAR_CLASSW,
+                PCWSTR::null(),
                 WS_CHILD
-                    | WS_VISIBLE
                     | WS_TABSTOP
-                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                        BS_DEFPUSHBUTTON as u32,
-                    ),
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS),
                 0,
                 0,
-                120,
-                28,
+                100,
+                24,
                 Some(hwnd),
-                Some(HMENU(ID_QL_OPEN as usize as *mut _)),
+                Some(HMENU(ID_QL_VIDEO_SCRUB as *mut _)),
                 Some(hinst),
                 None,
             )
-            .map_err(|e| format!("Failed to create Quick Look Open button: {e}"))?
+            .map_err(|e| format!("Failed to create Quick Look scrub bar: {e}"))?
         };
-        let close_txt = wide_z("Close");
-        let btn_close = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                PCWSTR(btn_cls.as_ptr()),
-                PCWSTR(close_txt.as_ptr()),
-                WS_CHILD
-                    | WS_VISIBLE
-                    | WS_TABSTOP
-                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                0,
-                0,
-                84,
-                28,
-                Some(hwnd),
-                Some(HMENU(ID_QL_CLOSE as usize as *mut _)),
-                Some(hinst),
-                None,
-            )
-            .map_err(|e| format!("Failed to create Quick Look Close button: {e}"))?
-        };
-        apply_control_theme(btn_open, palette.kind == ThemeKind::Dark);
-        apply_control_theme(btn_close, palette.kind == ThemeKind::Dark);
+        apply_control_theme(hwnd_video_scrub, palette.kind == ThemeKind::Dark);
 
         let inner = unsafe {
             Rc::new(RefCell::new(QuickLookInner {
@@ -587,12 +1151,33 @@ impl QuickLookWindow {
                 brush_input: CreateSolidBrush(palette.input_bg),
                 brush_divider: CreateSolidBrush(palette.divider),
                 hwnd_text,
+                hwnd_rich,
+                hwnd_video_host,
+                btn_toggle_view,
+                btn_pdf_prev,
+                btn_pdf_next,
+                btn_video_play,
+                hwnd_video_scrub,
+                btn_video_mute,
                 btn_open,
                 btn_close,
                 gen_counter: Arc::new(AtomicU64::new(0)),
                 pending_payload: Arc::new(Mutex::new(None)),
                 current_hbmp: None,
+                zoom_actual_size: false,
                 current_text_active: false,
+                text_raw: String::new(),
+                text_format: TextFormatKind::Plain,
+                text_rendered_mode: false,
+                pdf_path: None,
+                pdf_page_index: 0,
+                pdf_page_count: 0,
+                pdf_session: None,
+                video_player: None,
+                video_active: false,
+                video_duration_100ns: 0,
+                video_pos_100ns: 0,
+                video_scrubbing: false,
                 headline: String::new(),
                 subline: String::new(),
                 footer_text: String::new(),
@@ -638,10 +1223,35 @@ impl QuickLookWindow {
             st.brush_input = CreateSolidBrush(palette.input_bg);
             st.brush_divider = CreateSolidBrush(palette.divider);
         }
+        let dark = palette.kind == ThemeKind::Dark;
         apply_immersive_dark_titlebar(self.hwnd, &palette);
-        apply_control_theme(st.hwnd_text, palette.kind == ThemeKind::Dark);
-        apply_control_theme(st.btn_open, palette.kind == ThemeKind::Dark);
-        apply_control_theme(st.btn_close, palette.kind == ThemeKind::Dark);
+        for ctrl in [
+            st.hwnd_text,
+            st.btn_open,
+            st.btn_close,
+            st.btn_toggle_view,
+            st.btn_pdf_prev,
+            st.btn_pdf_next,
+            st.btn_video_play,
+            st.hwnd_video_scrub,
+            st.btn_video_mute,
+        ] {
+            apply_control_theme(ctrl, dark);
+        }
+        if let Some(hrich) = st.hwnd_rich {
+            apply_control_theme(hrich, dark);
+            unsafe {
+                let _ = SendMessageW(
+                    hrich,
+                    EM_SETBKGNDCOLOR,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(palette.input_bg.0 as isize)),
+                );
+            }
+        }
+        if st.current_text_active && st.text_format != TextFormatKind::Plain {
+            st.sync_text_view();
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
@@ -650,42 +1260,66 @@ impl QuickLookWindow {
     pub fn show_item(&self, path: &WidePath, is_dir: bool, open_label: &str) {
         let title_w = wide_z(&format!("{} — Quick Look", path.display_name()));
         let open_w = wide_z(open_label);
-        let (generation, gen_arc, pending_arc, hwnd_raw) = {
+        let kind = classify_quicklook_kind(path, is_dir);
+        let (btn_open, generation, gen_arc, pending_arc, hwnd_raw, render_edge) = {
             let mut st = self.inner.borrow_mut();
             let next_gen = st.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
             st.loading = true;
             st.clear_bitmap();
+            st.stop_pdf();
+            st.stop_video();
+            st.hide_all_mode_controls(false);
+            st.zoom_actual_size = false;
             st.current_text_active = false;
+            st.text_raw.clear();
+            st.text_format = TextFormatKind::Plain;
+            st.text_rendered_mode = false;
+            st.pdf_path = if kind == QuickLookKind::Pdf {
+                Some(path.clone())
+            } else {
+                None
+            };
+            st.pdf_page_index = 0;
+            st.pdf_page_count = 0;
             st.headline.clear();
             st.subline.clear();
             st.footer_text = strip_extended_prefix_string(path);
-            unsafe {
-                let _ = ShowWindow(st.hwnd_text, SW_HIDE);
-                let _ = SetWindowTextW(self.hwnd, PCWSTR(title_w.as_ptr()));
-                let _ = SetWindowTextW(st.btn_open, PCWSTR(open_w.as_ptr()));
-                let _ = InvalidateRect(Some(self.hwnd), None, true);
-            }
+            let edge = st.pdf_render_edge();
             (
+                st.btn_open,
                 next_gen,
                 Arc::clone(&st.gen_counter),
                 Arc::clone(&st.pending_payload),
                 self.hwnd.0 as isize,
+                edge,
             )
         };
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(title_w.as_ptr()));
+            let _ = SetWindowTextW(btn_open, PCWSTR(open_w.as_ptr()));
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
 
-        let path_clone = path.clone();
-        let _ = thread::Builder::new()
-            .name("lc-quicklook".into())
-            .spawn(move || {
-                let _com =
-                    ComAptGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
-                if gen_arc.load(Ordering::Acquire) != generation {
-                    return;
-                }
-                let payload = build_quicklook_payload(generation, &path_clone, is_dir);
-                if gen_arc.load(Ordering::Acquire) != generation {
-                    return;
-                }
+        if kind == QuickLookKind::Pdf {
+            let meta_info = query_file_meta(path);
+            let cloud = meta_info
+                .as_ref()
+                .is_some_and(|m| is_cloud_or_offline_attrs(m.attrs));
+            let size_bytes = meta_info.as_ref().map_or(0, |m| m.size);
+            let date_str = meta_info
+                .as_ref()
+                .map(|m| format_filetime_display(m.modified_ft))
+                .unwrap_or_default();
+
+            if cloud {
+                let payload = QuickLookPayload {
+                    generation,
+                    footer: format!("PDF   |   {}", format_human_bytes(size_bytes)),
+                    content: PreviewContent::Info {
+                        headline: path.display_name(),
+                        subline: "Online-only cloud PDF — open to download and view.".to_string(),
+                    },
+                };
                 if let Ok(mut slot) = pending_arc.lock() {
                     *slot = Some(payload);
                 }
@@ -697,13 +1331,103 @@ impl QuickLookWindow {
                         LPARAM(0),
                     );
                 }
-            });
+                return;
+            }
+
+            let doc_name = path.display_name();
+            let pending_cb = Arc::clone(&pending_arc);
+            let session = PdfSession::start(
+                path.clone(),
+                generation,
+                render_edge,
+                Arc::clone(&gen_arc),
+                move |outcome: PdfRenderResult| {
+                    let payload = match outcome.result {
+                        Ok(page) => {
+                            let mut parts = vec![
+                                format!("Page {} / {}", page.page_index + 1, page.page_count),
+                                format_human_bytes(size_bytes),
+                            ];
+                            if !date_str.is_empty() {
+                                parts.push(date_str.clone());
+                            }
+                            QuickLookPayload {
+                                generation: outcome.generation,
+                                footer: parts.join("   |   "),
+                                content: PreviewContent::PdfPage {
+                                    page_index: page.page_index,
+                                    page_count: page.page_count,
+                                    width: page.width,
+                                    height: page.height,
+                                    bgra: page.bgra,
+                                },
+                            }
+                        }
+                        Err(msg) => QuickLookPayload {
+                            generation: outcome.generation,
+                            footer: format!("PDF   |   {}", format_human_bytes(size_bytes)),
+                            content: PreviewContent::Info {
+                                headline: doc_name.clone(),
+                                subline: msg,
+                            },
+                        },
+                    };
+                    if let Ok(mut slot) = pending_cb.lock() {
+                        *slot = Some(payload);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            WM_APP_QUICKLOOK_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                },
+            );
+            let mut st = self.inner.borrow_mut();
+            if st.gen_counter.load(Ordering::Acquire) == generation {
+                st.pdf_session = Some(session);
+            } else {
+                session.shutdown();
+            }
+            return;
+        }
+
+        spawn_quicklook_worker(
+            gen_arc,
+            pending_arc,
+            hwnd_raw,
+            generation,
+            path.clone(),
+            is_dir,
+        );
     }
 
     pub fn handle_keydown(&self, msg_hwnd: HWND, vk: u16) -> bool {
-        let (owner, hwnd_text, text_active) = {
+        let (
+            owner,
+            hwnd_text,
+            hwnd_rich,
+            text_active,
+            text_format,
+            has_hbmp,
+            pdf_page_index,
+            pdf_page_count,
+            video_active,
+        ) = {
             let st = self.inner.borrow();
-            (st.owner, st.hwnd_text, st.current_text_active)
+            (
+                st.owner,
+                st.hwnd_text,
+                st.hwnd_rich,
+                st.current_text_active,
+                st.text_format,
+                st.current_hbmp.is_some(),
+                st.pdf_page_index,
+                st.pdf_page_count,
+                st.video_active,
+            )
         };
         if vk == VK_SPACE.0 || vk == VK_ESCAPE.0 {
             unsafe {
@@ -717,13 +1441,77 @@ impl QuickLookWindow {
             }
             return true;
         }
-        if vk == VK_LEFT.0 || (vk == VK_UP.0 && !(text_active && msg_hwnd == hwnd_text)) {
+        if vk == b'R' as u16
+            && text_active
+            && text_format != TextFormatKind::Plain
+            && hwnd_rich.is_some()
+        {
+            let mut st = self.inner.borrow_mut();
+            st.text_rendered_mode = !st.text_rendered_mode;
+            st.sync_text_view();
+            let focus_hwnd = if st.text_rendered_mode {
+                st.hwnd_rich.unwrap_or(st.hwnd_text)
+            } else {
+                st.hwnd_text
+            };
+            unsafe {
+                let _ = SetFocus(Some(focus_hwnd));
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            return true;
+        }
+        if vk == b'Z' as u16 && !text_active && !video_active && has_hbmp {
+            let mut st = self.inner.borrow_mut();
+            if st.current_hbmp.is_some() {
+                st.zoom_actual_size = !st.zoom_actual_size;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, true);
+                }
+                return true;
+            }
+        }
+        if pdf_page_count > 1 && (vk == VK_PRIOR.0 || vk == VK_NEXT.0) {
+            let target = if vk == VK_PRIOR.0 {
+                pdf_page_index.saturating_sub(1)
+            } else {
+                (pdf_page_index + 1).min(pdf_page_count - 1)
+            };
+            if target != pdf_page_index {
+                request_pdf_page_from_cell(&self.inner, self.hwnd, target);
+            }
+            return true;
+        }
+        if video_active && (vk == b'P' as u16 || vk == b'K' as u16) {
+            let mut st = self.inner.borrow_mut();
+            if let Some(ref player) = st.video_player {
+                let playing = player.toggle_play_pause();
+                let lbl = wide_z(if playing { "Pause" } else { "Play" });
+                unsafe {
+                    let _ = SetWindowTextW(st.btn_video_play, PCWSTR(lbl.as_ptr()));
+                }
+                let _ = &mut st;
+                return true;
+            }
+        }
+        if video_active && vk == b'M' as u16 {
+            let st = self.inner.borrow();
+            if let Some(ref player) = st.video_player {
+                let muted = player.toggle_mute();
+                let lbl = wide_z(if muted { "Unmute" } else { "Mute" });
+                unsafe {
+                    let _ = SetWindowTextW(st.btn_video_mute, PCWSTR(lbl.as_ptr()));
+                }
+                return true;
+            }
+        }
+        let in_text_ctrl = msg_hwnd == hwnd_text || hwnd_rich.is_some_and(|h| h == msg_hwnd);
+        if vk == VK_LEFT.0 || (vk == VK_UP.0 && !(text_active && in_text_ctrl)) {
             unsafe {
                 let _ = PostMessageW(Some(owner), WM_APP_QUICKLOOK_STEP, WPARAM(0), LPARAM(0));
             }
             return true;
         }
-        if vk == VK_RIGHT.0 || (vk == VK_DOWN.0 && !(text_active && msg_hwnd == hwnd_text)) {
+        if vk == VK_RIGHT.0 || (vk == VK_DOWN.0 && !(text_active && in_text_ctrl)) {
             unsafe {
                 let _ = PostMessageW(Some(owner), WM_APP_QUICKLOOK_STEP, WPARAM(1), LPARAM(0));
             }
@@ -733,13 +1521,85 @@ impl QuickLookWindow {
     }
 
     pub fn close(&self) {
-        self.inner
-            .borrow()
-            .gen_counter
-            .fetch_add(1, Ordering::AcqRel);
+        remember_quicklook_bounds(self.hwnd);
+        {
+            let mut st = self.inner.borrow_mut();
+            st.gen_counter.fetch_add(1, Ordering::AcqRel);
+            st.stop_pdf();
+            st.stop_video();
+        }
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+fn spawn_quicklook_worker(
+    gen_arc: Arc<AtomicU64>,
+    pending_arc: Arc<Mutex<Option<QuickLookPayload>>>,
+    hwnd_raw: isize,
+    generation: u64,
+    path: WidePath,
+    is_dir: bool,
+) {
+    let _ = thread::Builder::new()
+        .name("lc-quicklook".into())
+        .spawn(move || {
+            let _com =
+                ComAptGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+            if gen_arc.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let payload = build_quicklook_payload(generation, &path, is_dir);
+            if gen_arc.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Ok(mut slot) = pending_arc.lock() {
+                *slot = Some(payload);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_QUICKLOOK_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+}
+
+fn request_pdf_page_from_cell(cell: &RefCell<QuickLookInner>, hwnd: HWND, page_index: u32) {
+    let footer_rc = {
+        let mut st = cell.borrow_mut();
+        if st.pdf_session.is_none() || st.pdf_page_count == 0 {
+            return;
+        }
+        let target = page_index.min(st.pdf_page_count - 1);
+        let next_gen = st.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        st.pdf_page_index = target;
+        let edge = st.pdf_render_edge();
+        st.footer_text = format!("Page {} / {}   |   Loading…", target + 1, st.pdf_page_count);
+        unsafe {
+            let _ = EnableWindow(st.btn_pdf_prev, target > 0);
+            let _ = EnableWindow(st.btn_pdf_next, target + 1 < st.pdf_page_count);
+        }
+        if let Some(ref session) = st.pdf_session {
+            session.request_page(next_gen, target, edge);
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let fh = st.footer_height();
+        RECT {
+            left: 0,
+            top: (rc.bottom - fh).max(0),
+            right: rc.right,
+            bottom: rc.bottom,
+        }
+    };
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), Some(&footer_rc), false);
     }
 }
 
@@ -747,6 +1607,7 @@ fn build_quicklook_payload(generation: u64, path: &WidePath, is_dir: bool) -> Qu
     let kind = classify_quicklook_kind(path, is_dir);
     let clean = strip_extended_prefix_string(path);
     let ext = file_ext_lower(path);
+    let ext_clean = ext.trim_start_matches('.');
     let meta_info = query_file_meta(path);
 
     match kind {
@@ -860,20 +1721,73 @@ fn build_quicklook_payload(generation: u64, path: &WidePath, is_dir: bool) -> Qu
                     if truncated {
                         body.push_str("\r\n\r\n… (preview truncated at 256 KB)");
                     }
-                    let footer = format!(
-                        "{encoding}   |   {} lines   |   {}{}",
-                        format_thousands(lines as u64),
-                        format_human_bytes(size_bytes),
-                        if truncated { " (truncated)" } else { "" }
-                    );
+                    let format = classify_text_format(ext_clean);
+                    let format_tag = match format {
+                        TextFormatKind::Markdown => "Markdown",
+                        TextFormatKind::Json => "JSON",
+                        TextFormatKind::Xml => "XML",
+                        TextFormatKind::Html => "HTML",
+                        TextFormatKind::Plain => "",
+                    };
+                    let footer = if format_tag.is_empty() {
+                        format!(
+                            "{encoding}   |   {} lines   |   {}{}",
+                            format_thousands(lines as u64),
+                            format_human_bytes(size_bytes),
+                            if truncated { " (truncated)" } else { "" }
+                        )
+                    } else {
+                        format!(
+                            "{format_tag}   |   {encoding}   |   {} lines   |   {}{}",
+                            format_thousands(lines as u64),
+                            format_human_bytes(size_bytes),
+                            if truncated { " (truncated)" } else { "" }
+                        )
+                    };
                     return QuickLookPayload {
                         generation,
                         footer,
-                        content: PreviewContent::Text { body },
+                        content: PreviewContent::Text { body, format },
                     };
                 }
             }
             fallback_other_payload(generation, path, &ext, meta_info.as_ref())
+        }
+        QuickLookKind::Pdf => fallback_other_payload(generation, path, &ext, meta_info.as_ref()),
+        QuickLookKind::Video => {
+            let cloud = meta_info
+                .as_ref()
+                .is_some_and(|m| is_cloud_or_offline_attrs(m.attrs));
+            let size_bytes = meta_info.as_ref().map_or(0, |m| m.size);
+            let date_str = meta_info
+                .as_ref()
+                .map(|m| format_filetime_display(m.modified_ft))
+                .unwrap_or_default();
+            let type_label = if ext_clean.is_empty() {
+                "Video".to_string()
+            } else {
+                format!("{} Video", ext_clean.to_ascii_uppercase())
+            };
+            let mut parts = vec![type_label, format_human_bytes(size_bytes)];
+            if !date_str.is_empty() {
+                parts.push(date_str);
+            }
+            let footer = parts.join("   |   ");
+            if cloud {
+                return QuickLookPayload {
+                    generation,
+                    footer,
+                    content: PreviewContent::Info {
+                        headline: path.display_name(),
+                        subline: "Online-only cloud video — open to download and play.".to_string(),
+                    },
+                };
+            }
+            QuickLookPayload {
+                generation,
+                footer,
+                content: PreviewContent::Video { path: path.clone() },
+            }
         }
         QuickLookKind::Other => fallback_other_payload(generation, path, &ext, meta_info.as_ref()),
     }
@@ -1108,6 +2022,51 @@ impl Drop for ComAptGuard {
     }
 }
 
+fn register_video_host_class() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let hinst: HINSTANCE =
+            unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
+        let cls = wide_z(QUICKLOOK_VIDEO_CLASS);
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let black = unsafe { GetStockObject(BLACK_BRUSH) };
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(video_host_wndproc),
+            hInstance: hinst,
+            hCursor: cursor,
+            hbrBackground: HBRUSH(black.0),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+        }
+    });
+}
+
+unsafe extern "system" fn video_host_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => {
+            if let Ok(parent) = unsafe { windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd) }
+            {
+                let wp = ((BN_CLICKED as usize) << 16) | (ID_QL_VIDEO_PLAY as usize);
+                unsafe {
+                    let _ = PostMessageW(Some(parent), WM_COMMAND, WPARAM(wp), LPARAM(0));
+                }
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 fn register_quicklook_class() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -1117,6 +2076,7 @@ fn register_quicklook_class() {
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(quicklook_wndproc),
             hInstance: hinst,
             hCursor: cursor,
@@ -1144,19 +2104,69 @@ unsafe extern "system" fn quicklook_wndproc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
-            state.borrow().layout_controls();
+            if let Ok(st) = state.try_borrow() {
+                st.layout_controls();
+                if let Some(ref player) = st.video_player {
+                    player.update_video();
+                }
+            }
+            remember_quicklook_bounds(hwnd);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
+        WM_MOVE => {
+            remember_quicklook_bounds(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            if let Ok(mut st) = state.try_borrow_mut()
+                && st.current_hbmp.is_some()
+                && !st.current_text_active
+                && !st.video_active
+            {
+                st.zoom_actual_size = !st.zoom_actual_size;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16) as i16 as i32;
+            let action = {
+                let st = state.borrow();
+                if st.pdf_page_count > 1 && !st.current_text_active && !st.video_active {
+                    if delta < 0 && st.pdf_page_index + 1 < st.pdf_page_count {
+                        Some(st.pdf_page_index + 1)
+                    } else if delta > 0 && st.pdf_page_index > 0 {
+                        Some(st.pdf_page_index - 1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(target_page) = action {
+                request_pdf_page_from_cell(state, hwnd, target_page);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
-            {
-                let mut st = state.borrow_mut();
+            if let Ok(mut st) = state.try_borrow_mut() {
                 st.dpi = new_dpi.max(96);
                 st.rebuild_fonts();
                 st.layout_controls();
+                if st.current_text_active && st.text_format != TextFormatKind::Plain {
+                    st.sync_text_view();
+                }
+                if let Some(ref player) = st.video_player {
+                    player.update_video();
+                }
             }
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
             unsafe {
@@ -1173,25 +2183,150 @@ unsafe extern "system" fn quicklook_wndproc(
             LRESULT(0)
         }
         WM_APP_QUICKLOOK_READY => {
-            let payload = {
-                let st = state.borrow();
-                st.pending_payload.lock().ok().and_then(|mut g| g.take())
-            };
+            let payload = state
+                .try_borrow()
+                .ok()
+                .and_then(|st| st.pending_payload.lock().ok().and_then(|mut g| g.take()));
             if let Some(p) = payload {
-                state.borrow_mut().apply_payload(p);
+                let applied = state.borrow_mut().apply_payload(p);
+                if applied {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                }
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == IDT_QL_VIDEO_TIMER {
+                let invalidate_time = {
+                    let mut st = state.borrow_mut();
+                    let polled = if st.video_active {
+                        st.video_player.as_ref().map(|player| {
+                            (
+                                player.duration_100ns(),
+                                if st.video_scrubbing {
+                                    None
+                                } else {
+                                    player.position_100ns()
+                                },
+                                player.state(),
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((dur_opt, pos_opt, state_opt)) = polled {
+                        if let Some(d) = dur_opt {
+                            st.video_duration_100ns = d;
+                        }
+                        if let Some(p) = pos_opt {
+                            st.video_pos_100ns = p;
+                            if st.video_duration_100ns > 0 {
+                                let ratio = ((p.max(0) as i128 * 1000)
+                                    / st.video_duration_100ns.max(1) as i128)
+                                    .clamp(0, 1000)
+                                    as isize;
+                                unsafe {
+                                    let _ = SendMessageW(
+                                        st.hwnd_video_scrub,
+                                        TBM_SETPOS,
+                                        Some(WPARAM(1)),
+                                        Some(LPARAM(ratio)),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(pstate) = state_opt {
+                            let label = if pstate == MFP_MEDIAPLAYER_STATE_PLAYING {
+                                "Pause"
+                            } else {
+                                "Play"
+                            };
+                            let lbl_w = wide_z(label);
+                            unsafe {
+                                let _ = SetWindowTextW(st.btn_video_play, PCWSTR(lbl_w.as_ptr()));
+                            }
+                        }
+                        let mut crc = RECT::default();
+                        unsafe {
+                            let _ = GetClientRect(hwnd, &mut crc);
+                        }
+                        Some(st.video_time_rect(&crc))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(trc) = invalidate_time {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), Some(&trc), false);
+                    }
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_HSCROLL => {
+            let ctrl = HWND(lparam.0 as *mut _);
+            let scrub_hwnd = state.borrow().hwnd_video_scrub;
+            if ctrl == scrub_hwnd {
+                let code = (wparam.0 & 0xFFFF) as u32;
+                let pos = unsafe {
+                    SendMessageW(scrub_hwnd, TBM_GETPOS_MSG, None, None)
+                        .0
+                        .clamp(0, 1000)
+                } as i128;
+                let time_rect = {
+                    let mut st = state.borrow_mut();
+                    let dur = st.video_duration_100ns.max(0) as i128;
+                    let target_100ns = ((dur * pos) / 1000) as i64;
+                    if code == TB_THUMBTRACK {
+                        st.video_scrubbing = true;
+                        st.video_pos_100ns = target_100ns;
+                        if let Some(ref player) = st.video_player {
+                            player.seek_100ns(target_100ns);
+                        }
+                    } else if code == TB_THUMBPOSITION
+                        || code == TB_ENDTRACK
+                        || code == SB_ENDSCROLL.0 as u32
+                    {
+                        st.video_scrubbing = false;
+                        st.video_pos_100ns = target_100ns;
+                        if let Some(ref player) = st.video_player {
+                            player.seek_100ns(target_100ns);
+                        }
+                    }
+                    let mut crc = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut crc);
+                    }
+                    st.video_time_rect(&crc)
+                };
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), Some(&time_rect), false);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-            let st = state.borrow();
+            let Ok(st) = state.try_borrow() else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            };
             let hdc = HDC(wparam.0 as *mut _);
             let ctrl = HWND(lparam.0 as *mut _);
-            if ctrl == st.hwnd_text {
+            if ctrl == st.hwnd_text || st.hwnd_rich.is_some_and(|h| h == ctrl) {
                 unsafe {
                     SetTextColor(hdc, st.palette.text);
                     SetBkColor(hdc, st.palette.input_bg);
                 }
                 LRESULT(st.brush_input.0 as isize)
+            } else if ctrl == st.hwnd_video_scrub {
+                unsafe {
+                    SetTextColor(hdc, st.palette.text);
+                    SetBkColor(hdc, st.palette.bar);
+                }
+                LRESULT(st.brush_bar.0 as isize)
             } else {
                 unsafe {
                     SetTextColor(hdc, st.palette.text);
@@ -1201,7 +2336,9 @@ unsafe extern "system" fn quicklook_wndproc(
             }
         }
         WM_CTLCOLORBTN => {
-            let st = state.borrow();
+            let Ok(st) = state.try_borrow() else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            };
             unsafe {
                 SetBkColor(HDC(wparam.0 as *mut _), st.palette.bar);
             }
@@ -1211,17 +2348,67 @@ unsafe extern "system" fn quicklook_wndproc(
             let id = (wparam.0 & 0xFFFF) as u16;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
             if code == BN_CLICKED as u16 {
-                let owner = state.borrow().owner;
                 if id == ID_QL_OPEN {
+                    let owner = state.borrow().owner;
                     unsafe {
                         let _ =
                             PostMessageW(Some(owner), WM_APP_QUICKLOOK_OPEN, WPARAM(0), LPARAM(0));
                     }
                     return LRESULT(0);
                 } else if id == ID_QL_CLOSE {
+                    let owner = state.borrow().owner;
                     unsafe {
                         let _ =
                             PostMessageW(Some(owner), WM_APP_QUICKLOOK_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    return LRESULT(0);
+                } else if id == ID_QL_TOGGLE_VIEW {
+                    {
+                        let mut st = state.borrow_mut();
+                        if st.current_text_active && st.text_format != TextFormatKind::Plain {
+                            st.text_rendered_mode = !st.text_rendered_mode;
+                            st.sync_text_view();
+                        }
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                } else if id == ID_QL_PDF_PREV || id == ID_QL_PDF_NEXT {
+                    let target = {
+                        let st = state.borrow();
+                        if st.pdf_page_count > 1 {
+                            if id == ID_QL_PDF_PREV {
+                                Some(st.pdf_page_index.saturating_sub(1))
+                            } else {
+                                Some((st.pdf_page_index + 1).min(st.pdf_page_count - 1))
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(p) = target {
+                        request_pdf_page_from_cell(state, hwnd, p);
+                    }
+                    return LRESULT(0);
+                } else if id == ID_QL_VIDEO_PLAY {
+                    let st = state.borrow();
+                    if let Some(ref player) = st.video_player {
+                        let playing = player.toggle_play_pause();
+                        let lbl = wide_z(if playing { "Pause" } else { "Play" });
+                        unsafe {
+                            let _ = SetWindowTextW(st.btn_video_play, PCWSTR(lbl.as_ptr()));
+                        }
+                    }
+                    return LRESULT(0);
+                } else if id == ID_QL_VIDEO_MUTE {
+                    let st = state.borrow();
+                    if let Some(ref player) = st.video_player {
+                        let muted = player.toggle_mute();
+                        let lbl = wide_z(if muted { "Unmute" } else { "Mute" });
+                        unsafe {
+                            let _ = SetWindowTextW(st.btn_video_mute, PCWSTR(lbl.as_ptr()));
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -1238,7 +2425,12 @@ unsafe extern "system" fn quicklook_wndproc(
         WM_PAINT => {
             let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
             let hdc = unsafe { windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps) };
-            let st = state.borrow();
+            let Ok(st) = state.try_borrow() else {
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            };
             let mut rc = RECT::default();
             unsafe {
                 let _ = GetClientRect(hwnd, &mut rc);
@@ -1264,10 +2456,51 @@ unsafe extern "system" fn quicklook_wndproc(
             };
 
             unsafe {
-                FillRect(hdc, &canvas, st.brush_page);
+                if !st.video_active {
+                    FillRect(hdc, &canvas, st.brush_page);
+                } else {
+                    let vbh = st.video_bar_height();
+                    let vbar_top = (canvas.bottom - vbh).max(0);
+                    let vdiv_rc = RECT {
+                        left: 0,
+                        top: vbar_top,
+                        right: rc.right,
+                        bottom: (vbar_top + 1).min(canvas.bottom),
+                    };
+                    let vbar_rc = RECT {
+                        left: 0,
+                        top: vdiv_rc.bottom,
+                        right: rc.right,
+                        bottom: canvas.bottom,
+                    };
+                    FillRect(hdc, &vdiv_rc, st.brush_divider);
+                    FillRect(hdc, &vbar_rc, st.brush_bar);
+                }
                 FillRect(hdc, &div_rc, st.brush_divider);
                 FillRect(hdc, &footer_rc, st.brush_bar);
                 SetBkMode(hdc, TRANSPARENT);
+            }
+
+            if st.video_active {
+                let mut time_rc = st.video_time_rect(&rc);
+                let cur_secs = (st.video_pos_100ns.max(0) / 10_000_000) as u64;
+                let tot_secs = (st.video_duration_100ns.max(0) / 10_000_000) as u64;
+                let txt = format!(
+                    "{} / {}",
+                    format_duration_mmss(cur_secs),
+                    format_duration_mmss(tot_secs)
+                );
+                let mut tw: Vec<u16> = txt.encode_utf16().collect();
+                unsafe {
+                    SelectObject(hdc, HGDIOBJ(st.font_ui.0));
+                    SetTextColor(hdc, st.palette.secondary);
+                    DrawTextW(
+                        hdc,
+                        &mut tw,
+                        &mut time_rc,
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
             }
 
             if st.loading {
@@ -1285,36 +2518,71 @@ unsafe extern "system" fn quicklook_wndproc(
                     );
                 }
             } else if let Some((hb, iw, ih)) = st.current_hbmp {
-                let dst = fit_preview_rect(canvas, iw, ih, st.scale(16));
+                let dst = if st.zoom_actual_size {
+                    let dw = iw as i32;
+                    let dh = ih as i32;
+                    let x = canvas.left + ((canvas.right - canvas.left - dw) / 2);
+                    let y = canvas.top + ((canvas.bottom - canvas.top - dh) / 2);
+                    RECT {
+                        left: x,
+                        top: y,
+                        right: x + dw,
+                        bottom: y + dh,
+                    }
+                } else {
+                    fit_preview_rect(canvas, iw, ih, st.scale(16))
+                };
                 unsafe {
                     let mem = CreateCompatibleDC(Some(hdc));
                     if !mem.is_invalid() {
                         let old = SelectObject(mem, HGDIOBJ(hb.0));
-                        let _ = SetStretchBltMode(hdc, HALFTONE);
-                        let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                        let _ = StretchBlt(
-                            hdc,
-                            dst.left,
-                            dst.top,
-                            dst.right - dst.left,
-                            dst.bottom - dst.top,
-                            Some(mem),
-                            0,
-                            0,
-                            iw as i32,
-                            ih as i32,
-                            SRCCOPY,
-                        );
+                        if st.zoom_actual_size {
+                            let clip_l = dst.left.max(canvas.left);
+                            let clip_t = dst.top.max(canvas.top);
+                            let clip_r = dst.right.min(canvas.right);
+                            let clip_b = dst.bottom.min(canvas.bottom);
+                            if clip_r > clip_l && clip_b > clip_t {
+                                let _ = BitBlt(
+                                    hdc,
+                                    clip_l,
+                                    clip_t,
+                                    clip_r - clip_l,
+                                    clip_b - clip_t,
+                                    Some(mem),
+                                    clip_l - dst.left,
+                                    clip_t - dst.top,
+                                    SRCCOPY,
+                                );
+                            }
+                        } else {
+                            let _ = SetStretchBltMode(hdc, HALFTONE);
+                            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                            let _ = StretchBlt(
+                                hdc,
+                                dst.left,
+                                dst.top,
+                                dst.right - dst.left,
+                                dst.bottom - dst.top,
+                                Some(mem),
+                                0,
+                                0,
+                                iw as i32,
+                                ih as i32,
+                                SRCCOPY,
+                            );
+                        }
                         let _ = SelectObject(mem, old);
                         let _ = DeleteDC(mem);
                     }
-                    let frame = RECT {
-                        left: dst.left - 1,
-                        top: dst.top - 1,
-                        right: dst.right + 1,
-                        bottom: dst.bottom + 1,
-                    };
-                    FrameRect(hdc, &frame, st.brush_divider);
+                    if !st.zoom_actual_size {
+                        let frame = RECT {
+                            left: dst.left - 1,
+                            top: dst.top - 1,
+                            right: dst.right + 1,
+                            bottom: dst.bottom + 1,
+                        };
+                        FrameRect(hdc, &frame, st.brush_divider);
+                    }
                 }
             } else if !st.current_text_active && !st.headline.is_empty() {
                 let pad = st.scale(24);
@@ -1356,7 +2624,16 @@ unsafe extern "system" fn quicklook_wndproc(
             }
 
             let pad = st.scale(14);
-            let reserve_btns = st.scale(132 + 84 + 28);
+            let reserve_btns = if st.current_text_active
+                && st.text_format != TextFormatKind::Plain
+                && st.hwnd_rich.is_some()
+            {
+                st.scale(132 + 84 + 116 + 38)
+            } else if st.pdf_page_count > 1 {
+                st.scale(132 + 84 + 76 + 76 + 44)
+            } else {
+                st.scale(132 + 84 + 28)
+            };
             let mut frc = RECT {
                 left: footer_rc.left + pad,
                 top: footer_rc.top,
@@ -1366,7 +2643,12 @@ unsafe extern "system" fn quicklook_wndproc(
             unsafe {
                 SelectObject(hdc, HGDIOBJ(st.font_ui.0));
                 SetTextColor(hdc, st.palette.secondary);
-                let mut fw: Vec<u16> = st.footer_text.encode_utf16().collect();
+                let footer_display = if st.current_hbmp.is_some() && st.zoom_actual_size {
+                    format!("{}   |   1:1 (Z to fit)", st.footer_text)
+                } else {
+                    st.footer_text.clone()
+                };
+                let mut fw: Vec<u16> = footer_display.encode_utf16().collect();
                 DrawTextW(
                     hdc,
                     &mut fw,
@@ -1378,6 +2660,10 @@ unsafe extern "system" fn quicklook_wndproc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.stop_pdf();
+                st.stop_video();
+            }
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Rc::from_raw(ptr));
@@ -1412,6 +2698,14 @@ mod tests {
         );
         assert_eq!(
             classify_quicklook_kind(&WidePath::from_str_lossless(r"C:\a\movie.mp4"), false),
+            QuickLookKind::Video
+        );
+        assert_eq!(
+            classify_quicklook_kind(&WidePath::from_str_lossless(r"C:\a\manual.pdf"), false),
+            QuickLookKind::Pdf
+        );
+        assert_eq!(
+            classify_quicklook_kind(&WidePath::from_str_lossless(r"C:\a\archive.bin"), false),
             QuickLookKind::Other
         );
     }

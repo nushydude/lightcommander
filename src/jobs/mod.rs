@@ -1,3 +1,4 @@
+use crate::fs::archive::{ArchiveError, extract_archive_entry_to_temp_with_password};
 use crate::fs::drives::{
     DriveInfo, KnownFolderSeed, drives_to_raw_batch, enumerate_drives, is_likely_local_fixed,
     probe_drive_details, query_default_pinned_folders, should_probe_media,
@@ -5,20 +6,28 @@ use crate::fs::drives::{
 use crate::fs::eject::eject_drive_root;
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::{FakeMode, run_fake_enumeration};
-use crate::fs::recycle_bin::enumerate_recycle_bin_batch;
+use crate::fs::recycle_bin::enumerate_recycle_bin_streaming;
 use crate::fs::search_dir::search_dir_recursive;
 use crate::fs::thumbs::{THUMB_EDGE, create_wic_factory, decode_best_thumbnail};
 use crate::fs::tree_loader::{TREE_PAGE_SIZE, TreeChildrenResult, enumerate_tree_children};
 use crate::fs::watcher::{DirWatcher, WatcherSink};
 use crate::metrics::MetricsSink;
-use crate::model::entry::{DirSnapshot, EntryKey, FILE_ATTR_DIRECTORY, StorageLimits};
-use crate::model::filter::{
-    CompiledQuery, ProjectionStats, SearchMatchMode, build_projection_query,
+use crate::model::entry::{
+    DirSnapshot, EntryKey, EntryRecord, FILE_ATTR_DIRECTORY, RawBatch, StorageLimits,
+    compute_ext_offset, is_name_surrogate_reparse,
 };
-use crate::model::location::{Location, WidePath, eq_ignore_ascii_case_u16};
-use crate::model::sort::SortSpec;
+use crate::model::filter::{
+    CompiledQuery, ProjectionStats, SearchMatchMode, build_projection_query_with_context,
+};
+use crate::model::location::{
+    Location, WidePath, enumerate_unc_server_shares, eq_ignore_ascii_case_u16,
+};
+use crate::model::sort::{SortContext, SortSpec};
 use crate::model::tab::SearchBackend;
 use crate::settings::EverythingMode;
+use crate::shell::columns::{
+    ColumnDescriptor, enumerate_os_column_descriptors, read_shell_properties_for_file,
+};
 use crate::shell::everything_ipc::{
     EverythingIpcClient, EverythingIpcError, EverythingMatchMode, EverythingQuery,
 };
@@ -29,18 +38,24 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW,
+    INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_TYPENAME,
-    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE,
+    FOLDERID_ComputerFolder, FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_TYPENAME,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderIDList,
+    SHIL_EXTRALARGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, PostMessageW, WM_APP};
 use windows::core::PCWSTR;
@@ -81,6 +96,7 @@ pub struct SearchTask {
     pub root_dir: WidePath,
     pub query: CompiledQuery,
     pub show_hidden: bool,
+    pub show_protected_system: bool,
     pub use_everything: bool,
     pub everything_mode: EverythingMode,
     pub limits: StorageLimits,
@@ -94,6 +110,8 @@ pub struct SearchResultEntry {
     pub reparse_tag: u32,
     pub size: u64,
     pub modified_ft: u64,
+    pub created_ft: u64,
+    pub accessed_ft: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +176,29 @@ pub enum JobEvent {
     WatcherUnavailable {
         path: WidePath,
     },
+    ArchiveTempExtracted {
+        #[allow(dead_code)]
+        tab_id: u64,
+        archive: WidePath,
+        inner_path: String,
+        result: Result<WidePath, ArchiveError>,
+    },
+    FolderSizeComputed {
+        tab_id: u64,
+        nav_gen: u64,
+        key: EntryKey,
+        bytes: u64,
+    },
+    FolderSizesDone {
+        tab_id: u64,
+        nav_gen: u64,
+    },
+    ColumnsCatalogLoaded(Vec<ColumnDescriptor>),
+    ShellPropsReady {
+        tab_id: u64,
+        nav_gen: u64,
+        items: Vec<(String, Vec<(String, String)>)>,
+    },
 }
 
 #[derive(Clone)]
@@ -177,7 +218,10 @@ struct ProjectionTask {
     snapshot: Arc<DirSnapshot>,
     query: CompiledQuery,
     show_hidden: bool,
+    show_protected_system: bool,
     sort: SortSpec,
+    folder_sizes: Option<Arc<HashMap<EntryKey, u64>>>,
+    type_names: Option<Arc<HashMap<String, String>>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -321,6 +365,65 @@ struct ThumbBatch {
     cancel: Arc<AtomicBool>,
 }
 
+struct ShellPropBatch {
+    tab_id: u64,
+    nav_gen: u64,
+    props: Vec<(String, PROPERTYKEY)>,
+    rows: Vec<(String, WidePath, bool)>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn process_shell_prop_batch(
+    batch: &ShellPropBatch,
+    tx: &SyncSender<JobEvent>,
+    hwnd_raw: &AtomicU64,
+    wake_pending: &AtomicBool,
+    shutdown: &AtomicBool,
+) {
+    let mut chunk: Vec<(String, Vec<(String, String)>)> = Vec::with_capacity(8);
+    for (cache_key, path, is_cloud) in &batch.rows {
+        if batch.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let values = read_shell_properties_for_file(path, *is_cloud, &batch.props);
+        if batch.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        chunk.push((cache_key.clone(), values));
+        if chunk.len() >= 8 {
+            let items = std::mem::replace(&mut chunk, Vec::with_capacity(8));
+            if send_cancellable(
+                tx,
+                JobEvent::ShellPropsReady {
+                    tab_id: batch.tab_id,
+                    nav_gen: batch.nav_gen,
+                    items,
+                },
+                &batch.cancel,
+                shutdown,
+            ) {
+                wake_ui(hwnd_raw, wake_pending);
+            } else {
+                return;
+            }
+        }
+    }
+    if !chunk.is_empty()
+        && send_cancellable(
+            tx,
+            JobEvent::ShellPropsReady {
+                tab_id: batch.tab_id,
+                nav_gen: batch.nav_gen,
+                items: chunk,
+            },
+            &batch.cancel,
+            shutdown,
+        )
+    {
+        wake_ui(hwnd_raw, wake_pending);
+    }
+}
+
 fn decode_thumb_batch(
     factory: &mut Option<IWICImagingFactory>,
     batch: &ThumbBatch,
@@ -461,10 +564,13 @@ pub struct JobRuntime {
     icon_queue: Arc<BlockingQueue<IconRequest>>,
     thumb_slot: Arc<LatestSlot<ThumbBatch>>,
     thumb_cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
+    shell_prop_slot: Arc<LatestSlot<ShellPropBatch>>,
+    shell_prop_cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
     active_read_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_proj_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_search_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_probe_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    active_folder_size_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     probe_results: Arc<Mutex<VecDeque<AddressProbeResult>>>,
     sticky_dirty_paths: Arc<Mutex<Vec<WidePath>>>,
     sticky_unavailable_paths: Arc<Mutex<Vec<WidePath>>>,
@@ -487,6 +593,7 @@ impl JobRuntime {
         let search_slot = Arc::new(LatestSlot::<QueuedSearchTask>::new());
         let icon_queue = Arc::new(BlockingQueue::<IconRequest>::new(256));
         let thumb_slot = Arc::new(LatestSlot::<ThumbBatch>::new());
+        let shell_prop_slot = Arc::new(LatestSlot::<ShellPropBatch>::new());
         let active_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
 
         let mut threads = Vec::new();
@@ -587,11 +694,17 @@ impl JobRuntime {
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
                                 }
-                                let (ordered_indices, stats) = build_projection_query(
+                                let sort_ctx = SortContext {
+                                    folder_sizes: t.folder_sizes.as_deref(),
+                                    type_names: t.type_names.as_deref(),
+                                };
+                                let (ordered_indices, stats) = build_projection_query_with_context(
                                     &t.snapshot,
                                     &t.query,
                                     t.show_hidden,
+                                    t.show_protected_system,
                                     t.sort,
+                                    sort_ctx,
                                 );
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
@@ -732,6 +845,42 @@ impl JobRuntime {
             );
         }
 
+        // Lazy shell property worker (1 thread)
+        {
+            let slot = Arc::clone(&shell_prop_slot);
+            let sd = Arc::clone(&shutdown);
+            let tx = ui_tx.clone();
+            let hw = Arc::clone(&ui_hwnd);
+            let wp = Arc::clone(&wake_pending);
+            let wg = WorkerGuard::enter(&active_workers);
+            threads.push(
+                thread::Builder::new()
+                    .name("lc-shell-props".into())
+                    .spawn(move || {
+                        let _wg = wg;
+                        let _com = ComAptGuard(
+                            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok(),
+                        );
+                        loop {
+                            let batch = {
+                                let mut g = slot.state.lock().unwrap();
+                                while g.is_none() && !sd.load(Ordering::Acquire) {
+                                    g = slot.cv.wait(g).unwrap();
+                                }
+                                if sd.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                g.take()
+                            };
+                            if let Some(batch) = batch {
+                                process_shell_prop_batch(&batch, &tx, &hw, &wp, &sd);
+                            }
+                        }
+                    })
+                    .expect("spawn shell property worker"),
+            );
+        }
+
         Rc::new(Self {
             shutdown,
             ui_hwnd,
@@ -745,10 +894,13 @@ impl JobRuntime {
             icon_queue,
             thumb_slot,
             thumb_cancel: Mutex::new(None),
+            shell_prop_slot,
+            shell_prop_cancel: Mutex::new(None),
             active_read_cancels: Mutex::new(HashMap::new()),
             active_proj_cancels: Mutex::new(HashMap::new()),
             active_search_cancels: Mutex::new(HashMap::new()),
             active_probe_cancels: Mutex::new(HashMap::new()),
+            active_folder_size_cancels: Mutex::new(HashMap::new()),
             probe_results: Arc::new(Mutex::new(VecDeque::new())),
             sticky_dirty_paths: Arc::new(Mutex::new(Vec::new())),
             sticky_unavailable_paths: Arc::new(Mutex::new(Vec::new())),
@@ -887,6 +1039,69 @@ impl JobRuntime {
         });
     }
 
+    pub fn request_columns_catalog(&self) {
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        let wg = WorkerGuard::enter(&self.active_workers);
+        let _ = thread::Builder::new()
+            .name("lc-col-catalog".into())
+            .spawn(move || {
+                let _wg = wg;
+                if sd.load(Ordering::Acquire) {
+                    return;
+                }
+                let catalog = enumerate_os_column_descriptors();
+                let never_cancel = AtomicBool::new(false);
+                if send_cancellable(
+                    &tx,
+                    JobEvent::ColumnsCatalogLoaded(catalog),
+                    &never_cancel,
+                    &sd,
+                ) {
+                    wake_ui(&hw, &wp);
+                }
+            });
+    }
+
+    pub fn cancel_shell_props(&self) {
+        if let Ok(mut guard) = self.shell_prop_cancel.lock()
+            && let Some((_, prev)) = guard.take()
+        {
+            prev.store(true, Ordering::Release);
+        }
+        if let Ok(mut g) = self.shell_prop_slot.state.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn request_shell_props(
+        &self,
+        tab_id: u64,
+        nav_gen: u64,
+        props: Vec<(String, PROPERTYKEY)>,
+        rows: Vec<(String, WidePath, bool)>,
+    ) {
+        if props.is_empty() || rows.is_empty() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.shell_prop_cancel.lock() {
+            if let Some((_, prev)) = guard.take() {
+                prev.store(true, Ordering::Release);
+            }
+            *guard = Some((tab_id, Arc::clone(&cancel)));
+        }
+        self.shell_prop_slot.replace(ShellPropBatch {
+            tab_id,
+            nav_gen,
+            props,
+            rows,
+            cancel,
+        });
+    }
+
     pub fn spawn_eject(&self, root: WidePath) {
         let tx = self.ui_tx.clone();
         let hw = Arc::clone(&self.ui_hwnd);
@@ -915,6 +1130,17 @@ impl JobRuntime {
     }
 
     pub fn spawn_tree_children(&self, node_id: u64, dir: WidePath, offset: usize) {
+        self.spawn_tree_children_with_visibility(node_id, dir, offset, false, false);
+    }
+
+    pub fn spawn_tree_children_with_visibility(
+        &self,
+        node_id: u64,
+        dir: WidePath,
+        offset: usize,
+        show_hidden: bool,
+        show_protected_system: bool,
+    ) {
         let tx = self.ui_tx.clone();
         let hw = Arc::clone(&self.ui_hwnd);
         let wp = Arc::clone(&self.wake_pending);
@@ -925,9 +1151,14 @@ impl JobRuntime {
             .name("lc-tree-load".into())
             .spawn(move || {
                 let _wg = wg;
-                if let Ok((children, has_more)) =
-                    enumerate_tree_children(&dir, offset, TREE_PAGE_SIZE, &cancel)
-                {
+                if let Ok((children, has_more)) = enumerate_tree_children(
+                    &dir,
+                    offset,
+                    TREE_PAGE_SIZE,
+                    show_hidden,
+                    show_protected_system,
+                    &cancel,
+                ) {
                     let next_offset = offset + children.len();
                     if send_cancellable(
                         &tx,
@@ -943,6 +1174,122 @@ impl JobRuntime {
                     ) {
                         wake_ui(&hw, &wp);
                     }
+                }
+            });
+    }
+
+    /// Extract a single archive entry into a temp file off the UI thread so opening items inside
+    /// `.zip`/`.7z`/`.tar` archives never stalls the UI message pump.
+    pub fn spawn_extract_archive_temp(
+        &self,
+        tab_id: u64,
+        archive: WidePath,
+        inner_path: String,
+        password: Option<String>,
+    ) {
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        let wg = WorkerGuard::enter(&self.active_workers);
+        let _ = thread::Builder::new()
+            .name("lc-arch-temp".into())
+            .spawn(move || {
+                let _wg = wg;
+                if sd.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = extract_archive_entry_to_temp_with_password(
+                    &archive,
+                    &inner_path,
+                    password.as_deref(),
+                );
+                let never_cancel = AtomicBool::new(false);
+                if send_cancellable(
+                    &tx,
+                    JobEvent::ArchiveTempExtracted {
+                        tab_id,
+                        archive,
+                        inner_path,
+                        result,
+                    },
+                    &never_cancel,
+                    &sd,
+                ) {
+                    wake_ui(&hw, &wp);
+                }
+            });
+    }
+
+    /// Cancel any in-flight on-demand folder size computation for `tab_id`.
+    pub fn cancel_folder_sizes(&self, tab_id: u64) {
+        if let Ok(mut map) = self.active_folder_size_cancels.lock()
+            && let Some(flag) = map.remove(&tab_id)
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Compute on-demand recursive sizes for `folder_names` inside `dir` off the UI thread,
+    /// using safe non-name-surrogate BFS (measures OneDrive folders, never follows junctions/symlinks),
+    /// streaming `JobEvent::FolderSizeComputed` per folder followed by `JobEvent::FolderSizesDone`.
+    pub fn request_folder_sizes(
+        &self,
+        tab_id: u64,
+        nav_gen: u64,
+        dir: WidePath,
+        folder_names: Vec<Vec<u16>>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active_folder_size_cancels.lock()
+            && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
+        {
+            prev.store(true, Ordering::Release);
+        }
+        if folder_names.is_empty() {
+            return;
+        }
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        let wg = WorkerGuard::enter(&self.active_workers);
+        let _ = thread::Builder::new()
+            .name("lc-folder-sizes".into())
+            .spawn(move || {
+                let _wg = wg;
+                for name in folder_names {
+                    if cancel.load(Ordering::Acquire) || sd.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let child_dir = dir.join_child(&name);
+                    let Some(bytes) = measure_dir_bytes_no_surrogate(&child_dir, &cancel, &sd)
+                    else {
+                        return;
+                    };
+                    let key = EntryKey::from_slice(&name);
+                    if !send_cancellable(
+                        &tx,
+                        JobEvent::FolderSizeComputed {
+                            tab_id,
+                            nav_gen,
+                            key,
+                            bytes,
+                        },
+                        &cancel,
+                        &sd,
+                    ) {
+                        return;
+                    }
+                    wake_ui(&hw, &wp);
+                }
+                if send_cancellable(
+                    &tx,
+                    JobEvent::FolderSizesDone { tab_id, nav_gen },
+                    &cancel,
+                    &sd,
+                ) {
+                    wake_ui(&hw, &wp);
                 }
             });
     }
@@ -1068,7 +1415,14 @@ impl JobRuntime {
         }
         self.cancel_search(tab_id);
         self.cancel_address_probe(tab_id);
+        self.cancel_folder_sizes(tab_id);
         if let Ok(mut guard) = self.thumb_cancel.lock()
+            && guard.as_ref().is_some_and(|(id, _)| *id == tab_id)
+            && let Some((_, flag)) = guard.take()
+        {
+            flag.store(true, Ordering::Release);
+        }
+        if let Ok(mut guard) = self.shell_prop_cancel.lock()
             && guard.as_ref().is_some_and(|(id, _)| *id == tab_id)
             && let Some((_, flag)) = guard.take()
         {
@@ -1152,7 +1506,36 @@ impl JobRuntime {
         snapshot: Arc<DirSnapshot>,
         query: CompiledQuery,
         show_hidden: bool,
+        show_protected_system: bool,
         sort: SortSpec,
+    ) {
+        self.request_projection_with_context(
+            tab_id,
+            nav_gen,
+            view_rev,
+            snapshot,
+            query,
+            show_hidden,
+            show_protected_system,
+            sort,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_projection_with_context(
+        &self,
+        tab_id: u64,
+        nav_gen: u64,
+        view_rev: u64,
+        snapshot: Arc<DirSnapshot>,
+        query: CompiledQuery,
+        show_hidden: bool,
+        show_protected_system: bool,
+        sort: SortSpec,
+        folder_sizes: Option<Arc<HashMap<EntryKey, u64>>>,
+        type_names: Option<Arc<HashMap<String, String>>>,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut map) = self.active_proj_cancels.lock()
@@ -1167,7 +1550,10 @@ impl JobRuntime {
             snapshot,
             query,
             show_hidden,
+            show_protected_system,
             sort,
+            folder_sizes,
+            type_names,
             cancel,
         });
     }
@@ -1215,6 +1601,17 @@ impl JobRuntime {
             is_dir,
             dpi,
             extra_large: true,
+        });
+    }
+
+    pub fn request_special_folder_icon(&self, cache_key: &str, special_token: &str, dpi: u32) {
+        self.enqueue_icon_request(IconRequest {
+            cache_key: cache_key.to_string(),
+            query_path: format!("shell_known:{special_token}"),
+            use_file_attrs: false,
+            is_dir: true,
+            dpi,
+            extra_large: false,
         });
     }
 
@@ -1274,12 +1671,23 @@ impl JobRuntime {
                 f.store(true, Ordering::Release);
             }
         }
+        if let Ok(mut map) = self.active_folder_size_cancels.lock() {
+            for (_, f) in map.drain() {
+                f.store(true, Ordering::Release);
+            }
+        }
+        if let Ok(mut guard) = self.shell_prop_cancel.lock()
+            && let Some((_, f)) = guard.take()
+        {
+            f.store(true, Ordering::Release);
+        }
         self.local_slot.wake_all();
         self.remote_queue.wake_all();
         self.proj_slot.wake_all();
         self.search_slot.wake_all();
         self.icon_queue.wake_all();
         self.thumb_slot.wake_all();
+        self.shell_prop_slot.wake_all();
 
         let deadline = Instant::now() + Duration::from_millis(800);
         let all_exited = {
@@ -1399,6 +1807,8 @@ fn execute_search_task(
             mode: ev_mode,
             max_results: task.limits.max_entries.min(25_000),
             page_size: 2_000,
+            show_hidden: task.show_hidden,
+            show_protected_system: task.show_protected_system,
         };
 
         let mut emitted_started = false;
@@ -1435,10 +1845,18 @@ fn execute_search_task(
                 .map(|it| SearchResultEntry {
                     name: it.name,
                     rel_dir: it.rel_dir,
-                    attrs: if it.is_dir { FILE_ATTR_DIRECTORY } else { 0 },
+                    attrs: if it.attrs != 0 {
+                        it.attrs
+                    } else if it.is_dir {
+                        FILE_ATTR_DIRECTORY
+                    } else {
+                        0
+                    },
                     reparse_tag: 0,
                     size: it.size,
                     modified_ft: it.modified_ft,
+                    created_ft: 0,
+                    accessed_ft: 0,
                 })
                 .collect();
             let ok = send_cancellable(
@@ -1554,8 +1972,9 @@ fn execute_search_task(
     let mut send_aborted = false;
     let fs_res = search_dir_recursive(
         &task.root_dir,
-        |name| task.query.matches(name),
+        |name, is_dir, size| task.query.matches_entry(name, is_dir, size),
         task.show_hidden,
+        task.show_protected_system,
         task.limits,
         cancel,
         |batch| {
@@ -1573,6 +1992,8 @@ fn execute_search_task(
                     reparse_tag: it.reparse_tag,
                     size: it.size,
                     modified_ft: it.modified_ft,
+                    created_ft: it.created_ft,
+                    accessed_ft: it.accessed_ft,
                 })
                 .collect();
             let ok = send_cancellable(
@@ -1717,55 +2138,62 @@ fn execute_read_task(
                 wake_ui(hwnd_raw, wake_pending);
             }
         }
-        Location::RecycleBin => match enumerate_recycle_bin_batch(&task.cancel) {
-            Ok(batch) => {
+        Location::RecycleBin => {
+            let tab_id = task.tab_id;
+            let nav_gen = task.nav_gen;
+            match enumerate_recycle_bin_streaming(&task.cancel, |batch| {
                 if task.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
-                    return;
+                    return false;
                 }
-                let total_raw = batch.entries.len();
-                if total_raw > 0
-                    && !send_cancellable(
+                let sent = send_cancellable(
+                    tx,
+                    JobEvent::Read(ReadEvent::Batch {
+                        tab_id,
+                        nav_gen,
+                        batch,
+                    }),
+                    &task.cancel,
+                    shutdown,
+                );
+                if sent {
+                    wake_ui(hwnd_raw, wake_pending);
+                }
+                sent
+            }) {
+                Ok(total_raw) => {
+                    if task.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if send_cancellable(
                         tx,
-                        JobEvent::Read(ReadEvent::Batch {
-                            tab_id: task.tab_id,
-                            nav_gen: task.nav_gen,
-                            batch,
+                        JobEvent::Read(ReadEvent::End {
+                            tab_id,
+                            nav_gen,
+                            total_raw,
                         }),
                         &task.cancel,
                         shutdown,
-                    )
-                {
-                    return;
+                    ) {
+                        wake_ui(hwnd_raw, wake_pending);
+                    }
                 }
-                if send_cancellable(
-                    tx,
-                    JobEvent::Read(ReadEvent::End {
-                        tab_id: task.tab_id,
-                        nav_gen: task.nav_gen,
-                        total_raw,
-                    }),
-                    &task.cancel,
-                    shutdown,
-                ) {
-                    wake_ui(hwnd_raw, wake_pending);
-                }
-            }
-            Err(detail) => {
-                if send_cancellable(
-                    tx,
-                    JobEvent::Read(ReadEvent::Failure {
-                        tab_id: task.tab_id,
-                        nav_gen: task.nav_gen,
-                        title: "Recycle Bin unavailable".to_string(),
-                        detail,
-                    }),
-                    &task.cancel,
-                    shutdown,
-                ) {
-                    wake_ui(hwnd_raw, wake_pending);
+                Err(detail) => {
+                    if send_cancellable(
+                        tx,
+                        JobEvent::Read(ReadEvent::Failure {
+                            tab_id,
+                            nav_gen,
+                            title: "Recycle Bin unavailable".to_string(),
+                            detail,
+                        }),
+                        &task.cancel,
+                        shutdown,
+                    ) {
+                        wake_ui(hwnd_raw, wake_pending);
+                    }
                 }
             }
-        },
+        }
         Location::Archive { archive, inner } => {
             match crate::fs::archive::enumerate_archive_dir(archive, inner, &task.cancel) {
                 Ok(batch) => {
@@ -1818,16 +2246,75 @@ fn execute_read_task(
             }
         }
         Location::FsPath(wp) => {
-            enumerate_directory_streaming_cb(task.tab_id, task.nav_gen, wp, &task.cancel, |ev| {
-                let ok = send_cancellable(tx, JobEvent::Read(ev), &task.cancel, shutdown);
-                if ok {
-                    if let Some(m) = metrics {
-                        m.record_queue_depth(1);
+            if wp.is_unc_server_root() {
+                match enumerate_unc_server_shares(wp, false) {
+                    Ok(shares) => {
+                        if task.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let batch = unc_shares_to_raw_batch(&shares);
+                        let total_raw = batch.entries.len();
+                        if total_raw > 0
+                            && !send_cancellable(
+                                tx,
+                                JobEvent::Read(ReadEvent::Batch {
+                                    tab_id: task.tab_id,
+                                    nav_gen: task.nav_gen,
+                                    batch,
+                                }),
+                                &task.cancel,
+                                shutdown,
+                            )
+                        {
+                            return;
+                        }
+                        if send_cancellable(
+                            tx,
+                            JobEvent::Read(ReadEvent::End {
+                                tab_id: task.tab_id,
+                                nav_gen: task.nav_gen,
+                                total_raw,
+                            }),
+                            &task.cancel,
+                            shutdown,
+                        ) {
+                            wake_ui(hwnd_raw, wake_pending);
+                        }
                     }
-                    wake_ui(hwnd_raw, wake_pending);
+                    Err(detail) => {
+                        if send_cancellable(
+                            tx,
+                            JobEvent::Read(ReadEvent::Failure {
+                                tab_id: task.tab_id,
+                                nav_gen: task.nav_gen,
+                                title: "Network server unavailable".to_string(),
+                                detail,
+                            }),
+                            &task.cancel,
+                            shutdown,
+                        ) {
+                            wake_ui(hwnd_raw, wake_pending);
+                        }
+                    }
                 }
-                ok
-            });
+            } else {
+                enumerate_directory_streaming_cb(
+                    task.tab_id,
+                    task.nav_gen,
+                    wp,
+                    &task.cancel,
+                    |ev| {
+                        let ok = send_cancellable(tx, JobEvent::Read(ev), &task.cancel, shutdown);
+                        if ok {
+                            if let Some(m) = metrics {
+                                m.record_queue_depth(1);
+                            }
+                            wake_ui(hwnd_raw, wake_pending);
+                        }
+                        ok
+                    },
+                );
+            }
         }
     }
 }
@@ -1865,6 +2352,145 @@ fn enumerate_directory_streaming_cb(
     crate::fs::enum_dir::enumerate_directory_with_sink(tab_id, nav_gen, dir, cancel, &mut emit);
 }
 
+fn unc_shares_to_raw_batch(shares: &[String]) -> RawBatch {
+    let mut name_arena = Vec::new();
+    let mut entries = Vec::with_capacity(shares.len());
+    for share in shares {
+        let name_u16: Vec<u16> = share.encode_utf16().collect();
+        let (Ok(off), Ok(len)) = (
+            u32::try_from(name_arena.len()),
+            u16::try_from(name_u16.len()),
+        ) else {
+            continue;
+        };
+        if len == 0 {
+            continue;
+        }
+        name_arena.extend_from_slice(&name_u16);
+        entries.push(EntryRecord {
+            name_offset: off,
+            name_len: len,
+            ext_offset: compute_ext_offset(&name_u16, true),
+            attrs: FILE_ATTR_DIRECTORY,
+            reparse_tag: 0,
+            size: 0,
+            modified_ft: 0,
+        });
+    }
+    RawBatch {
+        name_arena,
+        entries,
+        created_ft: Vec::new(),
+        accessed_ft: Vec::new(),
+        recycle_meta: None,
+    }
+}
+
+struct DirFindGuard(HANDLE);
+impl Drop for DirFindGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+}
+
+fn measure_dir_bytes_no_surrogate(
+    root: &WidePath,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut queue = VecDeque::new();
+    // Skip root itself if it is a name-surrogate reparse point (junction/symlink)
+    {
+        let ext = root.to_extended_wide_z();
+        let mut find = WIN32_FIND_DATAW::default();
+        if let Ok(h) = unsafe {
+            FindFirstFileExW(
+                PCWSTR(ext.as_ptr()),
+                FindExInfoBasic,
+                &mut find as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        } && !h.is_invalid()
+        {
+            let _fg = DirFindGuard(h);
+            if (find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                && is_name_surrogate_reparse(find.dwReserved0)
+            {
+                return Some(0);
+            }
+        }
+    }
+    queue.push_back(root.clone());
+    let star = [b'*' as u16];
+    let mut dirs_visited = 0usize;
+    const MAX_DIRS: usize = 250_000;
+
+    while let Some(dir) = queue.pop_front() {
+        if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        dirs_visited += 1;
+        if dirs_visited > MAX_DIRS {
+            break;
+        }
+        let pat = dir.join_child(&star).to_extended_wide_z();
+        let mut find = WIN32_FIND_DATAW::default();
+        let Ok(h) = (unsafe {
+            FindFirstFileExW(
+                PCWSTR(pat.as_ptr()),
+                FindExInfoBasic,
+                &mut find as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        }) else {
+            continue;
+        };
+        if h.is_invalid() {
+            continue;
+        }
+        let _fg = DirFindGuard(h);
+        loop {
+            if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            let len = find
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(find.cFileName.len());
+            let name = &find.cFileName[..len];
+            let is_dot = (len == 1 && name[0] == b'.' as u16)
+                || (len == 2 && name[0] == b'.' as u16 && name[1] == b'.' as u16);
+            if !is_dot && len > 0 {
+                let is_dir = (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let is_surrogate = (find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                    && is_name_surrogate_reparse(find.dwReserved0);
+                if is_dir {
+                    if !is_surrogate {
+                        queue.push_back(dir.join_child(name));
+                    }
+                } else {
+                    let sz = ((find.nFileSizeHigh as u64) << 32) | (find.nFileSizeLow as u64);
+                    total = total.saturating_add(sz);
+                }
+            }
+            if unsafe { FindNextFileW(h, &mut find) }.is_err() {
+                break;
+            }
+        }
+    }
+    Some(total)
+}
+
 fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
     let mut sfi = SHFILEINFOW::default();
     let wide: Vec<u16> = req.query_path.encode_utf16().chain(Some(0)).collect();
@@ -1878,6 +2504,45 @@ fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
     } else {
         FILE_ATTRIBUTE_NORMAL.0
     };
+
+    if let Some(special) = req.query_path.strip_prefix("shell_known:") {
+        let guid = match special {
+            "this_pc" => Some(&FOLDERID_ComputerFolder),
+            "recycle_bin" => Some(&FOLDERID_RecycleBinFolder),
+            _ => None,
+        };
+        if let Some(fid) = guid
+            && let Ok(pidl) = unsafe { SHGetKnownFolderIDList(fid, KF_FLAG_DEFAULT.0 as u32, None) }
+        {
+            let mut sfi = SHFILEINFOW::default();
+            let res = unsafe {
+                SHGetFileInfoW(
+                    PCWSTR(pidl as *const u16),
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    Some(&mut sfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_PIDL | SHGFI_ICON | size_flag | SHGFI_TYPENAME,
+                )
+            };
+            unsafe {
+                CoTaskMemFree(Some(pidl as *const _));
+            }
+            if res != 0 && !sfi.hIcon.0.is_null() {
+                let len = sfi
+                    .szTypeName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(sfi.szTypeName.len());
+                let type_name = String::from_utf16_lossy(&sfi.szTypeName[..len]);
+                return IconTypeInfo {
+                    ext_key: req.cache_key.clone(),
+                    type_name,
+                    icon: sfi.hIcon.0 as isize,
+                    dpi: req.dpi,
+                };
+            }
+        }
+    }
 
     let mut res = 0usize;
     if req.extra_large {
@@ -2170,6 +2835,7 @@ mod tests {
             root_dir: WidePath::from_os_str(dir.as_os_str()),
             query: CompiledQuery::compile("*.txt", false).unwrap(),
             show_hidden: false,
+            show_protected_system: false,
             use_everything: false,
             everything_mode: EverythingMode::Disabled,
             limits: StorageLimits::default(),
@@ -2253,6 +2919,7 @@ mod tests {
             root_dir: WidePath::from_os_str(missing.as_os_str()),
             query: CompiledQuery::compile("foo", false).unwrap(),
             show_hidden: false,
+            show_protected_system: false,
             use_everything: true,
             everything_mode: EverythingMode::Auto,
             limits: StorageLimits::default(),
@@ -2321,5 +2988,83 @@ mod tests {
         assert!(!state.finish_pass(true));
         assert!(!state.running);
         assert!(!state.rerun_requested);
+    }
+
+    #[test]
+    fn folder_sizes_job_sums_files_and_skips_junctions() {
+        let base = std::env::temp_dir().join(format!(
+            "lc-jobs-fsz-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("FolderA");
+        let sub_a = dir_a.join("Nested");
+        let target = base.join("OutsideTarget");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(dir_a.join("one.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(sub_a.join("two.bin"), vec![2u8; 250]).unwrap();
+        std::fs::write(target.join("huge.bin"), vec![3u8; 10_000]).unwrap();
+
+        let junc = dir_a.join("LinkOut");
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(mk.status.success(), "mklink /J failed");
+
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        let base_wp = WidePath::from_os_str(base.as_os_str());
+        let name_a: Vec<u16> = "FolderA".encode_utf16().collect();
+        rt.request_folder_sizes(42, 3, base_wp, vec![name_a.clone()]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut computed = None;
+        let mut saw_done = false;
+        while Instant::now() < deadline && !saw_done {
+            while let Some(ev) = rt.try_recv() {
+                match ev {
+                    JobEvent::FolderSizeComputed {
+                        tab_id: 42,
+                        nav_gen: 3,
+                        key,
+                        bytes,
+                    } if key == EntryKey::from_slice(&name_a) => {
+                        computed = Some(bytes);
+                    }
+                    JobEvent::FolderSizesDone {
+                        tab_id: 42,
+                        nav_gen: 3,
+                    } => {
+                        saw_done = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !saw_done {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        rt.shutdown();
+        assert!(saw_done);
+        assert_eq!(computed, Some(350));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unc_shares_to_raw_batch_builds_directory_entries() {
+        let shares = vec!["Public".to_string(), "Ubuntu".to_string()];
+        let batch = unc_shares_to_raw_batch(&shares);
+        assert_eq!(batch.entries.len(), 2);
+        assert!(batch.entries[0].is_dir());
+        assert!(batch.entries[1].is_dir());
     }
 }

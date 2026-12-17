@@ -104,6 +104,8 @@ fn make_synthetic_batch(count: usize, prefix: &str) -> RawBatch {
     let mut batch = RawBatch {
         name_arena: Vec::new(),
         entries: Vec::new(),
+        created_ft: Vec::new(),
+        accessed_ft: Vec::new(),
         recycle_meta: None,
     };
     for i in 0..count {

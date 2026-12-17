@@ -1,11 +1,16 @@
 pub mod chrome;
+pub mod columns_dialog;
 pub mod default_explorer_dialog;
 pub mod dpi;
 pub mod listview;
+pub mod message_dialog;
+pub mod multi_rename_dialog;
 pub mod picker_dialog;
 pub mod popup_menu;
 pub mod properties_dialog;
 pub mod quicklook;
+pub mod quicklook_media;
+pub mod quicklook_render;
 pub mod theme;
 pub mod this_pc_view;
 pub mod transfer_dialog;

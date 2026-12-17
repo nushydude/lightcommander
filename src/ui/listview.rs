@@ -1,20 +1,28 @@
 use crate::fs::drives::{DriveInfo, eject_allowed, this_pc_row_text};
 use crate::fs::thumbs::{THUMB_EDGE, THUMB_SLOT_CAP, ThumbSlotTable};
 use crate::jobs::{IconCache, JobRuntime};
+use crate::model::entry::{
+    EntryKey, FILE_ATTR_REPARSE_POINT, is_cloud_placeholder, is_name_surrogate_reparse,
+};
 use crate::model::location::{Location, WidePath};
 use crate::model::sort::{SortColumn, SortDirection, SortSpec, natural_cmp_u16};
 use crate::model::tab::CommittedView;
 use crate::settings::FolderViewMode;
-use crate::ui::theme::ThemeResources;
-use std::collections::{HashMap, HashSet};
+use crate::shell::columns::{
+    BuiltinColumn, COL_DATE_MODIFIED, COL_FOLDER, COL_NAME, COL_SIZE, COL_TYPE, ColumnDescriptor,
+    builtin_column_for_canonical, builtin_sort_column, format_file_attributes,
+};
+use crate::ui::theme::{ThemeKind, ThemeResources, apply_control_theme};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use windows::Win32::Foundation::{
-    FILETIME, HINSTANCE, HWND, LPARAM, POINT, RECT, SYSTEMTIME, WPARAM,
+    FILETIME, HINSTANCE, HWND, LPARAM, POINT, PROPERTYKEY, RECT, SIZE, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    ETO_OPAQUE, ExtTextOutW, FrameRect, GetDC, HGDIOBJ, InvalidateRect, PatBlt, ReleaseDC,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, WHITENESS,
+    ETO_OPAQUE, ExtTextOutW, FrameRect, GetDC, GetTextExtentPoint32W, HGDIOBJ, InvalidateRect,
+    PatBlt, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TRANSPARENT, WHITENESS,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -23,18 +31,19 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NEWFONT,
-    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW,
-    HIMAGELIST, ILC_COLOR32, ILC_MASK, ImageList_Add, ImageList_Create, ImageList_Destroy,
-    ImageList_Replace, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH,
-    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS,
-    LVIR_LABEL, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE,
-    LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
-    LVM_GETTOPINDEX, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SCROLL, LVM_SETCOLUMNW,
-    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT,
-    LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL,
-    LVSICF_NOSCROLL, LVSIL_NORMAL, LVSIL_SMALL, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW,
-    NMLVFINDITEMW, NMLVODSTATECHANGE, WC_LISTVIEWW,
+    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HDF_SORTDOWN, HDF_SORTUP, HDHITTESTINFO, HDI_FORMAT,
+    HDITEMW, HDM_GETITEMCOUNT, HDM_HITTEST, HIMAGELIST, ILC_COLOR32, ILC_MASK, ImageList_Add,
+    ImageList_Create, ImageList_Destroy, ImageList_Replace, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT,
+    LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO,
+    LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_LABEL, LVIS_CUT, LVIS_FOCUSED,
+    LVIS_SELECTED, LVITEMW, LVM_DELETECOLUMN, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH,
+    LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE,
+    LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SCROLL,
+    LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
+    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS,
+    LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_NORMAL, LVSIL_SMALL,
+    NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
@@ -43,8 +52,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, GetClientRect, GetScrollInfo,
     GetWindowRect, HICON, SB_HORZ, SB_LEFT, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS,
-    SendMessageW, WM_HSCROLL, WM_SETFONT, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
-    WS_VISIBLE,
+    SendMessageW, WM_GETFONT, WM_HSCROLL, WM_SETFONT, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -57,13 +66,89 @@ const LV_VIEW_DETAILS: usize = 1;
 const LV_VIEW_SMALLICON: usize = 2;
 const LV_VIEW_LIST: usize = 3;
 
+#[derive(Clone, Debug)]
+pub enum ActiveColumnKind {
+    Builtin(BuiltinColumn),
+    Folder,
+    ShellProp(Option<PROPERTYKEY>),
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveColumn {
+    pub canonical_name: String,
+    pub title: String,
+    pub right_align: bool,
+    pub default_width_dip: i32,
+    pub kind: ActiveColumnKind,
+}
+
+impl ActiveColumn {
+    pub fn from_descriptor(desc: &ColumnDescriptor) -> Self {
+        let kind = if let Some(b) = builtin_column_for_canonical(&desc.canonical_name) {
+            ActiveColumnKind::Builtin(b)
+        } else {
+            ActiveColumnKind::ShellProp(desc.pkey)
+        };
+        Self {
+            canonical_name: desc.canonical_name.clone(),
+            title: desc.display_name.clone(),
+            right_align: desc.right_align,
+            default_width_dip: desc.default_width_dip,
+            kind,
+        }
+    }
+
+    pub fn virtual_folder() -> Self {
+        Self {
+            canonical_name: COL_FOLDER.to_string(),
+            title: "Folder".to_string(),
+            right_align: false,
+            default_width_dip: 200,
+            kind: ActiveColumnKind::Folder,
+        }
+    }
+}
+
+pub fn default_active_columns(show_folder_col: bool) -> Vec<ActiveColumn> {
+    let mut cols = vec![
+        ActiveColumn {
+            canonical_name: COL_NAME.to_string(),
+            title: "Name".to_string(),
+            right_align: false,
+            default_width_dip: 320,
+            kind: ActiveColumnKind::Builtin(BuiltinColumn::Name),
+        },
+        ActiveColumn {
+            canonical_name: COL_DATE_MODIFIED.to_string(),
+            title: "Date modified".to_string(),
+            right_align: false,
+            default_width_dip: 190,
+            kind: ActiveColumnKind::Builtin(BuiltinColumn::DateModified),
+        },
+        ActiveColumn {
+            canonical_name: COL_TYPE.to_string(),
+            title: "Type".to_string(),
+            right_align: false,
+            default_width_dip: 175,
+            kind: ActiveColumnKind::Builtin(BuiltinColumn::Type),
+        },
+        ActiveColumn {
+            canonical_name: COL_SIZE.to_string(),
+            title: "Size".to_string(),
+            right_align: true,
+            default_width_dip: 110,
+            kind: ActiveColumnKind::Builtin(BuiltinColumn::Size),
+        },
+    ];
+    if show_folder_col {
+        cols.push(ActiveColumn::virtual_folder());
+    }
+    cols
+}
+
 #[derive(Clone)]
 struct CachedRowDisplay {
-    name_z: Vec<u16>,
-    date_z: Vec<u16>,
-    type_z: Vec<u16>,
-    size_z: Vec<u16>,
-    folder_z: Vec<u16>,
+    cells: Vec<Vec<u16>>,
     icon_idx: i32,
 }
 
@@ -76,8 +161,9 @@ pub struct ListViewController {
     file_icon_idx: i32,
     cell_cache: HashMap<usize, CachedRowDisplay>,
     cache_rev: u64,
-    pub col_widths: [i32; 5],
-    pub visible_cols: [bool; 5],
+    pub active_columns: Vec<ActiveColumn>,
+    pub col_widths: Vec<i32>,
+    pub visible_cols: Vec<bool>,
     headers_for_recycle: bool,
     pub row_height: i32,
     pub slot_w: i32,
@@ -88,6 +174,8 @@ pub struct ListViewController {
     eject_roots: HashMap<usize, WidePath>,
     thumb_slots: ThumbSlotTable,
     visible_hint: Option<(usize, usize)>,
+    folder_sizes: HashMap<EntryKey, u64>,
+    shell_prop_cache: HashMap<String, HashMap<String, String>>,
 }
 
 impl ListViewController {
@@ -124,7 +212,7 @@ impl ListViewController {
         };
 
         unsafe {
-            let ex_style = LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT;
+            let ex_style = LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_HEADERDRAGDROP;
             SendMessageW(
                 hwnd,
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -133,6 +221,7 @@ impl ListViewController {
             );
         }
 
+        let default_cols = default_active_columns(false);
         let mut ctrl = Self {
             hwnd,
             image_list: HIMAGELIST::default(),
@@ -142,8 +231,9 @@ impl ListViewController {
             file_icon_idx: 1,
             cell_cache: HashMap::with_capacity(256),
             cache_rev: 0,
-            col_widths: [320, 190, 175, 110, 0],
-            visible_cols: [true, true, true, true, false],
+            active_columns: default_cols,
+            col_widths: vec![320, 190, 175, 110],
+            visible_cols: vec![true, true, true, true],
             headers_for_recycle: false,
             row_height,
             slot_w: 18,
@@ -154,6 +244,8 @@ impl ListViewController {
             eject_roots: HashMap::new(),
             thumb_slots: ThumbSlotTable::new(THUMB_SLOT_CAP, 2),
             visible_hint: None,
+            folder_sizes: HashMap::new(),
+            shell_prop_cache: HashMap::new(),
         };
 
         ctrl.insert_columns(dpi);
@@ -163,19 +255,214 @@ impl ListViewController {
 
     fn insert_columns(&mut self, dpi: u32) {
         let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
-        let specs = [
-            ("Name", LVCFMT_LEFT, scale(320)),
-            ("Date modified", LVCFMT_LEFT, scale(190)),
-            ("Type", LVCFMT_LEFT, scale(175)),
-            ("Size", LVCFMT_RIGHT, scale(110)),
-            ("Folder", LVCFMT_LEFT, 0),
-        ];
-        for (idx, (title, fmt, width)) in specs.iter().enumerate() {
-            let mut title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        self.col_widths.clear();
+        self.visible_cols.clear();
+        for (idx, spec) in self.active_columns.iter().enumerate() {
+            let width = scale(spec.default_width_dip);
+            let fmt = if spec.right_align {
+                LVCFMT_RIGHT
+            } else {
+                LVCFMT_LEFT
+            };
+            let mut title_w: Vec<u16> = spec.title.encode_utf16().chain(Some(0)).collect();
             let col = LVCOLUMNW {
                 mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
-                fmt: *fmt,
-                cx: *width,
+                fmt,
+                cx: width,
+                pszText: windows::core::PWSTR(title_w.as_mut_ptr()),
+                iSubItem: idx as i32,
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_INSERTCOLUMNW,
+                    Some(WPARAM(idx)),
+                    Some(LPARAM(&col as *const _ as isize)),
+                );
+            }
+            self.col_widths.push(width);
+            self.visible_cols.push(width > 0);
+        }
+    }
+
+    pub fn header_hwnd(&self) -> Option<HWND> {
+        let raw = unsafe { SendMessageW(self.hwnd, LVM_GETHEADER, None, None).0 };
+        if raw == 0 {
+            None
+        } else {
+            Some(HWND(raw as *mut _))
+        }
+    }
+
+    pub fn hit_test_header_column(&self, screen_pt: POINT) -> Option<usize> {
+        let hdr = self.header_hwnd()?;
+        let mut pt = screen_pt;
+        unsafe {
+            let _ = ScreenToClient(hdr, &mut pt);
+        }
+        let mut hti = HDHITTESTINFO {
+            pt,
+            ..Default::default()
+        };
+        let idx = unsafe {
+            SendMessageW(
+                hdr,
+                HDM_HITTEST,
+                None,
+                Some(LPARAM(&mut hti as *mut _ as isize)),
+            )
+            .0 as i32
+        };
+        if idx >= 0 && (idx as usize) < self.active_columns.len() {
+            Some(idx as usize)
+        } else {
+            None
+        }
+    }
+
+    pub fn column_at(&self, col_idx: usize) -> Option<&ActiveColumn> {
+        self.active_columns.get(col_idx)
+    }
+
+    pub fn column_sort_at(&self, col_idx: usize) -> Option<SortColumn> {
+        let col = self.active_columns.get(col_idx)?;
+        match col.kind {
+            ActiveColumnKind::Builtin(b) => Some(builtin_sort_column(b)),
+            ActiveColumnKind::Folder => Some(SortColumn::Folder),
+            ActiveColumnKind::ShellProp(_) => None,
+        }
+    }
+
+    pub fn has_active_shell_prop_columns(&self) -> bool {
+        self.active_columns
+            .iter()
+            .any(|c| matches!(c.kind, ActiveColumnKind::ShellProp(Some(_))))
+    }
+
+    pub fn active_shell_prop_keys(&self) -> Vec<(String, PROPERTYKEY)> {
+        self.active_columns
+            .iter()
+            .filter_map(|c| match c.kind {
+                ActiveColumnKind::ShellProp(Some(pkey)) => Some((c.canonical_name.clone(), pkey)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn has_shell_props_for_key(&self, row_cache_key: &str, needed_cols: &[String]) -> bool {
+        let Some(entry_map) = self.shell_prop_cache.get(row_cache_key) else {
+            return false;
+        };
+        needed_cols
+            .iter()
+            .all(|c| entry_map.keys().any(|k| k.eq_ignore_ascii_case(c.as_str())))
+    }
+
+    pub fn install_shell_props(
+        &mut self,
+        row_cache_key: &str,
+        values: Vec<(String, String)>,
+    ) -> bool {
+        if self.shell_prop_cache.len() > 2048 {
+            self.shell_prop_cache.clear();
+        }
+        let slot = self
+            .shell_prop_cache
+            .entry(row_cache_key.to_string())
+            .or_default();
+        let mut changed = false;
+        for (k, v) in values {
+            let key = k.to_ascii_lowercase();
+            match slot.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if e.get() != &v {
+                        e.insert(v);
+                        changed = true;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+            }
+        }
+        if changed {
+            self.cell_cache.clear();
+        }
+        changed
+    }
+
+    pub fn rebuild_columns(&mut self, cols: Vec<ActiveColumn>, dpi: u32, is_recycle_bin: bool) {
+        let mut next_cols = if cols.is_empty() {
+            default_active_columns(false)
+        } else {
+            cols
+        };
+        for col in &mut next_cols {
+            match col.kind {
+                ActiveColumnKind::Builtin(BuiltinColumn::DateModified) => {
+                    col.title = if is_recycle_bin {
+                        "Date deleted".to_string()
+                    } else {
+                        "Date modified".to_string()
+                    };
+                }
+                ActiveColumnKind::Folder => {
+                    col.title = if is_recycle_bin {
+                        "Original location".to_string()
+                    } else {
+                        "Folder".to_string()
+                    };
+                }
+                _ => {}
+            }
+        }
+        self.headers_for_recycle = is_recycle_bin;
+
+        let old_count = self
+            .header_hwnd()
+            .map(|h| unsafe { SendMessageW(h, HDM_GETITEMCOUNT, None, None).0.max(0) as usize })
+            .unwrap_or(self.active_columns.len());
+        for idx in (1..old_count).rev() {
+            unsafe {
+                SendMessageW(self.hwnd, LVM_DELETECOLUMN, Some(WPARAM(idx)), None);
+            }
+        }
+
+        let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
+        if let Some(first) = next_cols.first() {
+            let mut title_w: Vec<u16> = first.title.encode_utf16().chain(Some(0)).collect();
+            let col0 = LVCOLUMNW {
+                mask: LVCF_FMT | LVCF_TEXT | LVCF_SUBITEM,
+                fmt: if first.right_align {
+                    LVCFMT_RIGHT
+                } else {
+                    LVCFMT_LEFT
+                },
+                pszText: windows::core::PWSTR(title_w.as_mut_ptr()),
+                iSubItem: 0,
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_SETCOLUMNW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&col0 as *const _ as isize)),
+                );
+            }
+        }
+        for (idx, spec) in next_cols.iter().enumerate().skip(1) {
+            let width = scale(spec.default_width_dip);
+            let mut title_w: Vec<u16> = spec.title.encode_utf16().chain(Some(0)).collect();
+            let col = LVCOLUMNW {
+                mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+                fmt: if spec.right_align {
+                    LVCFMT_RIGHT
+                } else {
+                    LVCFMT_LEFT
+                },
+                cx: width,
                 pszText: windows::core::PWSTR(title_w.as_mut_ptr()),
                 iSubItem: idx as i32,
                 ..Default::default()
@@ -189,6 +476,14 @@ impl ListViewController {
                 );
             }
         }
+
+        self.col_widths = next_cols
+            .iter()
+            .map(|c| scale(c.default_width_dip))
+            .collect();
+        self.visible_cols = vec![true; next_cols.len()];
+        self.active_columns = next_cols;
+        self.cell_cache.clear();
     }
 
     pub fn rebuild_image_list(&mut self, row_height: i32, dpi: u32) {
@@ -266,6 +561,14 @@ impl ListViewController {
     }
 
     pub fn apply_theme(&self, theme: &ThemeResources) {
+        if theme.palette.kind != ThemeKind::HighContrast {
+            let dark = theme.palette.kind == ThemeKind::Dark;
+            apply_control_theme(self.hwnd, dark);
+            let hdr_raw = unsafe { SendMessageW(self.hwnd, LVM_GETHEADER, None, None).0 };
+            if hdr_raw != 0 {
+                apply_control_theme(HWND(hdr_raw as *mut _), dark);
+            }
+        }
         unsafe {
             SendMessageW(
                 self.hwnd,
@@ -295,43 +598,282 @@ impl ListViewController {
         }
     }
 
-    pub fn compute_column_layout(
+    pub fn compute_column_layout_dynamic(
         &mut self,
         total_width_px: i32,
         dip_width: i32,
         dpi: u32,
-        show_folder_col: bool,
-    ) -> [i32; 5] {
+        saved_widths: &BTreeMap<String, i32>,
+        legacy_widths: Option<[i32; 4]>,
+    ) -> Vec<i32> {
+        let count = self.active_columns.len().max(1);
         if self.view_mode == FolderViewMode::List {
             let list_w = compute_list_column_width(total_width_px, dpi);
-            self.visible_cols = [true, false, false, false, false];
-            self.col_widths = [list_w, 0, 0, 0, 0];
-            return self.col_widths;
+            self.visible_cols = vec![false; count];
+            self.visible_cols[0] = true;
+            self.col_widths = vec![0; count];
+            self.col_widths[0] = list_w;
+            return self.col_widths.clone();
         }
         let scale = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
-        let show_type = dip_width >= if show_folder_col { 820 } else { 680 };
-        let show_size = dip_width >= if show_folder_col { 640 } else { 560 };
-        let show_date = dip_width >= if show_folder_col { 520 } else { 480 };
-
-        let date_w = if show_date { scale(170) } else { 0 };
-        let type_w = if show_type { scale(155) } else { 0 };
-        let size_w = if show_size { scale(95) } else { 0 };
-        let folder_w = if show_folder_col {
-            if dip_width >= 480 {
-                scale(200)
-            } else {
-                scale(120)
+        let lookup_saved = |canonical: &str| -> Option<i32> {
+            if let Some((_, &w)) = saved_widths
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(canonical))
+                && w > 0
+            {
+                return Some(w);
             }
-        } else {
-            0
+            if let Some(leg) = legacy_widths {
+                match builtin_column_for_canonical(canonical) {
+                    Some(BuiltinColumn::Name) => return Some(leg[0]),
+                    Some(BuiltinColumn::DateModified) => return Some(leg[1]),
+                    Some(BuiltinColumn::Type) => return Some(leg[2]),
+                    Some(BuiltinColumn::Size) => return Some(leg[3]),
+                    _ => {}
+                }
+            }
+            None
         };
-        let scroll_reserve = scale(22);
-        let name_w =
-            (total_width_px - date_w - type_w - size_w - folder_w - scroll_reserve).max(scale(160));
 
-        self.visible_cols = [true, show_date, show_type, show_size, show_folder_col];
-        self.col_widths = [name_w, date_w, type_w, size_w, folder_w];
-        self.col_widths
+        let is_classic_set = self.active_columns.iter().all(|c| {
+            matches!(
+                c.kind,
+                ActiveColumnKind::Builtin(
+                    BuiltinColumn::Name
+                        | BuiltinColumn::DateModified
+                        | BuiltinColumn::Type
+                        | BuiltinColumn::Size
+                ) | ActiveColumnKind::Folder
+            )
+        });
+        let has_folder_col = self
+            .active_columns
+            .iter()
+            .any(|c| matches!(c.kind, ActiveColumnKind::Folder));
+
+        if is_classic_set {
+            let show_type = dip_width >= if has_folder_col { 820 } else { 680 };
+            let show_size = dip_width >= if has_folder_col { 640 } else { 560 };
+            let show_date = dip_width >= if has_folder_col { 520 } else { 480 };
+            let mut widths = Vec::with_capacity(count);
+            let mut vis = Vec::with_capacity(count);
+            let mut other_px = 0i32;
+
+            for col in &self.active_columns {
+                let (is_vis, w_px) = match col.kind {
+                    ActiveColumnKind::Builtin(BuiltinColumn::Name) => (true, 0),
+                    ActiveColumnKind::Builtin(BuiltinColumn::DateModified) => {
+                        let w = if show_date {
+                            scale(
+                                lookup_saved(&col.canonical_name)
+                                    .unwrap_or(170)
+                                    .clamp(60, 480),
+                            )
+                        } else {
+                            0
+                        };
+                        (show_date, w)
+                    }
+                    ActiveColumnKind::Builtin(BuiltinColumn::Type) => {
+                        let w = if show_type {
+                            scale(
+                                lookup_saved(&col.canonical_name)
+                                    .unwrap_or(155)
+                                    .clamp(60, 480),
+                            )
+                        } else {
+                            0
+                        };
+                        (show_type, w)
+                    }
+                    ActiveColumnKind::Builtin(BuiltinColumn::Size) => {
+                        let w = if show_size {
+                            scale(
+                                lookup_saved(&col.canonical_name)
+                                    .unwrap_or(95)
+                                    .clamp(50, 320),
+                            )
+                        } else {
+                            0
+                        };
+                        (show_size, w)
+                    }
+                    ActiveColumnKind::Folder => {
+                        let fw = if let Some(sw) = lookup_saved(&col.canonical_name) {
+                            scale(sw.clamp(60, 600))
+                        } else if dip_width >= 480 {
+                            scale(200)
+                        } else {
+                            scale(120)
+                        };
+                        (true, fw)
+                    }
+                    _ => (true, scale(col.default_width_dip)),
+                };
+                other_px += w_px;
+                widths.push(w_px);
+                vis.push(is_vis);
+            }
+
+            let scroll_reserve = scale(22);
+            let auto_name_w = (total_width_px - other_px - scroll_reserve).max(scale(160));
+            let name_w = if let Some(sn) = lookup_saved(COL_NAME)
+                && !has_folder_col
+                && sn >= 80
+            {
+                scale(sn.clamp(80, 1200))
+            } else {
+                auto_name_w
+            };
+            widths[0] = name_w;
+            self.visible_cols = vis;
+            self.col_widths = widths.clone();
+            return widths;
+        }
+
+        let mut widths = Vec::with_capacity(count);
+        let mut vis = Vec::with_capacity(count);
+        let mut other_px = 0i32;
+        for (idx, col) in self.active_columns.iter().enumerate() {
+            let dip_w = lookup_saved(&col.canonical_name)
+                .unwrap_or(col.default_width_dip)
+                .clamp(50, 1200);
+            let w_px = if idx == 0 { 0 } else { scale(dip_w) };
+            other_px += w_px;
+            widths.push(w_px);
+            vis.push(true);
+        }
+        let scroll_reserve = scale(22);
+        let auto_name_w =
+            (total_width_px - other_px - scroll_reserve).clamp(scale(160), scale(420));
+        let name_w = if let Some(sn) = lookup_saved(COL_NAME)
+            && !has_folder_col
+            && sn >= 80
+        {
+            scale(sn.clamp(80, 1200))
+        } else {
+            auto_name_w
+        };
+        widths[0] = name_w;
+        self.visible_cols = vis;
+        self.col_widths = widths.clone();
+        widths
+    }
+
+    pub fn current_column_widths_map(&self, dpi: u32) -> (BTreeMap<String, i32>, [i32; 4]) {
+        let dpi_i = (dpi as i32).max(96);
+        let to_dip = |px: i32| ((px * 96 + dpi_i / 2) / dpi_i).max(40);
+        let mut map = BTreeMap::new();
+        let mut legacy = [320, 170, 155, 95];
+        for (idx, col) in self.active_columns.iter().enumerate() {
+            let px = unsafe {
+                SendMessageW(self.hwnd, LVM_GETCOLUMNWIDTH, Some(WPARAM(idx)), None).0 as i32
+            };
+            let is_vis = self.visible_cols.get(idx).copied().unwrap_or(true);
+            let fallback_px = self.col_widths.get(idx).copied().unwrap_or(0);
+            let dip = if is_vis && px > 0 {
+                to_dip(px)
+            } else if fallback_px > 0 {
+                to_dip(fallback_px)
+            } else {
+                col.default_width_dip
+            };
+            map.insert(col.canonical_name.clone(), dip);
+            match col.kind {
+                ActiveColumnKind::Builtin(BuiltinColumn::Name) => legacy[0] = dip,
+                ActiveColumnKind::Builtin(BuiltinColumn::DateModified) => legacy[1] = dip,
+                ActiveColumnKind::Builtin(BuiltinColumn::Type) => legacy[2] = dip,
+                ActiveColumnKind::Builtin(BuiltinColumn::Size) => legacy[3] = dip,
+                _ => {}
+            }
+        }
+        (map, legacy)
+    }
+
+    pub fn auto_size_column_dip(&self, col_idx: usize, total_rows: usize, dpi: u32) -> Option<i32> {
+        let col = self.active_columns.get(col_idx)?;
+        let dpi_i = (dpi as i32).max(96);
+        let scale = |dip: i32| -> i32 { (dip * dpi_i) / 96 };
+        let to_dip = |px: i32| ((px * 96 + dpi_i / 2) / dpi_i).clamp(60, 600);
+
+        let hdc = unsafe { GetDC(Some(self.hwnd)) };
+        if hdc.is_invalid() {
+            return Some(col.default_width_dip.clamp(60, 600));
+        }
+        let font_raw = unsafe { SendMessageW(self.hwnd, WM_GETFONT, None, None).0 };
+        let old_font = if font_raw != 0 {
+            unsafe { SelectObject(hdc, HGDIOBJ(font_raw as *mut _)) }
+        } else {
+            HGDIOBJ::default()
+        };
+
+        let measure_u16 = |slice: &[u16]| -> i32 {
+            let slice = slice.strip_suffix(&[0]).unwrap_or(slice);
+            if slice.is_empty() {
+                return 0;
+            }
+            let mut sz = SIZE::default();
+            if unsafe { GetTextExtentPoint32W(hdc, slice, &mut sz) }.as_bool() {
+                sz.cx
+            } else {
+                0
+            }
+        };
+
+        let hdr_u16: Vec<u16> = col.title.encode_utf16().collect();
+        let mut max_text_px = measure_u16(&hdr_u16) + scale(18);
+        let range = self.visible_row_end(total_rows);
+        for row in range {
+            if let Some(cached) = self.cell_cache.get(&row)
+                && let Some(cell) = cached.cells.get(col_idx)
+            {
+                max_text_px = max_text_px.max(measure_u16(cell));
+            }
+        }
+        if !old_font.is_invalid() {
+            unsafe {
+                SelectObject(hdc, old_font);
+            }
+        }
+        unsafe {
+            let _ = ReleaseDC(Some(self.hwnd), hdc);
+        }
+
+        let extra_px = if col_idx == 0 {
+            self.slot_w + scale(22)
+        } else {
+            scale(20)
+        };
+        Some(to_dip(max_text_px + extra_px))
+    }
+
+    pub fn auto_size_all_columns_dip(&self, total_rows: usize, dpi: u32) -> Vec<(String, i32)> {
+        self.active_columns
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, col)| {
+                let w = self.auto_size_column_dip(idx, total_rows, dpi)?;
+                Some((col.canonical_name.clone(), w))
+            })
+            .collect()
+    }
+
+    pub fn set_folder_sizes(&mut self, sizes: HashMap<EntryKey, u64>) {
+        self.folder_sizes = sizes;
+        self.cell_cache.clear();
+    }
+
+    pub fn upsert_folder_size(&mut self, key: EntryKey, bytes: u64) {
+        self.folder_sizes.insert(key, bytes);
+        self.cell_cache.clear();
+    }
+
+    pub fn clear_folder_sizes(&mut self) {
+        if !self.folder_sizes.is_empty() {
+            self.folder_sizes.clear();
+            self.cell_cache.clear();
+        }
     }
 
     pub fn sync_column_headers(&mut self, is_recycle_bin: bool) {
@@ -339,19 +881,27 @@ impl ListViewController {
             return;
         }
         self.headers_for_recycle = is_recycle_bin;
-        let date_title = if is_recycle_bin {
-            "Date deleted"
-        } else {
-            "Date modified"
-        };
-        let folder_title = if is_recycle_bin {
-            "Original location"
-        } else {
-            "Folder"
-        };
-        for (idx, title) in [(1usize, date_title), (4usize, folder_title)] {
-            let mut title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-            let col = LVCOLUMNW {
+        for (idx, col) in self.active_columns.iter_mut().enumerate() {
+            let new_title = match col.kind {
+                ActiveColumnKind::Builtin(BuiltinColumn::DateModified) => {
+                    if is_recycle_bin {
+                        "Date deleted"
+                    } else {
+                        "Date modified"
+                    }
+                }
+                ActiveColumnKind::Folder => {
+                    if is_recycle_bin {
+                        "Original location"
+                    } else {
+                        "Folder"
+                    }
+                }
+                _ => continue,
+            };
+            col.title = new_title.to_string();
+            let mut title_w: Vec<u16> = new_title.encode_utf16().chain(Some(0)).collect();
+            let lvcol = LVCOLUMNW {
                 mask: LVCF_TEXT,
                 pszText: windows::core::PWSTR(title_w.as_mut_ptr()),
                 ..Default::default()
@@ -361,7 +911,7 @@ impl ListViewController {
                     self.hwnd,
                     LVM_SETCOLUMNW,
                     Some(WPARAM(idx)),
-                    Some(LPARAM(&col as *const _ as isize)),
+                    Some(LPARAM(&lvcol as *const _ as isize)),
                 );
             }
         }
@@ -835,14 +1385,21 @@ impl ListViewController {
         if (mask & LVIF_IMAGE) != Default::default() && disp.item.iSubItem == 0 {
             disp.item.iImage = cached.icon_idx;
         }
+        if (mask & LVIF_STATE) != Default::default()
+            && disp.item.iSubItem == 0
+            && let Some(ei) = view.entry_index_at_row(row_idx)
+            && view.snapshot.entries[ei].is_hidden()
+        {
+            disp.item.state.0 |= LVIS_CUT.0;
+            disp.item.stateMask.0 |= LVIS_CUT.0;
+        }
         if (mask & LVIF_TEXT) != Default::default() && !disp.item.pszText.is_null() {
-            let src = match disp.item.iSubItem {
-                0 => &cached.name_z,
-                1 => &cached.date_z,
-                2 => &cached.type_z,
-                3 => &cached.size_z,
-                4 => &cached.folder_z,
-                _ => return,
+            let sub = disp.item.iSubItem;
+            if sub < 0 {
+                return;
+            }
+            let Some(src) = cached.cells.get(sub as usize) else {
+                return;
             };
             let max_chars = disp.item.cchTextMax.max(0) as usize;
             if max_chars > 0 {
@@ -904,15 +1461,19 @@ impl ListViewController {
                 .0 as u32
             };
             let is_selected = (state & LVIS_SELECTED.0) != 0;
-            let is_cut = if !cut_paths.is_empty()
-                && let Some(v) = view
+            let (is_cut, is_hidden) = if let Some(v) = view
                 && let Some(ei) = v.entry_index_at_row(row)
-                && matches!(v.location, Location::FsPath(_))
             {
-                let full_z = v.snapshot.entry_full_path(ei).to_wide_z();
-                cut_paths.contains(&full_z)
+                let cut = if !cut_paths.is_empty() && matches!(v.location, Location::FsPath(_)) {
+                    let full_z = v.snapshot.entry_full_path(ei).to_wide_z();
+                    cut_paths.contains(&full_z)
+                } else {
+                    false
+                };
+                let hidden = v.snapshot.entries[ei].is_hidden();
+                (cut, hidden)
             } else {
-                false
+                (false, false)
             };
 
             if is_selected {
@@ -921,7 +1482,7 @@ impl ListViewController {
                 } else {
                     theme.palette.inactive_selection
                 };
-                cd.clrText = if is_cut {
+                cd.clrText = if is_cut || is_hidden {
                     theme.palette.secondary
                 } else if list_has_focus {
                     theme.palette.selection_text
@@ -932,6 +1493,8 @@ impl ListViewController {
                 cd.clrTextBk = theme.palette.page;
                 cd.clrText = if is_cut {
                     theme.palette.disabled
+                } else if is_hidden {
+                    theme.palette.secondary
                 } else {
                     theme.palette.text
                 };
@@ -1081,7 +1644,10 @@ impl ListViewController {
                 } else {
                     tname
                 };
-                (t.encode_utf16().chain(Some(0)).collect(), icon_i)
+                (
+                    t.encode_utf16().chain(Some(0)).collect::<Vec<u16>>(),
+                    icon_i,
+                )
             } else {
                 jobs.request_icon_path(&cache_key, &drive_root, true, dpi);
                 (
@@ -1172,12 +1738,32 @@ impl ListViewController {
                 space.encode_utf16().chain(Some(0)).collect()
             }
         } else if rec.is_dir() {
-            vec![0]
+            let key = view.snapshot.entry_key(ei);
+            if let Some(&bytes) = self.folder_sizes.get(&key) {
+                format_size_kb_z(bytes)
+            } else {
+                vec![0]
+            }
         } else {
             format_size_kb_z(rec.size)
         };
+        let is_surrogate = (rec.attrs & FILE_ATTR_REPARSE_POINT) != 0
+            && is_name_surrogate_reparse(rec.reparse_tag);
         let type_z = if let Some(kind) = this_pc_kind {
             kind.encode_utf16().chain(Some(0)).collect()
+        } else if is_surrogate {
+            let lbl = if rec.is_dir() {
+                "Folder link"
+            } else {
+                "Symbolic link"
+            };
+            lbl.encode_utf16().chain(Some(0)).collect()
+        } else if is_cloud_placeholder(rec.attrs) {
+            let base = String::from_utf16_lossy(type_z.strip_suffix(&[0]).unwrap_or(&type_z));
+            format!("{base} (Cloud)")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect()
         } else {
             type_z
         };
@@ -1204,17 +1790,106 @@ impl ListViewController {
         folder_z.extend_from_slice(rel_u16);
         folder_z.push(0);
 
-        self.cell_cache.insert(
-            row,
-            CachedRowDisplay {
-                name_z,
-                date_z,
-                type_z,
-                size_z,
-                folder_z,
-                icon_idx,
-            },
-        );
+        let needs_created = self.active_columns.iter().any(|c| {
+            matches!(
+                c.kind,
+                ActiveColumnKind::Builtin(BuiltinColumn::DateCreated)
+            )
+        });
+        let needs_accessed = self.active_columns.iter().any(|c| {
+            matches!(
+                c.kind,
+                ActiveColumnKind::Builtin(BuiltinColumn::DateAccessed)
+            )
+        });
+        let needs_attrs = self
+            .active_columns
+            .iter()
+            .any(|c| matches!(c.kind, ActiveColumnKind::Builtin(BuiltinColumn::Attributes)));
+        let needs_ext = self
+            .active_columns
+            .iter()
+            .any(|c| matches!(c.kind, ActiveColumnKind::Builtin(BuiltinColumn::Extension)));
+
+        let created_z = if needs_created {
+            let ft = view.snapshot.entry_created_ft(ei);
+            if ft == 0 {
+                vec![0]
+            } else {
+                format_filetime_local_z(ft)
+            }
+        } else {
+            Vec::new()
+        };
+        let accessed_z = if needs_accessed {
+            let ft = view.snapshot.entry_accessed_ft(ei);
+            if ft == 0 {
+                vec![0]
+            } else {
+                format_filetime_local_z(ft)
+            }
+        } else {
+            Vec::new()
+        };
+        let attrs_z = if needs_attrs && !is_this_pc {
+            format_file_attributes(rec.attrs)
+                .encode_utf16()
+                .chain(Some(0))
+                .collect()
+        } else {
+            vec![0]
+        };
+        let ext_z = if needs_ext && !is_this_pc && !rec.is_dir() {
+            let ext_u16 = view.snapshot.ext_slice(ei);
+            if ext_u16.is_empty() {
+                vec![0]
+            } else {
+                let mut v = Vec::with_capacity(ext_u16.len() + 1);
+                v.extend_from_slice(ext_u16);
+                v.push(0);
+                v
+            }
+        } else {
+            vec![0]
+        };
+
+        let row_prop_key = if self.has_active_shell_prop_columns() {
+            Some(thumb_cache_key(view, ei))
+        } else {
+            None
+        };
+        let row_prop_map = row_prop_key
+            .as_deref()
+            .and_then(|k| self.shell_prop_cache.get(k));
+
+        let mut cells = Vec::with_capacity(self.active_columns.len());
+        for col in &self.active_columns {
+            let cell = match &col.kind {
+                ActiveColumnKind::Builtin(BuiltinColumn::Name) => name_z.clone(),
+                ActiveColumnKind::Builtin(BuiltinColumn::DateModified) => date_z.clone(),
+                ActiveColumnKind::Builtin(BuiltinColumn::Type) => type_z.clone(),
+                ActiveColumnKind::Builtin(BuiltinColumn::Size) => size_z.clone(),
+                ActiveColumnKind::Builtin(BuiltinColumn::DateCreated) => created_z.clone(),
+                ActiveColumnKind::Builtin(BuiltinColumn::DateAccessed) => accessed_z.clone(),
+                ActiveColumnKind::Builtin(BuiltinColumn::Attributes) => attrs_z.clone(),
+                ActiveColumnKind::Builtin(BuiltinColumn::Extension) => ext_z.clone(),
+                ActiveColumnKind::Folder => folder_z.clone(),
+                ActiveColumnKind::ShellProp(_) => {
+                    if let Some(m) = row_prop_map
+                        && let Some(val) = m.get(&col.canonical_name.to_ascii_lowercase())
+                        && !val.is_empty()
+                    {
+                        val.encode_utf16().chain(Some(0)).collect()
+                    } else {
+                        vec![0]
+                    }
+                }
+            };
+            cells.push(cell);
+        }
+
+        self.cell_cache
+            .insert(row, CachedRowDisplay { cells, icon_idx });
     }
 }
 
@@ -1355,7 +2030,13 @@ pub fn is_per_file_icon_ext(ext_lower: &str) -> bool {
     )
 }
 
-fn add_centered_icon(il: HIMAGELIST, icon: HICON, slot_w: i32, slot_h: i32, icon_size: i32) -> i32 {
+pub(crate) fn add_centered_icon(
+    il: HIMAGELIST,
+    icon: HICON,
+    slot_w: i32,
+    slot_h: i32,
+    icon_size: i32,
+) -> i32 {
     if il.is_invalid() || icon.0.is_null() || slot_w <= 0 || slot_h <= 0 || icon_size <= 0 {
         return -1;
     }
@@ -1426,7 +2107,7 @@ fn add_centered_icon(il: HIMAGELIST, icon: HICON, slot_w: i32, slot_h: i32, icon
     idx
 }
 
-fn add_generic_icon(
+pub(crate) fn add_generic_icon(
     il: HIMAGELIST,
     name: &str,
     attrs: u32,
@@ -1600,24 +2281,24 @@ pub fn build_selection_only_plan(view: &CommittedView) -> SelectionSyncPlan {
     }
 }
 
-pub fn apply_sort_header(hwnd: HWND, sort: SortSpec) {
+pub fn apply_sort_header(hwnd: HWND, sort: SortSpec, active_cols: &[ActiveColumn]) {
     let hdr_raw = unsafe { SendMessageW(hwnd, LVM_GETHEADER, None, None).0 };
     if hdr_raw == 0 {
         return;
     }
     let hdr = HWND(hdr_raw as *mut _);
-    let active_col = match sort.column {
-        SortColumn::Name => 0,
-        SortColumn::DateModified => 1,
-        SortColumn::Type => 2,
-        SortColumn::Size => 3,
-        SortColumn::Folder => 4,
-    };
+    let active_col = active_cols.iter().position(|col| match col.kind {
+        ActiveColumnKind::Builtin(b) => builtin_sort_column(b) == sort.column,
+        ActiveColumnKind::Folder => sort.column == SortColumn::Folder,
+        ActiveColumnKind::ShellProp(_) => false,
+    });
     let arrow = match sort.direction {
         SortDirection::Ascending => HDF_SORTUP,
         SortDirection::Descending => HDF_SORTDOWN,
     };
-    for col in 0..5i32 {
+    let count = unsafe { SendMessageW(hdr, HDM_GETITEMCOUNT, None, None).0.max(0) as usize }
+        .max(active_cols.len());
+    for col in 0..count {
         let mut item = HDITEMW {
             mask: HDI_FORMAT,
             ..Default::default()
@@ -1626,18 +2307,18 @@ pub fn apply_sort_header(hwnd: HWND, sort: SortSpec) {
             let got = SendMessageW(
                 hdr,
                 0x120B,
-                Some(WPARAM(col as usize)),
+                Some(WPARAM(col)),
                 Some(LPARAM(&mut item as *mut _ as isize)),
             );
             if got.0 != 0 {
                 item.fmt.0 &= !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
-                if col == active_col {
+                if active_col == Some(col) {
                     item.fmt.0 |= arrow.0;
                 }
                 SendMessageW(
                     hdr,
                     0x120C,
-                    Some(WPARAM(col as usize)),
+                    Some(WPARAM(col)),
                     Some(LPARAM(&item as *const _ as isize)),
                 );
             }
@@ -1653,8 +2334,11 @@ pub fn compute_list_column_width(total_width_px: i32, dpi: u32) -> i32 {
     target_w.clamp(min_w, max_w)
 }
 
-pub fn apply_column_widths(hwnd: HWND, widths: &[i32; 5]) {
-    if widths[1..].iter().all(|&w| w == 0) {
+pub fn apply_column_widths(hwnd: HWND, widths: &[i32]) {
+    if widths.is_empty() {
+        return;
+    }
+    if widths.len() > 1 && widths[1..].iter().all(|&w| w == 0) {
         unsafe {
             SendMessageW(
                 hwnd,
@@ -2410,5 +3094,25 @@ mod tests {
         assert_eq!(compute_list_column_width(1500, 192), 520);
         assert_eq!(compute_list_column_width(220, 96), 196);
         assert_eq!(compute_list_column_width(120, 96), 180);
+    }
+
+    #[test]
+    fn live_listview_rebuild_columns_updates_headers_and_sort_mapping() {
+        use crate::shell::columns::{
+            COL_ATTRIBUTES, COL_DATE_CREATED, resolve_descriptor_by_canonical,
+        };
+        let mut host = LiveListViewHarness::new(800, 320);
+        let cols = vec![
+            ActiveColumn::from_descriptor(&resolve_descriptor_by_canonical(COL_NAME, &[])),
+            ActiveColumn::from_descriptor(&resolve_descriptor_by_canonical(COL_DATE_CREATED, &[])),
+            ActiveColumn::from_descriptor(&resolve_descriptor_by_canonical(COL_ATTRIBUTES, &[])),
+        ];
+        host.ctrl.rebuild_columns(cols, 96, false);
+        let hdr = host.ctrl.header_hwnd().expect("header hwnd");
+        let cnt = unsafe { SendMessageW(hdr, HDM_GETITEMCOUNT, None, None).0 };
+        assert_eq!(cnt, 3);
+        assert_eq!(host.ctrl.column_sort_at(0), Some(SortColumn::Name));
+        assert_eq!(host.ctrl.column_sort_at(1), Some(SortColumn::DateCreated));
+        assert_eq!(host.ctrl.column_sort_at(2), Some(SortColumn::Attributes));
     }
 }

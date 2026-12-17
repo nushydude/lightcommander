@@ -1,18 +1,25 @@
-use crate::fs::archive::{ArchiveFormat, compress_to_archive_sta, extract_archive_sta};
+use crate::fs::archive::{
+    ArchiveError, ArchiveFormat, compress_to_archive_sta, extract_archive_sta_with_password,
+};
 use crate::fs::recycle_bin::{
     delete_recycle_items_sta, empty_recycle_bin_sta, restore_recycle_items_sta,
 };
 use crate::model::location::WidePath;
-pub use crate::shell::transfer::{ConflictPrompt, TransferControl, WM_APP_OPS_CONFLICT};
-use crate::shell::transfer::{execute_native_transfer, execute_permanent_delete};
+pub use crate::shell::transfer::{
+    ConflictPrompt, LockedFilePrompt, LockedFileResolution, TransferControl, WM_APP_OPS_CONFLICT,
+    WM_APP_OPS_LOCKED,
+};
+use crate::shell::transfer::{TransferPhase, execute_native_transfer, execute_permanent_delete};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use windows::Win32::Foundation::{E_ABORT, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_ABORT, HWND, LPARAM, S_OK, WPARAM};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize,
+    BIND_OPTS, BIND_OPTS3, CLSCTX_ALL, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoGetObject, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Shell::{
@@ -25,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PostMessageW, PostThreadMessageW, QS_ALLINPUT,
     TranslateMessage, WM_APP, WM_QUIT,
 };
-use windows::core::{HRESULT, PCWSTR, Ref, Result, implement};
+use windows::core::{HRESULT, PCWSTR, Ref, Result, implement, w};
 
 pub const WM_APP_OPS_DONE: u32 = WM_APP + 2;
 
@@ -67,6 +74,7 @@ pub struct WriteRequest {
     pub destination: Option<WidePath>,
     pub rename_on_collision: bool,
     pub owner_hwnd: isize,
+    pub password: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +85,20 @@ pub struct WriteResult {
     pub aborted: bool,
     pub affected_locations: Vec<WidePath>,
     pub error_message: Option<String>,
+    pub completed_pairs: Vec<(WidePath, WidePath)>,
+    pub archive_password_needed: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElevatedVerb {
+    Copy,
+    Move,
+    Delete,
+    Recycle,
+    #[allow(dead_code)]
+    Rename,
+    #[allow(dead_code)]
+    NewFolder,
 }
 
 impl WriteResult {
@@ -108,17 +130,30 @@ pub fn should_acknowledge_ole_move(res: &WriteResult) -> bool {
 #[implement(IFileOperationProgressSink)]
 struct OpProgressSink {
     cancel_requested: Arc<AtomicBool>,
+    transfer_control: Option<Arc<TransferControl>>,
     outcomes: Mutex<Vec<ItemOutcome>>,
     saw_aborted: AtomicBool,
 }
 
 impl OpProgressSink {
-    fn new(cancel_requested: Arc<AtomicBool>) -> Self {
+    fn new(
+        cancel_requested: Arc<AtomicBool>,
+        transfer_control: Option<Arc<TransferControl>>,
+    ) -> Self {
         Self {
             cancel_requested,
+            transfer_control,
             outcomes: Mutex::new(Vec::new()),
             saw_aborted: AtomicBool::new(false),
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_requested.load(Ordering::Acquire)
+            || self
+                .transfer_control
+                .as_ref()
+                .is_some_and(|c| c.is_cancelled())
     }
 
     fn record_item(
@@ -128,11 +163,16 @@ impl OpProgressSink {
         recycled_check: Option<&Ref<'_, IShellItem>>,
     ) {
         let name = shell_item_path_or_name(item);
+        let mut destination = None;
         let status = if hr.is_ok() {
             if let Some(new_item) = recycled_check {
                 if new_item.is_none() {
                     ItemStatus::Unknown
                 } else {
+                    let dp = shell_item_path_or_name(new_item);
+                    if !dp.is_empty() {
+                        destination = Some(dp);
+                    }
                     ItemStatus::Completed
                 }
             } else {
@@ -146,17 +186,28 @@ impl OpProgressSink {
         };
         if let Ok(mut g) = self.outcomes.lock() {
             g.push(ItemOutcome {
-                source: name,
-                destination: None,
+                source: name.clone(),
+                destination,
                 status,
             });
+            let done = g.len() as u64;
+            if let Some(ref ctrl) = self.transfer_control {
+                let leaf = name.rsplit('\\').next().unwrap_or(&name).to_string();
+                ctrl.update_state(|s| {
+                    s.phase = TransferPhase::Transferring;
+                    s.files_done = done;
+                    if !leaf.is_empty() {
+                        s.current_item = leaf;
+                    }
+                });
+            }
         }
     }
 }
 
 impl IFileOperationProgressSink_Impl for OpProgressSink_Impl {
     fn StartOperations(&self) -> Result<()> {
-        if self.cancel_requested.load(Ordering::Acquire) {
+        if self.is_cancelled() {
             self.saw_aborted.store(true, Ordering::Release);
             return Err(windows::core::Error::from(E_ABORT));
         }
@@ -197,7 +248,7 @@ impl IFileOperationProgressSink_Impl for OpProgressSink_Impl {
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
-        if self.cancel_requested.load(Ordering::Acquire) {
+        if self.is_cancelled() {
             self.saw_aborted.store(true, Ordering::Release);
             return Err(windows::core::Error::from(E_ABORT));
         }
@@ -224,7 +275,7 @@ impl IFileOperationProgressSink_Impl for OpProgressSink_Impl {
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
-        if self.cancel_requested.load(Ordering::Acquire) {
+        if self.is_cancelled() {
             self.saw_aborted.store(true, Ordering::Release);
             return Err(windows::core::Error::from(E_ABORT));
         }
@@ -245,7 +296,7 @@ impl IFileOperationProgressSink_Impl for OpProgressSink_Impl {
     }
 
     fn PreDeleteItem(&self, _dwflags: u32, _psiitem: Ref<'_, IShellItem>) -> Result<()> {
-        if self.cancel_requested.load(Ordering::Acquire) {
+        if self.is_cancelled() {
             self.saw_aborted.store(true, Ordering::Release);
             return Err(windows::core::Error::from(E_ABORT));
         }
@@ -285,10 +336,19 @@ impl IFileOperationProgressSink_Impl for OpProgressSink_Impl {
         Ok(())
     }
 
-    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> Result<()> {
-        if self.cancel_requested.load(Ordering::Acquire) {
+    fn UpdateProgress(&self, iworktotal: u32, iworksofar: u32) -> Result<()> {
+        if self.is_cancelled() {
             self.saw_aborted.store(true, Ordering::Release);
             return Err(windows::core::Error::from(E_ABORT));
+        }
+        if let Some(ref ctrl) = self.transfer_control {
+            ctrl.update_state(|s| {
+                s.phase = TransferPhase::Transferring;
+                if iworktotal > 0 {
+                    s.bytes_total = iworktotal as u64;
+                    s.bytes_done = (iworksofar as u64).min(iworktotal as u64);
+                }
+            });
         }
         Ok(())
     }
@@ -320,12 +380,14 @@ fn shell_item_path_or_name(item: &Ref<'_, IShellItem>) -> String {
     String::new()
 }
 
+type QueuedWrite = (WriteRequest, Arc<TransferControl>);
+
 pub struct OpsStaHost {
     sta_thread_id: u32,
     next_op_id: AtomicU64,
     busy: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
-    pending_request: Arc<Mutex<Option<WriteRequest>>>,
+    pending_queue: Arc<Mutex<VecDeque<QueuedWrite>>>,
     active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>>,
     results_queue: Arc<Mutex<VecDeque<WriteResult>>>,
     exited: Arc<(Mutex<bool>, Condvar)>,
@@ -345,11 +407,55 @@ impl Drop for StaExitSignal {
     }
 }
 
+fn build_transfer_control(
+    verb: WriteVerb,
+    sources: &[WidePath],
+    destination: Option<&WidePath>,
+) -> Arc<TransferControl> {
+    let src_dir = if verb == WriteVerb::ExtractArchive {
+        sources
+            .first()
+            .map(|p| p.to_string_lossy())
+            .unwrap_or_default()
+    } else if matches!(
+        verb,
+        WriteVerb::RestoreRecycle | WriteVerb::DeleteFromRecycle | WriteVerb::EmptyRecycleBin
+    ) {
+        "Recycle Bin".to_string()
+    } else {
+        sources
+            .first()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_string_lossy())
+            .unwrap_or_default()
+    };
+    let dst_dir = if verb == WriteVerb::Recycle {
+        "Recycle Bin".to_string()
+    } else {
+        destination.map(|d| d.to_string_lossy()).unwrap_or_default()
+    };
+    let ctrl = TransferControl::new(verb, src_dir, dst_dir);
+    if matches!(
+        verb,
+        WriteVerb::Recycle
+            | WriteVerb::RestoreRecycle
+            | WriteVerb::DeleteFromRecycle
+            | WriteVerb::EmptyRecycleBin
+    ) {
+        let total = sources.len().max(1) as u64;
+        ctrl.update_state(|s| {
+            s.files_total = total;
+        });
+    }
+    ctrl
+}
+
 impl OpsStaHost {
     pub fn start() -> Arc<Self> {
         let busy = Arc::new(AtomicBool::new(false));
         let cancel_requested = Arc::new(AtomicBool::new(false));
-        let pending_request = Arc::new(Mutex::new(None));
+        let pending_queue: Arc<Mutex<VecDeque<QueuedWrite>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>> = Arc::new(Mutex::new(None));
         let results_queue = Arc::new(Mutex::new(VecDeque::new()));
         let exited = Arc::new((Mutex::new(false), Condvar::new()));
@@ -357,7 +463,7 @@ impl OpsStaHost {
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let b_c = Arc::clone(&busy);
         let c_c = Arc::clone(&cancel_requested);
-        let p_c = Arc::clone(&pending_request);
+        let p_c = Arc::clone(&pending_queue);
         let t_c = Arc::clone(&active_transfer);
         let r_c = Arc::clone(&results_queue);
         let e_c = Arc::clone(&exited);
@@ -393,19 +499,58 @@ impl OpsStaHost {
                             return;
                         }
                         if msg.message == WM_STA_WORK {
-                            let req_opt = p_c.lock().ok().and_then(|mut g| g.take());
-                            if let Some(req) = req_opt {
-                                let ctrl_opt = t_c.lock().ok().and_then(|g| g.clone());
-                                let res = execute_on_sta_with_control(&req, &c_c, ctrl_opt);
-                                if let Ok(mut g) = t_c.lock() {
-                                    *g = None;
-                                }
+                            loop {
+                                let next_item = {
+                                    let Ok(mut q) = p_c.lock() else {
+                                        break;
+                                    };
+                                    let item = q.pop_front();
+                                    let rem = q.len();
+                                    if let Some((_, ref ctrl)) = item {
+                                        ctrl.set_queued_count(rem);
+                                        if let Ok(mut g) = t_c.lock() {
+                                            *g = Some(Arc::clone(ctrl));
+                                        }
+                                        c_c.store(false, Ordering::Release);
+                                    } else {
+                                        if let Ok(mut g) = t_c.lock() {
+                                            *g = None;
+                                        }
+                                        b_c.store(false, Ordering::Release);
+                                        c_c.store(false, Ordering::Release);
+                                    }
+                                    item
+                                };
+                                let Some((req, ctrl)) = next_item else {
+                                    break;
+                                };
+                                let res = execute_on_sta_with_control(&req, &c_c, Some(ctrl));
                                 let owner = HWND(req.owner_hwnd as *mut _);
                                 if let Ok(mut q) = r_c.lock() {
                                     q.push_back(res);
                                 }
-                                b_c.store(false, Ordering::Release);
-                                c_c.store(false, Ordering::Release);
+                                // Keep `busy` true until queue is verified empty on next iteration,
+                                // except update busy right before posting WM_APP_OPS_DONE if queue is empty
+                                // so UI sees !is_busy() immediately upon handling WM_APP_OPS_DONE.
+                                let has_more = match p_c.lock() {
+                                    Ok(q) => {
+                                        if q.is_empty() {
+                                            if let Ok(mut g) = t_c.lock() {
+                                                *g = None;
+                                            }
+                                            b_c.store(false, Ordering::Release);
+                                            c_c.store(false, Ordering::Release);
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                    Err(_) => {
+                                        b_c.store(false, Ordering::Release);
+                                        c_c.store(false, Ordering::Release);
+                                        false
+                                    }
+                                };
                                 if !owner.0.is_null() {
                                     let _ = PostMessageW(
                                         Some(owner),
@@ -413,6 +558,9 @@ impl OpsStaHost {
                                         WPARAM(0),
                                         LPARAM(0),
                                     );
+                                }
+                                if !has_more {
+                                    break;
                                 }
                             }
                             continue;
@@ -430,7 +578,7 @@ impl OpsStaHost {
             next_op_id: AtomicU64::new(1),
             busy,
             cancel_requested,
-            pending_request,
+            pending_queue,
             active_transfer,
             results_queue,
             exited,
@@ -442,17 +590,30 @@ impl OpsStaHost {
         self.busy.load(Ordering::Acquire)
     }
 
+    pub fn queued_count(&self) -> usize {
+        self.pending_queue.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
     pub fn active_transfer(&self) -> Option<Arc<TransferControl>> {
         self.active_transfer.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Cancel the active operation and clear any queued pending operations (used on close/shutdown).
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::Release);
+        if let Ok(mut q) = self.pending_queue.lock() {
+            for (_, ctrl) in q.drain(..) {
+                ctrl.request_cancel();
+            }
+        }
         if let Some(ctrl) = self.active_transfer() {
+            ctrl.set_queued_count(0);
             ctrl.request_cancel();
         }
     }
 
+    /// Enqueue a file operation onto the sequential FIFO STA queue.
+    /// Never rejects with `E_ABORT` while another operation is running.
     pub fn submit(
         &self,
         verb: WriteVerb,
@@ -461,46 +622,19 @@ impl OpsStaHost {
         rename_on_collision: bool,
         owner: HWND,
     ) -> Result<u64> {
-        if self.busy.swap(true, Ordering::AcqRel) {
-            return Err(windows::core::Error::new(
-                E_ABORT,
-                "Another file operation is already in progress.",
-            ));
-        }
-        self.cancel_requested.store(false, Ordering::Release);
-        let ctrl_opt = match verb {
-            WriteVerb::Copy
-            | WriteVerb::Move
-            | WriteVerb::PermanentDelete
-            | WriteVerb::CompressZip
-            | WriteVerb::Compress7z
-            | WriteVerb::ExtractArchive => {
-                let src_dir = if verb == WriteVerb::ExtractArchive {
-                    sources
-                        .first()
-                        .map(|p| p.to_string_lossy())
-                        .unwrap_or_default()
-                } else {
-                    sources
-                        .first()
-                        .and_then(|p| p.parent())
-                        .map(|p| p.to_string_lossy())
-                        .unwrap_or_default()
-                };
-                let dst_dir = destination
-                    .as_ref()
-                    .map(|d| d.to_string_lossy())
-                    .unwrap_or_default();
-                Some(TransferControl::new(verb, src_dir, dst_dir))
-            }
-            WriteVerb::Recycle
-            | WriteVerb::RestoreRecycle
-            | WriteVerb::DeleteFromRecycle
-            | WriteVerb::EmptyRecycleBin => None,
-        };
-        if let Ok(mut g) = self.active_transfer.lock() {
-            *g = ctrl_opt;
-        }
+        self.submit_with_password(verb, sources, destination, rename_on_collision, owner, None)
+    }
+
+    pub fn submit_with_password(
+        &self,
+        verb: WriteVerb,
+        sources: Vec<WidePath>,
+        destination: Option<WidePath>,
+        rename_on_collision: bool,
+        owner: HWND,
+        password: Option<String>,
+    ) -> Result<u64> {
+        let ctrl = build_transfer_control(verb, &sources, destination.as_ref());
         let op_id = self.next_op_id.fetch_add(1, Ordering::Relaxed);
         let req = WriteRequest {
             operation_id: op_id,
@@ -509,12 +643,28 @@ impl OpsStaHost {
             destination,
             rename_on_collision,
             owner_hwnd: owner.0 as isize,
+            password,
         };
-        if let Ok(mut g) = self.pending_request.lock() {
-            *g = Some(req);
-        }
-        unsafe {
-            let _ = PostThreadMessageW(self.sta_thread_id, WM_STA_WORK, WPARAM(0), LPARAM(0));
+        let was_idle = {
+            let mut q = self.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = !self.busy.swap(true, Ordering::AcqRel);
+            if idle {
+                self.cancel_requested.store(false, Ordering::Release);
+                if let Ok(mut g) = self.active_transfer.lock() {
+                    *g = Some(Arc::clone(&ctrl));
+                }
+            }
+            q.push_back((req, ctrl));
+            let queued = if idle { 0 } else { q.len() };
+            if !idle && let Some(active) = self.active_transfer() {
+                active.set_queued_count(queued);
+            }
+            idle
+        };
+        if was_idle {
+            unsafe {
+                let _ = PostThreadMessageW(self.sta_thread_id, WM_STA_WORK, WPARAM(0), LPARAM(0));
+            }
         }
         Ok(op_id)
     }
@@ -618,6 +768,8 @@ fn execute_on_sta_with_control(
                 aborted: false,
                 affected_locations: Vec::new(),
                 error_message: Some("Missing destination archive path.".to_string()),
+                completed_pairs: Vec::new(),
+                archive_password_needed: None,
             };
         };
         let ctrl = transfer_control.unwrap_or_else(|| {
@@ -641,6 +793,8 @@ fn execute_on_sta_with_control(
             aborted: ctrl.is_cancelled(),
             affected_locations,
             error_message,
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
         };
     }
 
@@ -654,6 +808,8 @@ fn execute_on_sta_with_control(
                 aborted: false,
                 affected_locations: Vec::new(),
                 error_message: Some("Missing archive or destination folder.".to_string()),
+                completed_pairs: Vec::new(),
+                archive_password_needed: None,
             };
         };
         let inner_filter: Vec<String> = req
@@ -673,8 +829,20 @@ fn execute_on_sta_with_control(
             ctrl.request_cancel();
         }
         let owner = HWND(req.owner_hwnd as *mut _);
-        let (outcomes, affected_locations, error_message) =
-            extract_archive_sta(archive_path, dest_dir, &inner_filter, owner, &ctrl);
+        let (outcomes, affected_locations, err) = extract_archive_sta_with_password(
+            archive_path,
+            dest_dir,
+            &inner_filter,
+            req.password.as_deref(),
+            owner,
+            &ctrl,
+        );
+        let archive_password_needed = match err {
+            Some(ArchiveError::PasswordRequired) => Some(false),
+            Some(ArchiveError::WrongPassword) => Some(true),
+            _ => None,
+        };
+        let error_message = err.map(|e| e.to_string());
         return WriteResult {
             operation_id: req.operation_id,
             verb: req.verb,
@@ -682,39 +850,86 @@ fn execute_on_sta_with_control(
             aborted: ctrl.is_cancelled(),
             affected_locations,
             error_message,
+            completed_pairs: Vec::new(),
+            archive_password_needed,
         };
     }
 
     if req.verb == WriteVerb::RestoreRecycle {
         let owner = HWND(req.owner_hwnd as *mut _);
+        if let Some(ref ctrl) = transfer_control {
+            if ctrl.is_cancelled() {
+                cancel_requested.store(true, Ordering::Release);
+            }
+            ctrl.update_state(|s| {
+                s.phase = TransferPhase::Transferring;
+                s.files_total = req.sources.len().max(1) as u64;
+                s.current_item = "Restoring items…".to_string();
+            });
+        }
         let (outcomes, affected_locations, error_message) =
             restore_recycle_items_sta(&req.sources, owner, cancel_requested);
+        if let Some(ref ctrl) = transfer_control {
+            ctrl.update_state(|s| {
+                s.phase = TransferPhase::Done;
+                s.files_done = s.files_total;
+            });
+        }
         return WriteResult {
             operation_id: req.operation_id,
             verb: req.verb,
             outcomes,
-            aborted: cancel_requested.load(Ordering::Acquire),
+            aborted: cancel_requested.load(Ordering::Acquire)
+                || transfer_control.as_ref().is_some_and(|c| c.is_cancelled()),
             affected_locations,
             error_message,
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
         };
     }
 
     if req.verb == WriteVerb::DeleteFromRecycle {
         let owner = HWND(req.owner_hwnd as *mut _);
+        if let Some(ref ctrl) = transfer_control {
+            if ctrl.is_cancelled() {
+                cancel_requested.store(true, Ordering::Release);
+            }
+            ctrl.update_state(|s| {
+                s.phase = TransferPhase::Transferring;
+                s.files_total = req.sources.len().max(1) as u64;
+                s.current_item = "Deleting from Recycle Bin…".to_string();
+            });
+        }
         let (outcomes, error_message) =
             delete_recycle_items_sta(&req.sources, owner, cancel_requested);
+        if let Some(ref ctrl) = transfer_control {
+            ctrl.update_state(|s| {
+                s.phase = TransferPhase::Done;
+                s.files_done = s.files_total;
+            });
+        }
         return WriteResult {
             operation_id: req.operation_id,
             verb: req.verb,
             outcomes,
-            aborted: cancel_requested.load(Ordering::Acquire),
+            aborted: cancel_requested.load(Ordering::Acquire)
+                || transfer_control.as_ref().is_some_and(|c| c.is_cancelled()),
             affected_locations: Vec::new(),
             error_message,
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
         };
     }
 
     if req.verb == WriteVerb::EmptyRecycleBin {
         let owner = HWND(req.owner_hwnd as *mut _);
+        if let Some(ref ctrl) = transfer_control {
+            ctrl.update_state(|s| {
+                s.phase = TransferPhase::Transferring;
+                s.files_total = 1;
+                s.current_item = "Emptying Recycle Bin…".to_string();
+            });
+        }
         let (outcomes, error_message) = match empty_recycle_bin_sta(owner) {
             Ok(()) => (
                 vec![ItemOutcome {
@@ -733,6 +948,12 @@ fn execute_on_sta_with_control(
                 Some(err),
             ),
         };
+        if let Some(ref ctrl) = transfer_control {
+            ctrl.update_state(|s| {
+                s.phase = TransferPhase::Done;
+                s.files_done = s.files_total;
+            });
+        }
         return WriteResult {
             operation_id: req.operation_id,
             verb: req.verb,
@@ -740,6 +961,8 @@ fn execute_on_sta_with_control(
             aborted: false,
             affected_locations: Vec::new(),
             error_message,
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
         };
     }
 
@@ -757,11 +980,23 @@ fn execute_on_sta_with_control(
         affected.push(d.clone());
     }
 
-    let sink_impl = OpProgressSink::new(Arc::clone(cancel_requested));
+    if let Some(ref ctrl) = transfer_control {
+        ctrl.update_state(|s| {
+            s.phase = TransferPhase::Transferring;
+            s.files_total = req.sources.len().max(1) as u64;
+        });
+    }
+
+    let sink_impl = OpProgressSink::new(Arc::clone(cancel_requested), transfer_control.clone());
     let sink_obj = windows::core::ComObject::new(sink_impl);
     let sink_iface: IFileOperationProgressSink = sink_obj.to_interface();
 
     let run_res = unsafe { run_ifileop(req, &sink_iface) };
+    if let Some(ref ctrl) = transfer_control {
+        ctrl.update_state(|s| {
+            s.phase = TransferPhase::Done;
+        });
+    }
     let aborted_by_sink = sink_obj.saw_aborted.load(Ordering::Acquire);
     let mut outcomes = sink_obj
         .outcomes
@@ -794,6 +1029,24 @@ fn execute_on_sta_with_control(
         }
     }
 
+    let completed_pairs: Vec<(WidePath, WidePath)> = outcomes
+        .iter()
+        .filter_map(|o| {
+            if o.status == ItemStatus::Completed
+                && !o.source.is_empty()
+                && let Some(ref dst) = o.destination
+                && !dst.is_empty()
+            {
+                Some((
+                    WidePath::from_str_lossless(&o.source),
+                    WidePath::from_str_lossless(dst),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+
     WriteResult {
         operation_id: req.operation_id,
         verb: req.verb,
@@ -801,6 +1054,8 @@ fn execute_on_sta_with_control(
         aborted,
         affected_locations: affected,
         error_message,
+        completed_pairs,
+        archive_password_needed: None,
     }
 }
 
@@ -860,19 +1115,32 @@ unsafe fn run_ifileop(req: &WriteRequest, sink: &IFileOperationProgressSink) -> 
     Ok(any_aborted)
 }
 
+unsafe fn shell_item_from_path(path: &WidePath) -> Result<IShellItem> {
+    if path.as_slice().len() >= 248 {
+        let ext = path.to_extended_wide_z();
+        if let Ok(item) = unsafe { SHCreateItemFromParsingName(PCWSTR(ext.as_ptr()), None) } {
+            return Ok(item);
+        }
+        let plain = path.to_wide_z();
+        unsafe { SHCreateItemFromParsingName(PCWSTR(plain.as_ptr()), None) }
+    } else {
+        let plain = path.to_wide_z();
+        if let Ok(item) = unsafe { SHCreateItemFromParsingName(PCWSTR(plain.as_ptr()), None) } {
+            return Ok(item);
+        }
+        let ext = path.to_extended_wide_z();
+        unsafe { SHCreateItemFromParsingName(PCWSTR(ext.as_ptr()), None) }
+    }
+}
+
 unsafe fn queue_items(op: &IFileOperation, req: &WriteRequest) -> Result<()> {
     let dest_item: Option<IShellItem> = match &req.destination {
-        Some(dest) => {
-            let dest_z = dest.to_wide_z();
-            Some(unsafe { SHCreateItemFromParsingName(PCWSTR(dest_z.as_ptr()), None)? })
-        }
+        Some(dest) => Some(unsafe { shell_item_from_path(dest)? }),
         None => None,
     };
 
     for src in &req.sources {
-        let src_z = src.to_wide_z();
-        let src_item: IShellItem =
-            unsafe { SHCreateItemFromParsingName(PCWSTR(src_z.as_ptr()), None)? };
+        let src_item: IShellItem = unsafe { shell_item_from_path(src)? };
         match req.verb {
             WriteVerb::Copy => {
                 let d = dest_item.as_ref().ok_or_else(|| {
@@ -900,6 +1168,138 @@ unsafe fn queue_items(op: &IFileOperation, req: &WriteRequest) -> Result<()> {
             | WriteVerb::CompressZip
             | WriteVerb::Compress7z
             | WriteVerb::ExtractArchive => {}
+        }
+    }
+    Ok(())
+}
+
+struct ElevatedComGuard(bool);
+impl ElevatedComGuard {
+    fn enter() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr == S_OK || hr.0 == 1)
+    }
+}
+impl Drop for ElevatedComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Execute a file operation through an elevated COM `IFileOperation` moniker
+/// (`Elevation:Administrator!new:{3AD05575-8857-4850-9277-11B85BDB8E09}`) so UAC prompts
+/// cleanly when retrying after `ERROR_ACCESS_DENIED` on protected directories.
+///
+/// For `Rename`, pass `sources = &[old_path]` and `dest = Some(&new_full_path)`.
+/// For `NewFolder`, pass `dest = Some(&new_folder_full_path)`.
+pub fn execute_elevated_file_op(
+    owner: HWND,
+    verb: ElevatedVerb,
+    sources: &[WidePath],
+    dest: Option<&WidePath>,
+) -> std::result::Result<(), String> {
+    let _com = ElevatedComGuard::enter();
+
+    let mut bo = BIND_OPTS3::default();
+    bo.Base.Base.cbStruct = std::mem::size_of::<BIND_OPTS3>() as u32;
+    bo.Base.dwClassContext = CLSCTX_LOCAL_SERVER.0;
+    bo.hwnd = owner;
+
+    let op: IFileOperation = unsafe {
+        CoGetObject(
+            w!("Elevation:Administrator!new:{3AD05575-8857-4850-9277-11B85BDB8E09}"),
+            Some(&bo.Base.Base as *const BIND_OPTS),
+        )
+    }
+    .map_err(|e| {
+        if e.code().0 == 0x8007_04C7u32 as i32 {
+            "Administrator permission was cancelled.".to_string()
+        } else {
+            format!("Elevation failed: {}", e.message())
+        }
+    })?;
+
+    unsafe {
+        if !owner.0.is_null() {
+            let _ = op.SetOwnerWindow(owner);
+        }
+        let flags = match verb {
+            ElevatedVerb::Recycle => FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD,
+            ElevatedVerb::Delete => FOF_NOCONFIRMATION,
+            ElevatedVerb::Copy
+            | ElevatedVerb::Move
+            | ElevatedVerb::Rename
+            | ElevatedVerb::NewFolder => FOF_ALLOWUNDO,
+        };
+        op.SetOperationFlags(flags)
+            .map_err(|e| format!("SetOperationFlags: {}", e.message()))?;
+
+        match verb {
+            ElevatedVerb::Copy | ElevatedVerb::Move => {
+                let d_path = dest.ok_or_else(|| "Missing destination folder.".to_string())?;
+                let d_item = shell_item_from_path(d_path).map_err(|e| {
+                    format!("Destination '{}': {}", d_path.display_name(), e.message())
+                })?;
+                for src in sources {
+                    let s_item = shell_item_from_path(src)
+                        .map_err(|e| format!("Source '{}': {}", src.display_name(), e.message()))?;
+                    if verb == ElevatedVerb::Copy {
+                        op.CopyItem(&s_item, &d_item, PCWSTR::null(), None)
+                            .map_err(|e| format!("CopyItem: {}", e.message()))?;
+                    } else {
+                        op.MoveItem(&s_item, &d_item, PCWSTR::null(), None)
+                            .map_err(|e| format!("MoveItem: {}", e.message()))?;
+                    }
+                }
+            }
+            ElevatedVerb::Delete | ElevatedVerb::Recycle => {
+                for src in sources {
+                    let s_item = shell_item_from_path(src)
+                        .map_err(|e| format!("Source '{}': {}", src.display_name(), e.message()))?;
+                    op.DeleteItem(&s_item, None)
+                        .map_err(|e| format!("DeleteItem: {}", e.message()))?;
+                }
+            }
+            ElevatedVerb::Rename => {
+                let src = sources
+                    .first()
+                    .ok_or_else(|| "Missing source item to rename.".to_string())?;
+                let new_path = dest.ok_or_else(|| "Missing new name for rename.".to_string())?;
+                let s_item = shell_item_from_path(src)
+                    .map_err(|e| format!("Source '{}': {}", src.display_name(), e.message()))?;
+                let mut new_name_z = new_path.file_name_u16().to_vec();
+                new_name_z.push(0);
+                op.RenameItem(&s_item, PCWSTR(new_name_z.as_ptr()), None)
+                    .map_err(|e| format!("RenameItem: {}", e.message()))?;
+            }
+            ElevatedVerb::NewFolder => {
+                let full_dir = dest.ok_or_else(|| "Missing new folder path.".to_string())?;
+                let parent = full_dir
+                    .parent()
+                    .ok_or_else(|| "New folder path has no parent directory.".to_string())?;
+                let p_item = shell_item_from_path(&parent)
+                    .map_err(|e| format!("Parent '{}': {}", parent.display_name(), e.message()))?;
+                let mut folder_name_z = full_dir.file_name_u16().to_vec();
+                folder_name_z.push(0);
+                op.NewItem(
+                    &p_item,
+                    FILE_ATTRIBUTE_DIRECTORY.0,
+                    PCWSTR(folder_name_z.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                )
+                .map_err(|e| format!("NewItem: {}", e.message()))?;
+            }
+        }
+
+        op.PerformOperations()
+            .map_err(|e| format!("Elevated operation failed: {}", e.message()))?;
+        if op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) {
+            return Err("Operation was cancelled.".to_string());
         }
     }
     Ok(())
@@ -1002,6 +1402,7 @@ mod tests {
             destination: Some(WidePath::from_os_str(dst_dir.as_os_str())),
             rename_on_collision: false,
             owner_hwnd: 0,
+            password: None,
         };
         let res = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1022,6 +1423,7 @@ mod tests {
             destination: Some(WidePath::from_os_str(dst_dir.as_os_str())),
             rename_on_collision: false,
             owner_hwnd: 0,
+            password: None,
         };
         let res_missing = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1111,6 +1513,8 @@ mod tests {
             aborted,
             affected_locations: Vec::new(),
             error_message: None,
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
         };
 
         assert!(should_acknowledge_ole_move(&mk(
@@ -1206,6 +1610,68 @@ mod tests {
         assert!(!work_dir.join("folder").exists());
         assert!(!junction.exists());
         assert_eq!(std::fs::read(&sentinel_file).unwrap(), b"safe");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fifo_queue_processes_multiple_back_to_back_submissions_in_order() {
+        let root = std::env::temp_dir().join(format!("lc-ops-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst1 = root.join("dst1");
+        let dst2 = root.join("dst2");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst1).unwrap();
+        std::fs::create_dir_all(&dst2).unwrap();
+
+        let f1 = src.join("first.bin");
+        let f2 = src.join("second.txt");
+        std::fs::write(&f1, vec![7u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(&f2, b"second-payload").unwrap();
+
+        let host = OpsStaHost::start();
+        let id1 = host
+            .submit(
+                WriteVerb::Copy,
+                vec![WidePath::from_os_str(f1.as_os_str())],
+                Some(WidePath::from_os_str(dst1.as_os_str())),
+                false,
+                HWND::default(),
+            )
+            .expect("submit op 1");
+        // Submit op 2 immediately while op 1 is still in flight — must queue, NOT return E_ABORT!
+        let id2 = host
+            .submit(
+                WriteVerb::Copy,
+                vec![WidePath::from_os_str(f2.as_os_str())],
+                Some(WidePath::from_os_str(dst2.as_os_str())),
+                false,
+                HWND::default(),
+            )
+            .expect("submit op 2 into FIFO queue");
+
+        let mut results = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while results.len() < 2 && Instant::now() < deadline {
+            if let Some(r) = host.pop_result() {
+                results.push(r);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        host.shutdown();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].operation_id, id1);
+        assert_eq!(results[1].operation_id, id2);
+        assert_eq!(results[0].summary_counts().0, 1);
+        assert_eq!(results[1].summary_counts().0, 1);
+        assert!(dst1.join("first.bin").exists());
+        assert_eq!(
+            std::fs::read(dst2.join("second.txt")).unwrap(),
+            b"second-payload"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

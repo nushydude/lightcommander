@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod columns;
 pub mod companions;
 pub mod default_explorer;
 pub mod dnd;

@@ -3,31 +3,48 @@ use crate::fs::tree_loader::{TREE_MAX_MATERIALIZED_NODES, TreeChildrenResult};
 use crate::jobs::JobRuntime;
 use crate::model::location::{Location, WidePath};
 use crate::settings::PinEntry;
-use crate::ui::theme::ThemeResources;
-use std::collections::HashMap;
+use crate::shell::file_ops::strip_extended_prefix_string;
+use crate::ui::listview::{add_centered_icon, add_generic_icon};
+use crate::ui::theme::{ThemeKind, ThemeResources, apply_control_theme};
+use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, HGDIOBJ, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateBitmap, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+    DrawTextW, FillRect, GetDC, HGDIOBJ, InvalidateRect, PatBlt, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT, WHITENESS,
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NEWFONT,
-    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HTREEITEM, NMTREEVIEWW, NMTVCUSTOMDRAW, TV_FIRST,
-    TVE_COLLAPSE, TVE_COLLAPSERESET, TVE_EXPAND, TVGN_CHILD, TVGN_NEXT, TVHITTESTINFO,
-    TVHT_ONITEMBUTTON, TVI_LAST, TVI_ROOT, TVIF_CHILDREN, TVIF_PARAM, TVIF_STATE, TVIF_TEXT,
-    TVINSERTSTRUCTW, TVIS_BOLD, TVIS_EXPANDED, TVITEMEXW, TVITEMW, TVM_DELETEITEM, TVM_EXPAND,
-    TVM_GETITEMRECT, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SETBKCOLOR,
-    TVM_SETEXTENDEDSTYLE, TVM_SETITEMHEIGHT, TVM_SETITEMW, TVM_SETTEXTCOLOR, TVS_EX_DOUBLEBUFFER,
-    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_NOHSCROLL, TVS_SHOWSELALWAYS,
-    WC_TREEVIEWW,
+    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HIMAGELIST, HTREEITEM, ILC_COLOR32, ILC_MASK,
+    ImageList_Add, ImageList_Create, ImageList_Destroy, NMTREEVIEWW, NMTVCUSTOMDRAW, TV_FIRST,
+    TVE_COLLAPSE, TVE_COLLAPSERESET, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVHITTESTINFO,
+    TVHT_ONITEMBUTTON, TVI_LAST, TVI_ROOT, TVIF_CHILDREN, TVIF_IMAGE, TVIF_PARAM,
+    TVIF_SELECTEDIMAGE, TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW, TVIS_BOLD, TVIS_CUT, TVIS_EXPANDED,
+    TVITEMEXW, TVITEMW, TVM_DELETEITEM, TVM_ENSUREVISIBLE, TVM_EXPAND, TVM_GETITEMRECT,
+    TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETBKCOLOR,
+    TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVM_SETINDENT, TVM_SETITEMHEIGHT, TVM_SETITEMW,
+    TVM_SETTEXTCOLOR, TVS_EX_DOUBLEBUFFER, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_LINESATROOT,
+    TVS_NOHSCROLL, TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
+    CreateWindowExW, HICON, HMENU, SendMessageW, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
 };
 use windows::core::{PCWSTR, PWSTR};
 
 pub const IDC_TREEVIEW: usize = 1002;
 const TVIS_STATE_MASK_EXPANDED: u32 = TVIS_EXPANDED.0;
+
+pub const TREE_ICON_THIS_PC: &str = "tree_special:this_pc";
+pub const TREE_ICON_RECYCLE_BIN: &str = "tree_special:recycle_bin";
+
+pub fn tree_path_icon_key(path: &WidePath) -> String {
+    format!(
+        "tree:{}",
+        strip_extended_prefix_string(path).to_ascii_lowercase()
+    )
+}
 
 #[derive(Clone, Debug)]
 pub enum TreeNodeKind {
@@ -56,10 +73,17 @@ pub struct TreeNodeMeta {
     pub hitem: isize,
     pub kind: TreeNodeKind,
     pub children_loaded: bool,
+    pub is_hidden: bool,
+    pub icon_key: Option<String>,
 }
 
 pub struct TreeViewController {
     pub hwnd: HWND,
+    image_list: HIMAGELIST,
+    icon_size: i32,
+    blank_icon_idx: i32,
+    folder_icon_idx: i32,
+    icon_indices: HashMap<String, i32>,
     next_node_id: u64,
     pub nodes: HashMap<u64, TreeNodeMeta>,
     pub hitem_to_id: HashMap<isize, u64>,
@@ -70,10 +94,22 @@ pub struct TreeViewController {
     drive_hitems: Vec<isize>,
     pub suppressing_sel: bool,
     pub active_location: Option<Location>,
+    pub show_hidden: bool,
+    pub show_protected_system: bool,
+}
+
+impl Drop for TreeViewController {
+    fn drop(&mut self) {
+        if !self.image_list.is_invalid() {
+            unsafe {
+                let _ = ImageList_Destroy(Some(self.image_list));
+            }
+        }
+    }
 }
 
 impl TreeViewController {
-    pub fn create(parent: HWND, hinst: HINSTANCE, row_h: i32) -> Self {
+    pub fn create(parent: HWND, hinst: HINSTANCE, row_h: i32, dpi: u32) -> Self {
         let cls: Vec<u16> = unsafe { WC_TREEVIEWW.as_wide() }
             .iter()
             .copied()
@@ -124,6 +160,11 @@ impl TreeViewController {
 
         let mut ctrl = Self {
             hwnd,
+            image_list: HIMAGELIST::default(),
+            icon_size: 16,
+            blank_icon_idx: 0,
+            folder_icon_idx: 1,
+            icon_indices: HashMap::new(),
             next_node_id: 1,
             nodes: HashMap::new(),
             hitem_to_id: HashMap::new(),
@@ -134,24 +175,159 @@ impl TreeViewController {
             drive_hitems: Vec::new(),
             suppressing_sel: false,
             active_location: None,
+            show_hidden: false,
+            show_protected_system: false,
         };
+        ctrl.rebuild_image_list(dpi);
         ctrl.init_roots();
         ctrl
     }
 
+    pub fn rebuild_image_list(&mut self, dpi: u32) {
+        let icon_size = ((16 * dpi as i32) / 96).clamp(16, 48);
+        self.icon_size = icon_size;
+        let new_il =
+            unsafe { ImageList_Create(icon_size, icon_size, ILC_COLOR32 | ILC_MASK, 24, 32) };
+        if new_il.is_invalid() {
+            return;
+        }
+        let blank_idx = add_transparent_icon(new_il, icon_size).max(0);
+        let folder_idx = add_generic_icon(
+            new_il,
+            "folder",
+            FILE_ATTRIBUTE_DIRECTORY.0,
+            dpi,
+            icon_size,
+            icon_size,
+            icon_size,
+        )
+        .max(0);
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_SETIMAGELIST,
+                Some(WPARAM(TVSIL_NORMAL as usize)),
+                Some(LPARAM(new_il.0)),
+            );
+            let indent = ((24 * dpi as i32) / 96).max(22);
+            SendMessageW(
+                self.hwnd,
+                TVM_SETINDENT,
+                Some(WPARAM(indent as usize)),
+                None,
+            );
+            if !self.image_list.is_invalid() {
+                let _ = ImageList_Destroy(Some(self.image_list));
+            }
+        }
+        self.image_list = new_il;
+        self.blank_icon_idx = blank_idx;
+        self.folder_icon_idx = folder_idx;
+        self.icon_indices.clear();
+
+        for meta in self.nodes.values() {
+            let idx = match meta.kind {
+                TreeNodeKind::PinnedHeader | TreeNodeKind::More { .. } => self.blank_icon_idx,
+                _ => self.folder_icon_idx,
+            };
+            set_tree_item_image(self.hwnd, meta.hitem, idx);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn register_resolved_icon(&mut self, key: &str, hicon: HICON) -> bool {
+        if self.image_list.is_invalid() || hicon.0.is_null() {
+            return false;
+        }
+        let idx = if let Some(&existing) = self.icon_indices.get(key) {
+            existing
+        } else {
+            if self.icon_indices.len() >= 512 {
+                return false;
+            }
+            let added = add_centered_icon(
+                self.image_list,
+                hicon,
+                self.icon_size,
+                self.icon_size,
+                self.icon_size,
+            );
+            if added < 0 {
+                return false;
+            }
+            self.icon_indices.insert(key.to_string(), added);
+            added
+        };
+
+        let mut updated = false;
+        for meta in self.nodes.values() {
+            if meta.icon_key.as_deref() == Some(key) {
+                set_tree_item_image(self.hwnd, meta.hitem, idx);
+                updated = true;
+            }
+        }
+        if updated {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        updated
+    }
+
+    pub fn collect_missing_icon_requests(&self) -> Vec<(String, String, bool)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for meta in self.nodes.values() {
+            let Some(ref key) = meta.icon_key else {
+                continue;
+            };
+            if self.icon_indices.contains_key(key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            match &meta.kind {
+                TreeNodeKind::ThisPc => out.push((key.clone(), "this_pc".to_string(), true)),
+                TreeNodeKind::RecycleBin => {
+                    out.push((key.clone(), "recycle_bin".to_string(), true))
+                }
+                TreeNodeKind::Pin { path, .. }
+                | TreeNodeKind::Drive { path }
+                | TreeNodeKind::Folder { path } => {
+                    out.push((key.clone(), strip_extended_prefix_string(path), false));
+                }
+                TreeNodeKind::PinnedHeader | TreeNodeKind::More { .. } => {}
+            }
+        }
+        out
+    }
+
     fn init_roots(&mut self) {
-        let hdr = self.insert_node(
+        let hdr = self.insert_node_raw_with_icon(
             TVI_ROOT.0,
+            TVI_LAST.0,
             "Pinned",
             0,
             false,
             true,
+            false,
+            None,
             TreeNodeKind::PinnedHeader,
         );
         self.pinned_header_hitem = hdr;
 
-        let (pc_id, pc_h) =
-            self.insert_node_with_id(TVI_ROOT.0, "This PC", 1, true, false, TreeNodeKind::ThisPc);
+        let pc_h = self.insert_node_raw_with_icon(
+            TVI_ROOT.0,
+            TVI_LAST.0,
+            "This PC",
+            1,
+            true,
+            false,
+            false,
+            Some(TREE_ICON_THIS_PC.to_string()),
+            TreeNodeKind::ThisPc,
+        );
+        let pc_id = *self.hitem_to_id.get(&pc_h).unwrap_or(&0);
         self.this_pc_id = pc_id;
         self.this_pc_hitem = pc_h;
         unsafe {
@@ -162,17 +338,28 @@ impl TreeViewController {
                 Some(LPARAM(pc_h)),
             );
         }
-        self.insert_node(
+        self.insert_node_raw_with_icon(
             TVI_ROOT.0,
+            TVI_LAST.0,
             "Recycle Bin",
             0,
             false,
             false,
+            false,
+            Some(TREE_ICON_RECYCLE_BIN.to_string()),
             TreeNodeKind::RecycleBin,
         );
     }
 
+    pub fn set_visibility(&mut self, show_hidden: bool, show_protected_system: bool) {
+        self.show_hidden = show_hidden;
+        self.show_protected_system = show_protected_system;
+    }
+
     pub fn apply_theme(&self, theme: &ThemeResources, row_h: i32) {
+        if theme.palette.kind != ThemeKind::HighContrast {
+            apply_control_theme(self.hwnd, theme.palette.kind == ThemeKind::Dark);
+        }
         unsafe {
             SendMessageW(
                 self.hwnd,
@@ -216,12 +403,16 @@ impl TreeViewController {
         let mut insert_after = self.pinned_header_hitem;
         for (idx, pin) in pins.iter().enumerate() {
             let wp = WidePath::from_str_lossless(&pin.path);
-            let h = self.insert_node_after(
+            let icon_key = tree_path_icon_key(&wp);
+            let h = self.insert_node_raw_with_icon(
                 TVI_ROOT.0,
                 insert_after,
                 &pin.label,
                 0,
                 false,
+                false,
+                false,
+                Some(icon_key),
                 TreeNodeKind::Pin {
                     index: idx,
                     path: wp,
@@ -243,12 +434,16 @@ impl TreeViewController {
             }
         }
         for d in drives {
-            let h = self.insert_node(
+            let icon_key = tree_path_icon_key(&d.root);
+            let h = self.insert_node_raw_with_icon(
                 self.this_pc_hitem,
+                TVI_LAST.0,
                 &d.tree_label(),
                 1,
                 false,
                 false,
+                false,
+                Some(icon_key),
                 TreeNodeKind::Drive {
                     path: d.root.clone(),
                 },
@@ -292,7 +487,13 @@ impl TreeViewController {
                 TreeNodeKind::Drive { path } | TreeNodeKind::Folder { path }
                     if self.nodes.len() < TREE_MAX_MATERIALIZED_NODES =>
                 {
-                    jobs.spawn_tree_children(node_id, path, 0);
+                    jobs.spawn_tree_children_with_visibility(
+                        node_id,
+                        path,
+                        0,
+                        self.show_hidden,
+                        self.show_protected_system,
+                    );
                 }
                 _ => {}
             }
@@ -341,23 +542,34 @@ impl TreeViewController {
                 if self.nodes.len() >= TREE_MAX_MATERIALIZED_NODES {
                     break;
                 }
-                let cchildren = if child.is_reparse_point { 0 } else { 1 };
-                self.insert_node(
+                let cchildren = if child.is_name_surrogate { 0 } else { 1 };
+                let icon_key = if child.has_custom_icon {
+                    Some(tree_path_icon_key(&child.path))
+                } else {
+                    None
+                };
+                self.insert_node_raw_with_icon(
                     parent_meta.hitem,
+                    TVI_LAST.0,
                     &child.name,
                     cchildren,
                     false,
                     false,
+                    child.is_hidden,
+                    icon_key,
                     TreeNodeKind::Folder { path: child.path },
                 );
             }
             if res.has_more && self.nodes.len() < TREE_MAX_MATERIALIZED_NODES {
-                self.insert_node(
+                self.insert_node_raw_with_icon(
                     parent_meta.hitem,
+                    TVI_LAST.0,
                     "More…",
                     0,
                     false,
                     false,
+                    false,
+                    None,
                     TreeNodeKind::More {
                         parent_id: res.node_id,
                         dir,
@@ -387,6 +599,122 @@ impl TreeViewController {
             .and_then(|id| self.nodes.get(id))
     }
 
+    pub fn focused_item_screen_rect(&self) -> Option<(HTREEITEM, RECT)> {
+        let hitem_raw = unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_GETNEXTITEM,
+                Some(WPARAM(TVGN_CARET as usize)),
+                Some(LPARAM(0)),
+            )
+            .0
+        };
+        if hitem_raw == 0 {
+            return None;
+        }
+        let mut rc = RECT::default();
+        let ok = unsafe {
+            std::ptr::write_unaligned(&mut rc as *mut RECT as *mut isize, hitem_raw);
+            SendMessageW(
+                self.hwnd,
+                TVM_GETITEMRECT,
+                Some(WPARAM(1)), // text rect only
+                Some(LPARAM(&mut rc as *mut _ as isize)),
+            )
+            .0 != 0
+        };
+        if !ok {
+            return None;
+        }
+        let mut tl = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut br = POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut tl);
+            let _ = ClientToScreen(self.hwnd, &mut br);
+        }
+        Some((
+            HTREEITEM(hitem_raw),
+            RECT {
+                left: tl.x,
+                top: tl.y,
+                right: br.x,
+                bottom: br.y,
+            },
+        ))
+    }
+
+    pub fn hit_test_location(&self, client_x: i32, client_y: i32) -> Option<Location> {
+        let mut ht = TVHITTESTINFO {
+            pt: POINT {
+                x: client_x,
+                y: client_y,
+            },
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_HITTEST,
+                None,
+                Some(LPARAM(&mut ht as *mut _ as isize)),
+            );
+        }
+        if ht.hItem.0 == 0 || (ht.flags & TVHT_ONITEMBUTTON) != Default::default() {
+            return None;
+        }
+        let meta = self.node_by_hitem(ht.hItem.0)?;
+        match &meta.kind {
+            TreeNodeKind::Pin { path, .. }
+            | TreeNodeKind::Drive { path }
+            | TreeNodeKind::Folder { path } => Some(Location::FsPath(path.clone())),
+            TreeNodeKind::ThisPc => Some(Location::ThisPc),
+            TreeNodeKind::RecycleBin => Some(Location::RecycleBin),
+            TreeNodeKind::PinnedHeader | TreeNodeKind::More { .. } => None,
+        }
+    }
+
+    pub fn find_node_hitem_for_path(&self, target: &WidePath) -> Option<isize> {
+        // Prefer an expanded Drive/Folder node over a Pin shortcut when syncing.
+        for meta in self.nodes.values() {
+            if let TreeNodeKind::Drive { path } | TreeNodeKind::Folder { path } = &meta.kind
+                && path == target
+            {
+                return Some(meta.hitem);
+            }
+        }
+        for meta in self.nodes.values() {
+            if let TreeNodeKind::Pin { path, .. } = &meta.kind
+                && path == target
+            {
+                return Some(meta.hitem);
+            }
+        }
+        None
+    }
+
+    pub fn select_and_reveal_hitem(&mut self, hitem: isize) {
+        if hitem == 0 {
+            return;
+        }
+        self.suppressing_sel = true;
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_SELECTITEM,
+                Some(WPARAM(TVGN_CARET as usize)),
+                Some(LPARAM(hitem)),
+            );
+            SendMessageW(self.hwnd, TVM_ENSUREVISIBLE, None, Some(LPARAM(hitem)));
+        }
+        self.suppressing_sel = false;
+    }
+
     pub fn handle_custom_draw(&self, cd: &mut NMTVCUSTOMDRAW, theme: &ThemeResources) -> isize {
         let stage = cd.nmcd.dwDrawStage;
         if stage == CDDS_PREPAINT {
@@ -397,6 +725,7 @@ impl TreeViewController {
             let meta = self.node_by_hitem(hitem);
             let is_header = matches!(meta.map(|m| &m.kind), Some(TreeNodeKind::PinnedHeader));
             let is_active = meta.is_some_and(|m| self.is_node_active(&m.kind));
+            let is_hidden = meta.is_some_and(|m| m.is_hidden);
 
             if is_header {
                 cd.clrText = theme.palette.secondary;
@@ -404,10 +733,18 @@ impl TreeViewController {
                 return (CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT) as isize;
             }
             if is_active {
-                cd.clrText = theme.palette.text;
+                cd.clrText = if is_hidden {
+                    theme.palette.secondary
+                } else {
+                    theme.palette.text
+                };
                 cd.clrTextBk = theme.palette.selection;
             } else {
-                cd.clrText = theme.palette.text;
+                cd.clrText = if is_hidden {
+                    theme.palette.secondary
+                } else {
+                    theme.palette.text
+                };
                 cd.clrTextBk = theme.palette.tree_bg;
             }
             return (CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT) as isize;
@@ -429,12 +766,7 @@ impl TreeViewController {
             let is_active = meta.is_some_and(|m| self.is_node_active(&m.kind));
             let is_pin = matches!(meta.map(|m| &m.kind), Some(TreeNodeKind::Pin { .. }));
             if have_rect && is_active {
-                let accent = RECT {
-                    left: item_rc.left + 4,
-                    top: item_rc.top + 3,
-                    right: item_rc.left + 7,
-                    bottom: item_rc.bottom - 3,
-                };
+                let accent = active_accent_rect(&item_rc);
                 unsafe {
                     FillRect(cd.nmcd.hdc, &accent, theme.brush_focus);
                 }
@@ -537,48 +869,8 @@ impl TreeViewController {
         }
     }
 
-    fn insert_node(
-        &mut self,
-        parent: isize,
-        text: &str,
-        cchildren: i32,
-        expanded: bool,
-        bold: bool,
-        kind: TreeNodeKind,
-    ) -> isize {
-        self.insert_node_with_id(parent, text, cchildren, expanded, bold, kind)
-            .1
-    }
-
-    fn insert_node_with_id(
-        &mut self,
-        parent: isize,
-        text: &str,
-        cchildren: i32,
-        expanded: bool,
-        bold: bool,
-        kind: TreeNodeKind,
-    ) -> (u64, isize) {
-        let h =
-            self.insert_node_after_raw(parent, TVI_LAST.0, text, cchildren, expanded, bold, kind);
-        let id = *self.hitem_to_id.get(&h).unwrap_or(&0);
-        (id, h)
-    }
-
-    fn insert_node_after(
-        &mut self,
-        parent: isize,
-        after: isize,
-        text: &str,
-        cchildren: i32,
-        bold: bool,
-        kind: TreeNodeKind,
-    ) -> isize {
-        self.insert_node_after_raw(parent, after, text, cchildren, false, bold, kind)
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn insert_node_after_raw(
+    fn insert_node_raw_with_icon(
         &mut self,
         parent: isize,
         after: isize,
@@ -586,6 +878,8 @@ impl TreeViewController {
         cchildren: i32,
         expanded: bool,
         bold: bool,
+        is_hidden: bool,
+        icon_key: Option<String>,
         kind: TreeNodeKind,
     ) -> isize {
         let id = self.next_node_id;
@@ -601,18 +895,37 @@ impl TreeViewController {
             state |= TVIS_BOLD.0;
             state_mask |= TVIS_BOLD.0;
         }
+        if is_hidden {
+            state |= TVIS_CUT.0;
+            state_mask |= TVIS_CUT.0;
+        }
+
+        let icon_idx = match kind {
+            TreeNodeKind::PinnedHeader | TreeNodeKind::More { .. } => self.blank_icon_idx,
+            _ => icon_key
+                .as_deref()
+                .and_then(|k| self.icon_indices.get(k).copied())
+                .unwrap_or(self.folder_icon_idx),
+        };
 
         let item = TVINSERTSTRUCTW {
             hParent: HTREEITEM(parent),
             hInsertAfter: HTREEITEM(after),
             Anonymous: windows::Win32::UI::Controls::TVINSERTSTRUCTW_0 {
                 itemex: TVITEMEXW {
-                    mask: TVIF_TEXT | TVIF_CHILDREN | TVIF_PARAM | TVIF_STATE,
+                    mask: TVIF_TEXT
+                        | TVIF_CHILDREN
+                        | TVIF_PARAM
+                        | TVIF_STATE
+                        | TVIF_IMAGE
+                        | TVIF_SELECTEDIMAGE,
                     pszText: PWSTR(text_w.as_mut_ptr()),
                     cChildren: windows::Win32::UI::Controls::TVITEMEXW_CHILDREN(cchildren),
                     lParam: LPARAM(id as isize),
                     state,
                     stateMask: state_mask,
+                    iImage: icon_idx,
+                    iSelectedImage: icon_idx,
                     ..Default::default()
                 },
             },
@@ -634,6 +947,8 @@ impl TreeViewController {
                     hitem,
                     kind,
                     children_loaded: false,
+                    is_hidden,
+                    icon_key,
                 },
             );
         }
@@ -731,6 +1046,92 @@ impl TreeViewController {
     }
 }
 
+fn set_tree_item_image(hwnd: HWND, hitem: isize, icon_idx: i32) {
+    let item = TVITEMW {
+        mask: TVIF_IMAGE | TVIF_SELECTEDIMAGE,
+        hItem: HTREEITEM(hitem),
+        iImage: icon_idx,
+        iSelectedImage: icon_idx,
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            hwnd,
+            TVM_SETITEMW,
+            None,
+            Some(LPARAM(&item as *const _ as isize)),
+        );
+    }
+}
+
+fn add_transparent_icon(il: HIMAGELIST, icon_size: i32) -> i32 {
+    if il.is_invalid() || icon_size <= 0 {
+        return -1;
+    }
+    let screen_dc = unsafe { GetDC(None) };
+    let mask_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: icon_size,
+            biHeight: -icon_size,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let hbm_color =
+        unsafe { CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) };
+    let hbm_mask = unsafe { CreateBitmap(icon_size, icon_size, 1, 1, None) };
+    let mut idx = -1;
+    if let Ok(color_bmp) = hbm_color
+        && !color_bmp.is_invalid()
+        && !hbm_mask.is_invalid()
+    {
+        if !bits.is_null() {
+            unsafe {
+                std::ptr::write_bytes(bits as *mut u8, 0, (icon_size * icon_size * 4) as usize);
+            }
+        }
+        let old_mask = unsafe { SelectObject(mask_dc, hbm_mask.into()) };
+        unsafe {
+            let _ = PatBlt(mask_dc, 0, 0, icon_size, icon_size, WHITENESS);
+            SelectObject(mask_dc, old_mask);
+            idx = ImageList_Add(il, color_bmp, Some(hbm_mask));
+            let _ = DeleteObject(color_bmp.into());
+        }
+    } else if let Ok(color_bmp) = hbm_color
+        && !color_bmp.is_invalid()
+    {
+        unsafe {
+            let _ = DeleteObject(color_bmp.into());
+        }
+    }
+    unsafe {
+        if !hbm_mask.is_invalid() {
+            let _ = DeleteObject(hbm_mask.into());
+        }
+        let _ = DeleteDC(mask_dc);
+        ReleaseDC(None, screen_dc);
+    }
+    idx
+}
+
+fn active_accent_rect(item: &RECT) -> RECT {
+    let row_h = (item.bottom - item.top).max(16);
+    let bar_w = if row_h >= 40 { 4 } else { 3 };
+    let v_inset = (row_h / 5).clamp(4, 10);
+    RECT {
+        left: item.left,
+        top: item.top + v_inset,
+        right: (item.left + bar_w).min(item.right),
+        bottom: (item.bottom - v_inset).max(item.top + v_inset + 2),
+    }
+}
+
 fn pin_glyph_rect(item: &RECT) -> RECT {
     let row_h = (item.bottom - item.top).max(16);
     let size = (row_h - 6).clamp(14, 28);
@@ -772,5 +1173,40 @@ mod tests {
         assert_eq!(g2.right, 416);
         assert_eq!(g2.bottom - g2.top, 28);
         assert_eq!(g2.top, 116);
+    }
+
+    #[test]
+    fn tree_path_icon_key_strips_extended_prefix_and_lowercases() {
+        let k1 = tree_path_icon_key(&WidePath::from_str_lossless(r"\\?\C:\Users\Test\Downloads"));
+        let k2 = tree_path_icon_key(&WidePath::from_str_lossless(r"c:\users\test\downloads"));
+        assert_eq!(k1, "tree:c:\\users\\test\\downloads");
+        assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn active_accent_rect_stays_flush_left_and_clears_chevron() {
+        let rc_100 = RECT {
+            left: 0,
+            top: 0,
+            right: 212,
+            bottom: 30,
+        };
+        let a1 = active_accent_rect(&rc_100);
+        assert_eq!(a1.left, 0);
+        assert_eq!(a1.right, 3);
+        assert_eq!(a1.top, 6);
+        assert_eq!(a1.bottom, 24);
+
+        let rc_200 = RECT {
+            left: 0,
+            top: 100,
+            right: 424,
+            bottom: 160,
+        };
+        let a2 = active_accent_rect(&rc_200);
+        assert_eq!(a2.left, 0);
+        assert_eq!(a2.right, 4);
+        assert_eq!(a2.top, 110);
+        assert_eq!(a2.bottom, 150);
     }
 }

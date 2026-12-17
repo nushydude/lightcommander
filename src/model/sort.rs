@@ -1,6 +1,9 @@
-use crate::model::entry::DirSnapshot;
+use crate::model::entry::{DirSnapshot, EntryKey};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use windows::Win32::UI::Shell::StrCmpLogicalW;
+use windows::core::PCWSTR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum SortColumn {
@@ -10,6 +13,10 @@ pub enum SortColumn {
     Type,
     Size,
     Folder,
+    DateCreated,
+    DateAccessed,
+    Attributes,
+    Extension,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -28,6 +35,29 @@ impl SortDirection {
     }
 }
 
+/// Default initial sort direction when switching to a column (Explorer parity:
+/// Date Modified and Size start Descending so newest/largest appear first).
+pub fn default_direction_for_column(col: SortColumn) -> SortDirection {
+    match col {
+        SortColumn::DateModified
+        | SortColumn::DateCreated
+        | SortColumn::DateAccessed
+        | SortColumn::Size => SortDirection::Descending,
+        SortColumn::Name
+        | SortColumn::Type
+        | SortColumn::Folder
+        | SortColumn::Attributes
+        | SortColumn::Extension => SortDirection::Ascending,
+    }
+}
+
+/// Optional external sort context (computed on-demand folder sizes and cached shell type names).
+#[derive(Clone, Copy, Default)]
+pub struct SortContext<'a> {
+    pub folder_sizes: Option<&'a HashMap<EntryKey, u64>>,
+    pub type_names: Option<&'a HashMap<String, String>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct SortSpec {
     pub column: SortColumn,
@@ -35,10 +65,32 @@ pub struct SortSpec {
 }
 
 pub fn sort_indices(snap: &DirSnapshot, indices: &mut [u32], spec: SortSpec) {
-    indices.sort_unstable_by(|&ia, &ib| compare_entries(snap, ia as usize, ib as usize, spec));
+    sort_indices_with_context(snap, indices, spec, SortContext::default());
 }
 
+pub fn sort_indices_with_context(
+    snap: &DirSnapshot,
+    indices: &mut [u32],
+    spec: SortSpec,
+    ctx: SortContext<'_>,
+) {
+    indices.sort_unstable_by(|&ia, &ib| {
+        compare_entries_with_context(snap, ia as usize, ib as usize, spec, ctx)
+    });
+}
+
+#[allow(dead_code)]
 pub fn compare_entries(snap: &DirSnapshot, a_idx: usize, b_idx: usize, spec: SortSpec) -> Ordering {
+    compare_entries_with_context(snap, a_idx, b_idx, spec, SortContext::default())
+}
+
+pub fn compare_entries_with_context(
+    snap: &DirSnapshot,
+    a_idx: usize,
+    b_idx: usize,
+    spec: SortSpec,
+    ctx: SortContext<'_>,
+) -> Ordering {
     let a = &snap.entries[a_idx];
     let b = &snap.entries[b_idx];
 
@@ -62,12 +114,56 @@ pub fn compare_entries(snap: &DirSnapshot, a_idx: usize, b_idx: usize, spec: Sor
         },
         SortColumn::Size => {
             if a.is_dir() && b.is_dir() {
-                Ordering::Equal
+                if let Some(sizes) = ctx.folder_sizes {
+                    let sa = sizes.get(&snap.entry_key(a_idx)).copied();
+                    let sb = sizes.get(&snap.entry_key(b_idx)).copied();
+                    match (sa, sb) {
+                        (Some(va), Some(vb)) => va.cmp(&vb),
+                        (Some(_), None) => return Ordering::Less, // computed sizes before uncomputed
+                        (None, Some(_)) => return Ordering::Greater,
+                        (None, None) => Ordering::Equal,
+                    }
+                } else {
+                    Ordering::Equal
+                }
             } else {
                 a.size.cmp(&b.size)
             }
         }
         SortColumn::Type => {
+            if a.is_dir() && b.is_dir() {
+                Ordering::Equal
+            } else {
+                compare_file_types(snap, a_idx, b_idx, ctx.type_names)
+            }
+        }
+        SortColumn::Folder => {
+            let dir_a = snap.entry_rel_dir(a_idx);
+            let dir_b = snap.entry_rel_dir(b_idx);
+            natural_cmp_u16(dir_a, dir_b)
+        }
+        SortColumn::DateCreated => {
+            match (snap.entry_created_ft(a_idx), snap.entry_created_ft(b_idx)) {
+                (0, 0) => Ordering::Equal,
+                (0, _) => return Ordering::Greater,
+                (_, 0) => return Ordering::Less,
+                (ta, tb) => ta.cmp(&tb),
+            }
+        }
+        SortColumn::DateAccessed => {
+            match (snap.entry_accessed_ft(a_idx), snap.entry_accessed_ft(b_idx)) {
+                (0, 0) => Ordering::Equal,
+                (0, _) => return Ordering::Greater,
+                (_, 0) => return Ordering::Less,
+                (ta, tb) => ta.cmp(&tb),
+            }
+        }
+        SortColumn::Attributes => {
+            let attr_a = crate::shell::columns::format_file_attributes(a.attrs);
+            let attr_b = crate::shell::columns::format_file_attributes(b.attrs);
+            attr_a.cmp(&attr_b)
+        }
+        SortColumn::Extension => {
             if a.is_dir() && b.is_dir() {
                 Ordering::Equal
             } else {
@@ -81,11 +177,6 @@ pub fn compare_entries(snap: &DirSnapshot, a_idx: usize, b_idx: usize, spec: Sor
                     natural_cmp_u16(ext_a, ext_b)
                 }
             }
-        }
-        SortColumn::Folder => {
-            let dir_a = snap.entry_rel_dir(a_idx);
-            let dir_b = snap.entry_rel_dir(b_idx);
-            natural_cmp_u16(dir_a, dir_b)
         }
     };
 
@@ -110,14 +201,64 @@ pub fn compare_entries(snap: &DirSnapshot, a_idx: usize, b_idx: usize, spec: Sor
     name_a.cmp(name_b)
 }
 
+fn compare_file_types(
+    snap: &DirSnapshot,
+    a_idx: usize,
+    b_idx: usize,
+    type_names: Option<&HashMap<String, String>>,
+) -> Ordering {
+    let ext_a = snap.ext_slice(a_idx);
+    let ext_b = snap.ext_slice(b_idx);
+    if let Some(map) = type_names {
+        let label_a = resolve_type_label(ext_a, map);
+        let label_b = resolve_type_label(ext_b, map);
+        let u16_a: Vec<u16> = label_a.encode_utf16().collect();
+        let u16_b: Vec<u16> = label_b.encode_utf16().collect();
+        let ord = natural_cmp_u16(&u16_a, &u16_b);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    if ext_a.is_empty() && !ext_b.is_empty() {
+        Ordering::Less
+    } else if !ext_a.is_empty() && ext_b.is_empty() {
+        Ordering::Greater
+    } else {
+        natural_cmp_u16(ext_a, ext_b)
+    }
+}
+
+fn resolve_type_label(ext_u16: &[u16], map: &HashMap<String, String>) -> String {
+    let ext_lower = String::from_utf16_lossy(ext_u16).to_ascii_lowercase();
+    if let Some(t) = map.get(&ext_lower)
+        && !t.is_empty()
+    {
+        return t.clone();
+    }
+    if ext_lower.is_empty() {
+        "File".to_string()
+    } else {
+        format!(
+            "{} File",
+            ext_lower.trim_start_matches('.').to_ascii_uppercase()
+        )
+    }
+}
+
 #[inline]
 fn is_ascii_digit_u16(c: u16) -> bool {
     c >= b'0' as u16 && c <= b'9' as u16
 }
 
-/// Zero-allocation natural sort on UTF-16 code units (case-insensitive ASCII + Unicode lowercase,
-/// natural numeric runs so `file2` < `file10`).
+/// Zero-allocation natural sort on UTF-16 code units:
+/// - Fast zero-alloc ASCII path (`file2` < `file10`, case-insensitive)
+/// - Windows `StrCmpLogicalW` fallback for non-ASCII strings so accented letters (`é`, `ä`, `ñ`)
+///   sort naturally alongside their base letters like Windows Explorer.
 pub fn natural_cmp_u16(a: &[u16], b: &[u16]) -> Ordering {
+    if !a.iter().all(|&c| c < 128) || !b.iter().all(|&c| c < 128) {
+        return str_cmp_logical_u16(a, b);
+    }
+
     let mut ia = 0usize;
     let mut ib = 0usize;
 
@@ -165,45 +306,48 @@ pub fn natural_cmp_u16(a: &[u16], b: &[u16]) -> Ordering {
             continue;
         }
 
-        // Fast ASCII path
-        if ca < 128 && cb < 128 {
-            let la = (ca as u8).to_ascii_lowercase();
-            let lb = (cb as u8).to_ascii_lowercase();
-            if la != lb {
-                return la.cmp(&lb);
-            }
-            ia += 1;
-            ib += 1;
-            continue;
+        let la = (ca as u8).to_ascii_lowercase();
+        let lb = (cb as u8).to_ascii_lowercase();
+        if la != lb {
+            return la.cmp(&lb);
         }
-
-        // Unicode BMP / surrogate pair decode
-        let (cha, adv_a) = decode_one_u16(&a[ia..]);
-        let (chb, adv_b) = decode_one_u16(&b[ib..]);
-        let ord = cha.to_lowercase().cmp(chb.to_lowercase());
-        if ord != Ordering::Equal {
-            return ord;
-        }
-        ia += adv_a;
-        ib += adv_b;
+        ia += 1;
+        ib += 1;
     }
 
     a.len().saturating_sub(ia).cmp(&b.len().saturating_sub(ib))
 }
 
-#[inline]
-fn decode_one_u16(slice: &[u16]) -> (char, usize) {
-    let w0 = slice[0];
-    if (0xD800..=0xDBFF).contains(&w0) && slice.len() >= 2 {
-        let w1 = slice[1];
-        if (0xDC00..=0xDFFF).contains(&w1) {
-            let cp = 0x10000 + (((w0 as u32 - 0xD800) << 10) | (w1 as u32 - 0xDC00));
-            if let Some(c) = char::from_u32(cp) {
-                return (c, 2);
+fn str_cmp_logical_u16(a: &[u16], b: &[u16]) -> Ordering {
+    const STACK_CAP: usize = 260;
+    if a.len() < STACK_CAP && b.len() < STACK_CAP {
+        let mut buf_a = [0u16; STACK_CAP];
+        let mut buf_b = [0u16; STACK_CAP];
+        buf_a[..a.len()].copy_from_slice(a);
+        buf_b[..b.len()].copy_from_slice(b);
+        // Replace any interior NULs so StrCmpLogicalW compares the entire slice.
+        for c in &mut buf_a[..a.len()] {
+            if *c == 0 {
+                *c = 1;
             }
         }
+        for c in &mut buf_b[..b.len()] {
+            if *c == 0 {
+                *c = 1;
+            }
+        }
+        let cmp = unsafe { StrCmpLogicalW(PCWSTR(buf_a.as_ptr()), PCWSTR(buf_b.as_ptr())) };
+        return cmp.cmp(&0);
     }
-    (char::from_u32(w0 as u32).unwrap_or('\u{FFFD}'), 1)
+
+    let mut va = Vec::with_capacity(a.len() + 1);
+    va.extend(a.iter().map(|&c| if c == 0 { 1 } else { c }));
+    va.push(0);
+    let mut vb = Vec::with_capacity(b.len() + 1);
+    vb.extend(b.iter().map(|&c| if c == 0 { 1 } else { c }));
+    vb.push(0);
+    let cmp = unsafe { StrCmpLogicalW(PCWSTR(va.as_ptr()), PCWSTR(vb.as_ptr())) };
+    cmp.cmp(&0)
 }
 
 #[cfg(test)]
@@ -331,6 +475,159 @@ mod tests {
                 r"dir2\z.png",
                 "root.png",
             ]
+        );
+    }
+
+    #[test]
+    fn default_directions_and_contextual_folder_size_and_type_sort() {
+        assert_eq!(
+            default_direction_for_column(SortColumn::DateModified),
+            SortDirection::Descending
+        );
+        assert_eq!(
+            default_direction_for_column(SortColumn::Size),
+            SortDirection::Descending
+        );
+        assert_eq!(
+            default_direction_for_column(SortColumn::Name),
+            SortDirection::Ascending
+        );
+        assert_eq!(
+            default_direction_for_column(SortColumn::Type),
+            SortDirection::Ascending
+        );
+
+        // Non-ASCII accented letter sorts before 'z' via StrCmpLogicalW
+        assert_eq!(
+            natural_cmp_u16(
+                &"éclair.txt".encode_utf16().collect::<Vec<_>>(),
+                &"zebra.txt".encode_utf16().collect::<Vec<_>>()
+            ),
+            Ordering::Less
+        );
+
+        let mut snap = DirSnapshot::new(Arc::new(WidePath::from_str_lossless(r"C:\T")));
+        for (name, attrs, size) in [
+            ("small_dir", FILE_ATTR_DIRECTORY, 0),
+            ("big_dir", FILE_ATTR_DIRECTORY, 0),
+            ("uncomputed_dir", FILE_ATTR_DIRECTORY, 0),
+            ("a.doc", 0x20, 100),
+            ("b.exe", 0x20, 100),
+        ] {
+            let u: Vec<u16> = name.encode_utf16().collect();
+            let off = snap.name_arena.len() as u32;
+            snap.name_arena.extend_from_slice(&u);
+            snap.entries.push(EntryRecord {
+                name_offset: off,
+                name_len: u.len() as u16,
+                ext_offset: compute_ext_offset(&u, (attrs & FILE_ATTR_DIRECTORY) != 0),
+                attrs,
+                reparse_tag: 0,
+                size,
+                modified_ft: 1,
+            });
+        }
+
+        let mut folder_sizes = HashMap::new();
+        folder_sizes.insert(snap.entry_key(0), 500);
+        folder_sizes.insert(snap.entry_key(1), 50_000);
+        let mut idx: Vec<u32> = (0..5).collect();
+        sort_indices_with_context(
+            &snap,
+            &mut idx,
+            SortSpec {
+                column: SortColumn::Size,
+                direction: SortDirection::Descending,
+            },
+            SortContext {
+                folder_sizes: Some(&folder_sizes),
+                type_names: None,
+            },
+        );
+        let names: Vec<String> = idx
+            .iter()
+            .map(|&i| String::from_utf16_lossy(snap.name_slice(i as usize)))
+            .collect();
+        assert_eq!(names[0], "big_dir");
+        assert_eq!(names[1], "small_dir");
+        assert_eq!(names[2], "uncomputed_dir");
+
+        let mut type_names = HashMap::new();
+        type_names.insert(".doc".to_string(), "Word Document".to_string());
+        type_names.insert(".exe".to_string(), "Application".to_string());
+        sort_indices_with_context(
+            &snap,
+            &mut idx,
+            SortSpec {
+                column: SortColumn::Type,
+                direction: SortDirection::Ascending,
+            },
+            SortContext {
+                folder_sizes: None,
+                type_names: Some(&type_names),
+            },
+        );
+        let file_names: Vec<String> = idx[3..]
+            .iter()
+            .map(|&i| String::from_utf16_lossy(snap.name_slice(i as usize)))
+            .collect();
+        assert_eq!(file_names, vec!["b.exe", "a.doc"]);
+    }
+
+    #[test]
+    fn created_accessed_attributes_and_extension_sorting() {
+        let mut snap = DirSnapshot::new(Arc::new(WidePath::from_str_lossless(r"C:\Test")));
+        for (name, attrs, created, accessed) in [
+            ("alpha.txt", 0x20u32, 100u64, 300u64),
+            ("beta.rs", 0x01u32, 300u64, 100u64),
+            ("gamma.doc", 0x03u32, 200u64, 200u64),
+        ] {
+            let u: Vec<u16> = name.encode_utf16().collect();
+            let off = snap.name_arena.len() as u32;
+            snap.name_arena.extend_from_slice(&u);
+            snap.entries.push(EntryRecord {
+                name_offset: off,
+                name_len: u.len() as u16,
+                ext_offset: compute_ext_offset(&u, false),
+                attrs,
+                reparse_tag: 0,
+                size: 10,
+                modified_ft: 1,
+            });
+            snap.created_ft.push(created);
+            snap.accessed_ft.push(accessed);
+        }
+
+        let order_names = |col: SortColumn, dir: SortDirection| -> Vec<String> {
+            let mut idx: Vec<u32> = (0..3).collect();
+            sort_indices(
+                &snap,
+                &mut idx,
+                SortSpec {
+                    column: col,
+                    direction: dir,
+                },
+            );
+            idx.iter()
+                .map(|&i| String::from_utf16_lossy(snap.name_slice(i as usize)))
+                .collect()
+        };
+
+        assert_eq!(
+            order_names(SortColumn::DateCreated, SortDirection::Descending),
+            vec!["beta.rs", "gamma.doc", "alpha.txt"]
+        );
+        assert_eq!(
+            order_names(SortColumn::DateAccessed, SortDirection::Descending),
+            vec!["alpha.txt", "gamma.doc", "beta.rs"]
+        );
+        assert_eq!(
+            order_names(SortColumn::Attributes, SortDirection::Ascending),
+            vec!["alpha.txt", "beta.rs", "gamma.doc"] // "A" < "R" < "RH"
+        );
+        assert_eq!(
+            order_names(SortColumn::Extension, SortDirection::Ascending),
+            vec!["gamma.doc", "beta.rs", "alpha.txt"]
         );
     }
 }

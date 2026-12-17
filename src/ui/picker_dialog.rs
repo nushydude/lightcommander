@@ -1,7 +1,8 @@
-use crate::settings::clamp_rect_to_monitor;
+use crate::settings::center_and_clamp_dialog;
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::theme::{
     ThemeKind, ThemeResources, apply_control_theme, apply_immersive_dark_titlebar, make_font,
+    read_text_scale_factor,
 };
 use std::cell::{Cell, RefCell};
 use std::sync::Once;
@@ -28,12 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
-    IsChild, IsWindow, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL,
-    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_SETCURSOR,
-    WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE,
+    IsChild, IsIconic, IsWindow, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW,
+    SW_SHOWNORMAL, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
+    WM_SETCURSOR, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -315,6 +316,8 @@ struct DialogGdi {
 impl DialogGdi {
     fn new(theme: &ThemeResources, dpi: &DpiMetrics) -> Self {
         let p = &theme.palette;
+        let text_scale = read_text_scale_factor();
+        let sf = |dip: i32| -((dpi.scale(dip) * text_scale as i32 + 50) / 100).max(1);
         unsafe {
             Self {
                 brush_page: CreateSolidBrush(p.page),
@@ -328,10 +331,10 @@ impl DialogGdi {
                 pen_border: CreatePen(PS_SOLID, 1, p.divider),
                 pen_focus: CreatePen(PS_SOLID, 1, p.focus),
                 pen_badge: CreatePen(PS_SOLID, 1, p.update_border),
-                font_header: make_font("Segoe UI", -dpi.scale(15), 600),
-                font_title: make_font("Segoe UI", -dpi.scale(14), 600),
-                font_sub: make_font("Segoe UI", -dpi.scale(12), 400),
-                font_badge: make_font("Segoe UI", -dpi.scale(11), 600),
+                font_header: make_font("Segoe UI", sf(15), 600),
+                font_title: make_font("Segoe UI", sf(14), 600),
+                font_sub: make_font("Segoe UI", sf(12), 400),
+                font_badge: make_font("Segoe UI", sf(11), 600),
             }
         }
     }
@@ -1085,13 +1088,14 @@ where
     ensure_picker_class(hinst);
 
     let owner_valid = !owner.0.is_null() && unsafe { IsWindow(Some(owner)).as_bool() };
+    let owner_usable = owner_valid && unsafe { !IsIconic(owner).as_bool() };
     let mut owner_rect = RECT {
         left: 0,
         top: 0,
         right: 1280,
         bottom: 800,
     };
-    if owner_valid {
+    if owner_usable {
         unsafe {
             let _ = GetWindowRect(owner, &mut owner_rect);
         }
@@ -1114,21 +1118,19 @@ where
     let max_h = (work_area.bottom - work_area.top - dpi.scale(48)).max(dpi.scale(260));
     let layout = PickerLayout::compute(dpi, max_h);
 
-    let raw_x = if owner_valid {
-        owner_rect.left + ((owner_rect.right - owner_rect.left) - layout.width) / 2
-    } else {
-        work_area.left + ((work_area.right - work_area.left) - layout.width) / 2
-    };
-    let raw_y = if owner_valid {
+    let centered = center_and_clamp_dialog(owner, layout.width, layout.height);
+    let dlg_w = centered.right - centered.left;
+    let dlg_h = centered.bottom - centered.top;
+    let dlg_x = centered.left;
+    let raw_y = if owner_usable {
         let top_offset = dpi
             .scale(64)
-            .min(((owner_rect.bottom - owner_rect.top) - layout.height).max(0) / 4);
+            .min(((owner_rect.bottom - owner_rect.top) - dlg_h).max(0) / 4);
         owner_rect.top + top_offset.max(dpi.scale(24))
     } else {
-        work_area.top + ((work_area.bottom - work_area.top) - layout.height) / 5
+        work_area.top + ((work_area.bottom - work_area.top) - dlg_h) / 5
     };
-    let (dlg_x, dlg_y, dlg_w, dlg_h) =
-        clamp_rect_to_monitor(raw_x, raw_y, layout.width, layout.height);
+    let dlg_y = raw_y.clamp(work_area.top, (work_area.bottom - dlg_h).max(work_area.top));
 
     let cls = wide_z(PICKER_CLASS_NAME);
     let title_w = wide_z(&header_text(mode));

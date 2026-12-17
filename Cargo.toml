@@ -10,6 +10,7 @@ rust-version = "1.93"
 license = "MIT"
 
 [dependencies]
+flate2 = "1"
 regex-lite = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -20,12 +21,18 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 [dependencies.windows]
 version = "0.62"
 features = [
+    "Data_Pdf",
+    "Storage",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media_MediaFoundation",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement_WNet",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Cryptography",
@@ -33,6 +40,7 @@ features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
@@ -41,6 +49,7 @@ features = [
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -48,6 +57,7 @@ features = [
     "Win32_System_Time",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_RichEdit",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

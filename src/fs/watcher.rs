@@ -16,8 +16,20 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleO
 use windows::core::PCWSTR;
 
 const WATCH_BUF_BYTES: usize = 64 * 1024;
-const COALESCE_MS: u64 = 150;
+const COALESCE_BASE_MS: u64 = 150;
+const COALESCE_MID_MS: u64 = 350;
+const COALESCE_MAX_MS: u64 = 750;
+const QUIET_RESET_MS: u64 = 2_000;
 const DEFAULT_STOP_TIMEOUT_MS: u64 = 50;
+
+#[inline]
+fn adaptive_coalesce_ms(consecutive_flushes: u32) -> u64 {
+    match consecutive_flushes {
+        0 => COALESCE_BASE_MS,
+        1 => COALESCE_MID_MS,
+        _ => COALESCE_MAX_MS,
+    }
+}
 
 pub trait WatcherSink: Send + Sync + 'static {
     fn on_dirty(&self, path: WidePath, full_rescan: bool);
@@ -215,6 +227,8 @@ fn watch_loop(
     let mut pending_since: Option<Instant> = None;
     let mut pending_rescan = false;
     let mut armed_signaled = false;
+    let mut consecutive_flushes = 0u32;
+    let mut last_flush_at: Option<Instant> = None;
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
@@ -252,19 +266,26 @@ fn watch_loop(
             armed_signaled = true;
         }
 
-        // Wait for either I/O completion, stop_event, or coalesce deadline
+        // Wait for either I/O completion, stop_event, or adaptive coalesce deadline
         let io_done = loop {
             if stop_flag.load(Ordering::Acquire) {
                 cancel_and_drain(dir_handle.0, &mut overlapped);
                 return;
             }
             let timeout_ms = if let Some(since) = pending_since {
+                if last_flush_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(QUIET_RESET_MS))
+                {
+                    consecutive_flushes = 0;
+                }
                 let elapsed = since.elapsed();
-                let target = Duration::from_millis(COALESCE_MS);
+                let target = Duration::from_millis(adaptive_coalesce_ms(consecutive_flushes));
                 if elapsed >= target {
                     sink.on_dirty(dir.clone(), pending_rescan);
                     pending_since = None;
                     pending_rescan = false;
+                    consecutive_flushes = consecutive_flushes.saturating_add(1);
+                    last_flush_at = Some(Instant::now());
                     u32::MAX
                 } else {
                     (target - elapsed).as_millis() as u32
@@ -286,6 +307,8 @@ fn watch_loop(
                     sink.on_dirty(dir.clone(), pending_rescan);
                     pending_since = None;
                     pending_rescan = false;
+                    consecutive_flushes = consecutive_flushes.saturating_add(1);
+                    last_flush_at = Some(Instant::now());
                 }
             }
         };
@@ -433,5 +456,13 @@ mod tests {
         assert!(watcher.wait_armed(Duration::from_millis(500)));
         assert!(t0.elapsed() < Duration::from_millis(250));
         watcher.stop();
+    }
+
+    #[test]
+    fn adaptive_coalesce_backs_off_during_churn() {
+        assert_eq!(adaptive_coalesce_ms(0), COALESCE_BASE_MS);
+        assert_eq!(adaptive_coalesce_ms(1), COALESCE_MID_MS);
+        assert_eq!(adaptive_coalesce_ms(2), COALESCE_MAX_MS);
+        assert_eq!(adaptive_coalesce_ms(10), COALESCE_MAX_MS);
     }
 }

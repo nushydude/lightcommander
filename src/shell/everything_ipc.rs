@@ -4,13 +4,16 @@
 //! Compatible with Everything 1.4.1+, Everything 1.5 alpha (`1.5a` instance or
 //! `alpha_instance=0`), and Everything 1.5 beta.
 
+use crate::model::entry::{FILE_ATTR_DIRECTORY, is_entry_visible};
 use crate::model::location::WidePath;
 use crate::settings::EverythingMode;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -113,6 +116,8 @@ pub struct EverythingQuery {
     pub mode: EverythingMatchMode,
     pub max_results: usize,
     pub page_size: usize,
+    pub show_hidden: bool,
+    pub show_protected_system: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +125,7 @@ pub struct EverythingItem {
     pub name: Vec<u16>,
     pub rel_dir: Vec<u16>,
     pub is_dir: bool,
+    pub attrs: u32,
     pub size: u64,
     pub modified_ft: u64,
 }
@@ -221,13 +227,26 @@ impl EverythingIpcClient {
         let ev_hwnd = find_ready_everything_window()?;
         self.ensure_reply_window()?;
 
-        let search_str = build_everything_query(&norm.scope_with_slash, &query.pattern, query.mode);
+        let search_str = build_everything_query_filtered(
+            &norm.scope_with_slash,
+            &query.pattern,
+            query.mode,
+            query.show_protected_system,
+        );
         let max_results = query.max_results.max(1);
         let page_size = if query.page_size == 0 {
             DEFAULT_PAGE_SIZE
         } else {
             query.page_size.clamp(1, MAX_PAGE_SIZE)
         };
+
+        let mut root_ext_prefix = query.root_dir.to_extended_wide_z();
+        root_ext_prefix.pop(); // drop trailing NUL
+        if root_ext_prefix.last() != Some(&(b'\\' as u16)) {
+            root_ext_prefix.push(b'\\' as u16);
+        }
+        let mut dir_vis_cache: HashMap<Vec<u16>, bool> = HashMap::new();
+        let mut path_buf: Vec<u16> = Vec::with_capacity(root_ext_prefix.len() + 128);
 
         let mut offset: u32 = 0;
         let mut returned: usize = 0;
@@ -271,12 +290,25 @@ impl EverythingIpcClient {
             }
 
             let raw_fetched = parsed.numitems as usize;
-            let batch_len = parsed.items.len();
+            let filtered_items = filter_and_enrich_everything_items(
+                parsed.items,
+                &root_ext_prefix,
+                query.show_hidden,
+                query.show_protected_system,
+                &mut dir_vis_cache,
+                &mut path_buf,
+                cancel,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EverythingIpcError::Cancelled);
+            }
+
+            let batch_len = filtered_items.len();
             returned = returned.saturating_add(batch_len);
 
-            if !parsed.items.is_empty() {
+            if !filtered_items.is_empty() {
                 let keep_going = on_batch(EverythingBatch {
-                    items: parsed.items,
+                    items: filtered_items,
                     total_matches: parsed.totitems,
                     offset,
                 });
@@ -692,6 +724,152 @@ pub fn build_everything_query(
     }
 }
 
+/// Build an Everything IPC query string with fast RAM-only exclusions for `$RECYCLE.BIN` and
+/// `System Volume Information` when protected OS items are hidden.
+pub fn build_everything_query_filtered(
+    scope_with_slash: &str,
+    pattern: &str,
+    mode: EverythingMatchMode,
+    show_protected_system: bool,
+) -> String {
+    let base = build_everything_query(scope_with_slash, pattern, mode);
+    if show_protected_system {
+        base
+    } else {
+        format!(
+            r#"{base} !"\$RECYCLE.BIN\" !"\System Volume Information\" !wfn:"$RECYCLE.BIN" !wfn:"System Volume Information""#
+        )
+    }
+}
+
+/// Fast name check for well-known Windows protected OS entries (defensive fallback if
+/// `GetFileAttributesW` fails due to ACL restrictions).
+pub fn is_known_protected_os_entry(rel_dir: &[u16], name: &[u16]) -> bool {
+    let name_str = String::from_utf16_lossy(name);
+    if is_known_protected_segment(&name_str) {
+        return true;
+    }
+    if !rel_dir.is_empty() {
+        let rel_str = String::from_utf16_lossy(rel_dir);
+        for seg in rel_str.split('\\') {
+            if is_known_protected_segment(seg) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_known_protected_segment(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || seg.eq_ignore_ascii_case("System Volume Information")
+        || seg.eq_ignore_ascii_case("desktop.ini")
+        || seg.eq_ignore_ascii_case("NTUSER.DAT")
+        || seg.eq_ignore_ascii_case("thumbs.db")
+}
+
+fn query_file_attrs_z(path_z: &[u16]) -> Option<u32> {
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(path_z.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        None
+    } else {
+        Some(attrs)
+    }
+}
+
+fn is_rel_dir_visible(
+    root_ext_prefix: &[u16],
+    rel_dir: &[u16],
+    show_hidden: bool,
+    show_protected_system: bool,
+    cache: &mut HashMap<Vec<u16>, bool>,
+    path_buf: &mut Vec<u16>,
+) -> bool {
+    if rel_dir.is_empty() {
+        return true;
+    }
+    if let Some(&vis) = cache.get(rel_dir) {
+        return vis;
+    }
+    // Check parent directory first recursively (cached per unique ancestor).
+    let slash = b'\\' as u16;
+    if let Some(last_slash) = rel_dir.iter().rposition(|&c| c == slash) {
+        let parent = &rel_dir[..last_slash];
+        if !is_rel_dir_visible(
+            root_ext_prefix,
+            parent,
+            show_hidden,
+            show_protected_system,
+            cache,
+            path_buf,
+        ) {
+            cache.insert(rel_dir.to_vec(), false);
+            return false;
+        }
+    }
+    path_buf.clear();
+    path_buf.extend_from_slice(root_ext_prefix);
+    path_buf.extend_from_slice(rel_dir);
+    path_buf.push(0);
+
+    let visible = match query_file_attrs_z(path_buf) {
+        Some(attrs) => is_entry_visible(attrs, show_hidden, show_protected_system),
+        None => show_protected_system || !is_known_protected_os_entry(&[], rel_dir),
+    };
+    cache.insert(rel_dir.to_vec(), visible);
+    visible
+}
+
+fn filter_and_enrich_everything_items(
+    items: Vec<EverythingItem>,
+    root_ext_prefix: &[u16],
+    show_hidden: bool,
+    show_protected_system: bool,
+    dir_vis_cache: &mut HashMap<Vec<u16>, bool>,
+    path_buf: &mut Vec<u16>,
+    cancel: &AtomicBool,
+) -> Vec<EverythingItem> {
+    let mut out = Vec::with_capacity(items.len());
+    for (i, mut item) in items.into_iter().enumerate() {
+        if (i & 63) == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if !show_protected_system && is_known_protected_os_entry(&item.rel_dir, &item.name) {
+            continue;
+        }
+        if !is_rel_dir_visible(
+            root_ext_prefix,
+            &item.rel_dir,
+            show_hidden,
+            show_protected_system,
+            dir_vis_cache,
+            path_buf,
+        ) {
+            continue;
+        }
+        path_buf.clear();
+        path_buf.extend_from_slice(root_ext_prefix);
+        if !item.rel_dir.is_empty() {
+            path_buf.extend_from_slice(&item.rel_dir);
+            path_buf.push(b'\\' as u16);
+        }
+        path_buf.extend_from_slice(&item.name);
+        path_buf.push(0);
+
+        let attrs = query_file_attrs_z(path_buf).unwrap_or(if item.is_dir {
+            FILE_ATTR_DIRECTORY
+        } else {
+            0
+        });
+        if !is_entry_visible(attrs, show_hidden, show_protected_system) {
+            continue;
+        }
+        item.attrs = attrs;
+        out.push(item);
+    }
+    out
+}
+
 /// Build the Everything 1.4+1.5 compatible probe checking whether `root_no_slash` is indexed.
 pub fn build_indexed_probe_query(root_no_slash: &str) -> String {
     format!("folder: path:wfn:\"{root_no_slash}\"")
@@ -989,6 +1167,7 @@ fn parse_reply_list2(
             name,
             rel_dir,
             is_dir,
+            attrs: if is_dir { FILE_ATTR_DIRECTORY } else { 0 },
             size,
             modified_ft,
         });
@@ -1305,12 +1484,28 @@ mod tests {
             mode: EverythingMatchMode::Wildcard,
             max_results: 100,
             page_size: 50,
+            show_hidden: false,
+            show_protected_system: false,
         };
         let cancel = AtomicBool::new(false);
         let err = client
             .search_streaming(EverythingMode::Disabled, &query, &cancel, |_| true)
             .unwrap_err();
         assert_eq!(err, EverythingIpcError::Disabled);
+
+        let filtered =
+            build_everything_query_filtered(r"C:\", "*.txt", EverythingMatchMode::Wildcard, false);
+        assert!(filtered.contains("$RECYCLE.BIN"));
+        assert!(filtered.contains("System Volume Information"));
+        assert!(is_known_protected_os_entry(
+            &to_u16(r"$RECYCLE.BIN\S-1"),
+            &to_u16("a.txt")
+        ));
+        assert!(is_known_protected_os_entry(&[], &to_u16("desktop.ini")));
+        assert!(!is_known_protected_os_entry(
+            &to_u16("Docs"),
+            &to_u16("notes.txt")
+        ));
     }
 
     #[test]
@@ -1332,6 +1527,8 @@ mod tests {
                 mode: EverythingMatchMode::Wildcard,
                 max_results: 50,
                 page_size: 10,
+                show_hidden: false,
+                show_protected_system: false,
             },
             &cancel,
             |batch| {
@@ -1361,25 +1558,29 @@ mod tests {
 
         // 2. Regex subfolder search for ^everything\.rs$
         let mut found_ev = Vec::new();
-        let summary = client
-            .search_streaming(
-                EverythingMode::Auto,
-                &EverythingQuery {
-                    root_dir: manifest_dir,
-                    pattern: r"^everything\.rs$".to_string(),
-                    mode: EverythingMatchMode::Regex,
-                    max_results: 10,
-                    page_size: 10,
-                },
-                &cancel,
-                |batch| {
-                    for item in batch.items {
-                        found_ev.push((from_u16(&item.rel_dir), from_u16(&item.name)));
-                    }
-                    true
-                },
-            )
-            .expect("regex query should succeed");
+        let summary = match client.search_streaming(
+            EverythingMode::Auto,
+            &EverythingQuery {
+                root_dir: manifest_dir,
+                pattern: r"^everything\.rs$".to_string(),
+                mode: EverythingMatchMode::Regex,
+                max_results: 10,
+                page_size: 10,
+                show_hidden: false,
+                show_protected_system: false,
+            },
+            &cancel,
+            |batch| {
+                for item in batch.items {
+                    found_ev.push((from_u16(&item.rel_dir), from_u16(&item.name)));
+                }
+                true
+            },
+        ) {
+            Ok(s) => s,
+            Err(EverythingIpcError::DbNotReady) => return,
+            Err(e) => panic!("regex query should succeed: {e:?}"),
+        };
         assert_eq!(summary.returned, 1);
         assert_eq!(
             found_ev,
@@ -1395,6 +1596,8 @@ mod tests {
                 mode: EverythingMatchMode::Wildcard,
                 max_results: 10,
                 page_size: 10,
+                show_hidden: false,
+                show_protected_system: false,
             },
             &cancel,
             |_| true,

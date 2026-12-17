@@ -1,10 +1,14 @@
-use crate::settings::clamp_rect_to_monitor;
+use crate::settings::center_and_clamp_dialog;
 use crate::shell::default_explorer::{
     DefaultExplorerOptions, DefaultExplorerStatus, inspect_default_explorer_status,
     register_default_explorer, restore_default_explorer,
 };
+use crate::ui::message_dialog::{
+    MessageButtons, MessageDialogOptions, MessageIcon, MessageResult, show_message_dialog_palette,
+};
 use crate::ui::theme::{
     Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
+    read_text_scale_factor,
 };
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -19,15 +23,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CW_USEDEFAULT, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_READONLY, GWLP_USERDATA,
-    GetClientRect, GetDlgCtrlID, GetMessageW, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW,
-    IDCANCEL, IsDialogMessageW, IsWindow, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
-    PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_SETFONT, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_READONLY, GWLP_USERDATA, GetClientRect,
+    GetDlgCtrlID, GetMessageW, GetWindowLongPtrW, HMENU, IDC_ARROW, IDCANCEL, IsDialogMessageW,
+    IsWindow, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_SETFONT,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -156,17 +159,21 @@ fn refresh_dialog_status(st: &DefaultExplorerDlgState) {
     }
 }
 
-fn show_modal_error(owner: HWND, title: &str, msg: &str) {
-    let t = wide_z(title);
-    let m = wide_z(msg);
-    unsafe {
-        MessageBoxW(
-            Some(owner),
-            PCWSTR(m.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            MB_OK | MB_ICONERROR,
-        );
-    }
+fn show_modal_error(owner: HWND, palette: &Palette, title: &str, msg: &str) {
+    let _ = show_message_dialog_palette(
+        owner,
+        palette,
+        &MessageDialogOptions {
+            title,
+            heading: None,
+            body: msg,
+            details: None,
+            icon: MessageIcon::Error,
+            buttons: MessageButtons::Ok,
+            default_button: MessageResult::Ok,
+            copy_text: None,
+        },
+    );
 }
 
 unsafe extern "system" fn default_explorer_dlg_proc(
@@ -237,7 +244,7 @@ unsafe extern "system" fn default_explorer_dlg_proc(
                             refresh_dialog_status(st);
                         }
                         Err(err) => {
-                            show_modal_error(hwnd, "Default File Explorer", &err);
+                            show_modal_error(hwnd, &st.palette, "Default File Explorer", &err);
                         }
                     }
                 }
@@ -250,7 +257,7 @@ unsafe extern "system" fn default_explorer_dlg_proc(
                         refresh_dialog_status(st);
                     }
                     Err(err) => {
-                        show_modal_error(hwnd, "Restore Windows File Explorer", &err);
+                        show_modal_error(hwnd, &st.palette, "Restore Windows File Explorer", &err);
                     }
                 }
                 return windows::Win32::Foundation::LRESULT(0);
@@ -328,23 +335,17 @@ pub fn show_default_explorer_dialog(
     } else {
         96
     };
+    let text_scale = read_text_scale_factor();
     let s = |v: i32| ((v * dpi as i32 + 48) / 96).max(1);
+    let sf = |v: i32| ((s(v) * text_scale as i32 + 50) / 100).max(1);
     let win_w = s(560);
     let win_h = s(370);
 
-    let (x, y) = if !owner.0.is_null() && unsafe { IsWindow(Some(owner)).as_bool() } {
-        let mut owner_rect = RECT::default();
-        if unsafe { GetWindowRect(owner, &mut owner_rect).is_ok() } {
-            let cx = owner_rect.left + ((owner_rect.right - owner_rect.left) - win_w) / 2;
-            let cy = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - win_h) / 2;
-            let (clamped_x, clamped_y, _, _) = clamp_rect_to_monitor(cx, cy, win_w, win_h);
-            (clamped_x, clamped_y)
-        } else {
-            (CW_USEDEFAULT, CW_USEDEFAULT)
-        }
-    } else {
-        (CW_USEDEFAULT, CW_USEDEFAULT)
-    };
+    let placed = center_and_clamp_dialog(owner, win_w, win_h);
+    let x = placed.left;
+    let y = placed.top;
+    let cw_win = placed.right - placed.left;
+    let ch_win = placed.bottom - placed.top;
 
     let title_w = wide_z("Default File Explorer");
     let dlg = unsafe {
@@ -355,8 +356,8 @@ pub fn show_default_explorer_dialog(
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
             x,
             y,
-            win_w,
-            win_h,
+            cw_win,
+            ch_win,
             Some(owner),
             None,
             Some(instance),
@@ -373,8 +374,8 @@ pub fn show_default_explorer_dialog(
     let dark = palette.kind == ThemeKind::Dark;
     let paper_brush = unsafe { CreateSolidBrush(palette.page) };
     let input_brush = unsafe { CreateSolidBrush(palette.input_bg) };
-    let title_font = create_dialog_font("Segoe UI", s(18), 600);
-    let body_font = create_dialog_font("Segoe UI", s(13), 400);
+    let title_font = create_dialog_font("Segoe UI", sf(18), 600);
+    let body_font = create_dialog_font("Segoe UI", sf(13), 400);
 
     apply_immersive_dark_titlebar(dlg, palette);
 

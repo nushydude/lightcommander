@@ -123,6 +123,8 @@ pub fn enumerate_directory_with_sink(
     let mut batch = RawBatch {
         name_arena: Vec::with_capacity(FIRST_BATCH_MAX * 24),
         entries: Vec::with_capacity(FIRST_BATCH_MAX),
+        created_ft: Vec::with_capacity(FIRST_BATCH_MAX),
+        accessed_ft: Vec::with_capacity(FIRST_BATCH_MAX),
         recycle_meta: None,
     };
     let mut first_entry_qpc: Option<u64> = None;
@@ -150,6 +152,10 @@ pub fn enumerate_directory_with_sink(
             };
             let modified_ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
                 | (data.ftLastWriteTime.dwLowDateTime as u64);
+            let created_ft = ((data.ftCreationTime.dwHighDateTime as u64) << 32)
+                | (data.ftCreationTime.dwLowDateTime as u64);
+            let accessed_ft = ((data.ftLastAccessTime.dwHighDateTime as u64) << 32)
+                | (data.ftLastAccessTime.dwLowDateTime as u64);
 
             if let (Ok(off), Ok(len)) = (
                 u32::try_from(batch.name_arena.len()),
@@ -165,6 +171,8 @@ pub fn enumerate_directory_with_sink(
                     size,
                     modified_ft,
                 });
+                batch.created_ft.push(created_ft);
+                batch.accessed_ft.push(accessed_ft);
                 total_raw += 1;
             }
 
@@ -177,6 +185,8 @@ pub fn enumerate_directory_with_sink(
                     RawBatch {
                         name_arena: Vec::with_capacity(STREAM_BATCH_MAX * 24),
                         entries: Vec::with_capacity(STREAM_BATCH_MAX),
+                        created_ft: Vec::with_capacity(STREAM_BATCH_MAX),
+                        accessed_ft: Vec::with_capacity(STREAM_BATCH_MAX),
                         recycle_meta: None,
                     },
                 );

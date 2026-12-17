@@ -6,19 +6,23 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
+    IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom, WICBitmapTransformFlipHorizontal,
+    WICBitmapTransformFlipVertical, WICBitmapTransformOptions, WICBitmapTransformRotate90,
+    WICBitmapTransformRotate180, WICBitmapTransformRotate270, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::Storage::FileSystem::{
     GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
 };
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::{VT_I2, VT_I4, VT_UI2, VT_UI4};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT,
     SIIGBF_THUMBNAILONLY,
 };
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 
 pub const THUMB_EDGE: u32 = 128;
 pub const THUMB_SLOT_CAP: usize = 256;
@@ -141,10 +145,11 @@ pub fn decode_image_preview_with_factory(
             .map_err(|e| format!("WIC decode: {e}"))?
     };
     let frame = unsafe { decoder.GetFrame(0).map_err(|e| format!("WIC frame: {e}"))? };
+    let source: IWICBitmapSource = apply_exif_orientation(factory, &frame)?;
     let mut src_w = 0u32;
     let mut src_h = 0u32;
     unsafe {
-        frame
+        source
             .GetSize(&mut src_w, &mut src_h)
             .map_err(|e| format!("WIC size: {e}"))?;
     }
@@ -156,7 +161,7 @@ pub fn decode_image_preview_with_factory(
     };
     unsafe {
         scaler
-            .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeLinear)
+            .Initialize(&source, dst_w, dst_h, WICBitmapInterpolationModeLinear)
             .map_err(|e| format!("WIC scale: {e}"))?;
     }
     let converter = unsafe {
@@ -199,6 +204,76 @@ pub fn decode_image_preview_with_factory(
         src_w,
         src_h,
     )))
+}
+
+struct PropVariantGuard(PROPVARIANT);
+impl Drop for PropVariantGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PropVariantClear(&mut self.0);
+        }
+    }
+}
+
+/// Map EXIF Orientation tag (1..=8) to WIC flip/rotate transform options.
+pub fn exif_orientation_to_wic_transform(orientation: u16) -> Option<WICBitmapTransformOptions> {
+    match orientation {
+        2 => Some(WICBitmapTransformFlipHorizontal),
+        3 => Some(WICBitmapTransformRotate180),
+        4 => Some(WICBitmapTransformFlipVertical),
+        5 => Some(WICBitmapTransformOptions(
+            WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
+        )),
+        6 => Some(WICBitmapTransformRotate90),
+        7 => Some(WICBitmapTransformOptions(
+            WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0,
+        )),
+        8 => Some(WICBitmapTransformRotate270),
+        _ => None,
+    }
+}
+
+fn read_exif_orientation(frame: &IWICBitmapFrameDecode) -> Option<u16> {
+    let reader = unsafe { frame.GetMetadataQueryReader().ok()? };
+    const QUERIES: &[&str] = &["/app1/ifd/{ushort=274}\0", "/ifd/{ushort=274}\0"];
+    for q in QUERIES {
+        let wide: Vec<u16> = q.encode_utf16().collect();
+        let mut guard = PropVariantGuard(PROPVARIANT::default());
+        if unsafe { reader.GetMetadataByName(PCWSTR(wide.as_ptr()), &mut guard.0) }.is_ok() {
+            let val = unsafe {
+                let inner = &*guard.0.Anonymous.Anonymous;
+                match inner.vt {
+                    VT_UI2 => Some(inner.Anonymous.uiVal),
+                    VT_UI4 => u16::try_from(inner.Anonymous.ulVal).ok(),
+                    VT_I2 => u16::try_from(inner.Anonymous.iVal).ok(),
+                    VT_I4 => u16::try_from(inner.Anonymous.lVal).ok(),
+                    _ => None,
+                }
+            };
+            if let Some(orient) = val {
+                return Some(orient);
+            }
+        }
+    }
+    None
+}
+
+fn apply_exif_orientation(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+) -> Result<IWICBitmapSource, String> {
+    if let Some(orient) = read_exif_orientation(frame)
+        && let Some(opts) = exif_orientation_to_wic_transform(orient)
+        && let Ok(rotator) = unsafe { factory.CreateBitmapFlipRotator() }
+        && unsafe { rotator.Initialize(frame, opts) }.is_ok()
+    {
+        return rotator
+            .cast::<IWICBitmapSource>()
+            .map_err(|e| format!("WIC rotator cast: {e}"));
+    }
+    frame
+        .cast::<IWICBitmapSource>()
+        .map_err(|e| format!("WIC frame cast: {e}"))
 }
 
 struct OwnedHbitmap(HBITMAP);
@@ -546,6 +621,44 @@ mod tests {
         let skipped = decode_thumbnail(&WidePath::from_os_str(huge.as_os_str())).unwrap();
         assert!(skipped.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exif_orientation_mapping_covers_all_standard_values() {
+        assert_eq!(exif_orientation_to_wic_transform(0), None);
+        assert_eq!(exif_orientation_to_wic_transform(1), None);
+        assert_eq!(
+            exif_orientation_to_wic_transform(2),
+            Some(WICBitmapTransformFlipHorizontal)
+        );
+        assert_eq!(
+            exif_orientation_to_wic_transform(3),
+            Some(WICBitmapTransformRotate180)
+        );
+        assert_eq!(
+            exif_orientation_to_wic_transform(4),
+            Some(WICBitmapTransformFlipVertical)
+        );
+        assert_eq!(
+            exif_orientation_to_wic_transform(5),
+            Some(WICBitmapTransformOptions(
+                WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0
+            ))
+        );
+        assert_eq!(
+            exif_orientation_to_wic_transform(6),
+            Some(WICBitmapTransformRotate90)
+        );
+        assert_eq!(
+            exif_orientation_to_wic_transform(7),
+            Some(WICBitmapTransformOptions(
+                WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0
+            ))
+        );
+        assert_eq!(
+            exif_orientation_to_wic_transform(8),
+            Some(WICBitmapTransformRotate270)
+        );
     }
 
     #[test]

@@ -323,6 +323,7 @@ name = "lightcommander"
 version = "0.10.0"
 dependencies = [
  "embed-resource",
+ "flate2",
  "regex-lite",
  "serde",
  "serde_json",

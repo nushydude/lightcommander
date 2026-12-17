@@ -1,6 +1,7 @@
-use crate::settings::clamp_rect_to_monitor;
+use crate::settings::center_and_clamp_dialog;
 use crate::ui::theme::{
     Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
+    read_text_scale_factor,
 };
 use crate::update::{self, UpdateInfo};
 use std::cell::Cell;
@@ -16,9 +17,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
-    GetDlgCtrlID, GetMessageW, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDCANCEL, IDOK,
+    GetDlgCtrlID, GetMessageW, GetWindowLongPtrW, HMENU, IDC_ARROW, IDCANCEL, IDOK,
     IsDialogMessageW, IsWindow, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE,
     WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_SETFONT,
@@ -187,23 +188,17 @@ pub fn show_update_dialog(owner: HWND, info: &UpdateInfo, palette: &Palette) -> 
     } else {
         96
     };
+    let text_scale = read_text_scale_factor();
     let s = |v: i32| ((v * dpi as i32 + 48) / 96).max(1);
+    let sf = |v: i32| ((s(v) * text_scale as i32 + 50) / 100).max(1);
     let win_w = s(540);
     let win_h = s(440);
 
-    let (x, y) = if !owner.0.is_null() && unsafe { IsWindow(Some(owner)).as_bool() } {
-        let mut owner_rect = RECT::default();
-        if unsafe { GetWindowRect(owner, &mut owner_rect).is_ok() } {
-            let cx = owner_rect.left + ((owner_rect.right - owner_rect.left) - win_w) / 2;
-            let cy = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - win_h) / 2;
-            let (clamped_x, clamped_y, _, _) = clamp_rect_to_monitor(cx, cy, win_w, win_h);
-            (clamped_x, clamped_y)
-        } else {
-            (CW_USEDEFAULT, CW_USEDEFAULT)
-        }
-    } else {
-        (CW_USEDEFAULT, CW_USEDEFAULT)
-    };
+    let placed = center_and_clamp_dialog(owner, win_w, win_h);
+    let x = placed.left;
+    let y = placed.top;
+    let cw_win = placed.right - placed.left;
+    let ch_win = placed.bottom - placed.top;
 
     let title_w = wide_z("Update LightCommander");
     let dlg = unsafe {
@@ -214,8 +209,8 @@ pub fn show_update_dialog(owner: HWND, info: &UpdateInfo, palette: &Palette) -> 
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
             x,
             y,
-            win_w,
-            win_h,
+            cw_win,
+            ch_win,
             Some(owner),
             None,
             Some(instance),
@@ -229,8 +224,8 @@ pub fn show_update_dialog(owner: HWND, info: &UpdateInfo, palette: &Palette) -> 
     let dark = palette.kind == ThemeKind::Dark;
     let paper_brush = unsafe { CreateSolidBrush(palette.page) };
     let input_brush = unsafe { CreateSolidBrush(palette.input_bg) };
-    let title_font = create_dialog_font("Segoe UI", s(18), 600);
-    let body_font = create_dialog_font("Segoe UI", s(13), 400);
+    let title_font = create_dialog_font("Segoe UI", sf(18), 600);
+    let body_font = create_dialog_font("Segoe UI", sf(13), 400);
 
     apply_immersive_dark_titlebar(dlg, palette);
 
