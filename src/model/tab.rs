@@ -49,6 +49,7 @@ pub struct ClosedTabRecord {
     pub location: Location,
     pub sort: SortSpec,
     pub filter_text: String,
+    #[allow(dead_code)]
     pub show_hidden: bool,
     pub focused_key: Option<EntryKey>,
 }
@@ -81,6 +82,7 @@ pub struct CommittedView {
     pub stats: ProjectionStats,
     pub sort: SortSpec,
     pub filter_text: String,
+    #[allow(dead_code)]
     pub show_hidden: bool,
     pub selected_keys: HashSet<EntryKey>,
     pub focused_key: Option<EntryKey>,

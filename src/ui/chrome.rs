@@ -99,6 +99,7 @@ pub struct ChromeLayout {
     pub dividers: Vec<RECT>,
     pub breadcrumb_box: RECT,
     pub breadcrumb_slots: Vec<BreadcrumbSlot>,
+    pub breadcrumb_separators: Vec<(RECT, Location)>,
     pub elided_locations: Vec<(String, Location)>,
     pub filter_box: RECT,
     pub filter_edit_rect: RECT,
@@ -743,23 +744,38 @@ impl ChromeLayout {
 
         let mut x = bb.left + icon_pad;
         let max_x = bb.right - d.scale(6);
+        let seg_count = display_segs.len();
         for (idx, (label, target)) in display_segs.into_iter().enumerate() {
             if x >= max_x {
                 break;
             }
             let w = est_w(&label).min(max_x - x);
-            self.breadcrumb_slots.push(BreadcrumbSlot {
-                rect: RECT {
-                    left: x,
+            let seg_rect = RECT {
+                left: x,
+                top: bb.top + d.scale(3),
+                right: x + w,
+                bottom: bb.bottom - d.scale(3),
+            };
+            if idx + 1 < seg_count
+                && let Some(ref loc) = target
+            {
+                let sep_rect = RECT {
+                    left: seg_rect.right,
                     top: bb.top + d.scale(3),
-                    right: x + w,
+                    right: (seg_rect.right + sep_w).min(bb.right - d.scale(2)),
                     bottom: bb.bottom - d.scale(3),
-                },
+                };
+                if sep_rect.right > sep_rect.left {
+                    self.breadcrumb_separators.push((sep_rect, loc.clone()));
+                }
+            }
+            self.breadcrumb_slots.push(BreadcrumbSlot {
+                rect: seg_rect,
                 label,
                 target,
             });
             x += w;
-            if idx + 1 < 100 {
+            if idx + 1 < seg_count {
                 x += sep_w;
             }
         }
@@ -847,6 +863,39 @@ impl ChromeLayout {
             return Some((prev.rect.right + curr.rect.left) / 2);
         }
         self.tab_slots.last().map(|s| s.rect.right + 2)
+    }
+
+    pub fn hit_test_tab(&self, x: i32, y: i32) -> Option<usize> {
+        self.tab_slots
+            .iter()
+            .find(|t| pt_in_rect(x, y, &t.rect))
+            .map(|t| t.index)
+    }
+
+    pub fn hit_test_breadcrumb(&self, x: i32, y: i32) -> Option<(RECT, Location)> {
+        if !pt_in_rect(x, y, &self.breadcrumb_box) {
+            return None;
+        }
+        for seg in &self.breadcrumb_slots {
+            if pt_in_rect(x, y, &seg.rect)
+                && let Some(ref loc) = seg.target
+            {
+                return Some((seg.rect, loc.clone()));
+            }
+        }
+        None
+    }
+
+    pub fn hit_test_breadcrumb_separator(&self, x: i32, y: i32) -> Option<(RECT, Location)> {
+        if !pt_in_rect(x, y, &self.breadcrumb_box) {
+            return None;
+        }
+        for (rc, loc) in &self.breadcrumb_separators {
+            if pt_in_rect(x, y, rc) {
+                return Some((*rc, loc.clone()));
+            }
+        }
+        None
     }
 
     pub fn hit_test(&self, x: i32, y: i32) -> Option<ChromeTarget> {
@@ -966,6 +1015,7 @@ impl ChromeLayout {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub fn paint(
         &self,
         hdc: HDC,
@@ -978,6 +1028,38 @@ impl ChromeLayout {
         filter_text: &str,
         hover_target: Option<&ChromeTarget>,
         status_notice: Option<&str>,
+    ) {
+        self.paint_with_status(
+            hdc,
+            client_w,
+            client_h,
+            d,
+            theme,
+            tab,
+            address_editing,
+            filter_text,
+            hover_target,
+            StatusBarContext {
+                notice: status_notice,
+                drive_free_bytes: None,
+                hidden_shown: false,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_with_status(
+        &self,
+        hdc: HDC,
+        client_w: i32,
+        client_h: i32,
+        d: &DpiMetrics,
+        theme: &ThemeResources,
+        tab: &TabState,
+        address_editing: bool,
+        filter_text: &str,
+        hover_target: Option<&ChromeTarget>,
+        status_ctx: StatusBarContext<'_>,
     ) {
         let p = &theme.palette;
         unsafe {
@@ -1394,8 +1476,12 @@ impl ChromeLayout {
             };
             FillRect(hdc, &st_bg, theme.brush_bar);
 
-            let mut status_text = format_status_bar(tab);
-            if let Some(notice) = status_notice
+            let mut status_text = format_status_bar_with_context(
+                tab,
+                status_ctx.drive_free_bytes,
+                status_ctx.hidden_shown,
+            );
+            if let Some(notice) = status_ctx.notice
                 && !notice.is_empty()
             {
                 status_text.push_str("   |   ");
@@ -1536,7 +1622,23 @@ impl ChromeLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatusBarContext<'a> {
+    pub notice: Option<&'a str>,
+    pub drive_free_bytes: Option<u64>,
+    pub hidden_shown: bool,
+}
+
+#[allow(dead_code)]
 pub fn format_status_bar(tab: &TabState) -> String {
+    format_status_bar_with_context(tab, None, false)
+}
+
+pub fn format_status_bar_with_context(
+    tab: &TabState,
+    drive_free_bytes: Option<u64>,
+    hidden_shown: bool,
+) -> String {
     if let Some(ref pend) = tab.pending
         && pend.show_overlay
     {
@@ -1621,6 +1723,12 @@ pub fn format_status_bar(tab: &TabState) -> String {
         } else {
             parts.push(format!("{sel_count} selected"));
         }
+    }
+    if let Some(free) = drive_free_bytes {
+        parts.push(format!("{} free", format_total_size_human(free)));
+    }
+    if hidden_shown {
+        parts.push("Hidden shown".to_string());
     }
     if !tab.search_in_progress {
         if c.is_streaming {
@@ -1925,5 +2033,69 @@ mod tests {
 
         tab.search_error = Some("Invalid regular expression: unclosed group".to_string());
         assert!(format_status_bar(&tab).contains("Invalid regular expression"));
+    }
+
+    #[test]
+    fn status_bar_context_and_chrome_hit_test_helpers() {
+        let d = DpiMetrics::from_dpi(96, false, false);
+        let loc = Location::FsPath(WidePath::from_str_lossless(r"C:\Users\Alex\Docs"));
+        let mut tab = TabState::new(1, loc.clone(), SortSpec::default(), true);
+        let mut snap = crate::model::entry::DirSnapshot::new(std::sync::Arc::new(
+            WidePath::from_str_lossless(r"C:\Users\Alex\Docs"),
+        ));
+        snap.is_complete = true;
+        tab.committed = Some(crate::model::tab::CommittedView {
+            location: loc.clone(),
+            snapshot: std::sync::Arc::new(snap),
+            ordered_indices: Vec::new(),
+            base_sorted: None,
+            stats: Default::default(),
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: Default::default(),
+            focused_key: None,
+            top_anchor_key: None,
+            keep_focused_visible: true,
+            is_streaming: false,
+            is_dirty: false,
+        });
+        let status = format_status_bar_with_context(&tab, Some(10 * 1024 * 1024 * 1024), true);
+        assert!(status.contains("10.00 GB free"));
+        assert!(status.contains("Hidden shown"));
+
+        let tabs = vec![tab];
+        let elig = CommandEligibility::compute(&tabs[0], false, false);
+        let lay = ChromeLayout::compute(
+            1200,
+            800,
+            &d,
+            &tabs,
+            0,
+            &elig,
+            false,
+            false,
+            "",
+            false,
+            false,
+            false,
+            false,
+            None,
+            FolderViewMode::Detailed,
+        );
+        let tab0 = &lay.tab_slots[0].rect;
+        assert_eq!(
+            lay.hit_test_tab((tab0.left + tab0.right) / 2, (tab0.top + tab0.bottom) / 2),
+            Some(0)
+        );
+        assert!(!lay.breadcrumb_separators.is_empty());
+        let (sep_rc, sep_loc) = &lay.breadcrumb_separators[0];
+        assert_eq!(
+            lay.hit_test_breadcrumb_separator(
+                (sep_rc.left + sep_rc.right) / 2,
+                (sep_rc.top + sep_rc.bottom) / 2
+            ),
+            Some((*sep_rc, sep_loc.clone()))
+        );
     }
 }

@@ -5,6 +5,47 @@ use std::sync::Arc;
 pub const FILE_ATTR_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTR_HIDDEN: u32 = 0x02;
 pub const FILE_ATTR_SYSTEM: u32 = 0x04;
+pub const FILE_ATTR_REPARSE_POINT: u32 = 0x0400;
+pub const FILE_ATTR_OFFLINE: u32 = 0x1000;
+pub const FILE_ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
+#[allow(dead_code)]
+pub const FILE_ATTR_PINNED: u32 = 0x0008_0000;
+#[allow(dead_code)]
+pub const FILE_ATTR_UNPINNED: u32 = 0x0010_0000;
+pub const FILE_ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// Returns `true` if `reparse_tag` has the Win32 `IsReparseTagNameSurrogate` bit (`0x2000_0000`),
+/// identifying symlinks, junctions, and volume mount points — and `false` for cloud placeholder
+/// reparse points (`IO_REPARSE_TAG_CLOUD*`, OneDrive Files On-Demand).
+#[inline]
+pub const fn is_name_surrogate_reparse(reparse_tag: u32) -> bool {
+    (reparse_tag & 0x2000_0000) != 0
+}
+
+/// Returns `true` if Win32 attributes indicate a cloud-only or offline placeholder file.
+#[inline]
+pub const fn is_cloud_placeholder(attrs: u32) -> bool {
+    (attrs & (FILE_ATTR_OFFLINE | FILE_ATTR_RECALL_ON_OPEN | FILE_ATTR_RECALL_ON_DATA_ACCESS)) != 0
+}
+
+/// Returns `true` if Win32 attributes indicate an always-available ("pinned") cloud file/folder.
+#[inline]
+#[allow(dead_code)]
+pub const fn is_cloud_pinned(attrs: u32) -> bool {
+    (attrs & FILE_ATTR_PINNED) != 0
+}
+
+/// Returns `true` if an entry with `attrs` should be visible under the current hidden / protected OS settings.
+#[inline]
+pub const fn is_entry_visible(attrs: u32, show_hidden: bool, show_protected_system: bool) -> bool {
+    let is_prot =
+        (attrs & (FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)) == (FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM);
+    if is_prot {
+        return show_protected_system;
+    }
+    let is_hidden = (attrs & FILE_ATTR_HIDDEN) != 0;
+    show_hidden || !is_hidden
+}
 
 /// Default limits per SPEC §5.9.
 pub const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
@@ -53,6 +94,20 @@ impl EntryRecord {
         (self.attrs & (FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM))
             == (FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)
     }
+
+    pub fn is_symlink_or_junction(&self) -> bool {
+        (self.attrs & FILE_ATTR_REPARSE_POINT) != 0 && is_name_surrogate_reparse(self.reparse_tag)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_cloud_placeholder(&self) -> bool {
+        is_cloud_placeholder(self.attrs)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_cloud_pinned(&self) -> bool {
+        is_cloud_pinned(self.attrs)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +121,8 @@ pub struct RecycleItemMeta {
 pub struct RawBatch {
     pub name_arena: Vec<u16>,
     pub entries: Vec<EntryRecord>,
+    pub created_ft: Vec<u64>,
+    pub accessed_ft: Vec<u64>,
     pub recycle_meta: Option<Vec<RecycleItemMeta>>,
 }
 
@@ -215,6 +272,8 @@ pub struct DirSnapshot {
     pub parent: Arc<WidePath>,
     pub name_arena: Vec<u16>,
     pub entries: Vec<EntryRecord>,
+    pub created_ft: Vec<u64>,
+    pub accessed_ft: Vec<u64>,
     pub rel_dirs: Option<RelDirTable>,
     pub recycle_meta: Option<Vec<RecycleItemMeta>>,
     pub is_complete: bool,
@@ -227,6 +286,8 @@ impl DirSnapshot {
             parent,
             name_arena: Vec::new(),
             entries: Vec::new(),
+            created_ft: Vec::new(),
+            accessed_ft: Vec::new(),
             rel_dirs: None,
             recycle_meta: None,
             is_complete: false,
@@ -239,6 +300,8 @@ impl DirSnapshot {
             parent,
             name_arena: Vec::new(),
             entries: Vec::new(),
+            created_ft: Vec::new(),
+            accessed_ft: Vec::new(),
             rel_dirs: Some(RelDirTable::new()),
             recycle_meta: None,
             is_complete: false,
@@ -251,6 +314,8 @@ impl DirSnapshot {
             parent: Arc::new(WidePath::from_str_lossless("Recycle Bin")),
             name_arena: Vec::new(),
             entries: Vec::new(),
+            created_ft: Vec::new(),
+            accessed_ft: Vec::new(),
             rel_dirs: None,
             recycle_meta: Some(Vec::new()),
             is_complete: false,
@@ -281,7 +346,9 @@ impl DirSnapshot {
         let rec_bytes = self
             .entries
             .capacity()
-            .saturating_mul(std::mem::size_of::<EntryRecord>());
+            .saturating_mul(std::mem::size_of::<EntryRecord>())
+            .saturating_add(self.created_ft.capacity().saturating_mul(8))
+            .saturating_add(self.accessed_ft.capacity().saturating_mul(8));
         let parent_bytes = self.parent.as_slice().len().saturating_mul(2);
         let rel_bytes = self.rel_dirs.as_ref().map_or(0, RelDirTable::memory_bytes);
         let recycle_bytes = self.recycle_meta.as_ref().map_or(0, |meta| {
@@ -301,6 +368,14 @@ impl DirSnapshot {
             .saturating_add(parent_bytes)
             .saturating_add(rel_bytes)
             .saturating_add(recycle_bytes)
+    }
+
+    pub fn entry_created_ft(&self, idx: usize) -> u64 {
+        self.created_ft.get(idx).copied().unwrap_or(0)
+    }
+
+    pub fn entry_accessed_ft(&self, idx: usize) -> u64 {
+        self.accessed_ft.get(idx).copied().unwrap_or(0)
     }
 
     pub fn name_slice(&self, idx: usize) -> &[u16] {
@@ -416,6 +491,30 @@ impl DirSnapshot {
         size: u64,
         modified_ft: u64,
     ) -> bool {
+        self.push_search_entry_with_times(
+            rel_dir,
+            name,
+            attrs,
+            reparse_tag,
+            size,
+            modified_ft,
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_search_entry_with_times(
+        &mut self,
+        rel_dir: &[u16],
+        name: &[u16],
+        attrs: u32,
+        reparse_tag: u32,
+        size: u64,
+        modified_ft: u64,
+        created_ft: u64,
+        accessed_ft: u64,
+    ) -> bool {
         let Ok(name_offset) = u32::try_from(self.name_arena.len()) else {
             return false;
         };
@@ -430,6 +529,12 @@ impl DirSnapshot {
         let is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0;
         let ext_offset = compute_ext_offset(name, is_dir);
         self.name_arena.extend_from_slice(name);
+        if self.created_ft.len() < existing_len {
+            self.created_ft.resize(existing_len, 0);
+        }
+        if self.accessed_ft.len() < existing_len {
+            self.accessed_ft.resize(existing_len, 0);
+        }
         self.entries.push(EntryRecord {
             name_offset,
             name_len,
@@ -439,6 +544,8 @@ impl DirSnapshot {
             size: if is_dir { 0 } else { size },
             modified_ft,
         });
+        self.created_ft.push(created_ft);
+        self.accessed_ft.push(accessed_ft);
         table.push_entry_dir(dir_id);
         true
     }
@@ -542,7 +649,18 @@ impl DirSnapshot {
                 .extend_from_slice(&batch.name_arena[src_start..src_end]);
             let mut adjusted = *rec;
             adjusted.name_offset = new_offset;
+            let cur_len = self.entries.len();
+            if self.created_ft.len() < cur_len {
+                self.created_ft.resize(cur_len, 0);
+            }
+            if self.accessed_ft.len() < cur_len {
+                self.accessed_ft.resize(cur_len, 0);
+            }
             self.entries.push(adjusted);
+            self.created_ft
+                .push(batch.created_ft.get(i).copied().unwrap_or(0));
+            self.accessed_ft
+                .push(batch.accessed_ft.get(i).copied().unwrap_or(0));
             if let Some(ref mut table) = self.rel_dirs {
                 table.push_entry_dir(0);
             }
@@ -589,6 +707,8 @@ mod tests {
         let mut batch = RawBatch {
             name_arena: Vec::new(),
             entries: Vec::new(),
+            created_ft: Vec::new(),
+            accessed_ft: Vec::new(),
             recycle_meta: None,
         };
         for i in 0..10 {
@@ -709,6 +829,8 @@ mod tests {
         let mut batch = RawBatch {
             name_arena: Vec::new(),
             entries: Vec::new(),
+            created_ft: Vec::new(),
+            accessed_ft: Vec::new(),
             recycle_meta: Some(Vec::new()),
         };
         let specs = [
@@ -757,5 +879,58 @@ mod tests {
             snap.entry_full_path(1).to_string_lossy(),
             r"C:\$Recycle.Bin\S-1-5-21\R2.txt"
         );
+    }
+
+    #[test]
+    fn reparse_cloud_and_visibility_helpers() {
+        // Symlink (0xA000_000C) and mount point/junction (0xA000_0003) are name surrogates
+        assert!(is_name_surrogate_reparse(0xA000_000C));
+        assert!(is_name_surrogate_reparse(0xA000_0003));
+        // OneDrive cloud tags (0x9000_001A, 0x9000_101A) and 0 are NOT name surrogates
+        assert!(!is_name_surrogate_reparse(0x9000_001A));
+        assert!(!is_name_surrogate_reparse(0x9000_101A));
+        assert!(!is_name_surrogate_reparse(0));
+
+        assert!(is_cloud_placeholder(FILE_ATTR_OFFLINE));
+        assert!(is_cloud_placeholder(FILE_ATTR_RECALL_ON_OPEN));
+        assert!(is_cloud_placeholder(FILE_ATTR_RECALL_ON_DATA_ACCESS));
+        assert!(!is_cloud_placeholder(FILE_ATTR_PINNED));
+        assert!(is_cloud_pinned(FILE_ATTR_PINNED));
+        assert!(!is_cloud_pinned(FILE_ATTR_UNPINNED));
+
+        let rec_link = EntryRecord {
+            name_offset: 0,
+            name_len: 0,
+            ext_offset: u16::MAX,
+            attrs: FILE_ATTR_DIRECTORY | FILE_ATTR_REPARSE_POINT,
+            reparse_tag: 0xA000_0003,
+            size: 0,
+            modified_ft: 0,
+        };
+        assert!(rec_link.is_symlink_or_junction());
+
+        let rec_cloud_dir = EntryRecord {
+            reparse_tag: 0x9000_001A,
+            attrs: FILE_ATTR_DIRECTORY | FILE_ATTR_REPARSE_POINT | FILE_ATTR_PINNED,
+            ..rec_link
+        };
+        assert!(!rec_cloud_dir.is_symlink_or_junction());
+        assert!(rec_cloud_dir.is_cloud_pinned());
+        assert!(!rec_cloud_dir.is_cloud_placeholder());
+
+        // Visibility matrix
+        assert!(is_entry_visible(0x20, false, false));
+        assert!(!is_entry_visible(FILE_ATTR_HIDDEN, false, false));
+        assert!(is_entry_visible(FILE_ATTR_HIDDEN, true, false));
+        assert!(!is_entry_visible(
+            FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM,
+            true,
+            false
+        ));
+        assert!(is_entry_visible(
+            FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM,
+            false,
+            true
+        ));
     }
 }

@@ -6,16 +6,22 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RegCloseKey,
+    RegGetValueW, RegOpenKeyExW,
+};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
 use windows::core::PCWSTR;
 
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
@@ -85,7 +91,21 @@ pub struct Settings {
     pub compact_rows: bool,
     pub view_mode: FolderViewMode,
     pub show_hidden: bool,
+    #[serde(default)]
+    pub show_protected_system: bool,
+    #[serde(default)]
+    pub confirm_recycle_delete: bool,
+    #[serde(default)]
+    pub sync_tree_to_folder: bool,
+    #[serde(default)]
+    pub reopen_previous_tabs: bool,
+    #[serde(default)]
+    pub last_session_tabs: Vec<String>,
     pub col_widths_dip: [i32; 4],
+    #[serde(default)]
+    pub details_columns: Vec<String>,
+    #[serde(default)]
+    pub column_widths_dip: BTreeMap<String, i32>,
     pub default_sort: SortSpec,
     #[serde(default)]
     pub folder_sorts: BTreeMap<String, SortSpec>,
@@ -114,7 +134,14 @@ impl Default for Settings {
             compact_rows: false,
             view_mode: FolderViewMode::Detailed,
             show_hidden: false,
+            show_protected_system: false,
+            confirm_recycle_delete: false,
+            sync_tree_to_folder: false,
+            reopen_previous_tabs: false,
+            last_session_tabs: Vec::new(),
             col_widths_dip: [320, 190, 175, 110],
+            details_columns: Vec::new(),
+            column_widths_dip: BTreeMap::new(),
             default_sort: SortSpec {
                 column: SortColumn::Name,
                 direction: SortDirection::Ascending,
@@ -142,7 +169,12 @@ pub struct DirtyFields {
     pub compact_rows: bool,
     pub view_mode: bool,
     pub show_hidden: bool,
+    pub show_protected_system: bool,
+    pub confirm_recycle_delete: bool,
+    pub sync_tree_to_folder: bool,
+    pub session_tabs: bool,
     pub col_widths_dip: bool,
+    pub details_columns: bool,
     pub default_sort: bool,
     pub folder_sorts: bool,
     pub everything: bool,
@@ -161,7 +193,12 @@ impl DirtyFields {
             || self.compact_rows
             || self.view_mode
             || self.show_hidden
+            || self.show_protected_system
+            || self.confirm_recycle_delete
+            || self.sync_tree_to_folder
+            || self.session_tabs
             || self.col_widths_dip
+            || self.details_columns
             || self.default_sort
             || self.folder_sorts
             || self.everything
@@ -194,8 +231,23 @@ impl DirtyFields {
         if written.show_hidden {
             self.show_hidden = false;
         }
+        if written.show_protected_system {
+            self.show_protected_system = false;
+        }
+        if written.confirm_recycle_delete {
+            self.confirm_recycle_delete = false;
+        }
+        if written.sync_tree_to_folder {
+            self.sync_tree_to_folder = false;
+        }
+        if written.session_tabs {
+            self.session_tabs = false;
+        }
         if written.col_widths_dip {
             self.col_widths_dip = false;
+        }
+        if written.details_columns {
+            self.details_columns = false;
         }
         if written.default_sort {
             self.default_sort = false;
@@ -242,7 +294,44 @@ pub fn default_settings_path() -> Option<PathBuf> {
     }
 }
 
+pub fn read_explorer_show_hidden() -> bool {
+    let sub_w: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let val_w: Vec<u16> = "Hidden".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut data: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let mut kind = REG_VALUE_TYPE(REG_DWORD.0);
+        let res = RegGetValueW(
+            hkey,
+            None,
+            PCWSTR(val_w.as_ptr()),
+            RRF_RT_REG_DWORD,
+            Some(&mut kind),
+            Some(&mut data as *mut _ as *mut _),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(hkey);
+        res.is_ok() && data == 1
+    }
+}
+
 pub fn load_settings(override_path: Option<PathBuf>) -> LoadedSettings {
+    let is_default_store = override_path.is_none();
     let path = override_path
         .or_else(default_settings_path)
         .unwrap_or_else(|| PathBuf::from("settings.json"));
@@ -278,7 +367,11 @@ pub fn load_settings(override_path: Option<PathBuf>) -> LoadedSettings {
             Err(_) => Settings::default(),
         }
     } else {
-        Settings::default()
+        let mut s = Settings::default();
+        if is_default_store {
+            s.show_hidden = read_explorer_show_hidden();
+        }
+        s
     };
 
     LoadedSettings {
@@ -363,7 +456,11 @@ pub fn save_settings_merged(
             Err(e) => return Err(format!("Cannot read settings for merge: {e}")),
         }
     } else {
-        Settings::default()
+        let mut s = Settings::default();
+        if default_settings_path().as_deref() == Some(path) {
+            s.show_hidden = local.show_hidden;
+        }
+        s
     };
 
     base.version = 1;
@@ -389,8 +486,29 @@ pub fn save_settings_merged(
     if dirty.show_hidden {
         base.show_hidden = local.show_hidden;
     }
+    if dirty.show_protected_system {
+        base.show_protected_system = local.show_protected_system;
+    }
+    if dirty.confirm_recycle_delete {
+        base.confirm_recycle_delete = local.confirm_recycle_delete;
+    }
+    if dirty.sync_tree_to_folder {
+        base.sync_tree_to_folder = local.sync_tree_to_folder;
+    }
+    if dirty.session_tabs {
+        base.reopen_previous_tabs = local.reopen_previous_tabs;
+        if local.reopen_previous_tabs {
+            base.last_session_tabs = local.last_session_tabs.clone();
+        } else {
+            base.last_session_tabs.clear();
+        }
+    }
     if dirty.col_widths_dip {
         base.col_widths_dip = local.col_widths_dip;
+        base.column_widths_dip = local.column_widths_dip.clone();
+    }
+    if dirty.details_columns {
+        base.details_columns = local.details_columns.clone();
     }
     if dirty.default_sort {
         base.default_sort = local.default_sort;
@@ -448,6 +566,12 @@ pub fn save_settings_merged(
     Ok(())
 }
 
+impl Settings {
+    pub fn effective_details_columns(&self) -> Vec<String> {
+        crate::shell::columns::normalize_details_columns(&self.details_columns)
+    }
+}
+
 pub fn folder_sort_key(path: &WidePath) -> String {
     path.to_string_lossy().to_lowercase()
 }
@@ -481,7 +605,77 @@ pub fn clear_folder_sort(settings: &mut Settings, path: &WidePath) -> bool {
         .is_some()
 }
 
-/// Clamp restored window bounds to the nearest monitor work area.
+/// Center a dialog of exact `(width, height)` over `owner` (or the target monitor work area
+/// if `owner` is invalid or minimized) and clamp its position inside that monitor's work area
+/// without inflating smaller dialogs to main-window minimums.
+pub fn center_and_clamp_dialog(owner: HWND, width: i32, height: i32) -> RECT {
+    let w = width.max(1);
+    let h = height.max(1);
+    let owner_usable = !owner.0.is_null()
+        && unsafe { IsWindow(Some(owner)).as_bool() && !IsIconic(owner).as_bool() };
+
+    let mut owner_rect = RECT::default();
+    let have_owner_rect = owner_usable && unsafe { GetWindowRect(owner, &mut owner_rect).is_ok() };
+
+    let work = unsafe {
+        let mon = if have_owner_rect {
+            MonitorFromRect(&owner_rect, MONITOR_DEFAULTTONEAREST)
+        } else if !owner.0.is_null() && IsWindow(Some(owner)).as_bool() {
+            MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY)
+        };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        }
+    };
+
+    center_and_clamp_dialog_in_work_area(have_owner_rect.then_some(owner_rect), work, w, h)
+}
+
+pub fn center_and_clamp_dialog_in_work_area(
+    owner_rect: Option<RECT>,
+    work: RECT,
+    width: i32,
+    height: i32,
+) -> RECT {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let clamped_w = width.max(1).min(work_w);
+    let clamped_h = height.max(1).min(work_h);
+
+    let (raw_x, raw_y) = if let Some(orc) = owner_rect {
+        let cx = orc.left + ((orc.right - orc.left) - clamped_w) / 2;
+        let cy = orc.top + ((orc.bottom - orc.top) - clamped_h) / 2;
+        (cx, cy)
+    } else {
+        let cx = work.left + (work_w - clamped_w) / 2;
+        let cy = work.top + (work_h - clamped_h) / 2;
+        (cx, cy)
+    };
+
+    let x = raw_x.clamp(work.left, work.right - clamped_w);
+    let y = raw_y.clamp(work.top, work.bottom - clamped_h);
+    RECT {
+        left: x,
+        top: y,
+        right: x + clamped_w,
+        bottom: y + clamped_h,
+    }
+}
+
+/// Clamp restored main window bounds to the nearest monitor work area.
 pub fn clamp_rect_to_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
     let min_w = 480;
     let min_h = 306;
@@ -752,5 +946,55 @@ mod tests {
         assert_eq!(loaded.settings.pins, with_pin.pins);
         assert_eq!(loaded.settings.placement.x, 12);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn center_and_clamp_dialog_preserves_small_dimensions_and_centers_on_owner() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let owner = RECT {
+            left: 100,
+            top: 80,
+            right: 1100,
+            bottom: 680,
+        };
+        // Dialog smaller than 480x306 must NOT be inflated.
+        let rc = center_and_clamp_dialog_in_work_area(Some(owner), work, 470, 225);
+        assert_eq!(rc.right - rc.left, 470);
+        assert_eq!(rc.bottom - rc.top, 225);
+        assert_eq!(rc.left, 100 + (1000 - 470) / 2);
+        assert_eq!(rc.top, 80 + (600 - 225) / 2);
+
+        // Off-screen owner clamps dialog inside work area.
+        let off_owner = RECT {
+            left: 1700,
+            top: 900,
+            right: 2200,
+            bottom: 1200,
+        };
+        let clamped = center_and_clamp_dialog_in_work_area(Some(off_owner), work, 400, 200);
+        assert_eq!(clamped.right, 1920);
+        assert_eq!(clamped.bottom, 1040);
+
+        // Missing/minimized owner falls back to work-area center.
+        let centered = center_and_clamp_dialog_in_work_area(None, work, 400, 200);
+        assert_eq!(centered.left, (1920 - 400) / 2);
+        assert_eq!(centered.top, (1040 - 200) / 2);
+    }
+
+    #[test]
+    fn new_settings_fields_default_cleanly_on_legacy_json() {
+        let parsed: Settings =
+            serde_json::from_str(r#"{"version":1,"show_hidden":true}"#).expect("parse");
+        assert!(parsed.show_hidden);
+        assert!(!parsed.show_protected_system);
+        assert!(!parsed.confirm_recycle_delete);
+        assert!(!parsed.sync_tree_to_folder);
+        assert!(!parsed.reopen_previous_tabs);
+        assert!(parsed.last_session_tabs.is_empty());
     }
 }

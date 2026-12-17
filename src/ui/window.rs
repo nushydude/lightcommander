@@ -1,15 +1,20 @@
 use crate::fs::archive::{
-    ArchiveFormat, archive_stem, cleanup_archive_preview_temp, extract_archive_entry_to_temp,
-    is_archive_path, join_inner_path, unique_archive_destination, unique_extract_subfolder,
+    ArchiveError, ArchiveFormat, archive_stem, cleanup_archive_preview_temp,
+    extract_archive_entry_to_temp_with_password, is_archive_path, join_inner_path,
+    unique_archive_destination, unique_extract_subfolder,
 };
 use crate::fs::drives::{
-    DRIVE_SPACE_CACHE_TTL, DriveInfo, KnownFolderSeed, default_startup_downloads,
-    default_user_profile, drive_space_cache_expired, eject_allowed, invalidate_drive_space_cache,
-    merge_drive_lists, query_default_pinned_folders, same_drive_letter,
+    DRIVE_REMOTE, DRIVE_SPACE_CACHE_TTL, DriveInfo, KnownFolderSeed, default_startup_downloads,
+    default_user_profile, disconnect_network_drive, drive_space_cache_expired, eject_allowed,
+    invalidate_drive_space_cache, merge_drive_lists, query_default_pinned_folders,
+    same_drive_letter, set_drive_volume_label,
 };
 use crate::fs::enum_dir::ReadEvent;
 use crate::fs::fake_provider::FakeMode;
-use crate::fs::recycle_bin::{open_recycle_bin_in_explorer, query_recycle_bin_info};
+use crate::fs::recycle_bin::{
+    open_recycle_bin_in_explorer, open_recycle_bin_properties, open_recycle_item_properties_sta,
+    try_open_recycle_item_properties_direct,
+};
 use crate::fs::thumbs::{
     THUMB_EDGE, THUMB_SLOT_CAP, is_cloud_or_offline_attrs, shell_thumbnail_candidate,
 };
@@ -20,67 +25,96 @@ use crate::jobs::{
 use crate::metrics::{MetricsSink, qpc_now};
 use crate::model::commands::{
     Command, CommandEligibility, capture_all_recycle_items, capture_eligible_selection,
-    capture_recycle_selection, capture_selection,
+    capture_recycle_selection, capture_selection, capture_this_pc_selection,
 };
-use crate::model::entry::{DirSnapshot, EntryKey, StorageLimits};
+use crate::model::entry::{
+    DirSnapshot, EntryKey, RecycleItemMeta, StorageLimits, is_entry_visible,
+};
 use crate::model::filter::{
     CompiledQuery, build_projection, build_projection_query, build_projection_range_query,
     filter_sorted_indices_query,
 };
 use crate::model::location::{Location, WidePath, eq_ignore_ascii_case_u16, parse_address_input};
 use crate::model::picker::{PickerCandidate, PickerSourceKind, build_candidates, filter_and_rank};
-use crate::model::sort::{SortColumn, SortDirection, SortSpec, sort_indices};
+use crate::model::sort::{
+    SortColumn, SortDirection, SortSpec, default_direction_for_column, sort_indices,
+};
 use crate::model::tab::{
     ClosedTabRecord, CommittedView, FocusRegion, InPlaceRefreshState, InactiveViewCache,
     MAX_CLOSED_TABS, MAX_HISTORY_SELECTION_KEYS, NavError, PendingNav, SearchBackend, TabState,
 };
+use crate::model::undo::{UndoOp, UndoStack};
 use crate::settings::{
-    DirtyFields, EverythingMode, FolderViewMode, PinEntry, Settings, clamp_rect_to_monitor,
-    clear_folder_sort, get_folder_sort, load_settings, save_settings_merged, set_folder_sort,
+    DirtyFields, EverythingMode, FolderViewMode, PinEntry, Settings, center_and_clamp_dialog,
+    clamp_rect_to_monitor, clear_folder_sort, get_folder_sort, load_settings, save_settings_merged,
+    set_folder_sort,
 };
 use crate::shell::clipboard::{
-    has_clipboard_files, notify_ole_paste_succeeded, read_clipboard_files,
-    validate_transfer_targets, write_clipboard_files,
+    copy_unicode_text_to_clipboard as clipboard_copy_unicode_text, has_clipboard_files,
+    notify_ole_paste_succeeded, read_clipboard_files, validate_transfer_targets,
+    write_clipboard_files,
+};
+use crate::shell::columns::{
+    BuiltinColumn, COL_ATTRIBUTES, COL_DATE_ACCESSED, COL_DATE_CREATED, COL_DATE_MODIFIED,
+    COL_EXTENSION, COL_FOLDER, COL_NAME, COL_SIZE, COL_TYPE, ColumnDescriptor,
+    builtin_column_descriptors, enumerate_os_column_descriptors, normalize_details_columns,
+    reorder_details_columns, resolve_descriptor_by_canonical,
 };
 use crate::shell::companions::{
-    CompanionApp, file_ext_lower, is_lightframe_image_ext, is_lightpad_text_ext, launch_companion,
+    CompanionApp, file_ext_lower, is_drive_root, is_lightframe_folder_allowed,
+    is_lightframe_image_ext, is_lightpad_candidate_path, is_lightpad_text_ext, launch_companion,
     resolve_companion_exe,
 };
 use crate::shell::default_explorer::{
     MAIN_WND_CLASS_NAME, PROP_IS_BENCH_OR_TEST, decode_external_open_copydata,
     decode_unpin_copydata, inspect_default_explorer_status,
 };
-use crate::shell::dnd::{LcDropTarget, start_shell_drag};
-use crate::shell::everything::{launch_everything_for_dir, resolve_everything_exe};
+use crate::shell::dnd::{
+    DropAction, DropPayload, LcDropTarget, SimpleDropTarget, execute_link_drop, start_shell_drag,
+};
+use crate::shell::everything::{launch_everything_for_dir_with_query, resolve_everything_exe};
 use crate::shell::file_ops::{
     FileIdentity, capture_file_identity, check_recycle_safety, compute_relative_path,
-    create_new_folder, extension_changed, open_terminal_at, open_with_dialog, rename_item_safe,
-    rename_stem_selection, show_in_file_explorer, suggest_unique_folder_name, validate_entry_name,
+    create_new_folder, create_new_text_file, create_shortcut_lnk, extension_changed,
+    open_multi_shell_properties, open_shell_context_menu, open_shell_properties, open_terminal_at,
+    open_with_dialog, rename_item_safe, rename_stem_selection, resolve_shortcut_target_dir,
+    run_as_administrator, show_in_file_explorer, suggest_unique_folder_name, validate_entry_name,
 };
 use crate::shell::ops_sta::{
-    ConflictPrompt, ItemStatus, OpsStaHost, TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE,
-    WriteVerb, should_acknowledge_ole_move,
+    ConflictPrompt, ElevatedVerb, ItemStatus, LockedFilePrompt, LockedFileResolution, OpsStaHost,
+    TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb,
+    execute_elevated_file_op, should_acknowledge_ole_move,
 };
 use crate::ui::chrome::{
-    ChromeLayout, ChromeTarget, filter_cue_for_location, middle_click_folder_location,
+    ChromeLayout, ChromeTarget, StatusBarContext, filter_cue_for_location,
+    middle_click_folder_location,
 };
+use crate::ui::columns_dialog::show_choose_details_dialog;
 use crate::ui::default_explorer_dialog::show_default_explorer_dialog;
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{
-    IDC_LISTVIEW, ListViewController, SelectionSyncPlan, apply_column_widths, apply_sort_header,
-    apply_virtual_count_and_selection, build_selection_only_plan, build_selection_sync_plan,
-    format_total_size_human, thumb_cache_key,
+    ActiveColumn, ActiveColumnKind, IDC_LISTVIEW, ListViewController, SelectionSyncPlan,
+    apply_column_widths, apply_sort_header, apply_virtual_count_and_selection,
+    build_selection_only_plan, build_selection_sync_plan, format_total_size_human, thumb_cache_key,
+};
+use crate::ui::message_dialog::{
+    MessageButtons, MessageDialogOptions, MessageIcon, MessageResult, show_message_dialog_palette,
+};
+use crate::ui::multi_rename_dialog::{
+    MultiRenameItem, plan_safe_rename_steps, show_multi_rename_dialog,
 };
 use crate::ui::picker_dialog::{PickerDialogMode, PickerDisplayItem, show_folder_picker};
 use crate::ui::popup_menu::{
-    AppIconCache, AppIconSlot, MenuTone, PopupMenuEntry, PopupMenuItem, show_popup_menu,
+    AppIconCache, AppIconSlot, MenuTone, PopupMenuEntry, PopupMenuItem, PopupSubmenu,
+    show_popup_menu,
 };
 use crate::ui::properties_dialog::{PropertiesDialogAction, show_properties_dialog};
 use crate::ui::quicklook::{
     QuickLookWindow, WM_APP_QUICKLOOK_CLOSE, WM_APP_QUICKLOOK_OPEN, WM_APP_QUICKLOOK_STEP,
 };
 use crate::ui::theme::{
-    Palette, ThemeKind, ThemeResources, apply_immersive_dark_titlebar, load_app_icon,
+    Palette, ThemeKind, ThemeResources, apply_control_theme, apply_immersive_dark_titlebar,
+    load_app_icon,
 };
 use crate::ui::this_pc_view::{
     THIS_PC_ACT_ACTIVATE, THIS_PC_ACT_CLEAR_SELECT, THIS_PC_ACT_CONTEXT_SELECT, THIS_PC_ACT_EJECT,
@@ -101,10 +135,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetTextMetricsW,
-    HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
-    SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, UpdateWindow,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetDC, GetTextMetricsW, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MonitorFromRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject, SetBkMode,
+    SetTextColor, TEXTMETRICW, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
@@ -117,43 +152,45 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{DROPEFFECT_MOVE, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Controls::{
-    LVHITTESTINFO, LVHT_ONITEMLABEL, LVIR_LABEL, LVM_ENSUREVISIBLE, LVM_GETHEADER,
-    LVM_GETSUBITEMRECT, LVM_HITTEST, LVM_SUBITEMHITTEST, LVN_BEGINDRAG, LVN_COLUMNCLICK,
-    LVN_ENDSCROLL, LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ODCACHEHINT,
-    LVN_ODFINDITEMW, LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_RCLICK, NMHDR, NMITEMACTIVATE,
-    NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVODSTATECHANGE,
-    NMTREEVIEWW, NMTVCUSTOMDRAW, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW,
-    TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW, TTTOOLINFOW, TVC_BYMOUSE, TVHITTESTINFO,
-    TVHT_ONITEMBUTTON, TVM_HITTEST, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
+    HDI_ORDER, HDN_BEGINDRAG, HDN_ENDDRAG, HDN_ENDTRACKW, LVHITTESTINFO, LVHT_ONITEMLABEL,
+    LVIR_LABEL, LVIS_FOCUSED, LVIS_SELECTED, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMSTATE,
+    LVM_GETSELECTEDCOUNT, LVM_GETSUBITEMRECT, LVM_HITTEST, LVM_SUBITEMHITTEST, LVN_BEGINDRAG,
+    LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED,
+    LVN_ODCACHEHINT, LVN_ODFINDITEMW, LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_RCLICK,
+    NMHDR, NMHEADERW, NMITEMACTIVATE, NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW,
+    NMLVFINDITEMW, NMLVODSTATECHANGE, NMTREEVIEWW, NMTVCUSTOMDRAW, TOOLTIPS_CLASSW, TTF_SUBCLASS,
+    TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW, TTTOOLINFOW, TVC_BYMOUSE,
+    TVHITTESTINFO, TVHT_ONITEMBUTTON, TVM_HITTEST, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
+    TVN_SELCHANGEDW,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2,
-    VK_F3, VK_F5, VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_2, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-    SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, ShellExecuteExW,
+    SEE_MASK_FLAG_NO_UI, SHACF_FILESYS_DIRS, SHAutoComplete, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
+    ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
     DefWindowProcW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessagePos,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEWE, IDOK, IDYES, IsIconic, IsWindow,
-    IsZoomed, KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RemovePropW, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXDRAG, SM_CYBORDER,
-    SM_CYDRAG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-    WS_TABSTOP, WS_VISIBLE,
+    GetWindowTextW, HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEWE, IsIconic, IsWindow, IsZoomed,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW,
+    SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXDRAG, SM_CYBORDER, SM_CYDRAG, SW_HIDE, SW_MAXIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW,
+    WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -189,6 +226,38 @@ const IDT_DEFER_INIT: usize = 5;
 const IDT_TRANSFER_SHOW: usize = 6;
 const IDT_CLICK_RENAME: usize = 7;
 const IDT_DRIVE_SPACE_REFRESH: usize = 8;
+const IDT_DRAG_TAB_HOVER: usize = 9;
+const DRAG_TAB_HOVER_MS: u32 = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragTabHoverAction {
+    Keep,
+    Start(u64),
+    Cancel,
+}
+
+fn resolve_drag_tab_hover_transition(
+    current_pending: Option<u64>,
+    hovered_tab: Option<(usize, u64)>,
+    active_tab_idx: usize,
+) -> DragTabHoverAction {
+    match hovered_tab {
+        Some((idx, tab_id)) if idx != active_tab_idx => {
+            if current_pending == Some(tab_id) {
+                DragTabHoverAction::Keep
+            } else {
+                DragTabHoverAction::Start(tab_id)
+            }
+        }
+        _ => {
+            if current_pending.is_some() {
+                DragTabHoverAction::Cancel
+            } else {
+                DragTabHoverAction::Keep
+            }
+        }
+    }
+}
 
 const IDM_BASE_ELIDED: u32 = 10_000;
 const IDM_BASE_TAB: u32 = 11_000;
@@ -201,6 +270,14 @@ const IDM_SORT_DESC: u32 = 12_006;
 const IDM_SORT_REMEMBER: u32 = 12_007;
 const IDM_SORT_RESET: u32 = 12_008;
 const IDM_SORT_FOLDER: u32 = 12_009;
+const IDM_SORT_CREATED: u32 = 12_010;
+const IDM_SORT_ACCESSED: u32 = 12_011;
+const IDM_SORT_ATTRS: u32 = 12_012;
+const IDM_SORT_EXT: u32 = 12_013;
+const IDM_COL_SIZE_ONE: u32 = 12_501;
+const IDM_COL_SIZE_ALL: u32 = 12_502;
+const IDM_COL_MORE: u32 = 12_503;
+const IDM_COL_TOGGLE_BASE: u32 = 12_600;
 const IDM_VIEW_NAVPANE: u32 = 12_101;
 const IDM_VIEW_HIDDEN: u32 = 12_102;
 const IDM_VIEW_COMPACT: u32 = 12_103;
@@ -281,6 +358,40 @@ const IDM_CMD_COMPRESS_7Z: u32 = 12_327;
 const IDM_CMD_EXTRACT_HERE: u32 = 12_328;
 const IDM_CMD_EXTRACT_SUBFOLDER: u32 = 12_329;
 const IDM_CMD_EXTRACT_TO: u32 = 12_330;
+const IDM_CMD_WIN_PROPS: u32 = 12_331;
+const IDM_CMD_SHELL_MORE: u32 = 12_332;
+const IDM_CMD_RUN_AS_ADMIN: u32 = 12_333;
+const IDM_CMD_NEW_TEXT_FILE: u32 = 12_334;
+const IDM_CMD_CREATE_SHORTCUT: u32 = 12_335;
+const IDM_CMD_PASTE_INTO: u32 = 12_336;
+const IDM_CMD_PASTE_SHORTCUT: u32 = 12_337;
+const IDM_CMD_DISCONNECT_DRIVE: u32 = 12_338;
+const IDM_CMD_COPY_NAMES: u32 = 12_339;
+const IDM_CMD_QUICK_DUPLICATE: u32 = 12_340;
+const IDM_CMD_UNDO: u32 = 12_341;
+const IDM_CMD_REDO: u32 = 12_342;
+const IDM_VIEW_PROTECTED_OS: u32 = 12_343;
+const IDM_VIEW_SYNC_TREE: u32 = 12_344;
+const IDM_VIEW_CONFIRM_RECYCLE: u32 = 12_345;
+const IDM_VIEW_REOPEN_TABS: u32 = 12_346;
+const IDM_CMD_FOLDER_SIZES: u32 = 12_347;
+const IDM_CMD_INVERT_SEL: u32 = 12_348;
+const IDM_CMD_SELECT_PATTERN: u32 = 12_349;
+const IDM_CMD_MULTI_RENAME: u32 = 12_350;
+const IDM_CMD_RECYCLE_BIN_PROPS: u32 = 12_351;
+const IDM_TAB_DUPLICATE: u32 = 12_401;
+const IDM_TAB_CLOSE: u32 = 12_402;
+const IDM_TAB_CLOSE_OTHERS: u32 = 12_403;
+const IDM_TAB_CLOSE_RIGHT: u32 = 12_404;
+const IDM_TAB_REOPEN: u32 = 12_405;
+const IDM_TAB_COPY_PATH: u32 = 12_406;
+const IDM_BREAD_OPEN_TAB: u32 = 12_410;
+const IDM_BREAD_COPY_PATH: u32 = 12_411;
+const IDM_BREAD_OPEN_TERMINAL: u32 = 12_412;
+const IDM_DRAG_COPY: u32 = 12_420;
+const IDM_DRAG_MOVE: u32 = 12_421;
+const IDM_DRAG_LINK: u32 = 12_422;
+const IDM_BASE_BREAD_CHILD: u32 = 13_000;
 
 const EVENT_OBJECT_NAMECHANGE_ID: u32 = 0x800C;
 const OBJID_CLIENT_ID: i32 = -4;
@@ -311,6 +422,9 @@ enum InlineEditMode {
     NewFolder {
         dir: WidePath,
     },
+    RenameVolume {
+        root: WidePath,
+    },
     Rename {
         dir: WidePath,
         old_name_u16: Vec<u16>,
@@ -318,6 +432,7 @@ enum InlineEditMode {
         expected_id: Option<FileIdentity>,
         ordered_keys: Vec<EntryKey>,
         current_pos: usize,
+        sel_cycle: u8,
     },
 }
 
@@ -401,6 +516,21 @@ enum PopupKind {
     LightFrameConfig,
     TreePin(usize),
     TreeNode(Location),
+    TabContext(usize),
+    BreadcrumbContext(Location),
+    BreadcrumbChildren(Vec<Location>),
+    ColumnHeader {
+        clicked_col: Option<usize>,
+        quick_cols: Vec<String>,
+    },
+    RightDrag(DropPayload),
+}
+
+#[derive(Clone)]
+struct PendingOpMeta {
+    sources: Vec<WidePath>,
+    dest: Option<WidePath>,
+    suppress_undo: bool,
 }
 
 #[derive(Clone, Default)]
@@ -414,7 +544,7 @@ struct PendingLvSync {
 
 #[derive(Clone)]
 struct PendingChildLayout {
-    col_widths: [i32; 5],
+    col_widths: Vec<i32>,
     lv_rect: RECT,
     tree_rect: Option<RECT>,
     addr_rect: Option<RECT>,
@@ -444,6 +574,8 @@ struct PendingWinSync {
     repaint_tv: bool,
     repaint_filter: bool,
     force_update_window: bool,
+    close_quicklook: Option<QuickLookWindow>,
+    close_transfer_win: Option<TransferProgressWindow>,
 }
 
 impl PendingWinSync {
@@ -465,6 +597,8 @@ impl PendingWinSync {
             && !self.repaint_tv
             && !self.repaint_filter
             && !self.force_update_window
+            && self.close_quicklook.is_none()
+            && self.close_transfer_win.is_none()
     }
 }
 
@@ -485,9 +619,22 @@ enum DeferredUiAction {
         title: String,
         msg: String,
     },
+    MessageInfoCopyable {
+        title: String,
+        msg: String,
+        copy_text: String,
+    },
     MessageError {
         title: String,
         msg: String,
+    },
+    OperationSummary {
+        title: String,
+        heading: String,
+        body: String,
+        details: Option<String>,
+        icon: MessageIcon,
+        copy_text: Option<String>,
     },
     ConfirmRecycle {
         sources: Vec<WidePath>,
@@ -505,12 +652,52 @@ enum DeferredUiAction {
         expected_id: Option<FileIdentity>,
     },
     ConfirmCloseWhileBusy,
+    OpenQuickLook {
+        target: WidePath,
+        is_dir: bool,
+        label: &'static str,
+    },
+    ShowChooseDetails,
+    ReorderDetailsColumns(Vec<String>),
     StartDrag(Vec<WidePath>),
     PickEverythingExe,
     PickCompanionExe(CompanionApp),
     ShowProperties(WidePath),
+    ShowPropertiesMulti(Vec<WidePath>),
+    ShowDriveProperties(WidePath),
+    ShowRecycleItemProperties(RecycleItemMeta),
+    ShowRecycleBinProperties,
+    OpenShellMoreOptions {
+        paths: Vec<WidePath>,
+        pt: POINT,
+    },
+    RunAsAdmin(WidePath),
+    DisconnectDrive(WidePath),
     ConfirmUpdate(UpdateInfo),
     ResolveTransferConflict(Arc<TransferControl>, ConflictPrompt),
+    ResolveLockedFile(Arc<TransferControl>, LockedFilePrompt),
+    ConfirmElevatedRetry {
+        verb: ElevatedVerb,
+        sources: Vec<WidePath>,
+        dest: Option<WidePath>,
+        detail: String,
+    },
+    MultiRename {
+        dir: WidePath,
+        items: Vec<MultiRenameItem>,
+        existing_names: Vec<String>,
+    },
+    SelectByPattern,
+    ArchivePasswordPrompt {
+        archive: WidePath,
+        inner_path: String,
+        wrong_prev: bool,
+    },
+    ArchiveExtractPasswordPrompt {
+        sources: Vec<WidePath>,
+        destination: WidePath,
+        wrong_prev: bool,
+    },
     ShowFolderPicker {
         mode: PickerDialogMode,
         captured: Option<CapturedTransferSources>,
@@ -528,8 +715,7 @@ enum DeferredUiAction {
         sources: Vec<WidePath>,
     },
     ConfirmEmptyRecycleBin {
-        item_count: u64,
-        total_bytes: u64,
+        summary: Option<(u64, u64)>,
     },
     OpenRecycleBinInExplorer,
     PickExtractFolder {
@@ -581,6 +767,7 @@ struct WindowInner {
     status_action_label: Option<String>,
     scroll_top_visible: bool,
     tab_drag: Option<TabDragState>,
+    drag_hover_tab_id: Option<u64>,
     next_probe_gen: u64,
     pending_probes: HashMap<u64, u64>,
     icon_cache: IconCache,
@@ -593,7 +780,14 @@ struct WindowInner {
     self_clipboard_write: bool,
     clipboard_listener_registered: bool,
     drop_registered: bool,
+    tree_drop_registered: bool,
+    this_pc_drop_registered: bool,
+    main_drop_registered: bool,
     defer_init_done: bool,
+    undo_stack: UndoStack,
+    folder_sizes: HashMap<u64, HashMap<EntryKey, u64>>,
+    archive_passwords: HashMap<String, String>,
+    pending_op_meta: HashMap<u64, PendingOpMeta>,
     watcher: Option<DirWatcher>,
     watched_dir: Option<WidePath>,
     limits: StorageLimits,
@@ -634,6 +828,9 @@ struct WindowInner {
     eject_busy: bool,
     thumb_pending: HashSet<String>,
     thumb_failed: HashSet<String>,
+    column_catalog: Vec<ColumnDescriptor>,
+    column_catalog_loaded: bool,
+    shell_prop_pending: HashSet<String>,
 }
 
 pub struct AppWindow {
@@ -685,7 +882,27 @@ impl AppWindow {
             .map_err(|e| format!("CreateWindowExW failed: {e}"))?
         };
 
-        let dpi = DpiMetrics::for_hwnd(hwnd, settings.compact_rows, false);
+        let startup_dpi_val = if settings.placement.x != i32::MIN && opts.size_override.is_none() {
+            let probe = RECT {
+                left: settings.placement.x,
+                top: settings.placement.y,
+                right: settings.placement.x + settings.placement.width.max(480),
+                bottom: settings.placement.y + settings.placement.height.max(306),
+            };
+            unsafe {
+                let hmon = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+                let mut dx = 96u32;
+                let mut dy = 96u32;
+                if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+                    dx
+                } else {
+                    DpiMetrics::for_hwnd(hwnd, settings.compact_rows, false).dpi
+                }
+            }
+        } else {
+            DpiMetrics::for_hwnd(hwnd, settings.compact_rows, false).dpi
+        };
+        let dpi = DpiMetrics::from_dpi(startup_dpi_val, settings.compact_rows, false);
         let (win_w, win_h, has_pos, pos_x, pos_y) = if let Some((sw, sh)) = opts.size_override {
             (dpi.scale(sw), dpi.scale(sh), false, 0, 0)
         } else if settings.placement.x != i32::MIN {
@@ -719,7 +936,31 @@ impl AppWindow {
         let theme = ThemeResources::new(palette, dpi.dpi);
 
         let jobs = JobRuntime::start(hwnd, opts.metrics.clone());
-        let initial_loc = resolve_startup_location(opts.initial_location);
+        let is_bench_or_test_session = !opts.bench_actions.is_empty()
+            || opts.bench_exit_after_settled_ms.is_some()
+            || opts.metrics.is_some()
+            || opts.settings_override.is_some()
+            || opts.fake_mode.is_some();
+        let restored_tabs: Vec<Location> = if opts.initial_location.is_none()
+            && !is_bench_or_test_session
+            && settings.reopen_previous_tabs
+            && !settings.last_session_tabs.is_empty()
+        {
+            settings
+                .last_session_tabs
+                .iter()
+                .filter_map(|raw| parse_address_input(raw, None).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (initial_loc, extra_startup_tabs) = if !restored_tabs.is_empty() {
+            let mut it = restored_tabs.into_iter();
+            let first = it.next().unwrap();
+            (first, it.collect::<Vec<_>>())
+        } else {
+            (resolve_startup_location(opts.initial_location), Vec::new())
+        };
         let fake_target = if opts.fake_mode.is_some() {
             Some(initial_loc.clone())
         } else {
@@ -737,7 +978,8 @@ impl AppWindow {
         listview.apply_theme(&theme);
         let this_pc_view = ThisPcView::create(hwnd, hinst, theme.palette, dpi.dpi);
         show_hwnd(this_pc_view.hwnd, false);
-        let mut treeview = TreeViewController::create(hwnd, hinst, dpi.row_h);
+        let mut treeview = TreeViewController::create(hwnd, hinst, dpi.row_h, dpi.dpi);
+        treeview.set_visibility(settings.show_hidden, settings.show_protected_system);
         treeview.apply_theme(&theme, dpi.row_h);
         if !settings.pins.is_empty() {
             treeview.set_pins(&settings.pins);
@@ -750,6 +992,22 @@ impl AppWindow {
         let btn_overlay_secondary = create_btn(hwnd, hinst, IDC_BTN_OVERLAY_SECONDARY, "Retry");
         let tooltip = create_tooltip(hwnd, hinst);
 
+        unsafe {
+            let _ = SHAutoComplete(edit_address, SHACF_FILESYS_DIRS);
+        }
+        let use_dark_ctrls = theme.palette.kind == ThemeKind::Dark;
+        let is_hc = theme.palette.kind == ThemeKind::HighContrast;
+        for h in [
+            edit_address,
+            edit_filter,
+            edit_inline,
+            btn_overlay_primary,
+            btn_overlay_secondary,
+        ] {
+            if !is_hc {
+                apply_control_theme(h, use_dark_ctrls);
+            }
+        }
         for h in [
             edit_address,
             edit_filter,
@@ -772,11 +1030,6 @@ impl AppWindow {
         // Kick off navigation & background discovery immediately
         settings.nav_pane_width_dip = settings.nav_pane_width_dip.clamp(150, 460);
 
-        let is_bench_or_test_session = !opts.bench_actions.is_empty()
-            || opts.bench_exit_after_settled_ms.is_some()
-            || opts.metrics.is_some()
-            || opts.settings_override.is_some()
-            || opts.fake_mode.is_some();
         if is_bench_or_test_session {
             let prop_w: Vec<u16> = format!("{PROP_IS_BENCH_OR_TEST}\0")
                 .encode_utf16()
@@ -835,6 +1088,7 @@ impl AppWindow {
             status_action_label: None,
             scroll_top_visible: false,
             tab_drag: None,
+            drag_hover_tab_id: None,
             next_probe_gen: 0,
             pending_probes: HashMap::new(),
             icon_cache: IconCache::new(),
@@ -847,7 +1101,14 @@ impl AppWindow {
             self_clipboard_write: false,
             clipboard_listener_registered: false,
             drop_registered: false,
+            tree_drop_registered: false,
+            this_pc_drop_registered: false,
+            main_drop_registered: false,
             defer_init_done: false,
+            undo_stack: UndoStack::new(),
+            folder_sizes: HashMap::new(),
+            archive_passwords: HashMap::new(),
+            pending_op_meta: HashMap::new(),
             watcher: None,
             watched_dir: None,
             limits: opts.limits,
@@ -888,6 +1149,9 @@ impl AppWindow {
             eject_busy: false,
             thumb_pending: HashSet::new(),
             thumb_failed: HashSet::new(),
+            column_catalog: builtin_column_descriptors(),
+            column_catalog_loaded: false,
+            shell_prop_pending: HashSet::new(),
         }));
 
         let raw_ptr = Rc::into_raw(Rc::clone(&state)) as isize;
@@ -898,7 +1162,11 @@ impl AppWindow {
         {
             let mut inner = state.borrow_mut();
             inner.layout_children();
+            inner.request_missing_tree_icons();
             inner.start_navigation(0, initial_loc, opts.select_entry, None);
+            for extra_loc in extra_startup_tabs {
+                inner.open_tab(extra_loc, false);
+            }
             if !inner.bench_actions.is_empty() {
                 unsafe {
                     SetTimer(Some(hwnd), IDT_BENCH_STEP, 50, None);
@@ -997,6 +1265,26 @@ impl AppWindow {
             self.dispatch_command(Command::DuplicateTab);
             return true;
         }
+        if ctrl && !shift && !alt && vk == b'D' as u16 && !is_edit {
+            self.dispatch_command(Command::QuickDuplicate);
+            return true;
+        }
+        if ctrl && !shift && !alt && vk == b'H' as u16 && !is_edit {
+            self.dispatch_command(Command::ToggleHidden);
+            return true;
+        }
+        if ctrl && !shift && !alt && vk == b'Z' as u16 && !is_edit {
+            self.dispatch_command(Command::Undo);
+            return true;
+        }
+        if ctrl && !shift && !alt && vk == b'Y' as u16 && !is_edit {
+            self.dispatch_command(Command::Redo);
+            return true;
+        }
+        if ctrl && shift && !alt && vk == b'I' as u16 && !is_edit {
+            self.dispatch_command(Command::InvertSelection);
+            return true;
+        }
         if ctrl && !shift && !alt && vk == b'N' as u16 {
             self.dispatch_command(Command::NewWindow);
             return true;
@@ -1005,27 +1293,46 @@ impl AppWindow {
             self.dispatch_command(Command::CloseTab);
             return true;
         }
-        if ctrl && vk == VK_TAB.0 {
-            self.dispatch_command(if shift {
+        if ctrl && (vk == VK_TAB.0 || vk == VK_PRIOR.0 || vk == VK_NEXT.0) {
+            let prev = if vk == VK_PRIOR.0 {
+                true
+            } else if vk == VK_NEXT.0 {
+                false
+            } else {
+                shift
+            };
+            self.dispatch_command(if prev {
                 Command::PrevTab
             } else {
                 Command::NextTab
             });
             return true;
         }
-        if ctrl && (b'1' as u16..=b'8' as u16).contains(&vk) {
+        if ctrl && shift && !alt && (b'1' as u16..=b'4' as u16).contains(&vk) && !is_edit {
+            let mode = match vk - b'1' as u16 {
+                0 => FolderViewMode::Detailed,
+                1 => FolderViewMode::List,
+                2 => FolderViewMode::SmallIcons,
+                _ => FolderViewMode::Thumbnails,
+            };
+            self.dispatch_command(Command::SetFolderView(mode));
+            return true;
+        }
+        if ctrl && !shift && !alt && (b'1' as u16..=b'8' as u16).contains(&vk) {
             self.dispatch_command(Command::SelectTabIndex((vk - b'1' as u16) as usize));
             return true;
         }
-        if ctrl && vk == b'9' as u16 {
+        if ctrl && !shift && !alt && vk == b'9' as u16 {
             self.dispatch_command(Command::SelectLastTab);
             return true;
         }
-        if (ctrl && vk == b'L' as u16) || (alt && vk == b'D' as u16) {
+        if (ctrl && !shift && !alt && vk == b'L' as u16)
+            || (alt && !ctrl && !shift && vk == b'D' as u16)
+        {
             self.dispatch_command(Command::FocusAddress);
             return true;
         }
-        if (ctrl && vk == b'F' as u16) || vk == VK_F3.0 {
+        if (ctrl && !shift && !alt && (vk == b'F' as u16 || vk == b'E' as u16)) || vk == VK_F3.0 {
             self.dispatch_command(Command::FocusFilter);
             return true;
         }
@@ -1065,17 +1372,26 @@ impl AppWindow {
             self.dispatch_command(Command::Up);
             return true;
         }
-        if alt && vk == VK_RETURN.0 && !is_edit {
+        if alt && shift && !ctrl && vk == VK_RETURN.0 && !is_edit {
+            self.dispatch_command(Command::ComputeFolderSizes);
+            return true;
+        }
+        if alt && !shift && !ctrl && vk == VK_RETURN.0 && !is_edit {
             self.dispatch_command(Command::Properties);
             return true;
         }
-        if shift && vk == VK_F10.0 && !is_edit {
+        if ((shift && vk == VK_F10.0) || (!ctrl && !alt && !shift && vk == VK_APPS.0)) && !is_edit {
             self.show_context_menu_for_focus(focus);
             return true;
         }
 
         // Inside text edits: edit owns Delete, Ctrl+A/C/X/V/Z, etc.
         if is_edit {
+            if vk == VK_F2.0 && !ctrl && !alt && !shift && focus == self.state.borrow().edit_inline
+            {
+                self.cycle_inline_rename_selection();
+                return true;
+            }
             if alt && vk == VK_DOWN.0 && focus == self.state.borrow().edit_filter {
                 self.dispatch_command(Command::OpenFilterMenu);
                 return true;
@@ -1167,6 +1483,20 @@ impl AppWindow {
                 self.dispatch_command(Command::ClearFilter);
                 return true;
             }
+            let cleared_cut = {
+                let mut inner = self.state.borrow_mut();
+                if !inner.cut_paths.is_empty() {
+                    inner.cut_paths.clear();
+                    inner.pending_sync.repaint_lv = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared_cut {
+                flush_win_sync(&self.state);
+                return true;
+            }
         }
 
         // File-level shortcuts when ListView or ThisPcView has focus
@@ -1175,6 +1505,14 @@ impl AppWindow {
             (s.listview.hwnd, s.this_pc_view.hwnd)
         };
         if focus == lv_hwnd || focus == this_pc_hwnd {
+            if focus == lv_hwnd && !ctrl && !alt && !shift && vk == VK_OEM_2.0 {
+                self.dispatch_command(Command::FocusFilter);
+                return true;
+            }
+            if focus == lv_hwnd && !ctrl && !alt && !shift && vk == VK_ADD.0 {
+                self.dispatch_command(Command::SelectByPattern);
+                return true;
+            }
             if vk == VK_SPACE.0 && !ctrl && !alt && !shift {
                 if focus == lv_hwnd {
                     self.dispatch_command(Command::ToggleQuickLook);
@@ -1378,24 +1716,105 @@ impl AppWindow {
         flush_win_sync(&self.state);
     }
 
+    fn cycle_inline_rename_selection(&self) {
+        let mut inner = self.state.borrow_mut();
+        let edit_hwnd = inner.edit_inline;
+        let current_text = get_window_text_string(edit_hwnd);
+        let Some(InlineEditMode::Rename {
+            is_dir,
+            ref mut sel_cycle,
+            ..
+        }) = inner.inline_mode
+        else {
+            return;
+        };
+        let full_len = current_text.encode_utf16().count();
+        let (stem_start, stem_end) = rename_stem_selection(&current_text, is_dir);
+        let has_ext = !is_dir && stem_end < full_len;
+        *sel_cycle = (*sel_cycle + 1) % if has_ext { 3 } else { 2 };
+        let (start, end) = match *sel_cycle {
+            0 => (stem_start, stem_end),
+            1 => (0, full_len),
+            _ => ((stem_end + 1).min(full_len), full_len),
+        };
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                EM_SETSEL_MSG,
+                Some(WPARAM(start)),
+                Some(LPARAM(end as isize)),
+            );
+        }
+    }
+
     fn show_context_menu_for_focus(&self, focus: HWND) {
         let (tv_hwnd, lv_hwnd, this_pc_hwnd) = {
             let s = self.state.borrow();
             (s.treeview.hwnd, s.listview.hwnd, s.this_pc_view.hwnd)
         };
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
         if focus == tv_hwnd {
+            let focused_info = self.state.borrow().treeview.focused_item_screen_rect();
+            if let Some((hitem, rc)) = focused_info {
+                let pt = POINT {
+                    x: (rc.left + rc.right) / 2,
+                    y: rc.bottom,
+                };
+                self.state
+                    .borrow_mut()
+                    .prepare_tree_context_menu_for_hitem(hitem.0, pt);
+                drain_deferred_ui(&self.state);
+                flush_win_sync(&self.state);
+                return;
+            }
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
             self.state.borrow_mut().prepare_tree_context_menu(pt);
             drain_deferred_ui(&self.state);
             flush_win_sync(&self.state);
         } else if focus == lv_hwnd || focus == this_pc_hwnd || focus == self.hwnd {
+            let pt = self.keyboard_context_menu_point(focus);
             self.state.borrow_mut().prepare_list_context_menu(pt);
             drain_deferred_ui(&self.state);
             flush_win_sync(&self.state);
         }
+    }
+
+    fn keyboard_context_menu_point(&self, focus: HWND) -> POINT {
+        let inner = self.state.borrow();
+        if focus == inner.listview.hwnd
+            && let Some(row) = inner.listview.focused_row()
+            && let Some(rc) = inner.listview.label_rect(row)
+        {
+            let mut pt = POINT {
+                x: rc.left + (rc.right - rc.left).min(inner.dpi.scale(120)) / 2,
+                y: rc.bottom,
+            };
+            unsafe {
+                let _ = ClientToScreen(inner.listview.hwnd, &mut pt);
+            }
+            return pt;
+        }
+        let target_hwnd = if focus == inner.this_pc_view.hwnd {
+            inner.this_pc_view.hwnd
+        } else if focus == inner.listview.hwnd {
+            inner.listview.hwnd
+        } else {
+            inner.hwnd
+        };
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(target_hwnd, &mut rc) }.is_ok() {
+            return POINT {
+                x: rc.left + (rc.right - rc.left) / 4,
+                y: rc.top + (rc.bottom - rc.top) / 4,
+            };
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        pt
     }
 
     pub fn dispatch_command(&self, cmd: Command) {
@@ -1748,6 +2167,12 @@ impl WindowInner {
         );
         let is_recycle_bin = matches!(tab_ref.visible_location(), Location::RecycleBin);
         let show_folder_col = tab_ref.is_showing_search_results() || is_recycle_bin;
+        let active_sort = tab_ref
+            .committed
+            .as_ref()
+            .map(|c| c.sort)
+            .unwrap_or(self.settings.default_sort);
+        self.sync_active_details_columns(show_folder_col, is_recycle_bin, active_sort, false);
         self.listview.sync_column_headers(is_recycle_bin);
         let addr_rect = if self.address_editing
             && self.chrome.address_edit_rect.right > self.chrome.address_edit_rect.left
@@ -1832,11 +2257,17 @@ impl WindowInner {
         };
 
         let list_w = (self.list_rect.right - self.list_rect.left).max(120);
-        let col_widths = self.listview.compute_column_layout(
+        let saved_legacy = if self.settings.col_widths_dip == Settings::default().col_widths_dip {
+            None
+        } else {
+            Some(self.settings.col_widths_dip)
+        };
+        let col_widths = self.listview.compute_column_layout_dynamic(
             list_w,
             d.dip_width(list_w),
             d.dpi,
-            show_folder_col,
+            &self.settings.column_widths_dip,
+            saved_legacy,
         );
 
         let ob_x = self.list_rect.left + d.scale(24);
@@ -2045,6 +2476,20 @@ impl WindowInner {
         tab.nav_gen += 1;
         let nav_gen = tab.nav_gen;
         let tab_id = tab.tab_id;
+        if pending_refresh.is_none() {
+            self.folder_sizes.remove(&tab_id);
+            self.jobs.cancel_folder_sizes(tab_id);
+            if is_active {
+                self.listview.clear_folder_sizes();
+            }
+        }
+        if is_active
+            && self.settings.sync_tree_to_folder
+            && let Location::FsPath(ref wp) = target
+            && let Some(hitem) = self.treeview.find_node_hitem_for_path(wp)
+        {
+            self.treeview.select_and_reveal_hitem(hitem);
+        }
         let focus_was_in_list = {
             let foc = unsafe { GetFocus() };
             foc == self.listview.hwnd || foc == self.this_pc_view.hwnd
@@ -2055,6 +2500,7 @@ impl WindowInner {
         if is_active {
             self.thumb_pending.clear();
             self.thumb_failed.clear();
+            self.shell_prop_pending.clear();
         }
         let tab = &mut self.tabs[tab_idx];
         tab.error = None;
@@ -2130,14 +2576,18 @@ impl WindowInner {
                 self.jobs.clear_pending_icon(&info.ext_key, info.dpi);
                 let hicon = windows::Win32::UI::WindowsAndMessaging::HICON(info.icon as *mut _);
                 let is_drive_xl = info.ext_key.starts_with("drive_xl:");
-                if !is_drive_xl {
+                let is_tree_icon =
+                    info.ext_key.starts_with("tree:") || info.ext_key.starts_with("tree_special:");
+                if is_tree_icon {
+                    let _ = self.treeview.register_resolved_icon(&info.ext_key, hicon);
+                } else if !is_drive_xl {
                     let _ = self.listview.register_resolved_icon(&info.ext_key, hicon);
                 }
                 self.icon_cache
                     .insert(info.ext_key, info.dpi, info.type_name, hicon);
                 if is_drive_xl {
                     self.sync_this_pc_view();
-                } else {
+                } else if !is_tree_icon {
                     self.pending_sync.repaint_lv = true;
                 }
             }
@@ -2171,6 +2621,7 @@ impl WindowInner {
             }
             JobEvent::TreeChildren(res) => {
                 self.treeview.handle_children_loaded(res);
+                self.request_missing_tree_icons();
             }
             JobEvent::WatcherDirty { path } => {
                 self.handle_watcher_dirty(&path);
@@ -2178,7 +2629,259 @@ impl WindowInner {
             JobEvent::WatcherUnavailable { path } => {
                 self.handle_watcher_unavailable(&path);
             }
+            JobEvent::ArchiveTempExtracted {
+                tab_id: _,
+                archive,
+                inner_path,
+                result,
+            } => match result {
+                Ok(temp_path) => self.open_file_smart(&temp_path),
+                Err(ArchiveError::PasswordRequired) => {
+                    self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
+                        archive,
+                        inner_path,
+                        wrong_prev: false,
+                    });
+                }
+                Err(ArchiveError::WrongPassword) => {
+                    self.archive_passwords
+                        .remove(&archive.to_string_lossy().to_lowercase());
+                    self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
+                        archive,
+                        inner_path,
+                        wrong_prev: true,
+                    });
+                }
+                Err(ArchiveError::Cancelled) => {}
+                Err(ArchiveError::Other(msg)) => {
+                    self.deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Open Archive Item".to_string(),
+                        msg,
+                    });
+                }
+            },
+            JobEvent::FolderSizeComputed {
+                tab_id,
+                nav_gen,
+                key,
+                bytes,
+            } => {
+                if self
+                    .tabs
+                    .iter()
+                    .any(|t| t.tab_id == tab_id && t.nav_gen == nav_gen)
+                {
+                    self.folder_sizes
+                        .entry(tab_id)
+                        .or_default()
+                        .insert(key.clone(), bytes);
+                    if self.active_tab().tab_id == tab_id && self.active_tab().nav_gen == nav_gen {
+                        self.listview.upsert_folder_size(key, bytes);
+                        self.pending_sync.repaint_lv = true;
+                    }
+                }
+            }
+            JobEvent::FolderSizesDone { tab_id, nav_gen } => {
+                if self.active_tab().tab_id == tab_id && self.active_tab().nav_gen == nav_gen {
+                    self.status_banner_notice = Some("Folder sizes updated.".to_string());
+                    // Re-sort if currently sorted by Size so computed folder sizes sort accurately.
+                    let should_resort = self
+                        .active_tab()
+                        .committed
+                        .as_ref()
+                        .is_some_and(|v| v.sort.column == SortColumn::Size);
+                    if should_resort {
+                        let tab_idx = self.active_tab;
+                        self.request_tab_projection(tab_idx);
+                    }
+                    self.pending_sync.repaint_lv = true;
+                    self.pending_sync.repaint_main = true;
+                }
+            }
+            JobEvent::ColumnsCatalogLoaded(catalog) => {
+                let needs_rebuild = self
+                    .listview
+                    .active_columns
+                    .iter()
+                    .any(|c| matches!(c.kind, ActiveColumnKind::ShellProp(None)));
+                self.column_catalog = catalog;
+                self.column_catalog_loaded = true;
+                if needs_rebuild {
+                    let tab_ref = self.active_tab();
+                    let is_recycle_bin = matches!(tab_ref.visible_location(), Location::RecycleBin);
+                    let show_folder_col = tab_ref.is_showing_search_results() || is_recycle_bin;
+                    let active_sort = tab_ref
+                        .committed
+                        .as_ref()
+                        .map(|c| c.sort)
+                        .unwrap_or(self.settings.default_sort);
+                    self.sync_active_details_columns(
+                        show_folder_col,
+                        is_recycle_bin,
+                        active_sort,
+                        true,
+                    );
+                    self.layout_children();
+                    self.pending_sync.repaint_lv = true;
+                    self.request_visible_shell_props();
+                }
+            }
+            JobEvent::ShellPropsReady {
+                tab_id,
+                nav_gen,
+                items,
+            } => {
+                self.handle_shell_props_ready(tab_id, nav_gen, items);
+            }
         }
+    }
+
+    fn sync_active_details_columns(
+        &mut self,
+        show_folder_col: bool,
+        is_recycle_bin: bool,
+        sort: SortSpec,
+        force_rebuild: bool,
+    ) {
+        let mut desired_canon = self.settings.effective_details_columns();
+        if show_folder_col {
+            desired_canon.push(COL_FOLDER.to_string());
+        }
+        let matches_existing = !force_rebuild
+            && self.listview.active_columns.len() == desired_canon.len()
+            && self
+                .listview
+                .active_columns
+                .iter()
+                .zip(desired_canon.iter())
+                .all(|(a, b)| a.canonical_name.eq_ignore_ascii_case(b));
+        if matches_existing {
+            return;
+        }
+        let cols: Vec<ActiveColumn> = desired_canon
+            .iter()
+            .map(|c| {
+                if c.eq_ignore_ascii_case(COL_FOLDER) {
+                    ActiveColumn::virtual_folder()
+                } else {
+                    ActiveColumn::from_descriptor(&resolve_descriptor_by_canonical(
+                        c,
+                        &self.column_catalog,
+                    ))
+                }
+            })
+            .collect();
+        self.listview
+            .rebuild_columns(cols, self.dpi.dpi, is_recycle_bin);
+        self.shell_prop_pending.clear();
+        apply_sort_header(self.listview.hwnd, sort, &self.listview.active_columns);
+    }
+
+    fn apply_details_columns(&mut self, cols: Vec<String>) {
+        self.settings.details_columns = normalize_details_columns(&cols);
+        self.dirty_settings.details_columns = true;
+        self.request_settings_save();
+        let tab_ref = self.active_tab();
+        let is_recycle_bin = matches!(tab_ref.visible_location(), Location::RecycleBin);
+        let show_folder_col = tab_ref.is_showing_search_results() || is_recycle_bin;
+        let active_sort = tab_ref
+            .committed
+            .as_ref()
+            .map(|c| c.sort)
+            .unwrap_or(self.settings.default_sort);
+        self.sync_active_details_columns(show_folder_col, is_recycle_bin, active_sort, true);
+        self.layout_children();
+        self.pending_sync.repaint_lv = true;
+        self.request_visible_shell_props();
+    }
+
+    fn request_visible_shell_props(&mut self) {
+        if self.settings.view_mode != FolderViewMode::Detailed
+            || !self.listview.has_active_shell_prop_columns()
+        {
+            return;
+        }
+        let prop_keys = self.listview.active_shell_prop_keys();
+        if prop_keys.is_empty() {
+            return;
+        }
+        let needed_names: Vec<String> = prop_keys.iter().map(|(c, _)| c.clone()).collect();
+        let total = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .map(|v| v.ordered_indices.len())
+            .unwrap_or(0);
+        if total == 0 {
+            return;
+        }
+        let range = self.listview.visible_row_end(total);
+        let ext_end = (range.end + 8).min(total);
+        let mut want = Vec::new();
+        {
+            let Some(view) = self.active_tab().committed.as_ref() else {
+                return;
+            };
+            if !matches!(view.location, Location::FsPath(_)) {
+                return;
+            }
+            for row in range.start..ext_end {
+                let Some(ei) = view.entry_index_at_row(row) else {
+                    continue;
+                };
+                let rec = &view.snapshot.entries[ei];
+                let key = thumb_cache_key(view, ei);
+                if self.shell_prop_pending.contains(&key)
+                    || self.listview.has_shell_props_for_key(&key, &needed_names)
+                {
+                    continue;
+                }
+                let path = view.snapshot.entry_full_path(ei);
+                want.push((
+                    key,
+                    path,
+                    crate::model::entry::is_cloud_placeholder(rec.attrs),
+                ));
+                if want.len() >= 48 {
+                    break;
+                }
+            }
+        }
+        if want.is_empty() {
+            return;
+        }
+        for (k, _, _) in &want {
+            self.shell_prop_pending.insert(k.clone());
+        }
+        let tab_id = self.active_tab().tab_id;
+        let nav_gen = self.active_tab().nav_gen;
+        self.jobs
+            .request_shell_props(tab_id, nav_gen, prop_keys, want);
+    }
+
+    fn handle_shell_props_ready(
+        &mut self,
+        tab_id: u64,
+        nav_gen: u64,
+        items: Vec<(String, Vec<(String, String)>)>,
+    ) {
+        let current = self.active_tab().committed.as_ref().is_some_and(|_| {
+            self.active_tab().tab_id == tab_id && self.active_tab().nav_gen == nav_gen
+        });
+        if !current {
+            return;
+        }
+        let mut any_changed = false;
+        for (key, values) in items {
+            self.shell_prop_pending.remove(&key);
+            if self.listview.install_shell_props(&key, values) {
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.pending_sync.repaint_lv = true;
+        }
+        self.request_visible_shell_props();
     }
 
     fn seed_default_pins(&mut self, seeds: &[KnownFolderSeed]) {
@@ -2194,8 +2897,25 @@ impl WindowInner {
         self.dirty_settings.pins = true;
         let pins = self.settings.pins.clone();
         self.treeview.set_pins(&pins);
+        self.request_missing_tree_icons();
         self.request_settings_save();
         self.schedule_jump_list(true);
+    }
+
+    fn request_missing_tree_icons(&mut self) {
+        let dpi = self.dpi.dpi;
+        let missing = self.treeview.collect_missing_icon_requests();
+        for (cache_key, query_arg, is_special) in missing {
+            if let Some((_, hicon)) = self.icon_cache.get(&cache_key, dpi) {
+                let _ = self.treeview.register_resolved_icon(&cache_key, hicon);
+            } else if is_special {
+                self.jobs
+                    .request_special_folder_icon(&cache_key, &query_arg, dpi);
+            } else {
+                self.jobs
+                    .request_icon_path(&cache_key, &query_arg, true, dpi);
+            }
+        }
     }
 
     fn handle_drives_loaded(&mut self, drives: Vec<DriveInfo>) {
@@ -2223,6 +2943,7 @@ impl WindowInner {
             .collect();
         if !had_drives || new_tree != old_tree {
             self.treeview.set_drives(&self.drives);
+            self.request_missing_tree_icons();
         }
         self.listview.set_drives(self.drives.clone());
         if matches!(self.active_tab().visible_location(), Location::ThisPc) {
@@ -2295,6 +3016,7 @@ impl WindowInner {
         self.dirty_settings.pins = true;
         let pins = self.settings.pins.clone();
         self.treeview.set_pins(&pins);
+        self.request_missing_tree_icons();
         self.pending_sync.repaint_tv = true;
         self.request_settings_save();
     }
@@ -2530,11 +3252,36 @@ impl WindowInner {
             .as_fs_path()
             .is_some_and(|wp| eq_ignore_ascii_case_u16(wp.as_slice(), path.as_slice()))
         {
+            self.watcher.take();
+            self.watched_dir = None;
+            let ext = path.to_extended_wide_z();
+            let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+            if attrs == INVALID_FILE_ATTRIBUTES {
+                // Current folder was deleted/removed: walk up to nearest existing ancestor or This PC.
+                let mut ancestor = path.parent();
+                let mut target = Location::ThisPc;
+                while let Some(cand) = ancestor {
+                    let cext = cand.to_extended_wide_z();
+                    let cattrs = unsafe { GetFileAttributesW(PCWSTR(cext.as_ptr())) };
+                    if cattrs != INVALID_FILE_ATTRIBUTES
+                        && (cattrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+                    {
+                        target = Location::FsPath(cand);
+                        break;
+                    }
+                    ancestor = cand.parent();
+                }
+                self.status_banner_notice = Some(format!(
+                    "\"{}\" is no longer available.",
+                    path.display_name()
+                ));
+                let active = self.active_tab;
+                self.start_navigation(active, target, None, None);
+                return;
+            }
             if let Some(ref mut c) = self.active_tab_mut().committed {
                 c.is_dirty = true;
             }
-            self.watcher.take();
-            self.watched_dir = None;
             self.pending_sync.repaint_main = true;
         }
     }
@@ -2652,11 +3399,12 @@ impl WindowInner {
                     };
 
                     let show_hidden = self.tabs[tab_idx].saved_show_hidden;
+                    let show_protected = self.settings.show_protected_system;
                     let use_regex = self.tabs[tab_idx].search_regex;
                     let query = CompiledQuery::compile(&filter_text, use_regex)
                         .unwrap_or_else(|_| CompiledQuery::empty());
                     let (ordered_indices, stats) =
-                        build_projection_query(&snap, &query, show_hidden, sort);
+                        build_projection_query(&snap, &query, show_hidden, show_protected, sort);
 
                     let mut committed = CommittedView {
                         location: pending.target.clone(),
@@ -2738,11 +3486,13 @@ impl WindowInner {
                         let old_len = snap_mut.entries.len();
                         let cap_res = snap_mut.append_batch(&batch, self.limits);
                         let new_len = snap_mut.entries.len();
+                        let show_protected = self.settings.show_protected_system;
                         let (mut extra_indices, extra_stats) = build_projection_range_query(
                             snap_mut,
                             old_len..new_len,
                             &query,
                             view.show_hidden,
+                            show_protected,
                         );
                         view.ordered_indices.append(&mut extra_indices);
                         view.stats.total_visible += extra_stats.total_visible;
@@ -2966,14 +3716,19 @@ impl WindowInner {
                         self.tabs[tab_idx].view_rev += 1;
                         let rev = self.tabs[tab_idx].view_rev;
                         self.proj_pending = true;
-                        self.jobs.request_projection(
+                        let show_protected = self.settings.show_protected_system;
+                        let fsizes = self.folder_sizes.get(&tab_id).cloned().map(Arc::new);
+                        self.jobs.request_projection_with_context(
                             tab_id,
                             nav_gen,
                             rev,
                             snap,
                             query,
                             show_hidden,
+                            show_protected,
                             sort,
+                            fsizes,
+                            None,
                         );
                     }
                 }
@@ -3162,13 +3917,15 @@ impl WindowInner {
                     let snap_mut = Arc::make_mut(&mut view.snapshot);
                     for item in items {
                         let idx = snap_mut.entries.len();
-                        if snap_mut.push_search_entry(
+                        if snap_mut.push_search_entry_with_times(
                             &item.rel_dir,
                             &item.name,
                             item.attrs,
                             item.reparse_tag,
                             item.size,
                             item.modified_ft,
+                            item.created_ft,
+                            item.accessed_ft,
                         ) {
                             view.ordered_indices.push(idx as u32);
                         }
@@ -3255,6 +4012,7 @@ impl WindowInner {
                 if let Some((rev, snap, show_hidden, sort)) = end_proj {
                     self.proj_pending = true;
                     // Entries in a recursive search snapshot are already matched; pass empty query to sort only.
+                    let show_protected = self.settings.show_protected_system;
                     self.jobs.request_projection(
                         tab_id,
                         nav_gen,
@@ -3262,6 +4020,7 @@ impl WindowInner {
                         snap,
                         CompiledQuery::empty(),
                         show_hidden,
+                        show_protected,
                         sort,
                     );
                 }
@@ -3545,6 +4304,97 @@ impl WindowInner {
         self.sync_this_pc_view();
     }
 
+    fn sync_list_selection_for_context_click(&mut self, screen_pt: POINT) {
+        if !self.list_view_intended_visible {
+            return;
+        }
+        let lv_hwnd = self.listview.hwnd;
+        let mut lv_pt = screen_pt;
+        unsafe {
+            let _ = ScreenToClient(lv_hwnd, &mut lv_pt);
+        }
+        let mut ht = LVHITTESTINFO {
+            pt: lv_pt,
+            ..Default::default()
+        };
+        let hit_msg = if self.settings.view_mode == FolderViewMode::Detailed {
+            LVM_SUBITEMHITTEST
+        } else {
+            LVM_HITTEST
+        };
+        let hit_res = unsafe {
+            SendMessageW(
+                lv_hwnd,
+                hit_msg,
+                None,
+                Some(LPARAM(&mut ht as *mut _ as isize)),
+            )
+            .0
+        };
+        let hit_row = if hit_res >= 0 {
+            Some(hit_res as usize)
+        } else {
+            None
+        };
+        let idx = self.active_tab;
+        let mut changed = false;
+        if let Some(row) = hit_row {
+            if let Some(ref mut view) = self.tabs[idx].committed
+                && let Some(ei) = view.entry_index_at_row(row)
+            {
+                let key = view.snapshot.entry_key(ei);
+                let win_state = unsafe {
+                    SendMessageW(
+                        lv_hwnd,
+                        LVM_GETITEMSTATE,
+                        Some(WPARAM(row)),
+                        Some(LPARAM((LVIS_SELECTED.0 | LVIS_FOCUSED.0) as isize)),
+                    )
+                    .0 as u32
+                };
+                let win_selected = (win_state & LVIS_SELECTED.0) != 0;
+                let win_focused = (win_state & LVIS_FOCUSED.0) != 0;
+                let win_sel_count = unsafe {
+                    SendMessageW(lv_hwnd, LVM_GETSELECTEDCOUNT, None, None)
+                        .0
+                        .max(0) as usize
+                };
+                if !view.selected_keys.contains(&key) {
+                    view.selected_keys.clear();
+                    view.selected_keys.insert(key.clone());
+                    view.focused_key = Some(key);
+                    changed = true;
+                } else {
+                    if view.focused_key.as_ref() != Some(&key) {
+                        view.focused_key = Some(key);
+                        changed = true;
+                    }
+                    if !win_selected || !win_focused || win_sel_count != view.selected_keys.len() {
+                        changed = true;
+                    }
+                }
+            }
+        } else if let Some(ref mut view) = self.tabs[idx].committed {
+            let win_sel_count = unsafe {
+                SendMessageW(lv_hwnd, LVM_GETSELECTEDCOUNT, None, None)
+                    .0
+                    .max(0) as usize
+            };
+            if !view.selected_keys.is_empty() || view.focused_key.is_some() || win_sel_count > 0 {
+                view.selected_keys.clear();
+                view.focused_key = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_active_selection_only();
+            self.refresh_chrome_only();
+            self.pending_sync.repaint_lv = true;
+            self.pending_sync.repaint_main = true;
+            self.pending_sync.force_update_window = true;
+        }
+    }
+
     fn sync_active_selection_only(&mut self) {
         if let Some(ref view) = self.tabs[self.active_tab].committed {
             self.pending_sync.lv_sync = Some(PendingLvSync {
@@ -3706,15 +4556,43 @@ impl WindowInner {
         self.active_tab = new_idx;
         self.thumb_pending.clear();
         self.thumb_failed.clear();
+        self.shell_prop_pending.clear();
         self.jobs.cancel_thumbnails();
+        self.jobs.cancel_shell_props();
         let tab_id = self.tabs[new_idx].tab_id;
+        if let Some(sizes) = self.folder_sizes.get(&tab_id).cloned() {
+            self.listview.set_folder_sizes(sizes);
+        } else {
+            self.listview.clear_folder_sizes();
+        }
+        let mut hidden_diverged = false;
         if self.tabs[new_idx].committed.is_none()
-            && let Some(view) = self.inactive_cache.take_view(tab_id)
+            && let Some(mut view) = self.inactive_cache.take_view(tab_id)
         {
             if view.is_dirty {
                 self.tabs[new_idx].last_dirty = true;
             }
+            if view.show_hidden != self.settings.show_hidden {
+                view.show_hidden = self.settings.show_hidden;
+                hidden_diverged = true;
+            }
             self.tabs[new_idx].committed = Some(view);
+        }
+        self.tabs[new_idx].saved_show_hidden = self.settings.show_hidden;
+        if let Some(ref mut view) = self.tabs[new_idx].committed
+            && view.show_hidden != self.settings.show_hidden
+        {
+            view.show_hidden = self.settings.show_hidden;
+            hidden_diverged = true;
+        }
+        if hidden_diverged {
+            self.request_tab_projection(new_idx);
+        }
+        if self.settings.sync_tree_to_folder
+            && let Some(wp) = self.tabs[new_idx].visible_location().as_fs_path().cloned()
+            && let Some(hitem) = self.treeview.find_node_hitem_for_path(&wp)
+        {
+            self.treeview.select_and_reveal_hitem(hitem);
         }
 
         let filter_txt = self.tabs[new_idx].saved_filter.clone();
@@ -3770,10 +4648,55 @@ impl WindowInner {
         }
     }
 
+    fn cancel_drag_tab_hover(&mut self) {
+        if self.drag_hover_tab_id.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDT_DRAG_TAB_HOVER);
+            }
+        }
+    }
+
+    fn update_drag_chrome_hover(&mut self, screen_pt: Option<POINT>) {
+        let hovered_tab_idx = screen_pt.and_then(|mut pt| {
+            unsafe {
+                let _ = ScreenToClient(self.hwnd, &mut pt);
+            }
+            self.chrome.hit_test_tab(pt.x, pt.y)
+        });
+        let new_hover = hovered_tab_idx.map(ChromeTarget::Tab);
+        let should_update_hover =
+            new_hover.is_some() || matches!(self.hover_target, Some(ChromeTarget::Tab(_)));
+        if should_update_hover && self.hover_target != new_hover {
+            self.hover_target = new_hover;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        let hovered_tab_info =
+            hovered_tab_idx.and_then(|idx| self.tabs.get(idx).map(|t| (idx, t.tab_id)));
+        match resolve_drag_tab_hover_transition(
+            self.drag_hover_tab_id,
+            hovered_tab_info,
+            self.active_tab,
+        ) {
+            DragTabHoverAction::Start(tab_id) => {
+                self.drag_hover_tab_id = Some(tab_id);
+                unsafe {
+                    SetTimer(Some(self.hwnd), IDT_DRAG_TAB_HOVER, DRAG_TAB_HOVER_MS, None);
+                }
+            }
+            DragTabHoverAction::Cancel => {
+                self.cancel_drag_tab_hover();
+            }
+            DragTabHoverAction::Keep => {}
+        }
+    }
+
     fn switch_to_tab(&mut self, new_idx: usize) {
         if new_idx >= self.tabs.len() || new_idx == self.active_tab {
             return;
         }
+        self.cancel_drag_tab_hover();
         self.cancel_pending_click_rename();
         self.close_quicklook();
         let old_idx = self.active_tab;
@@ -3816,6 +4739,7 @@ impl WindowInner {
         if idx >= self.tabs.len() {
             return;
         }
+        self.cancel_drag_tab_hover();
         if self.tabs.len() == 1 {
             unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -3835,6 +4759,7 @@ impl WindowInner {
 
         let closed_id = self.tabs[idx].tab_id;
         self.pending_probes.remove(&closed_id);
+        self.folder_sizes.remove(&closed_id);
         self.jobs.cancel_tab(closed_id);
         self.inactive_cache.remove(closed_id);
         self.tabs.remove(idx);
@@ -4099,42 +5024,23 @@ impl WindowInner {
                 self.settings.show_hidden = !self.settings.show_hidden;
                 self.dirty_settings.show_hidden = true;
                 self.request_settings_save();
-                let sh = self.settings.show_hidden;
-                let idx = self.active_tab;
-                let rerun_search = {
-                    let WindowInner {
-                        ref listview,
-                        ref mut tabs,
-                        ref jobs,
-                        ..
-                    } = *self;
-                    let tab = &mut tabs[idx];
-                    tab.saved_show_hidden = sh;
-                    if tab.search_subfolders && !tab.saved_filter.trim().is_empty() {
-                        Some(tab.saved_filter.clone())
-                    } else {
-                        if let Some(ref mut view) = tab.committed {
-                            listview.read_selected_rows_into_model(view);
-                            view.show_hidden = sh;
-                            tab.view_rev += 1;
-                            let rev = tab.view_rev;
-                            let nav_gen = tab.nav_gen;
-                            let tid = tab.tab_id;
-                            let snap = Arc::clone(&view.snapshot);
-                            let query = if snap.is_recursive_search() {
-                                CompiledQuery::empty()
-                            } else {
-                                CompiledQuery::compile(&view.filter_text, tab.search_regex)
-                                    .unwrap_or_else(|_| CompiledQuery::empty())
-                            };
-                            let sort = view.sort;
-                            jobs.request_projection(tid, nav_gen, rev, snap, query, sh, sort);
-                        }
-                        None
-                    }
-                };
-                if let Some(text) = rerun_search {
-                    self.apply_filter_text(text);
+                self.apply_visibility_to_all_tabs();
+            }
+            Command::ToggleProtectedSystem => {
+                self.settings.show_protected_system = !self.settings.show_protected_system;
+                self.dirty_settings.show_protected_system = true;
+                self.request_settings_save();
+                self.apply_visibility_to_all_tabs();
+            }
+            Command::SyncTreeToFolder => {
+                self.settings.sync_tree_to_folder = !self.settings.sync_tree_to_folder;
+                self.dirty_settings.sync_tree_to_folder = true;
+                self.request_settings_save();
+                if self.settings.sync_tree_to_folder
+                    && let Some(wp) = self.active_tab().visible_location().as_fs_path().cloned()
+                    && let Some(hitem) = self.treeview.find_node_hitem_for_path(&wp)
+                {
+                    self.treeview.select_and_reveal_hitem(hitem);
                 }
             }
             Command::ToggleCompactRows => {
@@ -4159,6 +5065,8 @@ impl WindowInner {
                     self.pending_sync.repaint_lv = true;
                     if mode == FolderViewMode::Thumbnails {
                         self.request_visible_thumbnails();
+                    } else if mode == FolderViewMode::Detailed {
+                        self.request_visible_shell_props();
                     }
                 }
             }
@@ -4174,7 +5082,7 @@ impl WindowInner {
                             view.sort.direction = view.sort.direction.flipped();
                         } else {
                             view.sort.column = col;
-                            view.sort.direction = SortDirection::Ascending;
+                            view.sort.direction = default_direction_for_column(col);
                         }
                         let sort = view.sort;
                         if sort.column != SortColumn::Folder {
@@ -4192,9 +5100,21 @@ impl WindowInner {
                                 .unwrap_or_else(|_| CompiledQuery::empty())
                         };
                         let sh = view.show_hidden;
+                        let show_protected = self.settings.show_protected_system;
+                        let fsizes = self.folder_sizes.get(&tid).cloned().map(Arc::new);
                         applied_sort = Some(sort);
-                        self.jobs
-                            .request_projection(tid, nav_gen, rev, snap, query, sh, sort);
+                        self.jobs.request_projection_with_context(
+                            tid,
+                            nav_gen,
+                            rev,
+                            snap,
+                            query,
+                            sh,
+                            show_protected,
+                            sort,
+                            fsizes,
+                            None,
+                        );
                     }
                 }
                 if let Some(sort) = applied_sort
@@ -4227,21 +5147,26 @@ impl WindowInner {
                             None,
                         );
                     } else {
-                        match extract_archive_entry_to_temp(&archive, &inner) {
-                            Ok(temp_path) => self.open_file_smart(&temp_path),
-                            Err(msg) => {
-                                self.deferred_ui = Some(DeferredUiAction::MessageError {
-                                    title: "Open Archive Item".to_string(),
-                                    msg,
-                                });
-                            }
-                        }
+                        let tab_id = self.active_tab().tab_id;
+                        let key = archive.to_string_lossy().to_lowercase();
+                        let password = self.archive_passwords.get(&key).cloned();
+                        self.status_banner_notice = Some("Opening archive item…".to_string());
+                        self.jobs
+                            .spawn_extract_archive_temp(tab_id, archive, inner, password);
+                        self.pending_sync.repaint_main = true;
                     }
                 } else if let Some((is_dir, target)) = self.focused_row_target() {
                     if is_dir {
                         self.start_navigation(
                             self.active_tab,
                             Location::FsPath(target),
+                            None,
+                            None,
+                        );
+                    } else if let Some(dir_target) = resolve_shortcut_target_dir(&target) {
+                        self.start_navigation(
+                            self.active_tab,
+                            Location::FsPath(dir_target),
                             None,
                             None,
                         );
@@ -4266,6 +5191,8 @@ impl WindowInner {
                 } else if let Some((is_dir, target)) = self.focused_row_target() {
                     if is_dir {
                         self.open_tab(Location::FsPath(target), false);
+                    } else if let Some(dir_target) = resolve_shortcut_target_dir(&target) {
+                        self.open_tab(Location::FsPath(dir_target), false);
                     } else if is_archive_path(&target).is_some() {
                         self.open_tab(
                             Location::Archive {
@@ -4278,8 +5205,12 @@ impl WindowInner {
                 }
             }
             Command::OpenFocusedFolderInNewWindow => {
-                if let Some((true, target)) = self.focused_row_target() {
-                    launch_new_window_at(&Location::FsPath(target));
+                if let Some((is_dir, target)) = self.focused_row_target() {
+                    if is_dir {
+                        launch_new_window_at(&Location::FsPath(target));
+                    } else if let Some(dir_target) = resolve_shortcut_target_dir(&target) {
+                        launch_new_window_at(&Location::FsPath(dir_target));
+                    }
                 }
             }
             Command::OpenInLightPad => self.open_selection_in_companion(CompanionApp::LightPad),
@@ -4334,20 +5265,40 @@ impl WindowInner {
                 } else {
                     "Not detected"
                 };
-                self.deferred_ui = Some(DeferredUiAction::MessageInfo {
+                let body = format!(
+                    "LightCommander v{} (Rust + Win32)\nFast, self-contained Windows file browser.\n\nUpdate channel: {}\nCompanion integrations:\n• LightPad: {lp}\n• LightFrame: {lf}\n• Everything: {ev}",
+                    update::CURRENT_VERSION,
+                    self.settings.update_channel.label()
+                );
+                self.deferred_ui = Some(DeferredUiAction::MessageInfoCopyable {
                     title: "About LightCommander".to_string(),
-                    msg: format!(
-                        "LightCommander v{} (Rust + Win32)\nFast, self-contained Windows file browser.\n\nUpdate channel: {}\nCompanion integrations:\n• LightPad: {lp}\n• LightFrame: {lf}\n• Everything: {ev}",
-                        update::CURRENT_VERSION,
-                        self.settings.update_channel.label()
-                    ),
+                    msg: body.clone(),
+                    copy_text: body,
                 });
             }
             Command::NewFolder => self.begin_inline_new_folder(),
-            Command::Rename => self.begin_inline_rename(),
+            Command::NewTextFile => self.begin_inline_new_text_file(),
+            Command::Rename => {
+                if matches!(self.active_tab().visible_location(), Location::ThisPc) {
+                    self.begin_inline_rename_volume();
+                } else if self
+                    .active_tab()
+                    .committed
+                    .as_ref()
+                    .is_some_and(|v| v.selected_keys.len() > 1)
+                {
+                    self.open_multi_rename();
+                } else {
+                    self.begin_inline_rename();
+                }
+            }
+            Command::MultiRename => self.open_multi_rename(),
             Command::Cut => self.perform_clipboard_copy_cut(true),
             Command::Copy => self.perform_clipboard_copy_cut(false),
             Command::Paste => self.perform_clipboard_paste(),
+            Command::PasteIntoFolder => self.perform_paste_into_folder(),
+            Command::PasteShortcut => self.perform_paste_shortcut(),
+            Command::CreateShortcut => self.perform_create_shortcut(),
             Command::DeleteRecycle => self.perform_recycle_delete(),
             Command::DeletePermanent => self.perform_permanent_delete(),
             Command::OpenFolderPicker => {
@@ -4360,10 +5311,60 @@ impl WindowInner {
             Command::CopySelectedTo => self.begin_picker_transfer(false),
             Command::ReopenClosedTab => self.reopen_closed_tab(),
             Command::DuplicateTab => self.duplicate_active_tab(),
+            Command::TabCloseOthers => {
+                let active = self.active_tab;
+                self.close_other_tabs(active);
+            }
+            Command::TabCloseRight => {
+                let active = self.active_tab;
+                self.close_tabs_to_right(active);
+            }
             Command::RememberFolderSort => self.remember_current_folder_sort(),
             Command::ResetFolderSort => self.reset_current_folder_sort(),
             Command::OpenTerminalHere => self.queue_open_terminal_here(),
             Command::CopyRelativePath => self.copy_relative_path_text(),
+            Command::CopyNames => self.copy_names_text(),
+            Command::QuickDuplicate => self.perform_quick_duplicate(),
+            Command::Undo => self.perform_undo(),
+            Command::Redo => self.perform_redo(),
+            Command::WindowsProperties => {
+                if let Some((_, p)) = self.focused_row_target() {
+                    self.deferred_ui = Some(DeferredUiAction::ShowDriveProperties(p));
+                } else if let Some(dir) = self.active_tab().visible_location().as_fs_path().cloned()
+                {
+                    self.deferred_ui = Some(DeferredUiAction::ShowDriveProperties(dir));
+                }
+            }
+            Command::ShellMoreOptions => {
+                let paths = self.current_shell_menu_paths();
+                if !paths.is_empty() {
+                    let mut pt = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    self.deferred_ui = Some(DeferredUiAction::OpenShellMoreOptions { paths, pt });
+                }
+            }
+            Command::RunAsAdmin => {
+                if let Some((false, p)) = self.focused_row_target() {
+                    self.deferred_ui = Some(DeferredUiAction::RunAsAdmin(p));
+                }
+            }
+            Command::DisconnectDrive => {
+                if let Some((_, p)) = self.focused_row_target() {
+                    self.deferred_ui = Some(DeferredUiAction::DisconnectDrive(p));
+                }
+            }
+            Command::OpenRecycleBinProperties => {
+                self.deferred_ui = Some(DeferredUiAction::ShowRecycleBinProperties);
+            }
+            Command::ComputeFolderSizes => self.perform_compute_folder_sizes(),
+            Command::InvertSelection => self.perform_invert_selection(),
+            Command::SelectByPattern => {
+                if matches!(self.active_tab().visible_location(), Location::FsPath(_)) {
+                    self.deferred_ui = Some(DeferredUiAction::SelectByPattern);
+                }
+            }
             Command::OpenWithDialog => self.queue_open_with_dialog(),
             Command::ShowInExplorer => self.queue_show_in_explorer(),
             Command::ShowLastTransferFiles => self.show_last_transfer_files(),
@@ -4378,6 +5379,922 @@ impl WindowInner {
             Command::ExtractHere => self.perform_extract_here(),
             Command::ExtractToSubfolder => self.perform_extract_to_subfolder(),
             Command::ExtractToFolder => self.perform_extract_to_folder(),
+        }
+    }
+
+    fn request_tab_projection(&mut self, tab_idx: usize) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let show_protected = self.settings.show_protected_system;
+        let WindowInner {
+            ref listview,
+            ref mut tabs,
+            ref jobs,
+            ref folder_sizes,
+            active_tab,
+            ..
+        } = *self;
+        let tab = &mut tabs[tab_idx];
+        if let Some(ref mut view) = tab.committed {
+            if tab_idx == active_tab {
+                listview.read_selected_rows_into_model(view);
+            }
+            tab.view_rev += 1;
+            let rev = tab.view_rev;
+            let nav_gen = tab.nav_gen;
+            let tid = tab.tab_id;
+            let snap = Arc::clone(&view.snapshot);
+            let query = if snap.is_recursive_search() {
+                CompiledQuery::empty()
+            } else {
+                CompiledQuery::compile(&view.filter_text, tab.search_regex)
+                    .unwrap_or_else(|_| CompiledQuery::empty())
+            };
+            let sh = view.show_hidden;
+            let sort = view.sort;
+            let fsizes = folder_sizes.get(&tid).cloned().map(Arc::new);
+            jobs.request_projection_with_context(
+                tid,
+                nav_gen,
+                rev,
+                snap,
+                query,
+                sh,
+                show_protected,
+                sort,
+                fsizes,
+                None,
+            );
+        }
+    }
+
+    fn apply_visibility_to_all_tabs(&mut self) {
+        let sh = self.settings.show_hidden;
+        let sp = self.settings.show_protected_system;
+        self.treeview.set_visibility(sh, sp);
+        let drives = self.drives.clone();
+        if !drives.is_empty() {
+            self.treeview.set_drives(&drives);
+            self.request_missing_tree_icons();
+        }
+        let active = self.active_tab;
+        let mut rerun_active_search: Option<String> = None;
+        for idx in 0..self.tabs.len() {
+            self.tabs[idx].saved_show_hidden = sh;
+            if idx == active
+                && self.tabs[idx].search_subfolders
+                && !self.tabs[idx].saved_filter.trim().is_empty()
+            {
+                rerun_active_search = Some(self.tabs[idx].saved_filter.clone());
+            } else {
+                if let Some(ref mut view) = self.tabs[idx].committed {
+                    view.show_hidden = sh;
+                }
+                if idx == active {
+                    self.request_tab_projection(idx);
+                } else {
+                    self.tabs[idx].last_dirty = true;
+                }
+            }
+        }
+        if let Some(text) = rerun_active_search {
+            self.apply_filter_text(text);
+        }
+        self.pending_sync.repaint_main = true;
+        self.pending_sync.repaint_tv = true;
+    }
+
+    fn close_other_tabs(&mut self, keep_idx: usize) {
+        if keep_idx >= self.tabs.len() || self.tabs.len() <= 1 {
+            return;
+        }
+        if keep_idx != self.active_tab {
+            self.switch_to_tab(keep_idx);
+        }
+        let keep_id = self.tabs[self.active_tab].tab_id;
+        let to_close: Vec<usize> = (0..self.tabs.len())
+            .filter(|&i| self.tabs[i].tab_id != keep_id)
+            .rev()
+            .collect();
+        for idx in to_close {
+            self.close_tab(idx);
+        }
+    }
+
+    fn close_tabs_to_right(&mut self, anchor_idx: usize) {
+        if anchor_idx + 1 >= self.tabs.len() {
+            return;
+        }
+        for idx in ((anchor_idx + 1)..self.tabs.len()).rev() {
+            self.close_tab(idx);
+        }
+    }
+
+    fn current_shell_menu_paths(&self) -> Vec<WidePath> {
+        match self.active_tab().visible_location() {
+            Location::ThisPc => {
+                let paths = capture_this_pc_selection(self.active_tab());
+                if !paths.is_empty() {
+                    paths
+                } else if let Some((_, p)) = self.focused_row_target() {
+                    vec![p]
+                } else {
+                    Vec::new()
+                }
+            }
+            Location::FsPath(cur_dir) => {
+                if let Some(cap) = capture_selection(self.active_tab())
+                    && !cap.sources.is_empty()
+                {
+                    cap.sources
+                } else {
+                    vec![cur_dir.clone()]
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn begin_inline_new_text_file(&mut self) {
+        let elig = CommandEligibility::compute(
+            self.active_tab(),
+            has_clipboard_files(),
+            self.ops_is_busy(),
+        );
+        if !elig.can_new_folder {
+            return;
+        }
+        let Some(dir) = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .and_then(|c| c.location.as_fs_path())
+            .cloned()
+        else {
+            return;
+        };
+        match create_new_text_file(&dir) {
+            Ok(created) => {
+                self.undo_stack.push(UndoOp::NewFile {
+                    path: created.clone(),
+                });
+                let child_u16 = created.file_name_u16().to_vec();
+                self.reveal_created_or_renamed(&dir, &child_u16, "Created text file");
+                let name = String::from_utf16_lossy(&child_u16);
+                let (sel_start, sel_end) = rename_stem_selection(&name, false);
+                let expected_id = capture_file_identity(&created);
+                let edit_w = (self.list_rect.right - self.list_rect.left - self.dpi.scale(48))
+                    .clamp(self.dpi.scale(140), self.dpi.scale(320));
+                let text_h = measure_font_height(self.edit_inline, self.theme.font_body)
+                    .max(self.dpi.scale(14));
+                let border_y = unsafe { GetSystemMetrics(SM_CYBORDER) }.max(1);
+                let edit_h = text_h + 2 * border_y + 2;
+                let edit_x = self.list_rect.left + self.dpi.scale(28);
+                let edit_y = self.list_rect.top + self.dpi.scale(28);
+                self.inline_mode = Some(InlineEditMode::Rename {
+                    dir,
+                    old_name_u16: child_u16,
+                    is_dir: false,
+                    expected_id,
+                    ordered_keys: Vec::new(),
+                    current_pos: 0,
+                    sel_cycle: 0,
+                });
+                self.pending_sync.inline_show = Some((
+                    RECT {
+                        left: edit_x,
+                        top: edit_y,
+                        right: edit_x + edit_w,
+                        bottom: edit_y + edit_h,
+                    },
+                    name,
+                    sel_start,
+                    sel_end,
+                ));
+            }
+            Err(msg) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "New text file".to_string(),
+                    msg,
+                });
+            }
+        }
+    }
+
+    fn begin_inline_rename_volume(&mut self) {
+        let Some((_, drive_root)) = self.focused_row_target() else {
+            return;
+        };
+        let cur_label = self
+            .drives
+            .iter()
+            .find(|d| same_drive_letter(&drive_root, &d.root))
+            .map(|d| d.volume_name.clone())
+            .unwrap_or_default();
+        let sel_end = cur_label.encode_utf16().count();
+        self.inline_mode = Some(InlineEditMode::RenameVolume { root: drive_root });
+        let edit_w = self.dpi.scale(240);
+        let text_h =
+            measure_font_height(self.edit_inline, self.theme.font_body).max(self.dpi.scale(14));
+        let border_y = unsafe { GetSystemMetrics(SM_CYBORDER) }.max(1);
+        let edit_h = text_h + 2 * border_y + 2;
+        let edit_x = self.list_rect.left + self.dpi.scale(28);
+        let edit_y = self.list_rect.top + self.dpi.scale(28);
+        self.pending_sync.inline_show = Some((
+            RECT {
+                left: edit_x,
+                top: edit_y,
+                right: edit_x + edit_w,
+                bottom: edit_y + edit_h,
+            },
+            cur_label,
+            0,
+            sel_end,
+        ));
+    }
+
+    fn perform_paste_into_folder(&mut self) {
+        let Some((true, dest_dir)) = self.focused_row_target() else {
+            return;
+        };
+        let Some(clip) = read_clipboard_files(self.hwnd) else {
+            return;
+        };
+        self.dispatch_transfer(clip.paths, dest_dir, clip.is_move, clip.data_object);
+    }
+
+    fn perform_paste_shortcut(&mut self) {
+        let Some(dest_dir) = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .and_then(|c| c.location.as_fs_path())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(clip) = read_clipboard_files(self.hwnd) else {
+            return;
+        };
+        self.perform_link_drop(&clip.paths, &dest_dir);
+    }
+
+    fn perform_create_shortcut(&mut self) {
+        let Some(dest_dir) = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .and_then(|c| c.location.as_fs_path())
+            .cloned()
+        else {
+            return;
+        };
+        let Some((_, target)) = self.focused_row_target() else {
+            return;
+        };
+        match create_shortcut_lnk(&target, &dest_dir) {
+            Ok(created) => {
+                self.undo_stack.push(UndoOp::NewFile {
+                    path: created.clone(),
+                });
+                self.reveal_created_or_renamed(
+                    &dest_dir,
+                    created.file_name_u16(),
+                    "Created shortcut",
+                );
+            }
+            Err(msg) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Create shortcut".to_string(),
+                    msg,
+                });
+            }
+        }
+    }
+
+    fn perform_link_drop(&mut self, sources: &[WidePath], dest_dir: &WidePath) {
+        match execute_link_drop(sources, dest_dir) {
+            Ok(created) => {
+                if let Some(first) = created.first() {
+                    self.reveal_created_or_renamed(
+                        dest_dir,
+                        first.file_name_u16(),
+                        &format!(
+                            "Created {} shortcut{}",
+                            created.len(),
+                            if created.len() == 1 { "" } else { "s" }
+                        ),
+                    );
+                }
+            }
+            Err(msg) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Create shortcut".to_string(),
+                    msg,
+                });
+            }
+        }
+    }
+
+    fn perform_quick_duplicate(&mut self) {
+        let Some(dest_dir) = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .and_then(|c| c.location.as_fs_path())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(cap) = capture_selection(self.active_tab()) else {
+            return;
+        };
+        if cap.sources.is_empty() {
+            return;
+        }
+        self.dispatch_transfer(cap.sources, dest_dir, false, None);
+    }
+
+    fn open_multi_rename(&mut self) {
+        let Some(view) = self.active_tab().committed.as_ref() else {
+            return;
+        };
+        let Location::FsPath(ref dir) = view.location else {
+            return;
+        };
+        if view.snapshot.is_recursive_search() {
+            self.deferred_ui = Some(DeferredUiAction::MessageInfo {
+                title: "Multi-Rename".to_string(),
+                msg: "Multi-Rename is available within a single folder (not across recursive search results)."
+                    .to_string(),
+            });
+            return;
+        }
+        let rows = view.selected_row_indices();
+        if rows.len() < 2 {
+            self.begin_inline_rename();
+            return;
+        }
+        let items: Vec<MultiRenameItem> = rows
+            .into_iter()
+            .filter_map(|r| view.entry_index_at_row(r))
+            .map(|ei| MultiRenameItem {
+                name: String::from_utf16_lossy(view.snapshot.name_slice(ei)),
+                is_dir: view.snapshot.entries[ei].is_dir(),
+            })
+            .collect();
+        let existing_names: Vec<String> = (0..view.snapshot.entries.len())
+            .map(|ei| String::from_utf16_lossy(view.snapshot.name_slice(ei)))
+            .collect();
+        self.deferred_ui = Some(DeferredUiAction::MultiRename {
+            dir: dir.clone(),
+            items,
+            existing_names,
+        });
+    }
+
+    fn perform_undo(&mut self) {
+        let Some(op) = self.undo_stack.pop_undo() else {
+            return;
+        };
+        let result: Result<String, String> = match &op {
+            UndoOp::Rename {
+                dir,
+                old_name,
+                new_name,
+            } => {
+                let cur_u16: Vec<u16> = new_name.encode_utf16().collect();
+                rename_item_safe(dir, &cur_u16, old_name, None)
+                    .map(|_| format!("Undid rename: '{old_name}'"))
+            }
+            UndoOp::BatchRename { dir, items } => {
+                let rev_pairs: Vec<(String, String)> = items
+                    .iter()
+                    .rev()
+                    .map(|(old_n, new_n)| (new_n.clone(), old_n.clone()))
+                    .collect();
+                let steps = plan_safe_rename_steps(&rev_pairs);
+                let mut err = None;
+                for (from_n, to_n) in &steps {
+                    let from_u16: Vec<u16> = from_n.encode_utf16().collect();
+                    if let Err(e) = rename_item_safe(dir, &from_u16, to_n, None) {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(format!("Undid multi-rename ({} items)", items.len())),
+                }
+            }
+            UndoOp::Move { items } => {
+                // ERROR_NOT_SAME_DEVICE as HRESULT (0x80070011): never copy bytes on UI thread.
+                const HRESULT_NOT_SAME_DEVICE: i32 = 0x8007_0011u32 as i32;
+                let mut failed = None;
+                let mut cross_vol: Vec<(WidePath, Vec<WidePath>)> = Vec::new();
+                for (orig_from, moved_to) in items.iter().rev() {
+                    if let (Some(orig_parent), Some(moved_parent)) =
+                        (orig_from.parent(), moved_to.parent())
+                    {
+                        if eq_ignore_ascii_case_u16(orig_parent.as_slice(), moved_parent.as_slice())
+                        {
+                            let old_name = String::from_utf16_lossy(orig_from.file_name_u16());
+                            if let Err(e) = rename_item_safe(
+                                &moved_parent,
+                                moved_to.file_name_u16(),
+                                &old_name,
+                                None,
+                            ) {
+                                failed = Some(e);
+                                break;
+                            }
+                        } else {
+                            let src_z = moved_to.to_extended_wide_z();
+                            let dst_z = orig_from.to_extended_wide_z();
+                            let ok = unsafe {
+                                windows::Win32::Storage::FileSystem::MoveFileExW(
+                                    PCWSTR(src_z.as_ptr()),
+                                    PCWSTR(dst_z.as_ptr()),
+                                    windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS(0),
+                                )
+                            };
+                            if let Err(e) = ok {
+                                if e.code().0 == HRESULT_NOT_SAME_DEVICE {
+                                    if let Some((_, list)) = cross_vol.iter_mut().find(|(d, _)| {
+                                        eq_ignore_ascii_case_u16(
+                                            d.as_slice(),
+                                            orig_parent.as_slice(),
+                                        )
+                                    }) {
+                                        list.push(moved_to.clone());
+                                    } else {
+                                        cross_vol.push((orig_parent, vec![moved_to.clone()]));
+                                    }
+                                } else {
+                                    failed =
+                                        Some(format!("Could not move item back: {}", e.message()));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if failed.is_none() && !cross_vol.is_empty() {
+                    let hwnd_main = self.hwnd;
+                    for (dest_dir, srcs) in cross_vol {
+                        let sources_meta = srcs.clone();
+                        let ops = self.ensure_ops_sta();
+                        match ops.submit(
+                            WriteVerb::Move,
+                            srcs,
+                            Some(dest_dir.clone()),
+                            false,
+                            hwnd_main,
+                        ) {
+                            Ok(op_id) => {
+                                self.pending_op_meta.insert(
+                                    op_id,
+                                    PendingOpMeta {
+                                        sources: sources_meta,
+                                        dest: Some(dest_dir),
+                                        suppress_undo: true,
+                                    },
+                                );
+                                if let Some(ref tw) = self.transfer_win {
+                                    tw.set_queued_count(ops.queued_count());
+                                }
+                                unsafe {
+                                    SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                                }
+                            }
+                            Err(e) => {
+                                failed = Some(e.message());
+                                break;
+                            }
+                        }
+                    }
+                }
+                match failed {
+                    Some(e) => Err(e),
+                    None => Ok(format!("Undid move ({} items)", items.len())),
+                }
+            }
+            UndoOp::NewFolder { path } | UndoOp::NewFile { path } => {
+                let hwnd_main = self.hwnd;
+                let ops = self.ensure_ops_sta();
+                match ops.submit(
+                    WriteVerb::Recycle,
+                    vec![path.clone()],
+                    None,
+                    false,
+                    hwnd_main,
+                ) {
+                    Ok(op_id) => {
+                        self.pending_op_meta.insert(
+                            op_id,
+                            PendingOpMeta {
+                                sources: vec![path.clone()],
+                                dest: None,
+                                suppress_undo: true,
+                            },
+                        );
+                        if let Some(ref tw) = self.transfer_win {
+                            tw.set_queued_count(ops.queued_count());
+                        }
+                        unsafe {
+                            SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                        }
+                        Ok(format!("Undid creation of '{}'", path.display_name()))
+                    }
+                    Err(e) => Err(e.message()),
+                }
+            }
+            UndoOp::Recycle {
+                original_paths,
+                recycle_paths,
+            } => {
+                let targets = if !recycle_paths.is_empty() {
+                    recycle_paths.clone()
+                } else {
+                    original_paths.clone()
+                };
+                if targets.is_empty() {
+                    Err("Deleted item(s) could not be found in the Recycle Bin.".to_string())
+                } else {
+                    let hwnd_main = self.hwnd;
+                    let sources_meta = targets.clone();
+                    let ops = self.ensure_ops_sta();
+                    match ops.submit(WriteVerb::RestoreRecycle, targets, None, false, hwnd_main) {
+                        Ok(op_id) => {
+                            self.pending_op_meta.insert(
+                                op_id,
+                                PendingOpMeta {
+                                    sources: sources_meta,
+                                    dest: None,
+                                    suppress_undo: true,
+                                },
+                            );
+                            if let Some(ref tw) = self.transfer_win {
+                                tw.set_queued_count(ops.queued_count());
+                            }
+                            unsafe {
+                                SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                            }
+                            Ok(format!(
+                                "Restoring {} item(s) from Recycle Bin…",
+                                original_paths.len()
+                            ))
+                        }
+                        Err(e) => Err(e.message()),
+                    }
+                }
+            }
+        };
+
+        match result {
+            Ok(notice) => {
+                self.undo_stack.push_redo(op);
+                self.status_banner_notice = Some(notice);
+                let active = self.active_tab;
+                self.start_in_place_refresh(active, true);
+                self.pending_sync.repaint_main = true;
+            }
+            Err(msg) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Undo".to_string(),
+                    msg,
+                });
+            }
+        }
+    }
+
+    fn perform_redo(&mut self) {
+        let Some(mut op) = self.undo_stack.pop_redo() else {
+            return;
+        };
+        let result: Result<String, String> = match &op {
+            UndoOp::Rename {
+                dir,
+                old_name,
+                new_name,
+            } => {
+                let old_u16: Vec<u16> = old_name.encode_utf16().collect();
+                rename_item_safe(dir, &old_u16, new_name, None)
+                    .map(|_| format!("Redid rename: '{new_name}'"))
+            }
+            UndoOp::BatchRename { dir, items } => {
+                let steps = plan_safe_rename_steps(items);
+                let mut err = None;
+                for (from_n, to_n) in &steps {
+                    let from_u16: Vec<u16> = from_n.encode_utf16().collect();
+                    if let Err(e) = rename_item_safe(dir, &from_u16, to_n, None) {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(format!("Redid multi-rename ({} items)", items.len())),
+                }
+            }
+            UndoOp::Move { items } => {
+                // ERROR_NOT_SAME_DEVICE as HRESULT (0x80070011): never copy bytes on UI thread.
+                const HRESULT_NOT_SAME_DEVICE: i32 = 0x8007_0011u32 as i32;
+                let mut failed = None;
+                let mut cross_vol: Vec<(WidePath, Vec<WidePath>)> = Vec::new();
+                for (orig_from, moved_to) in items {
+                    if let (Some(orig_parent), Some(moved_parent)) =
+                        (orig_from.parent(), moved_to.parent())
+                    {
+                        if eq_ignore_ascii_case_u16(orig_parent.as_slice(), moved_parent.as_slice())
+                        {
+                            let new_name = String::from_utf16_lossy(moved_to.file_name_u16());
+                            if let Err(e) = rename_item_safe(
+                                &orig_parent,
+                                orig_from.file_name_u16(),
+                                &new_name,
+                                None,
+                            ) {
+                                failed = Some(e);
+                                break;
+                            }
+                        } else {
+                            let src_z = orig_from.to_extended_wide_z();
+                            let dst_z = moved_to.to_extended_wide_z();
+                            let ok = unsafe {
+                                windows::Win32::Storage::FileSystem::MoveFileExW(
+                                    PCWSTR(src_z.as_ptr()),
+                                    PCWSTR(dst_z.as_ptr()),
+                                    windows::Win32::Storage::FileSystem::MOVE_FILE_FLAGS(0),
+                                )
+                            };
+                            if let Err(e) = ok {
+                                if e.code().0 == HRESULT_NOT_SAME_DEVICE {
+                                    if let Some((_, list)) = cross_vol.iter_mut().find(|(d, _)| {
+                                        eq_ignore_ascii_case_u16(
+                                            d.as_slice(),
+                                            moved_parent.as_slice(),
+                                        )
+                                    }) {
+                                        list.push(orig_from.clone());
+                                    } else {
+                                        cross_vol.push((moved_parent, vec![orig_from.clone()]));
+                                    }
+                                } else {
+                                    failed = Some(format!("Could not redo move: {}", e.message()));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if failed.is_none() && !cross_vol.is_empty() {
+                    let hwnd_main = self.hwnd;
+                    for (dest_dir, srcs) in cross_vol {
+                        let sources_meta = srcs.clone();
+                        let ops = self.ensure_ops_sta();
+                        match ops.submit(
+                            WriteVerb::Move,
+                            srcs,
+                            Some(dest_dir.clone()),
+                            false,
+                            hwnd_main,
+                        ) {
+                            Ok(op_id) => {
+                                self.pending_op_meta.insert(
+                                    op_id,
+                                    PendingOpMeta {
+                                        sources: sources_meta,
+                                        dest: Some(dest_dir),
+                                        suppress_undo: true,
+                                    },
+                                );
+                                if let Some(ref tw) = self.transfer_win {
+                                    tw.set_queued_count(ops.queued_count());
+                                }
+                                unsafe {
+                                    SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                                }
+                            }
+                            Err(e) => {
+                                failed = Some(e.message());
+                                break;
+                            }
+                        }
+                    }
+                }
+                match failed {
+                    Some(e) => Err(e),
+                    None => Ok(format!("Redid move ({} items)", items.len())),
+                }
+            }
+            UndoOp::NewFolder { path } => {
+                if let Some(parent) = path.parent() {
+                    let name = String::from_utf16_lossy(path.file_name_u16());
+                    create_new_folder(&parent, &name).map(|_| format!("Recreated folder '{name}'"))
+                } else {
+                    Err("Cannot recreate folder without parent.".to_string())
+                }
+            }
+            UndoOp::NewFile { path } => {
+                let ext = path.to_extended_wide_z();
+                let h = unsafe {
+                    windows::Win32::Storage::FileSystem::CreateFileW(
+                        PCWSTR(ext.as_ptr()),
+                        windows::Win32::Foundation::GENERIC_WRITE.0,
+                        windows::Win32::Storage::FileSystem::FILE_SHARE_READ
+                            | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+                        None,
+                        windows::Win32::Storage::FileSystem::CREATE_NEW,
+                        windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+                        None,
+                    )
+                };
+                match h {
+                    Ok(handle) => {
+                        unsafe {
+                            let _ = windows::Win32::Foundation::CloseHandle(handle);
+                        }
+                        Ok(format!("Recreated file '{}'", path.display_name()))
+                    }
+                    Err(e) => Err(format!("Could not recreate file: {}", e.message())),
+                }
+            }
+            UndoOp::Recycle { original_paths, .. } => {
+                let hwnd_main = self.hwnd;
+                let ops = self.ensure_ops_sta();
+                match ops.submit(
+                    WriteVerb::Recycle,
+                    original_paths.clone(),
+                    None,
+                    false,
+                    hwnd_main,
+                ) {
+                    Ok(op_id) => {
+                        self.pending_op_meta.insert(
+                            op_id,
+                            PendingOpMeta {
+                                sources: original_paths.clone(),
+                                dest: None,
+                                suppress_undo: true,
+                            },
+                        );
+                        if let Some(ref tw) = self.transfer_win {
+                            tw.set_queued_count(ops.queued_count());
+                        }
+                        unsafe {
+                            SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                        }
+                        Ok(format!("Redid delete ({} item(s))", original_paths.len()))
+                    }
+                    Err(e) => Err(e.message()),
+                }
+            }
+        };
+
+        match result {
+            Ok(notice) => {
+                if let UndoOp::Recycle {
+                    ref mut recycle_paths,
+                    ..
+                } = op
+                {
+                    recycle_paths.clear();
+                }
+                self.undo_stack.push_undo_keep_redo(op);
+                self.status_banner_notice = Some(notice);
+                let active = self.active_tab;
+                self.start_in_place_refresh(active, true);
+                self.pending_sync.repaint_main = true;
+            }
+            Err(msg) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Redo".to_string(),
+                    msg,
+                });
+            }
+        }
+    }
+
+    fn perform_compute_folder_sizes(&mut self) {
+        let (tab_id, nav_gen, dir, folder_names) = {
+            let tab = self.active_tab();
+            let Some(view) = tab.committed.as_ref() else {
+                return;
+            };
+            let Location::FsPath(ref cur_dir) = view.location else {
+                return;
+            };
+            if view.snapshot.is_recursive_search() {
+                return;
+            }
+            let mut dirs = Vec::new();
+            for &ei_u32 in &view.ordered_indices {
+                let ei = ei_u32 as usize;
+                let rec = &view.snapshot.entries[ei];
+                if rec.is_dir() && !rec.is_symlink_or_junction() {
+                    dirs.push(view.snapshot.name_slice(ei).to_vec());
+                }
+            }
+            (tab.tab_id, tab.nav_gen, cur_dir.clone(), dirs)
+        };
+        if folder_names.is_empty() {
+            return;
+        }
+        self.status_banner_notice = Some(format!(
+            "Calculating sizes for {} folder{}…",
+            folder_names.len(),
+            if folder_names.len() == 1 { "" } else { "s" }
+        ));
+        self.jobs
+            .request_folder_sizes(tab_id, nav_gen, dir, folder_names);
+        self.pending_sync.repaint_main = true;
+    }
+
+    fn perform_invert_selection(&mut self) {
+        let idx = self.active_tab;
+        if let Some(ref mut view) = self.tabs[idx].committed {
+            self.listview.read_selected_rows_into_model(view);
+            let mut next = HashSet::with_capacity(view.ordered_indices.len());
+            for &ei in &view.ordered_indices {
+                let key = view.snapshot.entry_key(ei as usize);
+                if !view.selected_keys.contains(&key) {
+                    next.insert(key);
+                }
+            }
+            view.selected_keys = next;
+            self.sync_active_selection_only();
+            self.refresh_chrome_only();
+        }
+    }
+
+    fn apply_select_by_pattern(&mut self, pattern: &str) {
+        let Ok(query) = CompiledQuery::compile(pattern, false) else {
+            return;
+        };
+        if query.is_empty() {
+            return;
+        }
+        let idx = self.active_tab;
+        if let Some(ref mut view) = self.tabs[idx].committed {
+            self.listview.read_selected_rows_into_model(view);
+            let mut matched = 0usize;
+            for &ei_u32 in &view.ordered_indices {
+                let ei = ei_u32 as usize;
+                let rec = &view.snapshot.entries[ei];
+                let name = view.snapshot.name_slice(ei);
+                if query.matches_entry(name, rec.is_dir(), rec.size) {
+                    view.selected_keys.insert(view.snapshot.entry_key(ei));
+                    matched += 1;
+                }
+            }
+            self.sync_active_selection_only();
+            self.status_banner_notice = Some(format!("Selected {matched} matching item(s)."));
+            self.refresh_chrome_only();
+            self.pending_sync.repaint_main = true;
+        }
+    }
+
+    fn handle_drop_payload(&mut self, payload: DropPayload) -> bool {
+        if payload.sources.is_empty() {
+            return false;
+        }
+        if payload.is_right_drag {
+            let pt = payload.screen_pt;
+            let items = vec![
+                PopupMenuItem::new(IDM_DRAG_COPY, "Copy here")
+                    .glyph(0xE8C8)
+                    .default_action(payload.action == DropAction::Copy)
+                    .into(),
+                PopupMenuItem::new(IDM_DRAG_MOVE, "Move here")
+                    .glyph(0xE8DE)
+                    .default_action(payload.action == DropAction::Move)
+                    .into(),
+                PopupMenuItem::new(IDM_DRAG_LINK, "Create shortcuts here")
+                    .glyph(0xE71B)
+                    .default_action(payload.action == DropAction::Link)
+                    .into(),
+            ];
+            self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+                items,
+                pt,
+                kind: PopupKind::RightDrag(payload),
+                pin_path: None,
+            });
+            return true;
+        }
+        match payload.action {
+            DropAction::Link => {
+                self.perform_link_drop(&payload.sources, &payload.dest);
+                true
+            }
+            DropAction::Move => {
+                self.dispatch_transfer(payload.sources, payload.dest, true, payload.data_object)
+            }
+            DropAction::Copy => {
+                self.dispatch_transfer(payload.sources, payload.dest, false, payload.data_object)
+            }
         }
     }
 
@@ -4569,6 +6486,7 @@ impl WindowInner {
             expected_id,
             ordered_keys,
             current_pos,
+            sel_cycle: 0,
         });
         self.pending_sync.inline_show = Some((edit_rect, old_str, sel_start, sel_end));
     }
@@ -4585,11 +6503,32 @@ impl WindowInner {
                 Ok(created) => {
                     self.inline_mode = None;
                     self.pending_sync.inline_hide = true;
+                    self.undo_stack.push(UndoOp::NewFolder {
+                        path: created.clone(),
+                    });
                     self.reveal_created_or_renamed(&dir, created.file_name_u16(), "Created folder");
                 }
                 Err(msg) => {
                     self.deferred_ui = Some(DeferredUiAction::MessageError {
                         title: "New folder".to_string(),
+                        msg,
+                    });
+                }
+            },
+            InlineEditMode::RenameVolume { root } => match set_drive_volume_label(&root, trimmed) {
+                Ok(()) => {
+                    self.inline_mode = None;
+                    self.pending_sync.inline_hide = true;
+                    self.pending_sync.focus_target = Some(self.active_list_hwnd());
+                    self.status_banner_notice = Some("Updated volume label.".to_string());
+                    self.maybe_refresh_drives(true);
+                    self.pending_sync.repaint_main = true;
+                }
+                Err(msg) => {
+                    self.inline_mode = None;
+                    self.pending_sync.inline_hide = true;
+                    self.deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Rename drive".to_string(),
                         msg,
                     });
                 }
@@ -4645,6 +6584,7 @@ impl WindowInner {
             expected_id,
             mut ordered_keys,
             current_pos,
+            ..
         } = mode
         else {
             self.commit_inline_edit_inner();
@@ -4789,6 +6729,15 @@ impl WindowInner {
     ) {
         match rename_item_safe(dir, old_name_u16, new_name, expected_id) {
             Ok(renamed) => {
+                let old_str = String::from_utf16_lossy(old_name_u16);
+                let new_str = String::from_utf16_lossy(renamed.file_name_u16());
+                if old_str != new_str {
+                    self.undo_stack.push(UndoOp::Rename {
+                        dir: dir.clone(),
+                        old_name: old_str,
+                        new_name: new_str,
+                    });
+                }
                 self.inline_mode = None;
                 self.pending_sync.inline_hide = true;
                 self.reveal_created_or_renamed(dir, renamed.file_name_u16(), "Renamed item");
@@ -4838,6 +6787,67 @@ impl WindowInner {
         );
         let allowed = if is_cut { elig.can_cut } else { elig.can_copy };
         if !allowed {
+            return;
+        }
+        if !is_cut
+            && let Location::Archive { ref archive, .. } = *self.active_tab().visible_location()
+        {
+            let inner_items = self.collect_archive_inner_selection();
+            if inner_items.is_empty() {
+                return;
+            }
+            let archive_clone = archive.clone();
+            let key = archive_clone.to_string_lossy().to_lowercase();
+            let password = self.archive_passwords.get(&key).cloned();
+            let mut extracted = Vec::new();
+            for rel in &inner_items {
+                match crate::fs::archive::extract_archive_entry_to_temp_with_password(
+                    &archive_clone,
+                    rel,
+                    password.as_deref(),
+                ) {
+                    Ok(p) => extracted.push(p),
+                    Err(ArchiveError::PasswordRequired) => {
+                        self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
+                            archive: archive_clone,
+                            inner_path: rel.clone(),
+                            wrong_prev: false,
+                        });
+                        return;
+                    }
+                    Err(ArchiveError::WrongPassword) => {
+                        self.archive_passwords.remove(&key);
+                        self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
+                            archive: archive_clone,
+                            inner_path: rel.clone(),
+                            wrong_prev: true,
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        self.deferred_ui = Some(DeferredUiAction::MessageError {
+                            title: "Copy from archive".to_string(),
+                            msg: e.to_string(),
+                        });
+                        return;
+                    }
+                }
+            }
+            if !extracted.is_empty() {
+                self.self_clipboard_write = true;
+                if let Err(msg) = write_clipboard_files(self.hwnd, &extracted, false) {
+                    self.self_clipboard_write = false;
+                    self.deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Clipboard".to_string(),
+                        msg,
+                    });
+                } else {
+                    self.cut_paths.clear();
+                    self.status_banner_notice =
+                        Some(format!("Copied {} item(s) from archive.", extracted.len()));
+                    self.refresh_chrome_only();
+                }
+            }
             return;
         }
         let Some(cap) = capture_selection(self.active_tab()) else {
@@ -4913,6 +6923,7 @@ impl WindowInner {
             WriteVerb::Copy
         };
         let ops = self.ensure_ops_sta();
+        let sources_meta = sources.clone();
         match ops.submit(
             verb,
             sources,
@@ -4921,9 +6932,20 @@ impl WindowInner {
             self.hwnd,
         ) {
             Ok(op_id) => {
+                self.pending_op_meta.insert(
+                    op_id,
+                    PendingOpMeta {
+                        sources: sources_meta,
+                        dest: Some(dest.clone()),
+                        suppress_undo: false,
+                    },
+                );
                 self.pending_transfer_dest = Some((op_id, dest));
                 if is_move && let Some(obj) = ole_obj {
                     self.pending_paste_ole = Some((op_id, obj, DROPEFFECT_MOVE.0));
+                }
+                if let Some(ref tw) = self.transfer_win {
+                    tw.set_queued_count(ops.queued_count());
                 }
                 self.refresh_chrome_only();
                 unsafe {
@@ -4969,6 +6991,38 @@ impl WindowInner {
             });
             return;
         }
+        if !self.settings.confirm_recycle_delete {
+            let sources = cap.sources;
+            let sources_meta = sources.clone();
+            let hwnd_main = self.hwnd;
+            let ops = self.ensure_ops_sta();
+            match ops.submit(WriteVerb::Recycle, sources, None, false, hwnd_main) {
+                Ok(op_id) => {
+                    self.pending_op_meta.insert(
+                        op_id,
+                        PendingOpMeta {
+                            sources: sources_meta,
+                            dest: None,
+                            suppress_undo: false,
+                        },
+                    );
+                    if let Some(ref tw) = self.transfer_win {
+                        tw.set_queued_count(ops.queued_count());
+                    }
+                    self.refresh_chrome_only();
+                    unsafe {
+                        SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                    }
+                }
+                Err(e) => {
+                    self.deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Delete".to_string(),
+                        msg: e.message(),
+                    });
+                }
+            }
+            return;
+        }
         let folder_name = cap.committed_dir.display_name();
         self.deferred_ui = Some(DeferredUiAction::ConfirmRecycle {
             sources: cap.sources,
@@ -5008,13 +7062,14 @@ impl WindowInner {
             let _ = KillTimer(Some(self.hwnd), IDT_TRANSFER_SHOW);
         }
         if let Some(tw) = self.transfer_win.take() {
-            tw.close();
+            self.pending_sync.close_transfer_win = Some(tw);
         }
         let Some(ops) = self.ops_sta.as_ref().map(Arc::clone) else {
             return;
         };
         while let Some(res) = ops.pop_result() {
             let (ok, skip, cancel, fail, unk) = res.summary_counts();
+            let op_meta = self.pending_op_meta.remove(&res.operation_id);
 
             if let Some((op_id, obj, eff)) = self.pending_paste_ole.take() {
                 if op_id == res.operation_id {
@@ -5025,7 +7080,11 @@ impl WindowInner {
                     self.pending_paste_ole = Some((op_id, obj, eff));
                 }
             }
-            let submitted_dest = if let Some((op_id, dest)) = self.pending_transfer_dest.take() {
+            let submitted_dest = if let Some(ref meta) = op_meta
+                && meta.dest.is_some()
+            {
+                meta.dest.clone()
+            } else if let Some((op_id, dest)) = self.pending_transfer_dest.take() {
                 if op_id == res.operation_id {
                     Some(dest)
                 } else {
@@ -5036,8 +7095,30 @@ impl WindowInner {
                 None
             };
 
+            let suppress_undo = op_meta.as_ref().is_some_and(|m| m.suppress_undo);
             if res.verb == WriteVerb::Move && ok > 0 {
                 self.cut_paths.clear();
+                if !suppress_undo && !res.completed_pairs.is_empty() {
+                    self.undo_stack.push(UndoOp::Move {
+                        items: res.completed_pairs.clone(),
+                    });
+                }
+            }
+            if res.verb == WriteVerb::Recycle
+                && ok > 0
+                && !suppress_undo
+                && let Some(ref meta) = op_meta
+                && !meta.sources.is_empty()
+            {
+                let recycle_paths: Vec<WidePath> = res
+                    .completed_pairs
+                    .iter()
+                    .map(|(_, dst)| dst.clone())
+                    .collect();
+                self.undo_stack.push(UndoOp::Recycle {
+                    original_paths: meta.sources.clone(),
+                    recycle_paths,
+                });
             }
 
             if matches!(res.verb, WriteVerb::Copy | WriteVerb::Move) && ok > 0 {
@@ -5242,40 +7323,70 @@ impl WindowInner {
                 || unk > 0
                 || res.error_message.is_some()
             {
-                let mut msg = format!(
-                    "Completed: {ok}\nSkipped: {skip}\nCancelled: {cancel}\nFailed: {fail}\nUnknown: {unk}"
-                );
-                if let Some(ref em) = res.error_message {
-                    msg.push_str(&format!("\n\nDetails: {em}"));
+                if res.verb == WriteVerb::ExtractArchive
+                    && let Some(wrong_prev) = res.archive_password_needed
+                    && let Some(ref meta) = op_meta
+                    && let (Some(archive), Some(dest)) = (meta.sources.first(), meta.dest.as_ref())
+                {
+                    if wrong_prev {
+                        self.archive_passwords
+                            .remove(&archive.to_string_lossy().to_lowercase());
+                    }
+                    self.deferred_ui = Some(DeferredUiAction::ArchiveExtractPasswordPrompt {
+                        sources: meta.sources.clone(),
+                        destination: dest.clone(),
+                        wrong_prev,
+                    });
+                    continue;
                 }
-                let failed_items: Vec<&str> = res
-                    .outcomes
-                    .iter()
-                    .filter(|o| o.status != ItemStatus::Completed && !o.source.is_empty())
-                    .take(5)
-                    .map(|o| o.source.as_str())
-                    .collect();
-                if !failed_items.is_empty() {
-                    msg.push_str("\n\nAffected items:\n• ");
-                    msg.push_str(&failed_items.join("\n• "));
-                }
-                let title = match res.verb {
-                    WriteVerb::PermanentDelete => "Delete summary",
-                    WriteVerb::RestoreRecycle => "Restore from Recycle Bin",
-                    WriteVerb::DeleteFromRecycle => "Delete from Recycle Bin",
-                    WriteVerb::EmptyRecycleBin => "Empty Recycle Bin",
-                    WriteVerb::CompressZip => "Compress to ZIP",
-                    WriteVerb::Compress7z => "Compress to 7z",
-                    WriteVerb::ExtractArchive => "Extract archive",
-                    _ => "Operation summary",
+                let is_access_denied = fail > 0
+                    && res.error_message.as_deref().is_some_and(|em| {
+                        let low = em.to_ascii_lowercase();
+                        low.contains("access is denied")
+                            || low.contains("0x80070005")
+                            || low.contains("error 5")
+                            || low.contains("permission")
+                    });
+                let elev_verb = match res.verb {
+                    WriteVerb::Copy => Some(ElevatedVerb::Copy),
+                    WriteVerb::Move => Some(ElevatedVerb::Move),
+                    WriteVerb::PermanentDelete => Some(ElevatedVerb::Delete),
+                    WriteVerb::Recycle => Some(ElevatedVerb::Recycle),
+                    _ => None,
                 };
-                self.deferred_ui = Some(DeferredUiAction::MessageInfo {
-                    title: title.to_string(),
-                    msg,
+                if is_access_denied
+                    && let Some(ev) = elev_verb
+                    && let Some(meta) = op_meta
+                    && !meta.sources.is_empty()
+                {
+                    self.deferred_ui = Some(DeferredUiAction::ConfirmElevatedRetry {
+                        verb: ev,
+                        sources: meta.sources,
+                        dest: meta.dest,
+                        detail: res
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| "Access is denied.".to_string()),
+                    });
+                    continue;
+                }
+                let summary = format_operation_summary(&res);
+                self.deferred_ui = Some(DeferredUiAction::OperationSummary {
+                    title: summary.0,
+                    heading: summary.1,
+                    body: summary.2,
+                    details: summary.3,
+                    icon: summary.4,
+                    copy_text: summary.5,
                 });
             }
         }
 
+        if self.ops_is_busy() {
+            unsafe {
+                SetTimer(Some(self.hwnd), IDT_TRANSFER_SHOW, 180, None);
+            }
+        }
         self.layout_children();
         self.pending_sync.repaint_main = true;
 
@@ -5289,18 +7400,15 @@ impl WindowInner {
     fn focused_row_target(&self) -> Option<(bool, WidePath)> {
         let tab = self.active_tab();
         let view = tab.committed.as_ref()?;
-        let row = if matches!(view.location, Location::ThisPc) {
-            view.focused_key
-                .as_ref()
-                .and_then(|fk| {
-                    view.ordered_indices
-                        .iter()
-                        .position(|&ei| view.snapshot.entry_key(ei as usize) == *fk)
-                })
-                .or_else(|| self.listview.focused_row())?
-        } else {
-            self.listview.focused_row()?
-        };
+        let row = view
+            .focused_key
+            .as_ref()
+            .and_then(|fk| {
+                view.ordered_indices
+                    .iter()
+                    .position(|&ei| view.snapshot.entry_key(ei as usize) == *fk)
+            })
+            .or_else(|| self.listview.focused_row())?;
         let ei = view.entry_index_at_row(row)?;
         let rec = &view.snapshot.entries[ei];
         let name_u16 = view.snapshot.name_slice(ei);
@@ -5374,9 +7482,35 @@ impl WindowInner {
         destination: WidePath,
         reveal_dir: WidePath,
     ) {
+        let cached_pw = if verb == WriteVerb::ExtractArchive {
+            sources
+                .first()
+                .and_then(|p| {
+                    self.archive_passwords
+                        .get(&p.to_string_lossy().to_lowercase())
+                })
+                .cloned()
+        } else {
+            None
+        };
         let ops = self.ensure_ops_sta();
-        match ops.submit(verb, sources, Some(destination), false, self.hwnd) {
+        match ops.submit_with_password(
+            verb,
+            sources.clone(),
+            Some(destination.clone()),
+            false,
+            self.hwnd,
+            cached_pw,
+        ) {
             Ok(op_id) => {
+                self.pending_op_meta.insert(
+                    op_id,
+                    PendingOpMeta {
+                        sources,
+                        dest: Some(destination),
+                        suppress_undo: true,
+                    },
+                );
                 self.pending_transfer_dest = Some((op_id, reveal_dir));
                 self.refresh_chrome_only();
                 unsafe {
@@ -5401,6 +7535,13 @@ impl WindowInner {
         let verb = match format {
             ArchiveFormat::Zip => WriteVerb::CompressZip,
             ArchiveFormat::SevenZ => WriteVerb::Compress7z,
+            ArchiveFormat::Tar | ArchiveFormat::TarGz => {
+                self.status_banner_notice = Some(
+                    "TAR archives are read/extract only; use ZIP or 7z to compress.".to_string(),
+                );
+                self.pending_sync.repaint_main = true;
+                return;
+            }
         };
         self.submit_archive_op(verb, cap.sources, dest, cap.committed_dir);
     }
@@ -5506,10 +7647,17 @@ impl WindowInner {
     }
 
     fn launch_everything_dir(&mut self, dir: &WidePath) {
-        if let Err(e) = launch_everything_for_dir(
+        let initial_query = self.active_tab().saved_filter.trim().to_string();
+        let query_opt = if initial_query.is_empty() {
+            None
+        } else {
+            Some(initial_query.as_str())
+        };
+        if let Err(e) = launch_everything_for_dir_with_query(
             self.settings.everything_mode,
             &self.settings.everything_custom_path,
             dir,
+            query_opt,
         ) {
             self.everything_available = Some(false);
             self.deferred_ui = Some(DeferredUiAction::MessageInfo {
@@ -5560,6 +7708,7 @@ impl WindowInner {
         self.dirty_settings.pins = true;
         let pins = self.settings.pins.clone();
         self.treeview.set_pins(&pins);
+        self.request_missing_tree_icons();
         self.pending_sync.repaint_tv = true;
         self.request_settings_save();
         self.schedule_jump_list(true);
@@ -5647,12 +7796,16 @@ impl WindowInner {
                 if is_dir {
                     return;
                 }
-                match extract_archive_entry_to_temp(&archive, &inner) {
+                let pw = self
+                    .archive_passwords
+                    .get(&archive.to_string_lossy().to_lowercase())
+                    .map(|s| s.as_str());
+                match extract_archive_entry_to_temp_with_password(&archive, &inner, pw) {
                     Ok(temp_path) => (temp_path, false, "Open"),
                     Err(msg) => {
                         self.deferred_ui = Some(DeferredUiAction::MessageError {
                             title: "Quick Look".to_string(),
-                            msg,
+                            msg: msg.to_string(),
                         });
                         return;
                     }
@@ -5664,18 +7817,11 @@ impl WindowInner {
                 let label = self.quicklook_open_label(&target, is_dir);
                 (target, is_dir, label)
             };
-        match QuickLookWindow::create(self.hwnd, self.theme.palette) {
-            Ok(ql) => {
-                ql.show_item(&target, is_dir, label);
-                self.quicklook = Some(ql);
-            }
-            Err(msg) => {
-                self.deferred_ui = Some(DeferredUiAction::MessageError {
-                    title: "Quick Look".to_string(),
-                    msg,
-                });
-            }
-        }
+        self.deferred_ui = Some(DeferredUiAction::OpenQuickLook {
+            target,
+            is_dir,
+            label,
+        });
     }
 
     fn update_quicklook_for_focused(&mut self) {
@@ -5695,7 +7841,11 @@ impl WindowInner {
                     self.close_quicklook();
                     return;
                 }
-                match extract_archive_entry_to_temp(&archive, &inner) {
+                let pw = self
+                    .archive_passwords
+                    .get(&archive.to_string_lossy().to_lowercase())
+                    .map(|s| s.as_str());
+                match extract_archive_entry_to_temp_with_password(&archive, &inner, pw) {
                     Ok(temp_path) => (temp_path, false, "Open"),
                     Err(_) => {
                         self.close_quicklook();
@@ -5751,7 +7901,7 @@ impl WindowInner {
 
     fn close_quicklook(&mut self) {
         if let Some(ql) = self.quicklook.take() {
-            ql.close();
+            self.pending_sync.close_quicklook = Some(ql);
             self.pending_sync.focus_target = Some(self.listview.hwnd);
         }
     }
@@ -5786,19 +7936,64 @@ impl WindowInner {
     }
 
     fn open_selection_in_companion(&mut self, app: CompanionApp) {
-        let targets: Vec<WidePath> = if let Some(cap) = capture_selection(self.active_tab())
-            && !cap.sources.is_empty()
-        {
-            if app == CompanionApp::LightPad {
-                // Only pass non-directory items to LightPad if multiple are selected, unless user targeted them directly
-                cap.sources
+        let selected_entries: Vec<(bool, WidePath)> = {
+            let tab = self.active_tab();
+            if tab.pending.is_none()
+                && tab.error.is_none()
+                && let Some(c) = tab.committed.as_ref()
+                && matches!(c.location, Location::FsPath(_))
+            {
+                let mut out = Vec::new();
+                for &entry_idx in &c.ordered_indices {
+                    let idx = entry_idx as usize;
+                    let key = c.snapshot.entry_key(idx);
+                    if c.selected_keys.contains(&key) {
+                        out.push((
+                            c.snapshot.entries[idx].is_dir(),
+                            c.snapshot.entry_full_path(idx),
+                        ));
+                    }
+                }
+                out
             } else {
-                cap.sources
+                Vec::new()
             }
-        } else if let Some((_, focused)) = self.focused_row_target() {
+        };
+        let targets: Vec<WidePath> = if !selected_entries.is_empty() {
+            match app {
+                CompanionApp::LightPad => {
+                    // Never pass directories to LightPad; filter from committed snapshot (zero disk I/O).
+                    let files: Vec<WidePath> = selected_entries
+                        .into_iter()
+                        .filter_map(|(is_dir, p)| if is_dir { None } else { Some(p) })
+                        .collect();
+                    if files.is_empty() {
+                        return;
+                    }
+                    files
+                }
+                CompanionApp::LightFrame => {
+                    let allowed: Vec<WidePath> = selected_entries
+                        .into_iter()
+                        .filter_map(|(_, p)| if is_drive_root(&p) { None } else { Some(p) })
+                        .collect();
+                    if allowed.is_empty() {
+                        return;
+                    }
+                    allowed
+                }
+            }
+        } else if let Some((is_dir, focused)) = self.focused_row_target() {
+            if app == CompanionApp::LightPad && is_dir {
+                return;
+            }
+            if app == CompanionApp::LightFrame && is_drive_root(&focused) {
+                return;
+            }
             vec![focused]
         } else if app == CompanionApp::LightFrame
             && let Some(dir) = self.active_tab().visible_location().as_fs_path().cloned()
+            && is_lightframe_folder_allowed(&dir)
         {
             vec![dir]
         } else {
@@ -6004,32 +8199,130 @@ impl WindowInner {
     }
 
     fn open_properties(&mut self) {
-        let target = if let Some((_, t)) = self.focused_row_target() {
-            Some(t)
-        } else {
-            self.active_tab().visible_location().as_fs_path().cloned()
-        };
-        if let Some(path) = target {
-            self.deferred_ui = Some(DeferredUiAction::ShowProperties(path));
+        match self.active_tab().visible_location().clone() {
+            Location::ThisPc => {
+                if let Some((_, drive_path)) = self.focused_row_target() {
+                    self.deferred_ui = Some(DeferredUiAction::ShowDriveProperties(drive_path));
+                }
+            }
+            Location::RecycleBin => {
+                let meta = self.focused_recycle_item_meta();
+                if let Some(m) = meta {
+                    self.deferred_ui = Some(DeferredUiAction::ShowRecycleItemProperties(m));
+                } else {
+                    self.deferred_ui = Some(DeferredUiAction::ShowRecycleBinProperties);
+                }
+            }
+            Location::FsPath(cur_dir) => {
+                if let Some(cap) = capture_selection(self.active_tab())
+                    && cap.sources.len() > 1
+                {
+                    self.deferred_ui = Some(DeferredUiAction::ShowPropertiesMulti(cap.sources));
+                    return;
+                }
+                let target = if let Some((_, t)) = self.focused_row_target() {
+                    t
+                } else {
+                    cur_dir
+                };
+                if is_drive_root(&target) {
+                    self.deferred_ui = Some(DeferredUiAction::ShowDriveProperties(target));
+                } else {
+                    self.deferred_ui = Some(DeferredUiAction::ShowProperties(target));
+                }
+            }
+            Location::Archive { archive, .. } => {
+                self.deferred_ui = Some(DeferredUiAction::ShowProperties(archive));
+            }
         }
     }
 
+    fn focused_recycle_item_meta(&self) -> Option<RecycleItemMeta> {
+        let view = self.active_tab().committed.as_ref()?;
+        let row = self
+            .listview
+            .focused_row()
+            .or_else(|| view.selected_row_indices().first().copied())?;
+        let ei = view.entry_index_at_row(row)?;
+        view.snapshot.recycle_meta.as_ref()?.get(ei).cloned()
+    }
+
     fn copy_as_path_text(&self) {
-        let joined = if let Some(cap) = capture_selection(self.active_tab())
-            && !cap.sources.is_empty()
-        {
-            let lines: Vec<String> = cap
-                .sources
-                .iter()
-                .map(|p| format!("\"{}\"", p.to_string_lossy()))
-                .collect();
-            lines.join("\r\n")
-        } else if let Some(dir) = self.active_tab().visible_location().as_fs_path() {
-            format!("\"{}\"", dir.to_string_lossy())
-        } else {
-            return;
+        let joined = match self.active_tab().visible_location() {
+            Location::ThisPc => {
+                let paths = capture_this_pc_selection(self.active_tab());
+                if !paths.is_empty() {
+                    paths
+                        .iter()
+                        .map(|p| format!("\"{}\"", p.to_string_lossy()))
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                } else if let Some((_, focused)) = self.focused_row_target() {
+                    format!("\"{}\"", focused.to_string_lossy())
+                } else {
+                    return;
+                }
+            }
+            Location::Archive { archive, inner } => {
+                let selected_inner = self.collect_archive_inner_selection();
+                if !selected_inner.is_empty() {
+                    selected_inner
+                        .iter()
+                        .map(|rel| {
+                            format!(
+                                "\"{}\\{}\"",
+                                archive.to_string_lossy(),
+                                rel.replace('/', "\\")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                } else if !inner.is_empty() {
+                    format!(
+                        "\"{}\\{}\"",
+                        archive.to_string_lossy(),
+                        inner.replace('/', "\\")
+                    )
+                } else {
+                    format!("\"{}\"", archive.to_string_lossy())
+                }
+            }
+            Location::FsPath(dir) => {
+                if let Some(cap) = capture_selection(self.active_tab())
+                    && !cap.sources.is_empty()
+                {
+                    cap.sources
+                        .iter()
+                        .map(|p| format!("\"{}\"", p.to_string_lossy()))
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                } else {
+                    format!("\"{}\"", dir.to_string_lossy())
+                }
+            }
+            Location::RecycleBin => return,
         };
         copy_unicode_text_to_clipboard(self.hwnd, &joined);
+    }
+
+    fn copy_names_text(&self) {
+        let names: Vec<String> = if let Some(view) = self.active_tab().committed.as_ref() {
+            let mut rows = view.selected_row_indices();
+            if rows.is_empty()
+                && let Some(r) = self.listview.focused_row()
+            {
+                rows.push(r);
+            }
+            rows.into_iter()
+                .filter_map(|r| view.entry_index_at_row(r))
+                .map(|ei| String::from_utf16_lossy(view.snapshot.name_slice(ei)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !names.is_empty() {
+            copy_unicode_text_to_clipboard(self.hwnd, &names.join("\r\n"));
+        }
     }
 
     fn record_recent_destination(&mut self, dest: &WidePath) {
@@ -6097,7 +8390,7 @@ impl WindowInner {
 
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let mut tab = TabState::new(id, target_loc.clone(), rec.sort, rec.show_hidden);
+        let mut tab = TabState::new(id, target_loc.clone(), rec.sort, self.settings.show_hidden);
         tab.saved_filter = filter_txt.clone();
         tab.saved_focused_key = focused_key.clone();
         self.tabs.push(tab);
@@ -6154,7 +8447,8 @@ impl WindowInner {
 
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let mut new_tab = TabState::new(id, loc.clone(), sort, show_hidden);
+        let _ = show_hidden;
+        let mut new_tab = TabState::new(id, loc.clone(), sort, self.settings.show_hidden);
         new_tab.saved_filter = filter_txt.clone();
         new_tab.saved_focused_key = focused_key.clone();
         new_tab.saved_top_anchor_key = top_anchor_key.clone();
@@ -6236,8 +8530,20 @@ impl WindowInner {
                     .unwrap_or_else(|_| CompiledQuery::empty())
             };
             let sh = view.show_hidden;
-            self.jobs
-                .request_projection(tid, nav_gen, rev, snap, query, sh, def_sort);
+            let show_protected = self.settings.show_protected_system;
+            let fsizes = self.folder_sizes.get(&tid).cloned().map(Arc::new);
+            self.jobs.request_projection_with_context(
+                tid,
+                nav_gen,
+                rev,
+                snap,
+                query,
+                sh,
+                show_protected,
+                def_sort,
+                fsizes,
+                None,
+            );
         }
         self.status_banner_notice = Some(format!(
             "Reset sort for \"{}\" to default.",
@@ -6265,6 +8571,12 @@ impl WindowInner {
     }
 
     fn queue_open_terminal_here(&mut self) {
+        if matches!(self.active_tab().visible_location(), Location::ThisPc) {
+            if let Some((_, drive_path)) = self.focused_row_target() {
+                self.deferred_ui = Some(DeferredUiAction::OpenTerminalHere(drive_path));
+            }
+            return;
+        }
         let has_sel = self
             .active_tab()
             .committed
@@ -6276,9 +8588,16 @@ impl WindowInner {
                 .committed
                 .as_ref()
                 .is_some_and(|c| c.selected_keys.len() == 1)
-            && let Some((true, folder_path)) = self.focused_row_target()
+            && let Some((is_dir, item_path)) = self.focused_row_target()
         {
-            folder_path
+            if is_dir {
+                item_path
+            } else {
+                item_path
+                    .parent()
+                    .or_else(|| self.active_tab().visible_location().as_fs_path().cloned())
+                    .unwrap_or(item_path)
+            }
         } else if let Some(cur_dir) = self.active_tab().visible_location().as_fs_path().cloned() {
             cur_dir
         } else {
@@ -6297,6 +8616,19 @@ impl WindowInner {
     }
 
     fn queue_show_in_explorer(&mut self) {
+        if matches!(self.active_tab().visible_location(), Location::ThisPc) {
+            if let Some((_, drive_path)) = self.focused_row_target() {
+                self.deferred_ui = Some(DeferredUiAction::ShowInExplorer {
+                    path: drive_path,
+                    select_item: false,
+                });
+            }
+            return;
+        }
+        if matches!(self.active_tab().visible_location(), Location::RecycleBin) {
+            self.deferred_ui = Some(DeferredUiAction::OpenRecycleBinInExplorer);
+            return;
+        }
         if self.active_tab().visible_location().as_fs_path().is_none() {
             return;
         }
@@ -6367,6 +8699,7 @@ impl WindowInner {
         self.pending_sync.focus_target = Some(self.active_list_hwnd());
         self.refresh_chrome_only();
         self.request_visible_thumbnails();
+        self.request_visible_shell_props();
     }
 
     fn perform_restore_from_recycle(&mut self, all: bool) {
@@ -6414,16 +8747,24 @@ impl WindowInner {
         if self.ops_is_busy() {
             return;
         }
-        let summary = query_recycle_bin_info();
-        if summary.item_count == 0 {
-            self.status_banner_notice = Some("Recycle Bin is already empty.".to_string());
-            self.refresh_chrome_only();
-            return;
-        }
-        self.deferred_ui = Some(DeferredUiAction::ConfirmEmptyRecycleBin {
-            item_count: summary.item_count,
-            total_bytes: summary.total_bytes,
+        let completed_view = self.tabs.iter().find_map(|t| {
+            t.committed
+                .as_ref()
+                .filter(|v| matches!(v.location, Location::RecycleBin) && !v.is_streaming)
         });
+        let summary = if let Some(view) = completed_view {
+            if view.snapshot.entries.is_empty() {
+                self.status_banner_notice = Some("Recycle Bin is already empty.".to_string());
+                self.refresh_chrome_only();
+                return;
+            }
+            let item_count = view.snapshot.entries.len() as u64;
+            let total_bytes: u64 = view.snapshot.entries.iter().map(|e| e.size).sum();
+            Some((item_count, total_bytes))
+        } else {
+            None
+        };
+        self.deferred_ui = Some(DeferredUiAction::ConfirmEmptyRecycleBin { summary });
     }
 
     fn show_last_transfer_files(&mut self) {
@@ -6568,7 +8909,11 @@ impl WindowInner {
                 if !rec.is_dir() {
                     continue;
                 }
-                if !view.show_hidden && rec.is_hidden() {
+                if !is_entry_visible(
+                    rec.attrs,
+                    view.show_hidden,
+                    self.settings.show_protected_system,
+                ) {
                     continue;
                 }
                 let name_u16 = view.snapshot.name_slice(ei);
@@ -6704,6 +9049,19 @@ impl WindowInner {
             .as_ref()
             .is_some_and(|wp| get_folder_sort(&self.settings, wp).is_some());
         let is_recursive = self.active_tab().is_showing_search_results();
+        let active_cols = self.settings.effective_details_columns();
+        let has_created = active_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(COL_DATE_CREATED));
+        let has_accessed = active_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(COL_DATE_ACCESSED));
+        let has_attrs = active_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(COL_ATTRIBUTES));
+        let has_ext = active_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(COL_EXTENSION));
         let mut items = vec![
             PopupMenuItem::new(IDM_SORT_NAME, "Name")
                 .checked(sort.column == SortColumn::Name)
@@ -6718,6 +9076,34 @@ impl WindowInner {
                 .checked(sort.column == SortColumn::Size)
                 .into(),
         ];
+        if has_created {
+            items.push(
+                PopupMenuItem::new(IDM_SORT_CREATED, "Date created")
+                    .checked(sort.column == SortColumn::DateCreated)
+                    .into(),
+            );
+        }
+        if has_accessed {
+            items.push(
+                PopupMenuItem::new(IDM_SORT_ACCESSED, "Date accessed")
+                    .checked(sort.column == SortColumn::DateAccessed)
+                    .into(),
+            );
+        }
+        if has_attrs {
+            items.push(
+                PopupMenuItem::new(IDM_SORT_ATTRS, "Attributes")
+                    .checked(sort.column == SortColumn::Attributes)
+                    .into(),
+            );
+        }
+        if has_ext {
+            items.push(
+                PopupMenuItem::new(IDM_SORT_EXT, "File extension")
+                    .checked(sort.column == SortColumn::Extension)
+                    .into(),
+            );
+        }
         if is_recursive {
             items.push(
                 PopupMenuItem::new(IDM_SORT_FOLDER, "Folder")
@@ -6776,9 +9162,21 @@ impl WindowInner {
                         .unwrap_or_else(|_| CompiledQuery::empty())
                 };
                 let sh = view.show_hidden;
+                let show_protected = self.settings.show_protected_system;
+                let fsizes = self.folder_sizes.get(&tid).cloned().map(Arc::new);
                 applied_sort = Some(sort);
-                self.jobs
-                    .request_projection(tid, nav_gen, rev, snap, query, sh, sort);
+                self.jobs.request_projection_with_context(
+                    tid,
+                    nav_gen,
+                    rev,
+                    snap,
+                    query,
+                    sh,
+                    show_protected,
+                    sort,
+                    fsizes,
+                    None,
+                );
             }
         }
         if let Some(sort) = applied_sort
@@ -6816,6 +9214,125 @@ impl WindowInner {
         ]
     }
 
+    fn build_sort_submenu(&self, is_recycle_bin: bool) -> PopupMenuEntry {
+        let sort = self
+            .active_tab()
+            .committed
+            .as_ref()
+            .map(|c| c.sort)
+            .unwrap_or(self.settings.default_sort);
+        let is_recursive = self.active_tab().is_showing_search_results();
+        let active_cols = self.settings.effective_details_columns();
+        let mut children: Vec<PopupMenuEntry> = vec![
+            PopupMenuItem::new(IDM_SORT_NAME, "Name")
+                .checked(sort.column == SortColumn::Name)
+                .into(),
+            PopupMenuItem::new(
+                IDM_SORT_DATE,
+                if is_recycle_bin {
+                    "Date deleted"
+                } else {
+                    "Date modified"
+                },
+            )
+            .checked(sort.column == SortColumn::DateModified)
+            .into(),
+            PopupMenuItem::new(IDM_SORT_TYPE, "Type")
+                .checked(sort.column == SortColumn::Type)
+                .into(),
+            PopupMenuItem::new(IDM_SORT_SIZE, "Size")
+                .checked(sort.column == SortColumn::Size)
+                .into(),
+        ];
+        if active_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(COL_DATE_CREATED))
+        {
+            children.push(
+                PopupMenuItem::new(IDM_SORT_CREATED, "Date created")
+                    .checked(sort.column == SortColumn::DateCreated)
+                    .into(),
+            );
+        }
+        if active_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(COL_DATE_ACCESSED))
+        {
+            children.push(
+                PopupMenuItem::new(IDM_SORT_ACCESSED, "Date accessed")
+                    .checked(sort.column == SortColumn::DateAccessed)
+                    .into(),
+            );
+        }
+        if active_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(COL_ATTRIBUTES))
+        {
+            children.push(
+                PopupMenuItem::new(IDM_SORT_ATTRS, "Attributes")
+                    .checked(sort.column == SortColumn::Attributes)
+                    .into(),
+            );
+        }
+        if active_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(COL_EXTENSION))
+        {
+            children.push(
+                PopupMenuItem::new(IDM_SORT_EXT, "File extension")
+                    .checked(sort.column == SortColumn::Extension)
+                    .into(),
+            );
+        }
+        if is_recursive || is_recycle_bin {
+            children.push(
+                PopupMenuItem::new(
+                    IDM_SORT_FOLDER,
+                    if is_recycle_bin {
+                        "Original location"
+                    } else {
+                        "Folder"
+                    },
+                )
+                .checked(sort.column == SortColumn::Folder)
+                .into(),
+            );
+        }
+        children.extend([
+            PopupMenuEntry::separator(),
+            PopupMenuItem::new(IDM_SORT_ASC, "Ascending")
+                .checked(sort.direction == SortDirection::Ascending)
+                .into(),
+            PopupMenuItem::new(IDM_SORT_DESC, "Descending")
+                .checked(sort.direction == SortDirection::Descending)
+                .into(),
+        ]);
+        PopupSubmenu::new("Sort by", children).glyph(0xE8CB).into()
+    }
+
+    fn build_view_submenu(&self, include_visibility: bool) -> PopupMenuEntry {
+        let mut children = self.view_mode_menu_items();
+        children.push(
+            PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
+                .checked(self.settings.compact_rows)
+                .into(),
+        );
+        if include_visibility {
+            children.push(PopupMenuEntry::separator());
+            children.push(
+                PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items\tCtrl+H")
+                    .checked(self.settings.show_hidden)
+                    .into(),
+            );
+            children.push(
+                PopupMenuItem::new(IDM_VIEW_PROTECTED_OS, "Show protected OS files")
+                    .checked(self.settings.show_protected_system)
+                    .into(),
+            );
+        }
+        PopupSubmenu::new("View", children).glyph(0xE8A9).into()
+    }
+
     fn prepare_view_menu(&mut self) {
         let sort = self
             .active_tab()
@@ -6833,21 +9350,32 @@ impl WindowInner {
             PopupMenuItem::new(IDM_VIEW_NAVPANE, "Navigation pane\tAlt+N")
                 .checked(self.settings.nav_pane_visible)
                 .into(),
-            PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items")
+            PopupMenuItem::new(IDM_VIEW_SYNC_TREE, "Sync tree to current folder")
+                .checked(self.settings.sync_tree_to_folder)
+                .into(),
+            PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items\tCtrl+H")
                 .checked(self.settings.show_hidden)
+                .into(),
+            PopupMenuItem::new(IDM_VIEW_PROTECTED_OS, "Show protected OS files")
+                .checked(self.settings.show_protected_system)
                 .into(),
             PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
                 .checked(self.settings.compact_rows)
                 .into(),
-            PopupMenuEntry::separator(),
-            PopupMenuItem::new(IDM_SORT_REMEMBER, "Remember sort for this folder")
-                .checked(is_remembered)
-                .enabled(has_fs && sort.column != SortColumn::Folder)
-                .into(),
-            PopupMenuItem::new(IDM_SORT_RESET, "Reset folder sort to default")
-                .enabled(has_fs && is_remembered)
-                .into(),
         ]);
+        if has_fs && sort.column != SortColumn::Folder {
+            items.push(PopupMenuEntry::separator());
+            items.push(
+                PopupMenuItem::new(IDM_SORT_REMEMBER, "Remember sort for this folder")
+                    .checked(is_remembered)
+                    .into(),
+            );
+            if is_remembered {
+                items.push(
+                    PopupMenuItem::new(IDM_SORT_RESET, "Reset folder sort to default").into(),
+                );
+            }
+        }
         let pt = button_menu_pt(self.hwnd, &self.chrome, ChromeTarget::CmdView);
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
             items,
@@ -6863,37 +9391,47 @@ impl WindowInner {
             has_clipboard_files(),
             self.ops_is_busy(),
         );
-        let can_ev = elig.can_open_in_everything;
+        let can_ev = elig.can_open_in_everything && self.is_everything_available();
         let has_filter = !self.active_tab().saved_filter.is_empty();
         let search_subfolders = self.active_tab().search_subfolders;
         let search_regex = self.active_tab().search_regex;
         let ev_enabled = self.settings.everything_mode != EverythingMode::Disabled;
         let use_ev_index = self.settings.search_use_everything_index && ev_enabled;
         let ev_icon = if can_ev { self.everything_icon() } else { None };
-        let items = vec![
+        let mut items = vec![
             PopupMenuItem::new(IDM_FILTER_SUBFOLDERS, "Include subfolders\tAlt+S")
                 .checked(search_subfolders)
                 .into(),
             PopupMenuItem::new(IDM_FILTER_REGEX, "Use regular expressions\tAlt+R")
                 .checked(search_regex)
                 .into(),
-            PopupMenuItem::new(IDM_FILTER_EVERYTHING_IDX, "Use Everything index")
-                .checked(use_ev_index)
-                .enabled(ev_enabled)
-                .into(),
-            PopupMenuEntry::separator(),
-            PopupMenuItem::new(
-                IDM_CMD_EVERYTHING,
-                "Open this folder in Everything\tCtrl+Shift+F",
-            )
-            .app_icon(ev_icon, 0xE721)
-            .enabled(can_ev)
-            .into(),
-            PopupMenuItem::new(IDM_CMD_CLEAR_FILTER, "Clear filter\tEsc")
-                .glyph(0xE711)
-                .enabled(has_filter)
-                .into(),
         ];
+        if ev_enabled {
+            items.push(
+                PopupMenuItem::new(IDM_FILTER_EVERYTHING_IDX, "Use Everything index")
+                    .checked(use_ev_index)
+                    .into(),
+            );
+        }
+        if can_ev {
+            items.push(PopupMenuEntry::separator());
+            items.push(
+                PopupMenuItem::new(
+                    IDM_CMD_EVERYTHING,
+                    "Open this folder in Everything\tCtrl+Shift+F",
+                )
+                .app_icon(ev_icon, 0xE721)
+                .into(),
+            );
+        }
+        if has_filter {
+            items.push(PopupMenuEntry::separator());
+            items.push(
+                PopupMenuItem::new(IDM_CMD_CLEAR_FILTER, "Clear filter\tEsc")
+                    .glyph(0xE711)
+                    .into(),
+            );
+        }
         let r = self
             .chrome
             .filter_menu_rect
@@ -6926,81 +9464,69 @@ impl WindowInner {
                     .any(|p| p.path.eq_ignore_ascii_case(&s))
             });
         let has_fs = self.active_tab().visible_location().as_fs_path().is_some();
-        let ev_icon = if has_fs { self.everything_icon() } else { None };
+        let ev_avail = self.is_everything_available();
+        let ev_icon = if has_fs && ev_avail {
+            self.everything_icon()
+        } else {
+            None
+        };
         let lp_icon = self.companion_icon(CompanionApp::LightPad);
         let lf_icon = self.companion_icon(CompanionApp::LightFrame);
 
         let mut items = Vec::new();
-        if ov.refresh_in_more {
+        if ov.refresh_in_more && elig.can_refresh {
             items.push(
                 PopupMenuItem::new(IDM_CMD_REFRESH, "Refresh\tF5")
                     .glyph(0xE72C)
-                    .enabled(elig.can_refresh)
                     .into(),
             );
         }
-        if ov.forward_in_more {
+        if ov.forward_in_more && elig.can_forward {
             items.push(
                 PopupMenuItem::new(IDM_CMD_FORWARD, "Forward\tAlt+Right")
                     .glyph(0xE72A)
-                    .enabled(elig.can_forward)
                     .into(),
             );
         }
         if ov.sort_in_more {
-            items.push(
-                PopupMenuItem::new(IDM_SORT_NAME, "Sort by Name")
-                    .glyph(0xE8CB)
-                    .into(),
-            );
+            items.push(self.build_sort_submenu(matches!(
+                self.active_tab().visible_location(),
+                Location::RecycleBin
+            )));
         }
         if ov.view_in_more {
-            items.extend(self.view_mode_menu_items());
-            items.push(
-                PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items")
-                    .checked(self.settings.show_hidden)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
-                    .checked(self.settings.compact_rows)
-                    .into(),
-            );
+            items.push(self.build_view_submenu(true));
         }
-        if ov.rename_in_more {
+        if ov.rename_in_more && elig.can_rename {
             items.push(
                 PopupMenuItem::new(IDM_CMD_RENAME, "Rename\tF2")
                     .glyph(0xE8AC)
-                    .enabled(elig.can_rename)
                     .into(),
             );
         }
-        if ov.delete_in_more {
+        if ov.delete_in_more && elig.can_delete {
             items.push(
                 PopupMenuItem::new(IDM_CMD_DELETE, "Delete\tDel")
                     .glyph(0xE74D)
                     .tone(MenuTone::Danger)
-                    .enabled(elig.can_delete)
                     .into(),
             );
         }
-        if ov.cut_in_more {
+        if ov.cut_in_more && elig.can_cut {
             items.push(
                 PopupMenuItem::new(IDM_CMD_CUT, "Cut\tCtrl+X")
                     .glyph(0xE8C6)
-                    .enabled(elig.can_cut)
                     .into(),
             );
         }
-        if ov.copy_in_more {
+        if ov.copy_in_more && elig.can_copy {
             items.push(
                 PopupMenuItem::new(IDM_CMD_COPY, "Copy\tCtrl+C")
                     .glyph(0xE8C8)
-                    .enabled(elig.can_copy)
                     .into(),
             );
         }
-        if ov.paste_in_more {
+        if ov.paste_in_more && has_fs {
             items.push(
                 PopupMenuItem::new(IDM_CMD_PASTE, "Paste\tCtrl+V")
                     .glyph(0xE77F)
@@ -7008,51 +9534,76 @@ impl WindowInner {
                     .into(),
             );
         }
-        if ov.refresh_in_more
-            || ov.forward_in_more
-            || ov.sort_in_more
-            || ov.view_in_more
-            || ov.rename_in_more
-            || ov.delete_in_more
-            || ov.cut_in_more
-            || ov.copy_in_more
-            || ov.paste_in_more
-        {
-            items.push(PopupMenuEntry::separator());
-        }
-        items.push(
-            PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy as path\tCtrl+Shift+C")
-                .glyph(0xE71B)
-                .enabled(elig.can_copy_as_path)
-                .into(),
-        );
-        items.push(
-            if is_pinned {
-                PopupMenuItem::new(IDM_CMD_PIN, "Unpin current folder").glyph(0xE77A)
-            } else {
-                PopupMenuItem::new(IDM_CMD_PIN, "Pin current folder")
-                    .glyph(0xE718)
-                    .tone(MenuTone::Warm)
-            }
-            .enabled(has_fs)
-            .into(),
-        );
-        items.push(
-            PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
-                .glyph(0xE946)
-                .enabled(elig.can_properties)
-                .into(),
-        );
         items.push(PopupMenuEntry::separator());
-        items.push(
-            PopupMenuItem::new(
-                IDM_CMD_EVERYTHING,
-                "Open folder in Everything\tCtrl+Shift+F",
-            )
-            .app_icon(ev_icon, 0xE721)
-            .enabled(has_fs)
-            .into(),
-        );
+        if let Some(undo_lbl) = self.undo_stack.peek_undo_label() {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_UNDO, format!("Undo {undo_lbl}\tCtrl+Z"))
+                    .glyph(0xE7A7)
+                    .into(),
+            );
+        }
+        if let Some(redo_lbl) = self.undo_stack.peek_redo_label() {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_REDO, format!("Redo {redo_lbl}\tCtrl+Y"))
+                    .glyph(0xE7A6)
+                    .into(),
+            );
+        }
+        if elig.can_copy_as_path {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy as path\tCtrl+Shift+C")
+                    .glyph(0xE71B)
+                    .into(),
+            );
+        }
+        if has_fs {
+            items.push(
+                if is_pinned {
+                    PopupMenuItem::new(IDM_CMD_PIN, "Unpin current folder").glyph(0xE77A)
+                } else {
+                    PopupMenuItem::new(IDM_CMD_PIN, "Pin current folder")
+                        .glyph(0xE718)
+                        .tone(MenuTone::Warm)
+                }
+                .into(),
+            );
+            items.push(
+                PopupMenuItem::new(
+                    IDM_CMD_FOLDER_SIZES,
+                    "Calculate folder sizes\tAlt+Shift+Enter",
+                )
+                .glyph(0xE9F9)
+                .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_CMD_SELECT_PATTERN, "Select by pattern…\tNum +")
+                    .glyph(0xE762)
+                    .into(),
+            );
+            items.push(
+                PopupMenuItem::new(IDM_CMD_INVERT_SEL, "Invert selection\tCtrl+Shift+I")
+                    .glyph(0xE8B3)
+                    .into(),
+            );
+        }
+        if elig.can_properties {
+            items.push(
+                PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
+                    .glyph(0xE946)
+                    .into(),
+            );
+        }
+        items.push(PopupMenuEntry::separator());
+        if has_fs && ev_avail {
+            items.push(
+                PopupMenuItem::new(
+                    IDM_CMD_EVERYTHING,
+                    "Open folder in Everything\tCtrl+Shift+F",
+                )
+                .app_icon(ev_icon, 0xE721)
+                .into(),
+            );
+        }
         items.push(
             PopupMenuItem::new(IDM_CMD_EV_CHOOSE, "Everything settings…")
                 .glyph(0xE713)
@@ -7069,6 +9620,16 @@ impl WindowInner {
                 .into(),
         );
         items.push(PopupMenuEntry::separator());
+        items.push(
+            PopupMenuItem::new(IDM_VIEW_CONFIRM_RECYCLE, "Confirm Recycle Bin delete")
+                .checked(self.settings.confirm_recycle_delete)
+                .into(),
+        );
+        items.push(
+            PopupMenuItem::new(IDM_VIEW_REOPEN_TABS, "Reopen previous tabs on startup")
+                .checked(self.settings.reopen_previous_tabs)
+                .into(),
+        );
         let is_default_explorer = std::env::current_exe()
             .ok()
             .is_some_and(|exe| inspect_default_explorer_status(&exe).is_fully_registered());
@@ -7155,118 +9716,115 @@ impl WindowInner {
             None
         };
 
+        // Shift+Right-Click opens native Windows shell context menu directly on FS / Drive items.
+        if is_key_down(VK_SHIFT.0 as i32) {
+            let shell_paths = self.current_shell_menu_paths();
+            if !shell_paths.is_empty() {
+                self.deferred_ui = Some(DeferredUiAction::OpenShellMoreOptions {
+                    paths: shell_paths,
+                    pt: screen_pt,
+                });
+                return;
+            }
+        }
+
         let mut items = Vec::new();
-        if let Location::Archive { ref archive, .. } = *self.active_tab().visible_location() {
-            let stem = archive_stem(archive);
-            let archive_entry = self.focused_archive_entry();
-            let entry_is_dir = archive_entry.as_ref().is_some_and(|(d, _, _)| *d);
-            if has_sel {
+
+        // Dedicated This PC branch (drives & This PC background — zero inapplicable FS actions).
+        if matches!(self.active_tab().visible_location(), Location::ThisPc) {
+            if has_sel
+                && sel_count == 1
+                && let Some((_, ref drive_path)) = focused_target
+            {
+                let drive_info = self
+                    .drives
+                    .iter()
+                    .find(|d| same_drive_letter(drive_path, &d.root));
+                let is_ejectable = drive_info.is_some_and(eject_allowed);
+                let is_remote = drive_info.is_some_and(|d| d.drive_type == DRIVE_REMOTE);
+                let is_pinned = self.is_path_pinned(drive_path);
+
                 items.push(
                     PopupMenuItem::new(IDM_CMD_OPEN, "Open\tEnter")
-                        .glyph(if entry_is_dir { 0xED25 } else { 0xE8E5 })
+                        .glyph(0xEDA2)
                         .tone(MenuTone::Accent)
                         .default_action(true)
-                        .enabled(elig.can_open)
                         .into(),
                 );
-                if entry_is_dir {
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open in new tab")
+                        .glyph(0xE710)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_OPEN_WIN, "Open in new window")
+                        .glyph(0xE8A7)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    if is_pinned {
+                        PopupMenuItem::new(IDM_CMD_PIN_FOCUSED, "Remove from Pinned").glyph(0xE77A)
+                    } else {
+                        PopupMenuItem::new(IDM_CMD_PIN_FOCUSED, "Pin to sidebar")
+                            .glyph(0xE718)
+                            .tone(MenuTone::Warm)
+                    }
+                    .into(),
+                );
+                if is_ejectable {
                     items.push(
-                        PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open folder in new tab")
-                            .glyph(0xE710)
+                        PopupMenuItem::new(IDM_CMD_EJECT, "Eject")
+                            .glyph(0xE8FB)
                             .into(),
                     );
                 }
-                if sel_count == 1 && !entry_is_dir {
+                if is_remote {
                     items.push(
-                        PopupMenuItem::new(IDM_CMD_QUICKLOOK, "Quick Look\tSpace")
-                            .glyph(0xE890)
+                        PopupMenuItem::new(IDM_CMD_DISCONNECT_DRIVE, "Disconnect network drive")
+                            .glyph(0xE8CD)
+                            .tone(MenuTone::Danger)
                             .into(),
                     );
                 }
                 items.push(PopupMenuEntry::separator());
                 items.push(
-                    PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract selected to…")
-                        .glyph(0xE8B7)
-                        .enabled(!self.ops_is_busy())
+                    PopupMenuItem::new(IDM_CMD_OPEN_TERMINAL, "Open terminal here")
+                        .glyph(0xE756)
                         .into(),
                 );
                 items.push(
-                    PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract all here")
-                        .glyph(0xE896)
-                        .enabled(!self.ops_is_busy())
+                    PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy path\tCtrl+Shift+C")
+                        .glyph(0xE71B)
                         .into(),
                 );
                 items.push(
-                    PopupMenuItem::new(
-                        IDM_CMD_EXTRACT_SUBFOLDER,
-                        format!("Extract all to \"{stem}\\\""),
-                    )
-                    .glyph(0xE8F4)
-                    .enabled(!self.ops_is_busy())
-                    .into(),
+                    PopupMenuItem::new(IDM_CMD_SHOW_EXPLORER, "Show in File Explorer")
+                        .glyph(0xEC50)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_SHELL_MORE, "More options…")
+                        .glyph(0xE712)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
+                        .glyph(0xE946)
+                        .into(),
+                );
+            } else if has_sel {
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy paths\tCtrl+Shift+C")
+                        .glyph(0xE71B)
+                        .into(),
                 );
             } else {
-                let sort = self
-                    .active_tab()
-                    .committed
-                    .as_ref()
-                    .map(|c| c.sort)
-                    .unwrap_or(self.settings.default_sort);
-                items.push(
-                    PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract all here")
-                        .glyph(0xE896)
-                        .tone(MenuTone::Accent)
-                        .enabled(!self.ops_is_busy())
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(
-                        IDM_CMD_EXTRACT_SUBFOLDER,
-                        format!("Extract all to \"{stem}\\\""),
-                    )
-                    .glyph(0xE8F4)
-                    .enabled(!self.ops_is_busy())
-                    .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract all to…")
-                        .glyph(0xE8B7)
-                        .enabled(!self.ops_is_busy())
-                        .into(),
-                );
-                items.push(PopupMenuEntry::separator());
                 items.push(
                     PopupMenuItem::new(IDM_CMD_REFRESH, "Refresh\tF5")
                         .glyph(0xE72C)
                         .enabled(elig.can_refresh)
-                        .into(),
-                );
-                items.push(PopupMenuEntry::separator());
-                items.push(
-                    PopupMenuItem::new(IDM_SORT_NAME, "Sort by Name")
-                        .checked(sort.column == SortColumn::Name)
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_SORT_DATE, "Sort by Date modified")
-                        .checked(sort.column == SortColumn::DateModified)
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_SORT_TYPE, "Sort by Type")
-                        .checked(sort.column == SortColumn::Type)
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_SORT_SIZE, "Sort by Size")
-                        .checked(sort.column == SortColumn::Size)
-                        .into(),
-                );
-                items.push(PopupMenuEntry::separator());
-                items.extend(self.view_mode_menu_items());
-                items.push(
-                    PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
-                        .checked(self.settings.compact_rows)
                         .into(),
                 );
             }
@@ -7278,6 +9836,117 @@ impl WindowInner {
             });
             return;
         }
+
+        if let Location::Archive { ref archive, .. } = *self.active_tab().visible_location() {
+            let stem = archive_stem(archive);
+            let archive_entry = self.focused_archive_entry();
+            let entry_is_dir = archive_entry.as_ref().is_some_and(|(d, _, _)| *d);
+            if has_sel {
+                if sel_count == 1 {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_OPEN, "Open\tEnter")
+                            .glyph(if entry_is_dir { 0xED25 } else { 0xE8E5 })
+                            .tone(MenuTone::Accent)
+                            .default_action(true)
+                            .enabled(elig.can_open)
+                            .into(),
+                    );
+                    if entry_is_dir {
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open folder in new tab")
+                                .glyph(0xE710)
+                                .into(),
+                        );
+                    } else {
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_QUICKLOOK, "Quick Look\tSpace")
+                                .glyph(0xE890)
+                                .into(),
+                        );
+                    }
+                    items.push(PopupMenuEntry::separator());
+                }
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COPY, "Copy\tCtrl+C")
+                        .glyph(0xE8C8)
+                        .into(),
+                );
+                let extract_children = vec![
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract selected to…")
+                        .glyph(0xE8B7)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract all here")
+                        .glyph(0xE896)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                    PopupMenuItem::new(
+                        IDM_CMD_EXTRACT_SUBFOLDER,
+                        format!("Extract all to \"{stem}\\\""),
+                    )
+                    .glyph(0xE8F4)
+                    .enabled(!self.ops_is_busy())
+                    .into(),
+                ];
+                items.push(
+                    PopupSubmenu::new("Extract", extract_children)
+                        .glyph(0xE896)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COPY_NAMES, "Copy name(s)")
+                        .glyph(0xE8C8)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy as path\tCtrl+Shift+C")
+                        .glyph(0xE71B)
+                        .into(),
+                );
+            } else {
+                let extract_children = vec![
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract all here")
+                        .glyph(0xE896)
+                        .tone(MenuTone::Accent)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                    PopupMenuItem::new(
+                        IDM_CMD_EXTRACT_SUBFOLDER,
+                        format!("Extract all to \"{stem}\\\""),
+                    )
+                    .glyph(0xE8F4)
+                    .enabled(!self.ops_is_busy())
+                    .into(),
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract all to…")
+                        .glyph(0xE8B7)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                ];
+                items.push(
+                    PopupSubmenu::new("Extract", extract_children)
+                        .glyph(0xE896)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_REFRESH, "Refresh\tF5")
+                        .glyph(0xE72C)
+                        .enabled(elig.can_refresh)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
+                items.push(self.build_sort_submenu(false));
+                items.push(self.build_view_submenu(false));
+            }
+            self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+                items,
+                pt: screen_pt,
+                kind: PopupKind::MoreOrList,
+                pin_path: None,
+            });
+            return;
+        }
+
         if matches!(self.active_tab().visible_location(), Location::RecycleBin) {
             if has_sel {
                 items.push(
@@ -7295,25 +9964,20 @@ impl WindowInner {
                         .enabled(elig.can_delete)
                         .into(),
                 );
-                items.push(PopupMenuEntry::separator());
-                items.push(
-                    PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
-                        .glyph(0xE946)
-                        .enabled(elig.can_properties)
-                        .into(),
-                );
+                if elig.can_properties {
+                    items.push(PopupMenuEntry::separator());
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
+                            .glyph(0xE946)
+                            .into(),
+                    );
+                }
             } else {
                 let total_items = self
                     .active_tab()
                     .committed
                     .as_ref()
                     .map_or(0, |c| c.ordered_indices.len());
-                let sort = self
-                    .active_tab()
-                    .committed
-                    .as_ref()
-                    .map(|c| c.sort)
-                    .unwrap_or(self.settings.default_sort);
                 items.push(
                     PopupMenuItem::new(IDM_CMD_RECYCLE_RESTORE_ALL, "Restore all items")
                         .glyph(0xE777)
@@ -7325,7 +9989,7 @@ impl WindowInner {
                     PopupMenuItem::new(IDM_CMD_RECYCLE_EMPTY, "Empty Recycle Bin")
                         .glyph(0xE74D)
                         .tone(MenuTone::Danger)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(total_items > 0 && !self.ops_is_busy())
                         .into(),
                 );
                 items.push(PopupMenuEntry::separator());
@@ -7336,36 +10000,17 @@ impl WindowInner {
                         .into(),
                 );
                 items.push(PopupMenuEntry::separator());
-                items.push(
-                    PopupMenuItem::new(IDM_SORT_NAME, "Sort by Name")
-                        .checked(sort.column == SortColumn::Name)
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_SORT_DATE, "Sort by Date deleted")
-                        .checked(sort.column == SortColumn::DateModified)
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_SORT_TYPE, "Sort by Type")
-                        .checked(sort.column == SortColumn::Type)
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_SORT_SIZE, "Sort by Size")
-                        .checked(sort.column == SortColumn::Size)
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_SORT_FOLDER, "Sort by Original location")
-                        .checked(sort.column == SortColumn::Folder)
-                        .into(),
-                );
+                items.push(self.build_sort_submenu(true));
+                items.push(self.build_view_submenu(false));
                 items.push(PopupMenuEntry::separator());
-                items.extend(self.view_mode_menu_items());
                 items.push(
-                    PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
-                        .checked(self.settings.compact_rows)
+                    PopupMenuItem::new(IDM_CMD_SHOW_EXPLORER, "Open in File Explorer")
+                        .glyph(0xEC50)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_RECYCLE_BIN_PROPS, "Properties")
+                        .glyph(0xE946)
                         .into(),
                 );
             }
@@ -7377,16 +10022,21 @@ impl WindowInner {
             });
             return;
         }
+
+        // Standard filesystem directory (`Location::FsPath`)
         if has_sel {
-            items.push(
-                PopupMenuItem::new(IDM_CMD_OPEN, "Open\tEnter")
-                    .glyph(if focused_is_dir { 0xED25 } else { 0xE8E5 })
-                    .tone(MenuTone::Accent)
-                    .default_action(true)
-                    .enabled(elig.can_open)
-                    .into(),
-            );
-            if focused_is_dir {
+            let single_dir = sel_count == 1 && focused_is_dir;
+            let single_file = sel_count == 1 && !focused_is_dir;
+            if sel_count == 1 && elig.can_open {
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_OPEN, "Open\tEnter")
+                        .glyph(if focused_is_dir { 0xED25 } else { 0xE8E5 })
+                        .tone(MenuTone::Accent)
+                        .default_action(true)
+                        .into(),
+                );
+            }
+            if single_dir {
                 items.push(
                     PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open folder in new tab")
                         .glyph(0xE710)
@@ -7410,103 +10060,72 @@ impl WindowInner {
                         }
                         .into(),
                     );
+                    if lf_avail && is_lightframe_folder_allowed(fp) {
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open folder in LightFrame")
+                                .app_icon(lf_icon, 0xEB9F)
+                                .into(),
+                        );
+                    }
+                    if has_clipboard_files() {
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_PASTE_INTO, "Paste into folder")
+                                .glyph(0xE77F)
+                                .enabled(!self.ops_is_busy())
+                                .into(),
+                        );
+                    }
                 }
-                if matches!(self.active_tab().visible_location(), Location::ThisPc)
-                    && let Some((true, ref fp)) = focused_target
-                    && self
-                        .drives
-                        .iter()
-                        .any(|drive| same_drive_letter(fp, &drive.root) && eject_allowed(drive))
-                {
+            } else if single_file {
+                if let Some((false, ref fp)) = focused_target {
+                    if is_runas_executable(fp) {
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_RUN_AS_ADMIN, "Run as administrator")
+                                .glyph(0xEA18)
+                                .into(),
+                        );
+                    }
+                    if is_archive_path(fp).is_some() {
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open archive in new tab")
+                                .glyph(0xE710)
+                                .into(),
+                        );
+                    }
+                    if resolve_shortcut_target_dir(fp).is_some() {
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open folder in new tab")
+                                .glyph(0xE710)
+                                .into(),
+                        );
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_OPEN_WIN, "Open folder in new window")
+                                .glyph(0xE8A7)
+                                .into(),
+                        );
+                    }
+                    if focused_is_image && lf_avail {
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open in LightFrame")
+                                .app_icon(lf_icon, 0xEB9F)
+                                .into(),
+                        );
+                    }
+                    if lp_avail && is_lightpad_candidate_path(fp) {
+                        items.push(
+                            PopupMenuItem::new(IDM_CMD_LIGHTPAD, "Open in LightPad")
+                                .app_icon(lp_icon, 0xE70F)
+                                .into(),
+                        );
+                    }
+                }
+                if has_fs {
                     items.push(
-                        PopupMenuItem::new(IDM_CMD_EJECT, "Eject")
-                            .glyph(0xE8FB)
+                        PopupMenuItem::new(IDM_CMD_OPEN_WITH, "Open with…")
+                            .glyph(0xE7AC)
                             .into(),
                     );
                 }
-                if lf_avail {
-                    items.push(
-                        PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open folder in LightFrame")
-                            .app_icon(lf_icon, 0xEB9F)
-                            .into(),
-                    );
-                }
-            } else {
-                if sel_count == 1
-                    && let Some((false, ref fp)) = focused_target
-                    && is_archive_path(fp).is_some()
-                {
-                    items.push(
-                        PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open archive in new tab")
-                            .glyph(0xE710)
-                            .into(),
-                    );
-                }
-                if focused_is_image && lf_avail {
-                    items.push(
-                        PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open in LightFrame")
-                            .app_icon(lf_icon, 0xEB9F)
-                            .into(),
-                    );
-                }
-                if lp_avail {
-                    items.push(
-                        PopupMenuItem::new(IDM_CMD_LIGHTPAD, "Open in LightPad")
-                            .app_icon(lp_icon, 0xE70F)
-                            .into(),
-                    );
-                }
-            }
-            if has_fs
-                && sel_count == 1
-                && let Some((false, ref fp)) = focused_target
-                && is_archive_path(fp).is_some()
-            {
-                let stem = archive_stem(fp);
-                items.push(PopupMenuEntry::separator());
-                items.push(
-                    PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract here")
-                        .glyph(0xE896)
-                        .enabled(!self.ops_is_busy())
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(
-                        IDM_CMD_EXTRACT_SUBFOLDER,
-                        format!("Extract to \"{stem}\\\""),
-                    )
-                    .glyph(0xE8F4)
-                    .enabled(!self.ops_is_busy())
-                    .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract to…")
-                        .glyph(0xE8B7)
-                        .enabled(!self.ops_is_busy())
-                        .into(),
-                );
-            }
-            if has_fs && sel_count > 0 {
-                items.push(PopupMenuEntry::separator());
-                items.push(
-                    PopupMenuItem::new(IDM_CMD_COMPRESS_ZIP, "Compress to ZIP")
-                        .glyph(0xE7B8)
-                        .enabled(!self.ops_is_busy())
-                        .into(),
-                );
-                items.push(
-                    PopupMenuItem::new(IDM_CMD_COMPRESS_7Z, "Compress to 7z")
-                        .glyph(0xE7B8)
-                        .enabled(!self.ops_is_busy())
-                        .into(),
-                );
-            }
-            if has_fs && sel_count == 1 && !focused_is_dir {
-                items.push(
-                    PopupMenuItem::new(IDM_CMD_OPEN_WITH, "Open with…")
-                        .glyph(0xE7AC)
-                        .into(),
-                );
             }
             if has_fs && sel_count == 1 {
                 items.push(
@@ -7515,59 +10134,135 @@ impl WindowInner {
                         .into(),
                 );
             }
+            if has_fs
+                && single_file
+                && let Some((false, ref fp)) = focused_target
+                && is_archive_path(fp).is_some()
+            {
+                let stem = archive_stem(fp);
+                let extract_children = vec![
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract here")
+                        .glyph(0xE896)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                    PopupMenuItem::new(
+                        IDM_CMD_EXTRACT_SUBFOLDER,
+                        format!("Extract to \"{stem}\\\""),
+                    )
+                    .glyph(0xE8F4)
+                    .enabled(!self.ops_is_busy())
+                    .into(),
+                    PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract to…")
+                        .glyph(0xE8B7)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                ];
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupSubmenu::new("Extract", extract_children)
+                        .glyph(0xE896)
+                        .into(),
+                );
+            }
+            if has_fs && sel_count > 0 {
+                let compress_children = vec![
+                    PopupMenuItem::new(IDM_CMD_COMPRESS_ZIP, "Compress to ZIP")
+                        .glyph(0xE7B8)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                    PopupMenuItem::new(IDM_CMD_COMPRESS_7Z, "Compress to 7z")
+                        .glyph(0xE7B8)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                ];
+                items.push(
+                    PopupSubmenu::new("Compress", compress_children)
+                        .glyph(0xE7B8)
+                        .into(),
+                );
+            }
+            if has_fs {
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_CUT, "Cut\tCtrl+X")
+                        .glyph(0xE8C6)
+                        .enabled(elig.can_cut)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COPY, "Copy\tCtrl+C")
+                        .glyph(0xE8C8)
+                        .enabled(elig.can_copy)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_QUICK_DUPLICATE, "Duplicate\tCtrl+D")
+                        .glyph(0xE8C8)
+                        .enabled(!self.ops_is_busy())
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_MOVE_TO, "Move to…\tCtrl+Shift+M")
+                        .glyph(0xE8DE)
+                        .enabled(elig.can_move_to)
+                        .into(),
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COPY_TO, "Copy to…")
+                        .glyph(0xE8C8)
+                        .enabled(elig.can_copy_to)
+                        .into(),
+                );
+                if sel_count == 1 {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_CREATE_SHORTCUT, "Create shortcut")
+                            .glyph(0xE71B)
+                            .into(),
+                    );
+                }
+                if sel_count > 1 {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_MULTI_RENAME, "Multi-Rename…\tF2")
+                            .glyph(0xE8AC)
+                            .enabled(!self.ops_is_busy())
+                            .into(),
+                    );
+                } else {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_RENAME, "Rename\tF2")
+                            .glyph(0xE8AC)
+                            .enabled(elig.can_rename)
+                            .into(),
+                    );
+                }
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_DELETE, "Delete\tDel")
+                        .glyph(0xE74D)
+                        .tone(MenuTone::Danger)
+                        .enabled(elig.can_delete)
+                        .into(),
+                );
+            }
             items.push(PopupMenuEntry::separator());
+            if elig.can_copy_as_path {
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy as path\tCtrl+Shift+C")
+                        .glyph(0xE71B)
+                        .into(),
+                );
+            }
             items.push(
-                PopupMenuItem::new(IDM_CMD_CUT, "Cut\tCtrl+X")
-                    .glyph(0xE8C6)
-                    .enabled(elig.can_cut)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_CMD_COPY, "Copy\tCtrl+C")
+                PopupMenuItem::new(IDM_CMD_COPY_NAMES, "Copy name(s)")
                     .glyph(0xE8C8)
-                    .enabled(elig.can_copy)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_CMD_MOVE_TO, "Move to…\tCtrl+Shift+M")
-                    .glyph(0xE8DE)
-                    .enabled(elig.can_move_to)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_CMD_COPY_TO, "Copy to…")
-                    .glyph(0xE8C8)
-                    .enabled(elig.can_copy_to)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_CMD_RENAME, "Rename\tF2")
-                    .glyph(0xE8AC)
-                    .enabled(elig.can_rename)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_CMD_DELETE, "Delete\tDel")
-                    .glyph(0xE74D)
-                    .tone(MenuTone::Danger)
-                    .enabled(elig.can_delete)
-                    .into(),
-            );
-            items.push(PopupMenuEntry::separator());
-            items.push(
-                PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy as path\tCtrl+Shift+C")
-                    .glyph(0xE71B)
-                    .enabled(elig.can_copy_as_path)
                     .into(),
             );
             if has_fs {
                 items.push(
                     PopupMenuItem::new(IDM_CMD_COPY_REL_PATH, "Copy relative path")
                         .glyph(0xE8C8)
-                        .enabled(elig.can_copy_as_path)
                         .into(),
                 );
-                if sel_count == 1 && focused_is_dir {
+                if sel_count == 1 {
                     items.push(
                         PopupMenuItem::new(IDM_CMD_OPEN_TERMINAL, "Open terminal here")
                             .glyph(0xE756)
@@ -7588,33 +10283,63 @@ impl WindowInner {
                             .into(),
                     );
                 }
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_SHELL_MORE, "More options…")
+                        .glyph(0xE712)
+                        .into(),
+                );
             }
-            items.push(
-                PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
-                    .glyph(0xE946)
-                    .enabled(elig.can_properties)
-                    .into(),
-            );
+            if elig.can_properties {
+                items.push(PopupMenuEntry::separator());
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
+                        .glyph(0xE946)
+                        .into(),
+                );
+            }
         } else {
-            let sort = self
-                .active_tab()
-                .committed
-                .as_ref()
-                .map(|c| c.sort)
-                .unwrap_or(self.settings.default_sort);
-            items.push(
-                PopupMenuItem::new(IDM_CMD_PASTE, "Paste\tCtrl+V")
-                    .glyph(0xE77F)
-                    .enabled(elig.can_paste)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_CMD_NEWFOLDER, "New folder\tCtrl+Shift+N")
-                    .glyph(0xE8F4)
-                    .tone(MenuTone::Accent)
-                    .enabled(elig.can_new_folder)
-                    .into(),
-            );
+            // Background context menu in `Location::FsPath`
+            if has_fs {
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_PASTE, "Paste\tCtrl+V")
+                        .glyph(0xE77F)
+                        .enabled(elig.can_paste)
+                        .into(),
+                );
+                if has_clipboard_files() {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_PASTE_SHORTCUT, "Paste shortcut")
+                            .glyph(0xE71B)
+                            .into(),
+                    );
+                }
+                if let Some(undo_lbl) = self.undo_stack.peek_undo_label() {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_UNDO, format!("Undo {undo_lbl}\tCtrl+Z"))
+                            .glyph(0xE7A7)
+                            .into(),
+                    );
+                }
+                if let Some(redo_lbl) = self.undo_stack.peek_redo_label() {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_REDO, format!("Redo {redo_lbl}\tCtrl+Y"))
+                            .glyph(0xE7A6)
+                            .into(),
+                    );
+                }
+                let new_children = vec![
+                    PopupMenuItem::new(IDM_CMD_NEWFOLDER, "Folder\tCtrl+Shift+N")
+                        .glyph(0xE8F4)
+                        .tone(MenuTone::Accent)
+                        .enabled(elig.can_new_folder)
+                        .into(),
+                    PopupMenuItem::new(IDM_CMD_NEW_TEXT_FILE, "Text file (.txt)")
+                        .glyph(0xE8A5)
+                        .enabled(elig.can_new_folder)
+                        .into(),
+                ];
+                items.push(PopupSubmenu::new("New", new_children).glyph(0xE710).into());
+            }
             items.push(
                 PopupMenuItem::new(IDM_CMD_REFRESH, "Refresh\tF5")
                     .glyph(0xE72C)
@@ -7622,46 +10347,18 @@ impl WindowInner {
                     .into(),
             );
             items.push(PopupMenuEntry::separator());
-            items.push(
-                PopupMenuItem::new(IDM_SORT_NAME, "Sort by Name")
-                    .checked(sort.column == SortColumn::Name)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_SORT_DATE, "Sort by Date modified")
-                    .checked(sort.column == SortColumn::DateModified)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_SORT_TYPE, "Sort by Type")
-                    .checked(sort.column == SortColumn::Type)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_SORT_SIZE, "Sort by Size")
-                    .checked(sort.column == SortColumn::Size)
-                    .into(),
-            );
-            items.push(PopupMenuEntry::separator());
-            items.extend(self.view_mode_menu_items());
-            items.push(
-                PopupMenuItem::new(IDM_VIEW_HIDDEN, "Show hidden items")
-                    .checked(self.settings.show_hidden)
-                    .into(),
-            );
-            items.push(
-                PopupMenuItem::new(IDM_VIEW_COMPACT, "Compact rows")
-                    .checked(self.settings.compact_rows)
-                    .into(),
-            );
+            items.push(self.build_sort_submenu(false));
+            items.push(self.build_view_submenu(true));
             if has_fs {
-                let ev_icon = self.everything_icon();
+                let ev_avail = self.is_everything_available();
+                let ev_icon = if ev_avail {
+                    self.everything_icon()
+                } else {
+                    None
+                };
+                let cur_dir = self.active_tab().visible_location().as_fs_path().cloned();
                 items.push(PopupMenuEntry::separator());
-                let cur_pinned = self
-                    .active_tab()
-                    .visible_location()
-                    .as_fs_path()
-                    .is_some_and(|p| self.is_path_pinned(p));
+                let cur_pinned = cur_dir.as_ref().is_some_and(|p| self.is_path_pinned(p));
                 items.push(
                     if cur_pinned {
                         PopupMenuItem::new(IDM_CMD_PIN, "Unpin current folder").glyph(0xE77A)
@@ -7672,21 +10369,23 @@ impl WindowInner {
                     }
                     .into(),
                 );
-                if lf_avail {
+                if lf_avail && cur_dir.as_ref().is_some_and(is_lightframe_folder_allowed) {
                     items.push(
                         PopupMenuItem::new(IDM_CMD_LIGHTFRAME, "Open folder in LightFrame")
                             .app_icon(lf_icon, 0xEB9F)
                             .into(),
                     );
                 }
-                items.push(
-                    PopupMenuItem::new(
-                        IDM_CMD_EVERYTHING,
-                        "Open folder in Everything\tCtrl+Shift+F",
-                    )
-                    .app_icon(ev_icon, 0xE721)
-                    .into(),
-                );
+                if ev_avail {
+                    items.push(
+                        PopupMenuItem::new(
+                            IDM_CMD_EVERYTHING,
+                            "Open folder in Everything\tCtrl+Shift+F",
+                        )
+                        .app_icon(ev_icon, 0xE721)
+                        .into(),
+                    );
+                }
                 items.push(
                     PopupMenuItem::new(IDM_CMD_COPYPATH, "Copy folder path")
                         .glyph(0xE71B)
@@ -7702,6 +10401,12 @@ impl WindowInner {
                         .glyph(0xEC50)
                         .into(),
                 );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_SHELL_MORE, "More options…")
+                        .glyph(0xE712)
+                        .into(),
+                );
+                items.push(PopupMenuEntry::separator());
                 items.push(
                     PopupMenuItem::new(IDM_CMD_PROPS, "Properties\tAlt+Enter")
                         .glyph(0xE946)
@@ -7735,6 +10440,10 @@ impl WindowInner {
             )
             .0
         };
+        self.prepare_tree_context_menu_for_hitem(hitem, screen_pt);
+    }
+
+    fn prepare_tree_context_menu_for_hitem(&mut self, hitem: isize, screen_pt: POINT) {
         let Some(meta) = self.treeview.node_by_hitem(hitem).cloned() else {
             return;
         };
@@ -7766,7 +10475,13 @@ impl WindowInner {
                         .into(),
                     PopupMenuEntry::separator(),
                 ];
-                append_tree_folder_actions(&mut items, lf_avail, lf_icon, ev_avail, ev_icon);
+                append_tree_folder_actions(
+                    &mut items,
+                    lf_avail && is_lightframe_folder_allowed(&path),
+                    lf_icon,
+                    ev_avail,
+                    ev_icon,
+                );
                 let pin_count = self.settings.pins.len();
                 items.extend([
                     PopupMenuEntry::separator(),
@@ -7797,9 +10512,17 @@ impl WindowInner {
                     .pins
                     .iter()
                     .any(|p| p.path.eq_ignore_ascii_case(&s));
+                let is_drive = is_drive_root(&path);
+                let drive_info = if is_drive {
+                    self.drives
+                        .iter()
+                        .find(|drive| same_drive_letter(&path, &drive.root))
+                } else {
+                    None
+                };
                 let mut items = vec![
                     PopupMenuItem::new(IDM_TREE_OPEN, "Open")
-                        .glyph(0xED25)
+                        .glyph(if is_drive { 0xEDA2 } else { 0xED25 })
                         .tone(MenuTone::Accent)
                         .default_action(true)
                         .into(),
@@ -7819,20 +10542,34 @@ impl WindowInner {
                     }
                     .into(),
                 ];
-                if path.as_slice().len() <= 3
-                    && self
-                        .drives
-                        .iter()
-                        .any(|drive| same_drive_letter(&path, &drive.root) && eject_allowed(drive))
-                {
+                if drive_info.is_some_and(eject_allowed) {
                     items.push(
                         PopupMenuItem::new(IDM_CMD_EJECT, "Eject")
                             .glyph(0xE8FB)
                             .into(),
                     );
                 }
+                if drive_info.is_some_and(|d| d.drive_type == DRIVE_REMOTE) {
+                    items.push(
+                        PopupMenuItem::new(IDM_CMD_DISCONNECT_DRIVE, "Disconnect network drive")
+                            .glyph(0xE8CD)
+                            .tone(MenuTone::Danger)
+                            .into(),
+                    );
+                }
                 items.push(PopupMenuEntry::separator());
-                append_tree_folder_actions(&mut items, lf_avail, lf_icon, ev_avail, ev_icon);
+                append_tree_folder_actions(
+                    &mut items,
+                    lf_avail && is_lightframe_folder_allowed(&path),
+                    lf_icon,
+                    ev_avail,
+                    ev_icon,
+                );
+                items.push(
+                    PopupMenuItem::new(IDM_CMD_SHELL_MORE, "More options…")
+                        .glyph(0xE712)
+                        .into(),
+                );
                 self.deferred_ui = Some(DeferredUiAction::PopupMenu {
                     items,
                     pt: screen_pt,
@@ -7859,6 +10596,13 @@ impl WindowInner {
                 });
             }
             TreeNodeKind::RecycleBin => {
+                let known_empty = self.tabs.iter().any(|t| {
+                    t.committed.as_ref().is_some_and(|v| {
+                        matches!(v.location, Location::RecycleBin)
+                            && !v.is_streaming
+                            && v.snapshot.entries.is_empty()
+                    })
+                });
                 let items = vec![
                     PopupMenuItem::new(IDM_TREE_OPEN, "Open")
                         .glyph(0xE74D)
@@ -7875,10 +10619,13 @@ impl WindowInner {
                     PopupMenuItem::new(IDM_TREE_EMPTY_RECYCLE, "Empty Recycle Bin")
                         .glyph(0xE74D)
                         .tone(MenuTone::Danger)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(!known_empty && !self.ops_is_busy())
                         .into(),
                     PopupMenuItem::new(IDM_TREE_SHOW_EXPLORER, "Open in File Explorer")
                         .glyph(0xEC50)
+                        .into(),
+                    PopupMenuItem::new(IDM_CMD_RECYCLE_BIN_PROPS, "Properties")
+                        .glyph(0xE946)
                         .into(),
                 ];
                 self.deferred_ui = Some(DeferredUiAction::PopupMenu {
@@ -7890,6 +10637,183 @@ impl WindowInner {
             }
             TreeNodeKind::PinnedHeader | TreeNodeKind::More { .. } => {}
         }
+    }
+
+    fn prepare_header_context_menu(&mut self, screen_pt: POINT) {
+        let clicked_col = self.listview.hit_test_header_column(screen_pt);
+        let enabled_cols = self.settings.effective_details_columns();
+        let mut quick_cols: Vec<String> = Vec::new();
+        let mut push_unique = |canon: &str| {
+            if !canon.eq_ignore_ascii_case(COL_NAME)
+                && !canon.eq_ignore_ascii_case(COL_FOLDER)
+                && !quick_cols.iter().any(|c| c.eq_ignore_ascii_case(canon))
+                && quick_cols.len() < 32
+            {
+                quick_cols.push(canon.to_string());
+            }
+        };
+        for base in [COL_DATE_MODIFIED, COL_TYPE, COL_SIZE, COL_DATE_CREATED] {
+            push_unique(base);
+        }
+        for active in &enabled_cols {
+            push_unique(active);
+        }
+        for suggested in [
+            "System.Author",
+            "System.Keywords",
+            "System.Title",
+            COL_DATE_ACCESSED,
+            COL_ATTRIBUTES,
+            COL_EXTENSION,
+        ] {
+            push_unique(suggested);
+        }
+
+        let mut items: Vec<PopupMenuEntry> = vec![
+            PopupMenuItem::new(IDM_COL_SIZE_ONE, "Size Column to Fit")
+                .enabled(clicked_col.is_some())
+                .into(),
+            PopupMenuItem::new(IDM_COL_SIZE_ALL, "Size All Columns to Fit").into(),
+            PopupMenuEntry::separator(),
+            PopupMenuItem::new(0, "Name")
+                .checked(true)
+                .enabled(false)
+                .into(),
+        ];
+        for (idx, canon) in quick_cols.iter().enumerate() {
+            let desc = resolve_descriptor_by_canonical(canon, &self.column_catalog);
+            let is_checked = enabled_cols.iter().any(|c| c.eq_ignore_ascii_case(canon));
+            items.push(
+                PopupMenuItem::new(IDM_COL_TOGGLE_BASE + idx as u32, desc.display_name)
+                    .checked(is_checked)
+                    .into(),
+            );
+        }
+        items.push(PopupMenuEntry::separator());
+        items.push(PopupMenuItem::new(IDM_COL_MORE, "More...").into());
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            items,
+            pt: screen_pt,
+            kind: PopupKind::ColumnHeader {
+                clicked_col,
+                quick_cols,
+            },
+            pin_path: None,
+        });
+    }
+
+    fn prepare_tab_context_menu(&mut self, tab_idx: usize, screen_pt: POINT) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let tab_count = self.tabs.len();
+        let has_right = tab_idx + 1 < tab_count;
+        let has_others = tab_count > 1;
+        let has_closed = !self.closed_tabs.is_empty();
+        let mut items = vec![
+            PopupMenuItem::new(IDM_TAB_DUPLICATE, "Duplicate tab\tCtrl+Shift+D")
+                .glyph(0xE8C8)
+                .into(),
+            PopupMenuItem::new(IDM_TAB_COPY_PATH, "Copy path")
+                .glyph(0xE71B)
+                .into(),
+            PopupMenuEntry::separator(),
+            PopupMenuItem::new(IDM_TAB_CLOSE, "Close tab\tCtrl+W")
+                .glyph(0xE711)
+                .into(),
+        ];
+        if has_others {
+            items.push(PopupMenuItem::new(IDM_TAB_CLOSE_OTHERS, "Close other tabs").into());
+        }
+        if has_right {
+            items.push(PopupMenuItem::new(IDM_TAB_CLOSE_RIGHT, "Close tabs to the right").into());
+        }
+        if has_closed {
+            items.push(PopupMenuEntry::separator());
+            items.push(
+                PopupMenuItem::new(IDM_TAB_REOPEN, "Reopen closed tab\tCtrl+Shift+T")
+                    .glyph(0xE7A7)
+                    .into(),
+            );
+        }
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            items,
+            pt: screen_pt,
+            kind: PopupKind::TabContext(tab_idx),
+            pin_path: None,
+        });
+    }
+
+    fn prepare_breadcrumb_context_menu(&mut self, loc: Location, screen_pt: POINT) {
+        let is_fs = loc.as_fs_path().is_some();
+        let mut items = vec![
+            PopupMenuItem::new(IDM_BREAD_OPEN_TAB, "Open in new tab")
+                .glyph(0xE710)
+                .into(),
+            PopupMenuItem::new(IDM_BREAD_COPY_PATH, "Copy path")
+                .glyph(0xE71B)
+                .into(),
+        ];
+        if is_fs {
+            items.push(
+                PopupMenuItem::new(IDM_BREAD_OPEN_TERMINAL, "Open terminal here")
+                    .glyph(0xE756)
+                    .into(),
+            );
+        }
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            items,
+            pt: screen_pt,
+            kind: PopupKind::BreadcrumbContext(loc),
+            pin_path: None,
+        });
+    }
+
+    fn prepare_breadcrumb_children_menu(&mut self, loc: Location, sep_rect: RECT) {
+        let mut children_locs: Vec<(String, Location)> = Vec::new();
+        match &loc {
+            Location::ThisPc => {
+                for dr in &self.drives {
+                    children_locs.push((dr.list_name(), Location::FsPath(dr.root.clone())));
+                }
+            }
+            Location::FsPath(dir) => {
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                if let Ok((entries, _)) = crate::fs::tree_loader::enumerate_tree_children(
+                    dir,
+                    0,
+                    40,
+                    self.settings.show_hidden,
+                    self.settings.show_protected_system,
+                    &cancel,
+                ) {
+                    for e in entries {
+                        children_locs.push((e.name, Location::FsPath(e.path)));
+                    }
+                }
+            }
+            _ => return,
+        }
+        if children_locs.is_empty() {
+            return;
+        }
+        let mut items = Vec::with_capacity(children_locs.len());
+        let mut locs = Vec::with_capacity(children_locs.len());
+        for (idx, (label, child_loc)) in children_locs.into_iter().enumerate() {
+            items.push(
+                PopupMenuItem::new(IDM_BASE_BREAD_CHILD + idx as u32, label)
+                    .glyph(0xED25)
+                    .into(),
+            );
+            locs.push(child_loc);
+        }
+        let pt = client_pt_to_screen(self.hwnd, sep_rect.left, sep_rect.bottom);
+        self.deferred_ui = Some(DeferredUiAction::PopupMenu {
+            items,
+            pt,
+            kind: PopupKind::BreadcrumbChildren(locs),
+            pin_path: None,
+        });
     }
 
     fn dispatch_popup_command(&mut self, kind: PopupKind, cmd: u32, pin_path: Option<WidePath>) {
@@ -7916,6 +10840,12 @@ impl WindowInner {
                 IDM_SORT_DATE => self.execute_command(Command::SortBy(SortColumn::DateModified)),
                 IDM_SORT_TYPE => self.execute_command(Command::SortBy(SortColumn::Type)),
                 IDM_SORT_SIZE => self.execute_command(Command::SortBy(SortColumn::Size)),
+                IDM_SORT_CREATED => self.execute_command(Command::SortBy(SortColumn::DateCreated)),
+                IDM_SORT_ACCESSED => {
+                    self.execute_command(Command::SortBy(SortColumn::DateAccessed))
+                }
+                IDM_SORT_ATTRS => self.execute_command(Command::SortBy(SortColumn::Attributes)),
+                IDM_SORT_EXT => self.execute_command(Command::SortBy(SortColumn::Extension)),
                 IDM_SORT_FOLDER => self.execute_command(Command::SortBy(SortColumn::Folder)),
                 IDM_SORT_ASC => self.set_sort_direction(SortDirection::Ascending),
                 IDM_SORT_DESC => self.set_sort_direction(SortDirection::Descending),
@@ -7925,7 +10855,9 @@ impl WindowInner {
             },
             PopupKind::View => match cmd {
                 IDM_VIEW_NAVPANE => self.execute_command(Command::ToggleNavPane),
+                IDM_VIEW_SYNC_TREE => self.execute_command(Command::SyncTreeToFolder),
                 IDM_VIEW_HIDDEN => self.execute_command(Command::ToggleHidden),
+                IDM_VIEW_PROTECTED_OS => self.execute_command(Command::ToggleProtectedSystem),
                 IDM_VIEW_COMPACT => self.execute_command(Command::ToggleCompactRows),
                 IDM_VIEW_DETAILS => {
                     self.execute_command(Command::SetFolderView(FolderViewMode::Detailed))
@@ -8127,13 +11059,181 @@ impl WindowInner {
                 }
                 IDM_TREE_PROPS => {
                     if let Some(p) = pin_path {
-                        self.deferred_ui = Some(DeferredUiAction::ShowProperties(p));
+                        if is_drive_root(&p) {
+                            self.deferred_ui = Some(DeferredUiAction::ShowDriveProperties(p));
+                        } else {
+                            self.deferred_ui = Some(DeferredUiAction::ShowProperties(p));
+                        }
                     }
+                }
+                IDM_CMD_RECYCLE_BIN_PROPS => {
+                    self.deferred_ui = Some(DeferredUiAction::ShowRecycleBinProperties);
                 }
                 IDM_CMD_EJECT => {
                     if let Some(p) = pin_path {
                         self.queue_eject(p);
                     }
+                }
+                IDM_CMD_DISCONNECT_DRIVE => {
+                    if let Some(p) = pin_path {
+                        self.deferred_ui = Some(DeferredUiAction::DisconnectDrive(p));
+                    }
+                }
+                IDM_CMD_SHELL_MORE => {
+                    if let Some(p) = pin_path {
+                        let mut pt = POINT::default();
+                        unsafe {
+                            let _ = GetCursorPos(&mut pt);
+                        }
+                        self.deferred_ui =
+                            Some(DeferredUiAction::OpenShellMoreOptions { paths: vec![p], pt });
+                    }
+                }
+                _ => {}
+            },
+            PopupKind::TabContext(tab_idx) => match cmd {
+                IDM_TAB_DUPLICATE => {
+                    if tab_idx < self.tabs.len() {
+                        self.switch_to_tab(tab_idx);
+                        self.duplicate_active_tab();
+                    }
+                }
+                IDM_TAB_CLOSE => self.close_tab(tab_idx),
+                IDM_TAB_CLOSE_OTHERS => self.close_other_tabs(tab_idx),
+                IDM_TAB_CLOSE_RIGHT => self.close_tabs_to_right(tab_idx),
+                IDM_TAB_REOPEN => self.reopen_closed_tab(),
+                IDM_TAB_COPY_PATH => {
+                    if let Some(t) = self.tabs.get(tab_idx) {
+                        let text = format!("\"{}\"", t.visible_location().edit_string());
+                        copy_unicode_text_to_clipboard(self.hwnd, &text);
+                    }
+                }
+                _ => {}
+            },
+            PopupKind::BreadcrumbContext(loc) => match cmd {
+                IDM_BREAD_OPEN_TAB => self.open_tab(loc, false),
+                IDM_BREAD_COPY_PATH => {
+                    let text = format!("\"{}\"", loc.edit_string());
+                    copy_unicode_text_to_clipboard(self.hwnd, &text);
+                }
+                IDM_BREAD_OPEN_TERMINAL => {
+                    if let Location::FsPath(wp) = loc {
+                        self.deferred_ui = Some(DeferredUiAction::OpenTerminalHere(wp));
+                    }
+                }
+                _ => {}
+            },
+            PopupKind::BreadcrumbChildren(locs) => {
+                if cmd >= IDM_BASE_BREAD_CHILD {
+                    let idx = (cmd - IDM_BASE_BREAD_CHILD) as usize;
+                    if let Some(loc) = locs.get(idx).cloned() {
+                        self.start_navigation(self.active_tab, loc, None, None);
+                    }
+                }
+            }
+            PopupKind::ColumnHeader {
+                clicked_col,
+                quick_cols,
+            } => {
+                let total_rows = self
+                    .active_tab()
+                    .committed
+                    .as_ref()
+                    .map(|v| v.ordered_indices.len())
+                    .unwrap_or(0);
+                if cmd == IDM_COL_SIZE_ONE {
+                    if let Some(ci) = clicked_col
+                        && let Some(canon) = self
+                            .listview
+                            .column_at(ci)
+                            .map(|c| c.canonical_name.clone())
+                        && let Some(w_dip) =
+                            self.listview
+                                .auto_size_column_dip(ci, total_rows, self.dpi.dpi)
+                    {
+                        self.settings.column_widths_dip.insert(canon, w_dip);
+                        match self.listview.column_at(ci).map(|c| &c.kind) {
+                            Some(ActiveColumnKind::Builtin(BuiltinColumn::Name)) => {
+                                self.settings.col_widths_dip[0] = w_dip;
+                            }
+                            Some(ActiveColumnKind::Builtin(BuiltinColumn::DateModified)) => {
+                                self.settings.col_widths_dip[1] = w_dip;
+                            }
+                            Some(ActiveColumnKind::Builtin(BuiltinColumn::Type)) => {
+                                self.settings.col_widths_dip[2] = w_dip;
+                            }
+                            Some(ActiveColumnKind::Builtin(BuiltinColumn::Size)) => {
+                                self.settings.col_widths_dip[3] = w_dip;
+                            }
+                            _ => {}
+                        }
+                        self.dirty_settings.col_widths_dip = true;
+                        self.request_settings_save();
+                        self.layout_children();
+                    }
+                } else if cmd == IDM_COL_SIZE_ALL {
+                    let fitted = self
+                        .listview
+                        .auto_size_all_columns_dip(total_rows, self.dpi.dpi);
+                    for (idx, (canon, w_dip)) in fitted.into_iter().enumerate() {
+                        self.settings.column_widths_dip.insert(canon, w_dip);
+                        if let Some(col) = self.listview.column_at(idx) {
+                            match col.kind {
+                                ActiveColumnKind::Builtin(BuiltinColumn::Name) => {
+                                    self.settings.col_widths_dip[0] = w_dip;
+                                }
+                                ActiveColumnKind::Builtin(BuiltinColumn::DateModified) => {
+                                    self.settings.col_widths_dip[1] = w_dip;
+                                }
+                                ActiveColumnKind::Builtin(BuiltinColumn::Type) => {
+                                    self.settings.col_widths_dip[2] = w_dip;
+                                }
+                                ActiveColumnKind::Builtin(BuiltinColumn::Size) => {
+                                    self.settings.col_widths_dip[3] = w_dip;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.dirty_settings.col_widths_dip = true;
+                    self.request_settings_save();
+                    self.layout_children();
+                } else if cmd == IDM_COL_MORE {
+                    self.deferred_ui = Some(DeferredUiAction::ShowChooseDetails);
+                } else if cmd >= IDM_COL_TOGGLE_BASE {
+                    let idx = (cmd - IDM_COL_TOGGLE_BASE) as usize;
+                    if let Some(canon) = quick_cols.get(idx) {
+                        let mut cols = self.settings.effective_details_columns();
+                        if let Some(pos) = cols.iter().position(|c| c.eq_ignore_ascii_case(canon)) {
+                            if pos > 0 {
+                                cols.remove(pos);
+                            }
+                        } else {
+                            cols.push(canon.clone());
+                        }
+                        self.apply_details_columns(cols);
+                    }
+                }
+            }
+            PopupKind::RightDrag(payload) => match cmd {
+                IDM_DRAG_COPY => {
+                    self.dispatch_transfer(
+                        payload.sources,
+                        payload.dest,
+                        false,
+                        payload.data_object,
+                    );
+                }
+                IDM_DRAG_MOVE => {
+                    self.dispatch_transfer(
+                        payload.sources,
+                        payload.dest,
+                        true,
+                        payload.data_object,
+                    );
+                }
+                IDM_DRAG_LINK => {
+                    self.perform_link_drop(&payload.sources, &payload.dest);
                 }
                 _ => {}
             },
@@ -8143,10 +11243,15 @@ impl WindowInner {
     fn dispatch_menu_id(&mut self, cmd: u32) {
         match cmd {
             IDM_CMD_NEWFOLDER => self.execute_command(Command::NewFolder),
+            IDM_CMD_NEW_TEXT_FILE => self.execute_command(Command::NewTextFile),
             IDM_CMD_CUT => self.execute_command(Command::Cut),
             IDM_CMD_COPY => self.execute_command(Command::Copy),
             IDM_CMD_PASTE => self.execute_command(Command::Paste),
+            IDM_CMD_PASTE_INTO => self.execute_command(Command::PasteIntoFolder),
+            IDM_CMD_PASTE_SHORTCUT => self.execute_command(Command::PasteShortcut),
+            IDM_CMD_CREATE_SHORTCUT => self.execute_command(Command::CreateShortcut),
             IDM_CMD_RENAME => self.execute_command(Command::Rename),
+            IDM_CMD_MULTI_RENAME => self.execute_command(Command::MultiRename),
             IDM_CMD_DELETE => self.execute_command(Command::DeleteRecycle),
             IDM_CMD_REFRESH => self.execute_command(Command::Refresh),
             IDM_CMD_FORWARD => self.execute_command(Command::Forward),
@@ -8156,7 +11261,19 @@ impl WindowInner {
             IDM_CMD_PIN => self.execute_command(Command::TogglePinCurrentOrFocused),
             IDM_CMD_PIN_FOCUSED => self.toggle_pin_focused_folder(),
             IDM_CMD_COPYPATH => self.execute_command(Command::CopyAsPath),
+            IDM_CMD_COPY_NAMES => self.execute_command(Command::CopyNames),
+            IDM_CMD_QUICK_DUPLICATE => self.execute_command(Command::QuickDuplicate),
+            IDM_CMD_UNDO => self.execute_command(Command::Undo),
+            IDM_CMD_REDO => self.execute_command(Command::Redo),
             IDM_CMD_PROPS => self.execute_command(Command::Properties),
+            IDM_CMD_WIN_PROPS => self.execute_command(Command::WindowsProperties),
+            IDM_CMD_SHELL_MORE => self.execute_command(Command::ShellMoreOptions),
+            IDM_CMD_RUN_AS_ADMIN => self.execute_command(Command::RunAsAdmin),
+            IDM_CMD_DISCONNECT_DRIVE => self.execute_command(Command::DisconnectDrive),
+            IDM_CMD_RECYCLE_BIN_PROPS => self.execute_command(Command::OpenRecycleBinProperties),
+            IDM_CMD_FOLDER_SIZES => self.execute_command(Command::ComputeFolderSizes),
+            IDM_CMD_INVERT_SEL => self.execute_command(Command::InvertSelection),
+            IDM_CMD_SELECT_PATTERN => self.execute_command(Command::SelectByPattern),
             IDM_CMD_LIGHTPAD => self.execute_command(Command::OpenInLightPad),
             IDM_CMD_LIGHTFRAME => self.execute_command(Command::OpenInLightFrame),
             IDM_CMD_LP_CONFIG => self.execute_command(Command::ConfigureLightPad),
@@ -8194,8 +11311,26 @@ impl WindowInner {
             IDM_SORT_DATE => self.execute_command(Command::SortBy(SortColumn::DateModified)),
             IDM_SORT_TYPE => self.execute_command(Command::SortBy(SortColumn::Type)),
             IDM_SORT_SIZE => self.execute_command(Command::SortBy(SortColumn::Size)),
+            IDM_SORT_CREATED => self.execute_command(Command::SortBy(SortColumn::DateCreated)),
+            IDM_SORT_ACCESSED => self.execute_command(Command::SortBy(SortColumn::DateAccessed)),
+            IDM_SORT_ATTRS => self.execute_command(Command::SortBy(SortColumn::Attributes)),
+            IDM_SORT_EXT => self.execute_command(Command::SortBy(SortColumn::Extension)),
             IDM_SORT_FOLDER => self.execute_command(Command::SortBy(SortColumn::Folder)),
+            IDM_SORT_ASC => self.set_sort_direction(SortDirection::Ascending),
+            IDM_SORT_DESC => self.set_sort_direction(SortDirection::Descending),
             IDM_VIEW_HIDDEN => self.execute_command(Command::ToggleHidden),
+            IDM_VIEW_PROTECTED_OS => self.execute_command(Command::ToggleProtectedSystem),
+            IDM_VIEW_SYNC_TREE => self.execute_command(Command::SyncTreeToFolder),
+            IDM_VIEW_CONFIRM_RECYCLE => {
+                self.settings.confirm_recycle_delete = !self.settings.confirm_recycle_delete;
+                self.dirty_settings.confirm_recycle_delete = true;
+                self.request_settings_save();
+            }
+            IDM_VIEW_REOPEN_TABS => {
+                self.settings.reopen_previous_tabs = !self.settings.reopen_previous_tabs;
+                self.dirty_settings.session_tabs = true;
+                self.request_settings_save();
+            }
             IDM_VIEW_COMPACT => self.execute_command(Command::ToggleCompactRows),
             IDM_VIEW_DETAILS => {
                 self.execute_command(Command::SetFolderView(FolderViewMode::Detailed))
@@ -8280,6 +11415,7 @@ impl WindowInner {
                     root_dir,
                     query,
                     show_hidden,
+                    show_protected_system: self.settings.show_protected_system,
                     use_everything: self.settings.search_use_everything_index,
                     everything_mode: self.settings.everything_mode,
                     limits: self.limits,
@@ -8386,7 +11522,20 @@ impl WindowInner {
                     let sh = view.show_hidden;
                     let sort = view.sort;
                     *proj_pending = true;
-                    jobs.request_projection(tid, nav_gen, rev, snap, query, sh, sort);
+                    let show_protected = self.settings.show_protected_system;
+                    let fsizes = self.folder_sizes.get(&tid).cloned().map(Arc::new);
+                    jobs.request_projection_with_context(
+                        tid,
+                        nav_gen,
+                        rev,
+                        snap,
+                        query,
+                        sh,
+                        show_protected,
+                        sort,
+                        fsizes,
+                        None,
+                    );
                 }
             }
         }
@@ -8585,7 +11734,22 @@ impl WindowInner {
         let d = self.dpi;
         let p = &self.theme.palette;
 
-        self.chrome.paint(
+        let drive_free_bytes = self
+            .active_tab()
+            .visible_location()
+            .as_fs_path()
+            .and_then(|wp| {
+                self.drives
+                    .iter()
+                    .find(|dr| same_drive_letter(wp, &dr.root))
+                    .and_then(|dr| dr.free_bytes)
+            });
+        let status_ctx = StatusBarContext {
+            notice: self.status_banner_notice.as_deref(),
+            drive_free_bytes,
+            hidden_shown: self.settings.show_hidden,
+        };
+        self.chrome.paint_with_status(
             hdc,
             w,
             h,
@@ -8595,7 +11759,7 @@ impl WindowInner {
             self.address_editing,
             &self.active_tab().saved_filter,
             self.hover_target.as_ref(),
-            self.status_banner_notice.as_deref(),
+            status_ctx,
         );
 
         unsafe {
@@ -8825,32 +11989,7 @@ fn pick_folder_dialog(owner: HWND, title: &str) -> Option<WidePath> {
 }
 
 fn copy_unicode_text_to_clipboard(owner: HWND, text: &str) {
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
-    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-    const CF_UNICODETEXT_ID: u32 = 13;
-
-    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let bytes = wide.len() * 2;
-    unsafe {
-        if OpenClipboard(Some(owner)).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let ptr = GlobalLock(hmem) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(
-                    CF_UNICODETEXT_ID,
-                    Some(windows::Win32::Foundation::HANDLE(hmem.0)),
-                );
-            }
-        }
-        let _ = CloseClipboard();
-    }
+    let _ = clipboard_copy_unicode_text(owner, text);
 }
 
 fn announce_accessibility(hwnd: HWND) {
@@ -8859,17 +11998,230 @@ fn announce_accessibility(hwnd: HWND) {
     }
 }
 
-fn show_info_box(owner: HWND, title: &str, msg: &str) {
-    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-    let m: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        MessageBoxW(
-            Some(owner),
-            PCWSTR(m.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            MB_OK | MB_ICONINFORMATION,
-        );
+fn split_parent_and_leaf(path: &str) -> (Option<String>, &str) {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let Some(pos) = trimmed.rfind(['\\', '/']) else {
+        return (None, trimmed);
+    };
+    let parent_raw = &trimmed[..pos];
+    let leaf = &trimmed[pos + 1..];
+    if leaf.is_empty() {
+        return (None, path);
     }
+    let parent = if parent_raw.len() == 2 && parent_raw.as_bytes()[1] == b':' {
+        format!("{parent_raw}\\")
+    } else if parent_raw.is_empty() {
+        "\\".to_string()
+    } else {
+        parent_raw.to_string()
+    };
+    (Some(parent), leaf)
+}
+
+fn format_operation_summary(
+    res: &crate::shell::ops_sta::WriteResult,
+) -> (
+    String,
+    String,
+    String,
+    Option<String>,
+    MessageIcon,
+    Option<String>,
+) {
+    let mut ok = 0usize;
+    let mut skip = 0usize;
+    let mut cancel = 0usize;
+    let mut fail = 0usize;
+    let mut unk = 0usize;
+    for out in &res.outcomes {
+        match out.status {
+            ItemStatus::Completed => ok += 1,
+            ItemStatus::Skipped => skip += 1,
+            ItemStatus::Cancelled => cancel += 1,
+            ItemStatus::Failed(_) => fail += 1,
+            ItemStatus::Unknown => unk += 1,
+        }
+    }
+
+    let title = match res.verb {
+        WriteVerb::PermanentDelete => "Delete Summary",
+        WriteVerb::RestoreRecycle => "Restore from Recycle Bin",
+        WriteVerb::DeleteFromRecycle => "Delete from Recycle Bin",
+        WriteVerb::EmptyRecycleBin => "Empty Recycle Bin",
+        WriteVerb::CompressZip => "Compress to ZIP",
+        WriteVerb::Compress7z => "Compress to 7z",
+        WriteVerb::ExtractArchive => "Extract Archive",
+        _ => "Operation Summary",
+    }
+    .to_string();
+
+    let verb_label = match res.verb {
+        WriteVerb::PermanentDelete | WriteVerb::Recycle | WriteVerb::DeleteFromRecycle => "Delete",
+        WriteVerb::Copy => "Copy",
+        WriteVerb::Move => "Move",
+        WriteVerb::RestoreRecycle => "Restore",
+        WriteVerb::EmptyRecycleBin => "Empty Recycle Bin",
+        WriteVerb::CompressZip | WriteVerb::Compress7z => "Compression",
+        WriteVerb::ExtractArchive => "Extraction",
+    };
+
+    let heading = if res.aborted {
+        format!("{verb_label} cancelled")
+    } else if fail > 0 || unk > 0 {
+        if ok > 0 {
+            format!("{verb_label} completed with errors")
+        } else {
+            format!("{verb_label} failed")
+        }
+    } else {
+        format!("{verb_label} completed with skipped items")
+    };
+
+    let icon = if fail > 0 || unk > 0 {
+        MessageIcon::Error
+    } else if res.aborted || skip > 0 {
+        MessageIcon::Warning
+    } else {
+        MessageIcon::Info
+    };
+
+    let mut stat_parts: Vec<String> = Vec::new();
+    if ok > 0 {
+        stat_parts.push(format!("{ok} completed"));
+    }
+    if skip > 0 {
+        stat_parts.push(format!("{skip} skipped"));
+    }
+    if cancel > 0 {
+        stat_parts.push(format!("{cancel} cancelled"));
+    }
+    if fail > 0 {
+        stat_parts.push(format!("{fail} failed"));
+    }
+    if unk > 0 {
+        stat_parts.push(format!("{unk} unknown"));
+    }
+
+    let err_line = res.error_message.as_deref().map(str::trim).filter(|em| {
+        !em.is_empty()
+            && !(res.aborted
+                && (em.eq_ignore_ascii_case("Operation cancelled.")
+                    || em.eq_ignore_ascii_case("Operation cancelled")))
+    });
+
+    let mut body_lines: Vec<String> = Vec::new();
+    if !stat_parts.is_empty() {
+        body_lines.push(stat_parts.join("  •  "));
+    } else if err_line.is_none() {
+        body_lines.push("No items were processed.".to_string());
+    }
+    if let Some(em) = err_line {
+        body_lines.push(em.to_string());
+    }
+
+    let mut affected: Vec<&crate::shell::ops_sta::ItemOutcome> = res
+        .outcomes
+        .iter()
+        .filter(|o| o.status != ItemStatus::Completed && !o.source.is_empty())
+        .collect();
+    affected.sort_by_key(|o| match o.status {
+        ItemStatus::Failed(_) => 0u8,
+        ItemStatus::Skipped => 1u8,
+        ItemStatus::Unknown => 2u8,
+        ItemStatus::Cancelled => 3u8,
+        ItemStatus::Completed => 4u8,
+    });
+
+    let status_label = |s: ItemStatus| -> &'static str {
+        match s {
+            ItemStatus::Failed(_) => "Failed",
+            ItemStatus::Skipped => "Skipped",
+            ItemStatus::Cancelled => "Cancelled",
+            ItemStatus::Unknown => "Unknown",
+            ItemStatus::Completed => "Completed",
+        }
+    };
+
+    let shared_parent = if affected.is_empty() {
+        None
+    } else {
+        let first_parent = split_parent_and_leaf(&affected[0].source).0;
+        first_parent.filter(|fp| {
+            !fp.is_empty()
+                && affected
+                    .iter()
+                    .all(|o| split_parent_and_leaf(&o.source).0.as_deref() == Some(fp.as_str()))
+        })
+    };
+
+    if let Some(ref parent) = shared_parent {
+        body_lines.push(format!("Folder: {parent}"));
+    }
+
+    let details = if affected.is_empty() {
+        None
+    } else {
+        const MAX_SHOWN: usize = 50;
+        let mut lines: Vec<String> = affected
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|o| {
+                let display_item = if shared_parent.is_some() {
+                    split_parent_and_leaf(&o.source).1
+                } else {
+                    o.source.as_str()
+                };
+                format!("{display_item} — {}", status_label(o.status))
+            })
+            .collect();
+        if affected.len() > MAX_SHOWN {
+            lines.push(format!("... and {} more items", affected.len() - MAX_SHOWN));
+        }
+        Some(lines.join("\n"))
+    };
+
+    let copy_text = if !affected.is_empty() || err_line.is_some() {
+        let mut copy_lines = vec![heading.clone()];
+        if !stat_parts.is_empty() {
+            copy_lines.push(stat_parts.join(" | "));
+        }
+        if let Some(em) = err_line {
+            copy_lines.push(em.to_string());
+        }
+        if !affected.is_empty() {
+            copy_lines.push(String::new());
+            copy_lines.push("Affected items:".to_string());
+            for o in &affected {
+                copy_lines.push(format!("{} — {}", o.source, status_label(o.status)));
+            }
+        }
+        Some(copy_lines.join("\r\n"))
+    } else {
+        None
+    };
+
+    (
+        title,
+        heading,
+        body_lines.join("\n"),
+        details,
+        icon,
+        copy_text,
+    )
+}
+
+fn show_info_box(owner: HWND, palette: &Palette, title: &str, msg: &str, copy_text: Option<&str>) {
+    let opts = MessageDialogOptions {
+        title,
+        heading: None,
+        body: msg,
+        details: None,
+        icon: MessageIcon::Info,
+        buttons: MessageButtons::Ok,
+        default_button: MessageResult::Ok,
+        copy_text,
+    };
+    let _ = show_message_dialog_palette(owner, palette, &opts);
 }
 
 fn button_menu_pt(hwnd: HWND, chrome: &ChromeLayout, target: ChromeTarget) -> POINT {
@@ -9170,26 +12522,61 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             }
             DeferredUiAction::MessageInfo { title, msg } => {
                 let _guard = ModalPromptGuard::enter(state);
-                show_info_box(hwnd, &title, &msg);
+                let palette = state.borrow().theme.palette;
+                show_info_box(hwnd, &palette, &title, &msg, None);
+            }
+            DeferredUiAction::MessageInfoCopyable {
+                title,
+                msg,
+                copy_text,
+            } => {
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                show_info_box(hwnd, &palette, &title, &msg, Some(&copy_text));
             }
             DeferredUiAction::MessageError { title, msg } => {
                 let _guard = ModalPromptGuard::enter(state);
-                let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-                let m: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
-                unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        PCWSTR(m.as_ptr()),
-                        PCWSTR(t.as_ptr()),
-                        MB_OK | MB_ICONERROR,
-                    );
-                }
+                let palette = state.borrow().theme.palette;
+                let opts = MessageDialogOptions {
+                    title: &title,
+                    heading: None,
+                    body: &msg,
+                    details: None,
+                    icon: MessageIcon::Error,
+                    buttons: MessageButtons::Ok,
+                    default_button: MessageResult::Ok,
+                    copy_text: None,
+                };
+                let _ = show_message_dialog_palette(hwnd, &palette, &opts);
+            }
+            DeferredUiAction::OperationSummary {
+                title,
+                heading,
+                body,
+                details,
+                icon,
+                copy_text,
+            } => {
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                let opts = MessageDialogOptions {
+                    title: &title,
+                    heading: Some(&heading),
+                    body: &body,
+                    details: details.as_deref(),
+                    icon,
+                    buttons: MessageButtons::Ok,
+                    default_button: MessageResult::Ok,
+                    copy_text: copy_text.as_deref(),
+                };
+                let _ = show_message_dialog_palette(hwnd, &palette, &opts);
             }
             DeferredUiAction::ConfirmRecycle {
                 sources,
                 folder_name,
             } => {
                 let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
                 let desc = if sources.len() == 1 {
                     format!("'{}'", sources[0].display_name())
                 } else {
@@ -9198,24 +12585,40 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 let prompt = format!(
                     "Move {desc} in \"{folder_name}\" to the Recycle Bin?\n\nYou can restore items from the Recycle Bin later."
                 );
-                let t: Vec<u16> = "Confirm Delete\0".encode_utf16().collect();
-                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
-                let res = unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        PCWSTR(m.as_ptr()),
-                        PCWSTR(t.as_ptr()),
-                        MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
-                    )
+                let opts = MessageDialogOptions {
+                    title: "Confirm Delete",
+                    heading: None,
+                    body: &prompt,
+                    details: None,
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::OkCancel,
+                    default_button: MessageResult::Cancel,
+                    copy_text: None,
                 };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
-                if res == IDOK {
+                if res == MessageResult::Ok {
                     let mut inner = state.borrow_mut();
                     let hwnd_main = inner.hwnd;
+                    let sources_meta = sources.clone();
                     let ops = inner.ensure_ops_sta();
                     match ops.submit(WriteVerb::Recycle, sources, None, false, hwnd_main) {
-                        Ok(_) => {
+                        Ok(op_id) => {
+                            inner.pending_op_meta.insert(
+                                op_id,
+                                PendingOpMeta {
+                                    sources: sources_meta,
+                                    dest: None,
+                                    suppress_undo: false,
+                                },
+                            );
+                            if let Some(ref tw) = inner.transfer_win {
+                                tw.set_queued_count(ops.queued_count());
+                            }
                             inner.refresh_chrome_only();
+                            unsafe {
+                                SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                            }
                         }
                         Err(e) => {
                             inner.deferred_ui = Some(DeferredUiAction::MessageError {
@@ -9232,6 +12635,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 reason,
             } => {
                 let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
                 let desc = if sources.len() == 1 {
                     format!("'{}'", sources[0].display_name())
                 } else {
@@ -9246,23 +12650,36 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         "Permanently delete {desc} in \"{folder_name}\"?\n\nThis skips the Recycle Bin and cannot be undone."
                     )
                 };
-                let t: Vec<u16> = "Confirm Permanent Delete\0".encode_utf16().collect();
-                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
-                let res = unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        PCWSTR(m.as_ptr()),
-                        PCWSTR(t.as_ptr()),
-                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                    )
+                let opts = MessageDialogOptions {
+                    title: "Confirm Permanent Delete",
+                    heading: None,
+                    body: &prompt,
+                    details: None,
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::YesNo,
+                    default_button: MessageResult::No,
+                    copy_text: None,
                 };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
-                if res == IDYES {
+                if res == MessageResult::Yes {
                     let mut inner = state.borrow_mut();
                     let hwnd_main = inner.hwnd;
+                    let sources_meta = sources.clone();
                     let ops = inner.ensure_ops_sta();
                     match ops.submit(WriteVerb::PermanentDelete, sources, None, false, hwnd_main) {
-                        Ok(_) => {
+                        Ok(op_id) => {
+                            inner.pending_op_meta.insert(
+                                op_id,
+                                PendingOpMeta {
+                                    sources: sources_meta,
+                                    dest: None,
+                                    suppress_undo: false,
+                                },
+                            );
+                            if let Some(ref tw) = inner.transfer_win {
+                                tw.set_queued_count(ops.queued_count());
+                            }
                             inner.refresh_chrome_only();
                             unsafe {
                                 SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
@@ -9284,21 +12701,20 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 expected_id,
             } => {
                 let _guard = ModalPromptGuard::enter(state);
-                let t: Vec<u16> = "Rename\0".encode_utf16().collect();
-                let m: Vec<u16> =
-                    "If you change a file name extension, the file might become unusable.\n\nAre you sure you want to change it?\0"
-                        .encode_utf16()
-                        .collect();
-                let res = unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        PCWSTR(m.as_ptr()),
-                        PCWSTR(t.as_ptr()),
-                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                    )
+                let palette = state.borrow().theme.palette;
+                let opts = MessageDialogOptions {
+                    title: "Rename",
+                    heading: None,
+                    body: "If you change a file name extension, the file might become unusable.\n\nAre you sure you want to change it?",
+                    details: None,
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::YesNo,
+                    default_button: MessageResult::No,
+                    copy_text: None,
                 };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
-                if res == IDYES {
+                if res == MessageResult::Yes {
                     state
                         .borrow_mut()
                         .finish_rename(&dir, &old_name_u16, &new_name, expected_id);
@@ -9306,21 +12722,20 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             }
             DeferredUiAction::ConfirmCloseWhileBusy => {
                 let _guard = ModalPromptGuard::enter(state);
-                let t: Vec<u16> = "File operation in progress\0".encode_utf16().collect();
-                let m: Vec<u16> =
-                    "A file operation is still running.\n\nPress OK to request cancellation and wait for shutdown, or Cancel to keep the window open.\0"
-                        .encode_utf16()
-                        .collect();
-                let res = unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        PCWSTR(m.as_ptr()),
-                        PCWSTR(t.as_ptr()),
-                        MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
-                    )
+                let palette = state.borrow().theme.palette;
+                let opts = MessageDialogOptions {
+                    title: "File operation in progress",
+                    heading: None,
+                    body: "A file operation is still running.\n\nPress OK to request cancellation and wait for shutdown, or Cancel to keep the window open.",
+                    details: None,
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::OkCancel,
+                    default_button: MessageResult::Cancel,
+                    copy_text: None,
                 };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
-                if res == IDOK {
+                if res == MessageResult::Ok {
                     let mut inner = state.borrow_mut();
                     if let Some(ref ops) = inner.ops_sta {
                         ops.request_cancel();
@@ -9331,6 +12746,31 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             DeferredUiAction::StartDrag(sources) => {
                 let _guard = ModalPromptGuard::enter(state);
                 start_shell_drag(&sources);
+            }
+            DeferredUiAction::ShowChooseDetails => {
+                let _guard = ModalPromptGuard::enter(state);
+                let (palette, catalog, current_cols) = {
+                    let mut inner = state.borrow_mut();
+                    if !inner.column_catalog_loaded {
+                        inner.column_catalog = enumerate_os_column_descriptors();
+                        inner.column_catalog_loaded = true;
+                    }
+                    (
+                        inner.theme.palette,
+                        inner.column_catalog.clone(),
+                        inner.settings.effective_details_columns(),
+                    )
+                };
+                let chosen = show_choose_details_dialog(hwnd, &palette, &catalog, &current_cols);
+                drop(_guard);
+                if let Some(new_cols) = chosen {
+                    state.borrow_mut().apply_details_columns(new_cols);
+                    flush_win_sync(state);
+                }
+            }
+            DeferredUiAction::ReorderDetailsColumns(new_cols) => {
+                state.borrow_mut().apply_details_columns(new_cols);
+                flush_win_sync(state);
             }
             DeferredUiAction::PickEverythingExe => {
                 let _guard = ModalPromptGuard::enter(state);
@@ -9420,7 +12860,133 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                             });
                         }
                     }
+                    PropertiesDialogAction::OpenWindowsProperties => {
+                        if let Err(err) = open_shell_properties(hwnd, &path) {
+                            state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "Windows Properties".to_string(),
+                                msg: err,
+                            });
+                        }
+                    }
                     PropertiesDialogAction::Closed => {}
+                }
+            }
+            DeferredUiAction::ShowPropertiesMulti(paths) => {
+                let _guard = ModalPromptGuard::enter(state);
+                let res = open_multi_shell_properties(hwnd, &paths);
+                drop(_guard);
+                if let Err(err) = res {
+                    state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Properties".to_string(),
+                        msg: err,
+                    });
+                }
+            }
+            DeferredUiAction::ShowDriveProperties(path) => {
+                let _guard = ModalPromptGuard::enter(state);
+                let res = open_shell_properties(hwnd, &path);
+                drop(_guard);
+                if let Err(err) = res {
+                    state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Properties".to_string(),
+                        msg: err,
+                    });
+                }
+            }
+            DeferredUiAction::ShowRecycleItemProperties(meta) => {
+                // First try O(1) direct ParseDisplayName lookup (never enumerates Recycle Bin).
+                // If unsupported, dispatch the enumeration fallback to a background STA worker so
+                // the UI thread never blocks on large Recycle Bins.
+                let _guard = ModalPromptGuard::enter(state);
+                let direct = try_open_recycle_item_properties_direct(hwnd, &meta);
+                drop(_guard);
+                if direct.is_err() {
+                    let owner_raw = hwnd.0 as isize;
+                    let _ = std::thread::Builder::new()
+                        .name("lc-rb-props".into())
+                        .spawn(move || {
+                            let _ =
+                                open_recycle_item_properties_sta(HWND(owner_raw as *mut _), &meta);
+                        });
+                }
+            }
+            DeferredUiAction::ShowRecycleBinProperties => {
+                let _guard = ModalPromptGuard::enter(state);
+                let res = open_recycle_bin_properties(hwnd);
+                drop(_guard);
+                if let Err(err) = res {
+                    state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Recycle Bin Properties".to_string(),
+                        msg: err,
+                    });
+                }
+            }
+            DeferredUiAction::OpenShellMoreOptions { paths, pt } => {
+                let _guard = ModalPromptGuard::enter(state);
+                let res = open_shell_context_menu(hwnd, &paths, pt.x, pt.y);
+                drop(_guard);
+                if let Err(err) = res {
+                    state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "More options".to_string(),
+                        msg: err,
+                    });
+                }
+            }
+            DeferredUiAction::RunAsAdmin(path) => {
+                let _guard = ModalPromptGuard::enter(state);
+                let res = run_as_administrator(hwnd, &path);
+                drop(_guard);
+                if let Err(err) = res {
+                    state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Run as administrator".to_string(),
+                        msg: err,
+                    });
+                }
+            }
+            DeferredUiAction::DisconnectDrive(root) => {
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                let prompt = format!(
+                    "Disconnect mapped network drive \"{}\"?",
+                    root.display_name()
+                );
+                let opts = MessageDialogOptions {
+                    title: "Disconnect Network Drive",
+                    heading: None,
+                    body: &prompt,
+                    details: None,
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::YesNo,
+                    default_button: MessageResult::No,
+                    copy_text: None,
+                };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
+                drop(_guard);
+                if res == MessageResult::Yes {
+                    match disconnect_network_drive(&root) {
+                        Ok(()) => {
+                            let mut inner = state.borrow_mut();
+                            inner.status_banner_notice =
+                                Some(format!("Disconnected {}.", root.display_name()));
+                            inner.maybe_refresh_drives(true);
+                            if inner
+                                .active_tab()
+                                .visible_location()
+                                .as_fs_path()
+                                .is_some_and(|p| same_drive_letter(p, &root))
+                            {
+                                let active = inner.active_tab;
+                                inner.start_navigation(active, Location::ThisPc, None, None);
+                            }
+                            inner.pending_sync.repaint_main = true;
+                        }
+                        Err(msg) => {
+                            state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "Disconnect Network Drive".to_string(),
+                                msg,
+                            });
+                        }
+                    }
                 }
             }
             DeferredUiAction::ConfirmUpdate(info) => {
@@ -9438,6 +13004,246 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 let decision = show_conflict_dialog(hwnd, &prompt, &palette);
                 drop(_guard);
                 ctrl.resolve_conflict(decision);
+            }
+            DeferredUiAction::ResolveLockedFile(ctrl, prompt) => {
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                let heading = if prompt.locking_processes.is_empty() {
+                    "This file is currently in use"
+                } else {
+                    "This file is open in another app"
+                };
+                let body = if prompt.locking_processes.is_empty() {
+                    format!(
+                        "{}\nClose any app using this file and choose Try Again, or skip it.",
+                        prompt.error_message
+                    )
+                } else {
+                    "Close the app below and choose Try Again, or skip this file.".to_string()
+                };
+                let mut detail_lines = vec![format!("File: {}", prompt.file_name)];
+                if let (Some(parent), _) = split_parent_and_leaf(&prompt.path) {
+                    detail_lines.push(format!("Folder: {parent}"));
+                }
+                if prompt.locking_processes.len() == 1 {
+                    detail_lines.push(format!("Open in: {}", prompt.locking_processes[0]));
+                } else if !prompt.locking_processes.is_empty() {
+                    detail_lines.push("Open in:".to_string());
+                    for proc_name in &prompt.locking_processes {
+                        detail_lines.push(format!("  {proc_name}"));
+                    }
+                }
+                let details = detail_lines.join("\n");
+                let opts = MessageDialogOptions {
+                    title: "File in Use",
+                    heading: Some(heading),
+                    body: &body,
+                    details: Some(&details),
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::RetrySkipAllCancel,
+                    default_button: MessageResult::Retry,
+                    copy_text: None,
+                };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
+                drop(_guard);
+                let resolution = match res {
+                    MessageResult::Retry => LockedFileResolution::Retry,
+                    MessageResult::Skip => LockedFileResolution::Skip,
+                    MessageResult::SkipAll => LockedFileResolution::SkipAll,
+                    _ => LockedFileResolution::Cancel,
+                };
+                ctrl.resolve_locked_file(resolution);
+            }
+            DeferredUiAction::ConfirmElevatedRetry {
+                verb,
+                sources,
+                dest,
+                detail,
+            } => {
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                let body = format!(
+                    "Administrator permission is required to complete this operation.\n\n{detail}\n\nRetry as Administrator?"
+                );
+                let opts = MessageDialogOptions {
+                    title: "Permission Required",
+                    heading: Some("Administrator permission required"),
+                    body: &body,
+                    details: None,
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::YesNo,
+                    default_button: MessageResult::Yes,
+                    copy_text: None,
+                };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
+                drop(_guard);
+                if res == MessageResult::Yes {
+                    let _guard2 = ModalPromptGuard::enter(state);
+                    let elev_res = execute_elevated_file_op(hwnd, verb, &sources, dest.as_ref());
+                    drop(_guard2);
+                    let mut inner = state.borrow_mut();
+                    match elev_res {
+                        Ok(()) => {
+                            inner.status_banner_notice =
+                                Some("Completed elevated operation.".to_string());
+                            let active = inner.active_tab;
+                            inner.start_in_place_refresh(active, true);
+                        }
+                        Err(msg) => {
+                            inner.deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "Elevated operation failed".to_string(),
+                                msg,
+                            });
+                        }
+                    }
+                }
+            }
+            DeferredUiAction::MultiRename {
+                dir,
+                items,
+                existing_names,
+            } => {
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                let planned = show_multi_rename_dialog(hwnd, &palette, &items, &existing_names);
+                drop(_guard);
+                if let Some(pairs) = planned
+                    && !pairs.is_empty()
+                {
+                    let steps = plan_safe_rename_steps(&pairs);
+                    let mut err_msg = None;
+                    for (from_n, to_n) in &steps {
+                        let from_u16: Vec<u16> = from_n.encode_utf16().collect();
+                        if let Err(e) = rename_item_safe(&dir, &from_u16, to_n, None) {
+                            err_msg = Some(e);
+                            break;
+                        }
+                    }
+                    let mut inner = state.borrow_mut();
+                    match err_msg {
+                        Some(msg) => {
+                            inner.deferred_ui = Some(DeferredUiAction::MessageError {
+                                title: "Multi-Rename".to_string(),
+                                msg,
+                            });
+                        }
+                        None => {
+                            let count = pairs.len();
+                            inner
+                                .undo_stack
+                                .push(UndoOp::BatchRename { dir, items: pairs });
+                            inner.status_banner_notice = Some(format!("Renamed {count} items."));
+                        }
+                    }
+                    let active = inner.active_tab;
+                    inner.start_in_place_refresh(active, true);
+                    inner.pending_sync.repaint_main = true;
+                }
+            }
+            DeferredUiAction::SelectByPattern => {
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                let pat = show_text_input_modal(
+                    hwnd,
+                    &palette,
+                    "Select by Pattern",
+                    "Enter wildcard or filter pattern (e.g. *.png;*.jpg, >10MB, dir:):",
+                    "*.*",
+                    false,
+                );
+                drop(_guard);
+                if let Some(p) = pat {
+                    state.borrow_mut().apply_select_by_pattern(&p);
+                }
+            }
+            DeferredUiAction::OpenQuickLook {
+                target,
+                is_dir,
+                label,
+            } => {
+                let palette = state.borrow().theme.palette;
+                match QuickLookWindow::create(hwnd, palette) {
+                    Ok(ql) => {
+                        ql.show_item(&target, is_dir, label);
+                        let prev = {
+                            let mut inner = state.borrow_mut();
+                            inner.quicklook.replace(ql)
+                        };
+                        if let Some(old_ql) = prev {
+                            old_ql.close();
+                        }
+                    }
+                    Err(msg) => {
+                        state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                            title: "Quick Look".to_string(),
+                            msg,
+                        });
+                    }
+                }
+            }
+            DeferredUiAction::ArchivePasswordPrompt {
+                archive,
+                inner_path,
+                wrong_prev,
+            } => {
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                let prompt = if wrong_prev {
+                    format!(
+                        "Incorrect password for \"{}\". Enter password:",
+                        archive.display_name()
+                    )
+                } else {
+                    format!("Enter password for \"{}\":", archive.display_name())
+                };
+                let pw =
+                    show_text_input_modal(hwnd, &palette, "Archive Password", &prompt, "", true);
+                drop(_guard);
+                if let Some(password) = pw {
+                    let mut inner = state.borrow_mut();
+                    let key = archive.to_string_lossy().to_lowercase();
+                    inner.archive_passwords.insert(key, password.clone());
+                    let tab_id = inner.active_tab().tab_id;
+                    inner.jobs.spawn_extract_archive_temp(
+                        tab_id,
+                        archive,
+                        inner_path,
+                        Some(password),
+                    );
+                }
+            }
+            DeferredUiAction::ArchiveExtractPasswordPrompt {
+                sources,
+                destination,
+                wrong_prev,
+            } => {
+                let Some(archive_name) = sources.first().map(|p| p.display_name()) else {
+                    continue;
+                };
+                let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
+                let prompt = if wrong_prev {
+                    format!("Incorrect password for \"{archive_name}\". Enter password:")
+                } else {
+                    format!("Enter password for \"{archive_name}\":")
+                };
+                let pw =
+                    show_text_input_modal(hwnd, &palette, "Archive Password", &prompt, "", true);
+                drop(_guard);
+                if let Some(password) = pw {
+                    let mut inner = state.borrow_mut();
+                    if let Some(archive) = sources.first() {
+                        inner
+                            .archive_passwords
+                            .insert(archive.to_string_lossy().to_lowercase(), password);
+                    }
+                    inner.submit_archive_op(
+                        WriteVerb::ExtractArchive,
+                        sources,
+                        destination.clone(),
+                        destination,
+                    );
+                }
             }
             DeferredUiAction::ShowFolderPicker { mode, captured } => {
                 let _guard = ModalPromptGuard::enter(state);
@@ -9626,28 +13432,30 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             }
             DeferredUiAction::ConfirmEject(root) => {
                 let _guard = ModalPromptGuard::enter(state);
-                let label = {
+                let (palette, label) = {
                     let inner = state.borrow();
-                    inner
+                    let lbl = inner
                         .drives
                         .iter()
                         .find(|drive| same_drive_letter(&root, &drive.root))
                         .map(|drive| drive.list_name())
-                        .unwrap_or_else(|| root.display_name())
+                        .unwrap_or_else(|| root.display_name());
+                    (inner.theme.palette, lbl)
                 };
                 let prompt = format!("Eject {label}?\n\nClose files on this drive first.");
-                let t: Vec<u16> = "Eject drive\0".encode_utf16().collect();
-                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
-                let res = unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        PCWSTR(m.as_ptr()),
-                        PCWSTR(t.as_ptr()),
-                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                    )
+                let opts = MessageDialogOptions {
+                    title: "Eject drive",
+                    heading: None,
+                    body: &prompt,
+                    details: None,
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::YesNo,
+                    default_button: MessageResult::No,
+                    copy_text: None,
                 };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
-                if res == IDYES {
+                if res == MessageResult::Yes {
                     let mut inner = state.borrow_mut();
                     let allowed = inner
                         .drives
@@ -9674,6 +13482,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             }
             DeferredUiAction::ConfirmDeleteFromRecycle { sources } => {
                 let _guard = ModalPromptGuard::enter(state);
+                let palette = state.borrow().theme.palette;
                 let desc = if sources.len() == 1 {
                     "this item".to_string()
                 } else {
@@ -9682,18 +13491,19 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 let prompt = format!(
                     "Are you sure you want to permanently delete {desc} from the Recycle Bin?\n\nThis cannot be undone."
                 );
-                let t: Vec<u16> = "Delete from Recycle Bin\0".encode_utf16().collect();
-                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
-                let res = unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        PCWSTR(m.as_ptr()),
-                        PCWSTR(t.as_ptr()),
-                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                    )
+                let opts = MessageDialogOptions {
+                    title: "Delete from Recycle Bin",
+                    heading: None,
+                    body: &prompt,
+                    details: None,
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::YesNo,
+                    default_button: MessageResult::No,
+                    copy_text: None,
                 };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
-                if res == IDYES {
+                if res == MessageResult::Yes {
                     let mut inner = state.borrow_mut();
                     let hwnd_main = inner.hwnd;
                     let ops = inner.ensure_ops_sta();
@@ -9704,7 +13514,12 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         false,
                         hwnd_main,
                     ) {
-                        Ok(_) => inner.refresh_chrome_only(),
+                        Ok(_) => {
+                            inner.refresh_chrome_only();
+                            unsafe {
+                                SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                            }
+                        }
                         Err(e) => {
                             inner.deferred_ui = Some(DeferredUiAction::MessageError {
                                 title: "Delete from Recycle Bin".to_string(),
@@ -9714,28 +13529,32 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     }
                 }
             }
-            DeferredUiAction::ConfirmEmptyRecycleBin {
-                item_count,
-                total_bytes,
-            } => {
+            DeferredUiAction::ConfirmEmptyRecycleBin { summary } => {
                 let _guard = ModalPromptGuard::enter(state);
-                let noun = if item_count == 1 { "item" } else { "items" };
-                let prompt = format!(
-                    "Are you sure you want to permanently delete {item_count} {noun} ({}) from the Recycle Bin?\n\nThis cannot be undone.",
-                    format_total_size_human(total_bytes)
-                );
-                let t: Vec<u16> = "Empty Recycle Bin\0".encode_utf16().collect();
-                let m: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
-                let res = unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        PCWSTR(m.as_ptr()),
-                        PCWSTR(t.as_ptr()),
-                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                    )
+                let palette = state.borrow().theme.palette;
+                let prompt = match summary {
+                    Some((item_count, total_bytes)) => {
+                        let noun = if item_count == 1 { "item" } else { "items" };
+                        format!(
+                            "Are you sure you want to permanently delete {item_count} {noun} ({}) from the Recycle Bin?\n\nThis cannot be undone.",
+                            format_total_size_human(total_bytes)
+                        )
+                    }
+                    None => "Are you sure you want to permanently empty the Recycle Bin?\n\nThis cannot be undone.".to_string(),
                 };
+                let opts = MessageDialogOptions {
+                    title: "Empty Recycle Bin",
+                    heading: None,
+                    body: &prompt,
+                    details: None,
+                    icon: MessageIcon::Warning,
+                    buttons: MessageButtons::YesNo,
+                    default_button: MessageResult::No,
+                    copy_text: None,
+                };
+                let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
-                if res == IDYES {
+                if res == MessageResult::Yes {
                     let mut inner = state.borrow_mut();
                     let hwnd_main = inner.hwnd;
                     let ops = inner.ensure_ops_sta();
@@ -9746,7 +13565,12 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         false,
                         hwnd_main,
                     ) {
-                        Ok(_) => inner.refresh_chrome_only(),
+                        Ok(_) => {
+                            inner.refresh_chrome_only();
+                            unsafe {
+                                SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                            }
+                        }
                         Err(e) => {
                             inner.deferred_ui = Some(DeferredUiAction::MessageError {
                                 title: "Empty Recycle Bin".to_string(),
@@ -9921,6 +13745,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0;
+            let mut updated = false;
             if let Ok(mut inner) = state.try_borrow_mut() {
                 inner.window_active = active;
                 if !active {
@@ -9936,8 +13761,11 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         inner.maybe_refresh_drives(false);
                     }
                 }
+                updated = true;
             }
-            flush_win_sync(&state);
+            if updated {
+                flush_win_sync(&state);
+            }
         }
         WM_SETCURSOR => {
             let mut pt = POINT::default();
@@ -9945,7 +13773,11 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 let _ = GetCursorPos(&mut pt);
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            let sr = state.borrow().splitter_rect;
+            let Ok(inner) = state.try_borrow() else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            };
+            let sr = inner.splitter_rect;
+            drop(inner);
             if pt.x >= sr.left && pt.x < sr.right && pt.y >= sr.top && pt.y < sr.bottom {
                 unsafe {
                     if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
@@ -10035,6 +13867,14 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     inner.dragging_splitter = true;
                     capture = true;
                     handled = true;
+                } else if let Some((sep_rc, sep_loc)) =
+                    inner.chrome.hit_test_breadcrumb_separator(x, y)
+                {
+                    handled = true;
+                    if inner.address_editing {
+                        inner.set_address_editing(false);
+                    }
+                    inner.prepare_breadcrumb_children_menu(sep_loc, sep_rc);
                 } else if let Some(target) = inner.chrome.hit_test(x, y) {
                     handled = true;
                     match target {
@@ -10223,19 +14063,63 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             } else {
                 POINT { x, y }
             };
-            let (lv, this_pc_hwnd, tv, list_rect, overlay_p, overlay_s) = {
+            let (
+                lv,
+                this_pc_hwnd,
+                tv,
+                hdr_hwnd,
+                list_rect,
+                overlay_p,
+                overlay_s,
+                is_details_mode,
+                this_pc_vis,
+            ) = {
                 let inner = state.borrow();
                 (
                     inner.listview.hwnd,
                     inner.this_pc_view.hwnd,
                     inner.treeview.hwnd,
+                    inner.listview.header_hwnd(),
                     inner.list_rect,
                     inner.btn_overlay_primary,
                     inner.btn_overlay_secondary,
+                    inner.settings.view_mode == FolderViewMode::Detailed,
+                    inner.this_pc_intended_visible,
                 )
             };
+            let hit_header = !is_keyboard
+                && is_details_mode
+                && !this_pc_vis
+                && hdr_hwnd.is_some_and(|h| {
+                    if target_hwnd == h {
+                        return true;
+                    }
+                    let mut rc = RECT::default();
+                    unsafe { GetWindowRect(h, &mut rc) }.is_ok()
+                        && pt.x >= rc.left
+                        && pt.x < rc.right
+                        && pt.y >= rc.top
+                        && pt.y < rc.bottom
+                });
+            if hit_header {
+                state.borrow_mut().prepare_header_context_menu(pt);
+                drain_deferred_ui(&state);
+                return LRESULT(0);
+            }
             if target_hwnd == tv {
-                state.borrow_mut().prepare_tree_context_menu(pt);
+                if is_keyboard
+                    && let Some((hitem, rc)) = state.borrow().treeview.focused_item_screen_rect()
+                {
+                    let kb_pt = POINT {
+                        x: (rc.left + rc.right) / 2,
+                        y: rc.bottom,
+                    };
+                    state
+                        .borrow_mut()
+                        .prepare_tree_context_menu_for_hitem(hitem.0, kb_pt);
+                } else {
+                    state.borrow_mut().prepare_tree_context_menu(pt);
+                }
                 drain_deferred_ui(&state);
                 return LRESULT(0);
             } else if target_hwnd == lv
@@ -10248,6 +14132,25 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 unsafe {
                     let _ = ScreenToClient(hwnd, &mut client_pt);
                 }
+                if target_hwnd == hwnd && !is_keyboard {
+                    let tab_hit = state.borrow().chrome.hit_test_tab(client_pt.x, client_pt.y);
+                    if let Some(tab_idx) = tab_hit {
+                        state.borrow_mut().prepare_tab_context_menu(tab_idx, pt);
+                        drain_deferred_ui(&state);
+                        return LRESULT(0);
+                    }
+                    let bread_hit = state
+                        .borrow()
+                        .chrome
+                        .hit_test_breadcrumb(client_pt.x, client_pt.y);
+                    if let Some((_, bread_loc)) = bread_hit {
+                        state
+                            .borrow_mut()
+                            .prepare_breadcrumb_context_menu(bread_loc, pt);
+                        drain_deferred_ui(&state);
+                        return LRESULT(0);
+                    }
+                }
                 let in_list = target_hwnd == lv
                     || target_hwnd == this_pc_hwnd
                     || target_hwnd == overlay_p
@@ -10259,44 +14162,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         && client_pt.y >= list_rect.top
                         && client_pt.y < list_rect.bottom);
                 if in_list {
-                    if target_hwnd == lv && !is_keyboard {
-                        let mut lv_pt = pt;
-                        unsafe {
-                            let _ = ScreenToClient(lv, &mut lv_pt);
-                        }
-                        let mut ht = LVHITTESTINFO {
-                            pt: lv_pt,
-                            ..Default::default()
-                        };
-                        let hit_row = unsafe {
-                            SendMessageW(
-                                lv,
-                                LVM_HITTEST,
-                                None,
-                                Some(LPARAM(&mut ht as *mut _ as isize)),
-                            )
-                            .0
-                        };
-                        let mut inner = state.borrow_mut();
-                        let idx = inner.active_tab;
-                        if hit_row >= 0 {
-                            if let Some(ref mut view) = inner.tabs[idx].committed
-                                && let Some(ei) = view.entry_index_at_row(hit_row as usize)
-                            {
-                                let key = view.snapshot.entry_key(ei);
-                                if !view.selected_keys.contains(&key) {
-                                    view.selected_keys.clear();
-                                    view.selected_keys.insert(key.clone());
-                                    view.focused_key = Some(key);
-                                    inner.sync_active_selection_only();
-                                }
-                            }
-                        } else if let Some(ref mut view) = inner.tabs[idx].committed
-                            && !view.selected_keys.is_empty()
-                        {
-                            view.selected_keys.clear();
-                            inner.sync_active_selection_only();
-                        }
+                    if !is_keyboard && state.borrow().list_view_intended_visible {
+                        state.borrow_mut().sync_list_selection_for_context_click(pt);
+                        flush_win_sync(&state);
                     }
                     state.borrow_mut().prepare_list_context_menu(pt);
                     drain_deferred_ui(&state);
@@ -10321,6 +14189,8 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 inner.companion_icons.clear();
                 let row_h = inner.dpi.row_h;
                 inner.listview.rebuild_image_list(row_h, new_dpi);
+                inner.treeview.rebuild_image_list(new_dpi);
+                inner.request_missing_tree_icons();
                 let WindowInner {
                     ref listview,
                     ref this_pc_view,
@@ -10336,6 +14206,19 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 listview.apply_theme(theme);
                 this_pc_view.apply_theme(theme.palette, new_dpi);
                 treeview.apply_theme(theme, row_h);
+                let use_dark = theme.palette.kind == ThemeKind::Dark;
+                let is_hc = theme.palette.kind == ThemeKind::HighContrast;
+                for h in [
+                    edit_address,
+                    edit_filter,
+                    edit_inline,
+                    btn_overlay_primary,
+                    btn_overlay_secondary,
+                ] {
+                    if !is_hc {
+                        apply_control_theme(h, use_dark);
+                    }
+                }
                 for h in [
                     edit_address,
                     edit_filter,
@@ -10396,6 +14279,19 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 listview.apply_theme(theme);
                 this_pc_view.apply_theme(theme.palette, cur_dpi);
                 treeview.apply_theme(theme, row_h);
+                let use_dark = theme.palette.kind == ThemeKind::Dark;
+                let is_hc = theme.palette.kind == ThemeKind::HighContrast;
+                for h in [
+                    edit_address,
+                    edit_filter,
+                    edit_inline,
+                    btn_overlay_primary,
+                    btn_overlay_secondary,
+                ] {
+                    if !is_hc {
+                        apply_control_theme(h, use_dark);
+                    }
+                }
                 for h in [
                     edit_address,
                     edit_filter,
@@ -10532,13 +14428,14 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         && let Some(ref ops) = inner.ops_sta
                         && let Some(ctrl) = ops.active_transfer()
                     {
-                        Some((ctrl, inner.theme.palette))
+                        Some((ctrl, inner.theme.palette, ops.queued_count()))
                     } else {
                         None
                     }
                 };
-                if let Some((ctrl, palette)) = maybe_launch
-                    && let Some(tw) = TransferProgressWindow::create(hwnd, ctrl, palette)
+                if let Some((ctrl, palette, queued)) = maybe_launch
+                    && let Some(tw) =
+                        TransferProgressWindow::create_with_queued(hwnd, ctrl, palette, queued)
                 {
                     state.borrow_mut().transfer_win = Some(tw);
                 }
@@ -10583,6 +14480,30 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     } else {
                         inner.sync_drive_space_refresh_timer();
                     }
+                }
+                return LRESULT(0);
+            } else if id == IDT_DRAG_TAB_HOVER {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_DRAG_TAB_HOVER);
+                }
+                let switched = if let Ok(mut inner) = state.try_borrow_mut() {
+                    if let Some(target_tab_id) = inner.drag_hover_tab_id.take()
+                        && let Some(target_idx) =
+                            inner.tabs.iter().position(|t| t.tab_id == target_tab_id)
+                        && target_idx != inner.active_tab
+                    {
+                        inner.switch_to_tab(target_idx);
+                        // Keep focus unchanged during active OLE drag-and-drop.
+                        inner.pending_sync.focus_target = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if switched {
+                    flush_win_sync(&state);
                 }
                 return LRESULT(0);
             }
@@ -10674,6 +14595,61 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 let res = unsafe { handle_treeview_notify(&state, nm.code, lparam) };
                 drain_deferred_ui(&state);
                 return res;
+            } else if nm.code == HDN_ENDTRACKW || nm.code == HDN_BEGINDRAG || nm.code == HDN_ENDDRAG
+            {
+                let is_lv_header = {
+                    let lv = state.borrow().listview.hwnd;
+                    let hdr_raw = unsafe { SendMessageW(lv, LVM_GETHEADER, None, None).0 };
+                    hdr_raw != 0 && nm.hwndFrom == HWND(hdr_raw as *mut _)
+                };
+                if is_lv_header {
+                    if nm.code == HDN_BEGINDRAG {
+                        let nmh = unsafe { &*(lparam.0 as *const NMHEADERW) };
+                        let allow = nmh.iItem > 0
+                            && matches!(
+                                state
+                                    .borrow()
+                                    .listview
+                                    .column_at(nmh.iItem as usize)
+                                    .map(|c| &c.kind),
+                                Some(ActiveColumnKind::Builtin(_) | ActiveColumnKind::ShellProp(_))
+                            );
+                        return LRESULT(if allow { 0 } else { 1 });
+                    } else if nm.code == HDN_ENDDRAG {
+                        let nmh = unsafe { &*(lparam.0 as *const NMHEADERW) };
+                        if nmh.iItem > 0 && !nmh.pitem.is_null() {
+                            let hd = unsafe { &*nmh.pitem };
+                            if (hd.mask.0 & HDI_ORDER.0) != 0 && hd.iOrder >= 0 {
+                                let mut inner = state.borrow_mut();
+                                let cols = inner.settings.effective_details_columns();
+                                if let Some(reordered) =
+                                    reorder_details_columns(&cols, nmh.iItem as usize, hd.iOrder)
+                                {
+                                    inner.deferred_ui =
+                                        Some(DeferredUiAction::ReorderDetailsColumns(reordered));
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(hwnd),
+                                            WM_APP_DRAIN_DEFERRED,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return LRESULT(1);
+                    }
+                    let mut inner = state.borrow_mut();
+                    let dpi = inner.dpi.dpi;
+                    let (map, legacy) = inner.listview.current_column_widths_map(dpi);
+                    for (k, v) in map {
+                        inner.settings.column_widths_dip.insert(k, v);
+                    }
+                    inner.settings.col_widths_dip = legacy;
+                    inner.dirty_settings.col_widths_dip = true;
+                    inner.request_settings_save();
+                }
             }
         }
         WM_KEYDOWN => {
@@ -10735,7 +14711,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             return LRESULT(0);
         }
         WM_APP_DEFER_INIT => {
-            let lv_hwnd = {
+            let (lv_hwnd, tv_hwnd, this_pc_hwnd) = {
                 let mut inner = state.borrow_mut();
                 if inner.defer_init_done {
                     return LRESULT(0);
@@ -10745,14 +14721,20 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     let _ = KillTimer(Some(hwnd), IDT_DEFER_INIT);
                 }
                 inner.jobs.spawn_drives_discovery();
+                inner.jobs.request_columns_catalog();
                 if !inner.settings.pins_seeded {
                     inner.jobs.spawn_known_folders_discovery();
                 }
                 if unsafe { AddClipboardFormatListener(hwnd) }.is_ok() {
                     inner.clipboard_listener_registered = true;
                 }
-                inner.listview.hwnd
+                (
+                    inner.listview.hwnd,
+                    inner.treeview.hwnd,
+                    inner.this_pc_view.hwnd,
+                )
             };
+            // 1. ListView drop target (supports subfolder drop highlight, Alt-link, right-drag menu, auto-scroll)
             let weak_elig = Rc::downgrade(&state);
             let weak_res = Rc::downgrade(&state);
             let weak_drop = Rc::downgrade(&state);
@@ -10778,17 +14760,17 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         && let Some(ei) = view.entry_index_at_row(row)
                         && view.snapshot.entries[ei].is_dir()
                     {
-                        return Some(view.snapshot.entry_full_path(ei));
+                        return Some((view.snapshot.entry_full_path(ei), true));
                     }
-                    Some(cur_dir.clone())
+                    Some((cur_dir.clone(), false))
                 }),
-                Box::new(move |sources, dest, is_move, ole_obj| {
+                Box::new(move |payload| {
                     let Some(s_rc) = weak_drop.upgrade() else {
                         return false;
                     };
                     let (ok, main_hwnd, has_deferred) = {
                         let mut s = s_rc.borrow_mut();
-                        let ok = s.dispatch_transfer(sources, dest, is_move, ole_obj);
+                        let ok = s.handle_drop_payload(payload);
                         (ok, s.hwnd, s.deferred_ui.is_some())
                     };
                     if has_deferred {
@@ -10808,6 +14790,156 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let dt_iface: windows::Win32::System::Ole::IDropTarget = dt_obj.to_interface();
             if unsafe { RegisterDragDrop(lv_hwnd, &dt_iface) }.is_ok() {
                 state.borrow_mut().drop_registered = true;
+            }
+
+            // 2. TreeView drop target (pins, drives, expanded folders)
+            let w_tv_res = Rc::downgrade(&state);
+            let w_tv_drop = Rc::downgrade(&state);
+            let tv_dt = SimpleDropTarget::new(
+                Box::new(|| true),
+                Box::new(move |screen_pt| {
+                    let s_rc = w_tv_res.upgrade()?;
+                    let s = s_rc.try_borrow().ok()?;
+                    let mut pt = screen_pt;
+                    unsafe {
+                        let _ = ScreenToClient(s.treeview.hwnd, &mut pt);
+                    }
+                    match s.treeview.hit_test_location(pt.x, pt.y)? {
+                        Location::FsPath(wp) => Some(wp),
+                        _ => None,
+                    }
+                }),
+                Box::new(|_| {}),
+                Box::new(move |payload| {
+                    let Some(s_rc) = w_tv_drop.upgrade() else {
+                        return false;
+                    };
+                    let (ok, main_hwnd, has_deferred) = {
+                        let mut s = s_rc.borrow_mut();
+                        let ok = s.handle_drop_payload(payload);
+                        (ok, s.hwnd, s.deferred_ui.is_some())
+                    };
+                    if has_deferred {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(main_hwnd),
+                                WM_APP_DRAIN_DEFERRED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    ok
+                }),
+            );
+            let tv_dt_iface: windows::Win32::System::Ole::IDropTarget =
+                windows::core::ComObject::new(tv_dt).to_interface();
+            if unsafe { RegisterDragDrop(tv_hwnd, &tv_dt_iface) }.is_ok() {
+                state.borrow_mut().tree_drop_registered = true;
+            }
+
+            // 3. This PC view drop target (drive tiles)
+            let w_pc_res = Rc::downgrade(&state);
+            let w_pc_drop = Rc::downgrade(&state);
+            let pc_dt = SimpleDropTarget::new(
+                Box::new(|| true),
+                Box::new(move |screen_pt| {
+                    let s_rc = w_pc_res.upgrade()?;
+                    let s = s_rc.try_borrow().ok()?;
+                    let mut pt = screen_pt;
+                    unsafe {
+                        let _ = ScreenToClient(s.this_pc_view.hwnd, &mut pt);
+                    }
+                    s.this_pc_view.drive_root_at_client_pt(pt.x, pt.y)
+                }),
+                Box::new(|_| {}),
+                Box::new(move |payload| {
+                    let Some(s_rc) = w_pc_drop.upgrade() else {
+                        return false;
+                    };
+                    let (ok, main_hwnd, has_deferred) = {
+                        let mut s = s_rc.borrow_mut();
+                        let ok = s.handle_drop_payload(payload);
+                        (ok, s.hwnd, s.deferred_ui.is_some())
+                    };
+                    if has_deferred {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(main_hwnd),
+                                WM_APP_DRAIN_DEFERRED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    ok
+                }),
+            );
+            let pc_dt_iface: windows::Win32::System::Ole::IDropTarget =
+                windows::core::ComObject::new(pc_dt).to_interface();
+            if unsafe { RegisterDragDrop(this_pc_hwnd, &pc_dt_iface) }.is_ok() {
+                state.borrow_mut().this_pc_drop_registered = true;
+            }
+
+            // 4. Main window chrome drop target (tabs + breadcrumb segments)
+            let w_ch_res = Rc::downgrade(&state);
+            let w_ch_hover = Rc::downgrade(&state);
+            let w_ch_drop = Rc::downgrade(&state);
+            let ch_dt = SimpleDropTarget::new(
+                Box::new(|| true),
+                Box::new(move |screen_pt| {
+                    let s_rc = w_ch_res.upgrade()?;
+                    let s = s_rc.try_borrow().ok()?;
+                    let mut pt = screen_pt;
+                    unsafe {
+                        let _ = ScreenToClient(s.hwnd, &mut pt);
+                    }
+                    if let Some(tab_idx) = s.chrome.hit_test_tab(pt.x, pt.y) {
+                        return s
+                            .tabs
+                            .get(tab_idx)
+                            .and_then(|t| t.visible_location().as_fs_path().cloned());
+                    }
+                    if let Some((_, Location::FsPath(wp))) =
+                        s.chrome.hit_test_breadcrumb(pt.x, pt.y)
+                    {
+                        return Some(wp);
+                    }
+                    None
+                }),
+                Box::new(move |opt_screen_pt| {
+                    if let Some(s_rc) = w_ch_hover.upgrade()
+                        && let Ok(mut s) = s_rc.try_borrow_mut()
+                    {
+                        s.update_drag_chrome_hover(opt_screen_pt);
+                    }
+                }),
+                Box::new(move |payload| {
+                    let Some(s_rc) = w_ch_drop.upgrade() else {
+                        return false;
+                    };
+                    let (ok, main_hwnd, has_deferred) = {
+                        let mut s = s_rc.borrow_mut();
+                        let ok = s.handle_drop_payload(payload);
+                        (ok, s.hwnd, s.deferred_ui.is_some())
+                    };
+                    if has_deferred {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(main_hwnd),
+                                WM_APP_DRAIN_DEFERRED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    ok
+                }),
+            );
+            let ch_dt_iface: windows::Win32::System::Ole::IDropTarget =
+                windows::core::ComObject::new(ch_dt).to_interface();
+            if unsafe { RegisterDragDrop(hwnd, &ch_dt_iface) }.is_ok() {
+                state.borrow_mut().main_drop_registered = true;
             }
             return LRESULT(0);
         }
@@ -10853,6 +14985,22 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if let Some((ctrl, prompt)) = pending {
                 state.borrow_mut().deferred_ui =
                     Some(DeferredUiAction::ResolveTransferConflict(ctrl, prompt));
+                drain_deferred_ui(&state);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_OPS_LOCKED => {
+            let pending = {
+                let inner = state.borrow();
+                inner
+                    .ops_sta
+                    .as_ref()
+                    .and_then(|ops| ops.active_transfer())
+                    .and_then(|ctrl| ctrl.take_pending_locked_file().map(|p| (ctrl, p)))
+            };
+            if let Some((ctrl, prompt)) = pending {
+                state.borrow_mut().deferred_ui =
+                    Some(DeferredUiAction::ResolveLockedFile(ctrl, prompt));
                 drain_deferred_ui(&state);
             }
             return LRESULT(0);
@@ -10909,12 +15057,31 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             {
                 let mut inner = state.borrow_mut();
                 inner.capture_window_placement();
+                if inner.settings.reopen_previous_tabs {
+                    inner.settings.last_session_tabs = inner
+                        .tabs
+                        .iter()
+                        .map(|t| t.visible_location().edit_string())
+                        .collect();
+                    inner.dirty_settings.session_tabs = true;
+                }
                 inner.settings_save_posted = false;
             }
             flush_settings_outside(&state);
         }
         WM_DESTROY => {
-            let (lv_hwnd, drop_reg, clip_reg, transfer_win, quicklook_win) = {
+            let (
+                lv_hwnd,
+                tv_hwnd,
+                pc_hwnd,
+                drop_reg,
+                tree_drop_reg,
+                pc_drop_reg,
+                main_drop_reg,
+                clip_reg,
+                transfer_win,
+                quicklook_win,
+            ) = {
                 let mut inner = state.borrow_mut();
                 inner.watcher.take();
                 if let Some(ref m) = inner.metrics {
@@ -10922,7 +15089,12 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 }
                 (
                     inner.listview.hwnd,
+                    inner.treeview.hwnd,
+                    inner.this_pc_view.hwnd,
                     inner.drop_registered,
+                    inner.tree_drop_registered,
+                    inner.this_pc_drop_registered,
+                    inner.main_drop_registered,
                     inner.clipboard_listener_registered,
                     inner.transfer_win.take(),
                     inner.quicklook.take(),
@@ -10937,6 +15109,15 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             unsafe {
                 if drop_reg {
                     let _ = RevokeDragDrop(lv_hwnd);
+                }
+                if tree_drop_reg {
+                    let _ = RevokeDragDrop(tv_hwnd);
+                }
+                if pc_drop_reg {
+                    let _ = RevokeDragDrop(pc_hwnd);
+                }
+                if main_drop_reg {
+                    let _ = RevokeDragDrop(hwnd);
                 }
                 if clip_reg {
                     let _ = RemoveClipboardFormatListener(hwnd);
@@ -11064,7 +15245,17 @@ unsafe fn handle_treeview_notify(
             }
             LRESULT(0)
         }
-        NM_RCLICK => LRESULT(0),
+        NM_RCLICK => {
+            let nmia = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+            if let Ok(mut inner) = state.try_borrow_mut() {
+                let mut screen_pt = nmia.ptAction;
+                unsafe {
+                    let _ = ClientToScreen(inner.listview.hwnd, &mut screen_pt);
+                }
+                inner.sync_list_selection_for_context_click(screen_pt);
+            }
+            LRESULT(0)
+        }
         NM_CUSTOMDRAW => {
             let cd = unsafe { &mut *(lparam.0 as *mut NMTVCUSTOMDRAW) };
             let Ok(inner) = state.try_borrow() else {
@@ -11081,8 +15272,7 @@ unsafe fn handle_listview_notify(
     code: u32,
     lparam: LPARAM,
 ) -> LRESULT {
-    // Middle-click (NM_CLICK doesn't fire for middle button; check WM_APP or NM_RCLICK; middle click handled via subclass or WM_PARENTNOTIFY? Wait: let's check NM_CLICK vs middle!)
-    let _ = (WM_APP, MB_ICONERROR);
+    let _ = WM_APP;
     match code {
         LVN_GETDISPINFOW => {
             let disp = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
@@ -11123,12 +15313,15 @@ unsafe fn handle_listview_notify(
                 }
             }
             inner.request_visible_thumbnails();
+            inner.request_visible_shell_props();
             inner.sync_scroll_top_pill();
             LRESULT(0)
         }
         LVN_ENDSCROLL => {
             if let Ok(mut inner) = state.try_borrow_mut() {
                 inner.cancel_pending_click_rename();
+                inner.request_visible_thumbnails();
+                inner.request_visible_shell_props();
                 inner.sync_scroll_top_pill();
             }
             LRESULT(0)
@@ -11226,15 +15419,22 @@ unsafe fn handle_listview_notify(
         }
         LVN_COLUMNCLICK => {
             let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-            let col = match nmlv.iSubItem {
-                0 => SortColumn::Name,
-                1 => SortColumn::DateModified,
-                2 => SortColumn::Type,
-                3 => SortColumn::Size,
-                4 => SortColumn::Folder,
-                _ => return LRESULT(0),
+            let col = {
+                let Ok(inner) = state.try_borrow() else {
+                    return LRESULT(0);
+                };
+                inner.listview.column_sort_at(nmlv.iSubItem.max(0) as usize)
             };
-            state.borrow_mut().execute_command(Command::SortBy(col));
+            if let Some(c) = col {
+                state.borrow_mut().execute_command(Command::SortBy(c));
+            } else {
+                let mut inner = state.borrow_mut();
+                inner.status_banner_notice = Some(
+                    "Fast sorting is available for Name, Date, Type, Size, Attributes, and Extension columns."
+                        .to_string(),
+                );
+                inner.refresh_chrome_only();
+            }
             LRESULT(0)
         }
         LVN_ITEMACTIVATE => {
@@ -11316,7 +15516,17 @@ unsafe fn handle_listview_notify(
             }
             LRESULT(0)
         }
-        NM_RCLICK => LRESULT(0),
+        NM_RCLICK => {
+            let nmia = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+            if let Ok(mut inner) = state.try_borrow_mut() {
+                let mut screen_pt = nmia.ptAction;
+                unsafe {
+                    let _ = ClientToScreen(inner.listview.hwnd, &mut screen_pt);
+                }
+                inner.sync_list_selection_for_context_click(screen_pt);
+            }
+            LRESULT(0)
+        }
         NM_CUSTOMDRAW => {
             let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
             let Ok(inner) = state.try_borrow() else {
@@ -11368,18 +15578,448 @@ pub fn try_handle_listview_middle_click(app: &AppWindow, msg_hwnd: HWND, lparam:
         let Some(ei) = view.entry_index_at_row(row as usize) else {
             return false;
         };
-        if matches!(view.location, Location::RecycleBin) || !view.snapshot.entries[ei].is_dir() {
+        if matches!(view.location, Location::RecycleBin) {
             return false;
         }
-        if view.snapshot.is_recursive_search() {
-            Location::FsPath(view.snapshot.entry_full_path(ei))
+        if view.snapshot.entries[ei].is_dir() {
+            if view.snapshot.is_recursive_search() {
+                Location::FsPath(view.snapshot.entry_full_path(ei))
+            } else {
+                middle_click_folder_location(&view.location, view.snapshot.name_slice(ei))
+            }
+        } else if !matches!(view.location, Location::Archive { .. })
+            && let Some(dir_target) =
+                resolve_shortcut_target_dir(&view.snapshot.entry_full_path(ei))
+        {
+            Location::FsPath(dir_target)
         } else {
-            middle_click_folder_location(&view.location, view.snapshot.name_slice(ei))
+            return false;
         }
     };
     app.state.borrow_mut().open_tab(target, false);
     drain_deferred_ui(&app.state);
     true
+}
+
+/// Helper used by main loop when middle-click occurs over the TreeView child HWND.
+pub fn try_handle_treeview_middle_click(app: &AppWindow, msg_hwnd: HWND, lparam: LPARAM) -> bool {
+    let tv_hwnd = app.state.borrow().treeview.hwnd;
+    if msg_hwnd != tv_hwnd {
+        return false;
+    }
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let target = app.state.borrow().treeview.hit_test_location(x, y);
+    let Some(loc) = target else {
+        return false;
+    };
+    app.state.borrow_mut().open_tab(loc, false);
+    drain_deferred_ui(&app.state);
+    true
+}
+
+/// Helper used by main loop when Ctrl+MouseWheel occurs over ListView / main window.
+pub fn try_handle_ctrl_mousewheel(app: &AppWindow, msg_hwnd: HWND, wparam: WPARAM) -> bool {
+    if !is_key_down(VK_CONTROL.0 as i32) {
+        return false;
+    }
+    let (main_hwnd, lv_hwnd, cur_mode) = {
+        let s = app.state.borrow();
+        (s.hwnd, s.listview.hwnd, s.settings.view_mode)
+    };
+    if msg_hwnd != lv_hwnd && msg_hwnd != main_hwnd {
+        return false;
+    }
+    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+    if delta == 0 {
+        return false;
+    }
+    let modes = [
+        FolderViewMode::Detailed,
+        FolderViewMode::List,
+        FolderViewMode::SmallIcons,
+        FolderViewMode::Thumbnails,
+    ];
+    let cur_idx = modes.iter().position(|&m| m == cur_mode).unwrap_or(0);
+    let next_idx = if delta > 0 {
+        (cur_idx + 1).min(modes.len() - 1)
+    } else {
+        cur_idx.saturating_sub(1)
+    };
+    if next_idx != cur_idx {
+        app.dispatch_command(Command::SetFolderView(modes[next_idx]));
+    }
+    true
+}
+
+fn is_runas_executable(path: &WidePath) -> bool {
+    matches!(
+        file_ext_lower(path).as_str(),
+        "exe" | "msi" | "bat" | "cmd" | "ps1" | "msc"
+    )
+}
+
+/// Compact themed single-line input prompt (for Select by Pattern & Archive Password).
+fn show_text_input_modal(
+    owner: HWND,
+    palette: &Palette,
+    title: &str,
+    prompt: &str,
+    initial: &str,
+    is_password: bool,
+) -> Option<String> {
+    use std::cell::Cell;
+    use std::sync::Once;
+    use windows::Win32::Graphics::Gdi::{
+        CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, FONT_CHARSET, FONT_CLIP_PRECISION,
+        FONT_OUTPUT_PRECISION, HBRUSH, HDC, SetBkColor,
+    };
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BS_DEFPUSHBUTTON, BS_PUSHBUTTON, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL,
+        ES_PASSWORD, GetMessageW, IDCANCEL, IDOK, IsDialogMessageW, MSG, TranslateMessage,
+        WINDOW_STYLE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_SETFONT, WS_EX_DLGMODALFRAME, WS_POPUP,
+        WS_SYSMENU,
+    };
+
+    struct InputDlgState {
+        palette: Palette,
+        paper_brush: HBRUSH,
+        input_brush: HBRUSH,
+        accepted: Cell<bool>,
+        done: Cell<bool>,
+    }
+
+    unsafe extern "system" fn input_dlg_proc(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const InputDlgState;
+        if ptr.is_null() {
+            return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+        }
+        let st = unsafe { &*ptr };
+        match msg {
+            WM_ERASEBKGND => {
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    FillRect(HDC(w.0 as *mut _), &rc, st.paper_brush);
+                }
+                LRESULT(1)
+            }
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(w.0 as *mut _);
+                unsafe {
+                    SetTextColor(hdc, st.palette.text);
+                    SetBkColor(hdc, st.palette.input_bg);
+                }
+                LRESULT(st.input_brush.0 as isize)
+            }
+            WM_CTLCOLORSTATIC => {
+                let hdc = HDC(w.0 as *mut _);
+                unsafe {
+                    SetTextColor(hdc, st.palette.text);
+                    SetBkColor(hdc, st.palette.page);
+                }
+                LRESULT(st.paper_brush.0 as isize)
+            }
+            WM_CTLCOLORBTN => {
+                unsafe {
+                    SetBkColor(HDC(w.0 as *mut _), st.palette.page);
+                }
+                LRESULT(st.paper_brush.0 as isize)
+            }
+            WM_COMMAND => {
+                let id = (w.0 & 0xFFFF) as i32;
+                if id == IDOK.0 {
+                    st.accepted.set(true);
+                    st.done.set(true);
+                    return LRESULT(0);
+                } else if id == IDCANCEL.0 {
+                    st.accepted.set(false);
+                    st.done.set(true);
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            }
+            WM_CLOSE => {
+                st.accepted.set(false);
+                st.done.set(true);
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        }
+    }
+
+    static REG: Once = Once::new();
+    let instance: HINSTANCE = unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
+    let cls_w: Vec<u16> = "LightCommanderInputDialog\0".encode_utf16().collect();
+    REG.call_once(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(input_dlg_proc),
+            hInstance: instance,
+            hIcon: load_app_icon(false),
+            hIconSm: load_app_icon(true),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+            lpszClassName: PCWSTR(cls_w.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassExW(&wc);
+        }
+    });
+
+    let dpi = if !owner.0.is_null() {
+        let d = unsafe { GetDpiForWindow(owner) };
+        if d > 0 { d } else { 96 }
+    } else {
+        96
+    };
+    let text_scale = crate::ui::theme::read_text_scale_factor();
+    let s = |v: i32| ((v * dpi as i32 + 48) / 96).max(1);
+    let sf = |v: i32| ((s(v) * text_scale as i32 + 50) / 100).max(1);
+    let win_w = s(440);
+    let win_h = s(172).max(sf(160));
+    let rc = center_and_clamp_dialog(owner, win_w, win_h);
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let Ok(dlg) = (unsafe {
+        CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            PCWSTR(cls_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_POPUP | WINDOW_STYLE(0x00C0_0000) | WS_SYSMENU, // WS_CAPTION | WS_SYSMENU
+            rc.left,
+            rc.top,
+            (rc.right - rc.left).max(1),
+            (rc.bottom - rc.top).max(1),
+            Some(owner),
+            None,
+            Some(instance),
+            None,
+        )
+    }) else {
+        return None;
+    };
+
+    let dark = palette.kind == ThemeKind::Dark;
+    let hc = palette.kind == ThemeKind::HighContrast;
+    let paper_brush = unsafe { CreateSolidBrush(palette.page) };
+    let input_brush = unsafe { CreateSolidBrush(palette.input_bg) };
+    let face_w: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+    let body_font = unsafe {
+        CreateFontW(
+            -sf(13),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            FONT_CHARSET(1),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            CLEARTYPE_QUALITY,
+            0,
+            PCWSTR(face_w.as_ptr()),
+        )
+    };
+    apply_immersive_dark_titlebar(dlg, palette);
+
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(dlg, &mut client);
+    }
+    let cw = client.right - client.left;
+    let ch = client.bottom - client.top;
+    let margin = s(16);
+    let inner_w = (cw - margin * 2).max(1);
+
+    let cls_static: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let cls_edit: Vec<u16> = "EDIT\0".encode_utf16().collect();
+    let cls_button: Vec<u16> = "BUTTON\0".encode_utf16().collect();
+    let prompt_w: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
+    let init_w: Vec<u16> = initial.encode_utf16().chain(Some(0)).collect();
+    let ok_w: Vec<u16> = "OK\0".encode_utf16().collect();
+    let cancel_w: Vec<u16> = "Cancel\0".encode_utf16().collect();
+
+    let lbl = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls_static.as_ptr()),
+            PCWSTR(prompt_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x0080),
+            margin,
+            s(14),
+            inner_w,
+            sf(34).max(s(32)),
+            Some(dlg),
+            None,
+            Some(instance),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    let mut ed_flags = ES_AUTOHSCROLL as u32;
+    if is_password {
+        ed_flags |= ES_PASSWORD as u32;
+    }
+    let edit_hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls_edit.as_ptr()),
+            PCWSTR(init_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ed_flags),
+            margin,
+            s(52),
+            inner_w,
+            sf(24).max(s(24)),
+            Some(dlg),
+            Some(HMENU(4601isize as *mut _)),
+            Some(instance),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    let btn_h = s(28).max(sf(26));
+    let btn_y = ch - margin - btn_h;
+    let btn_w = s(84);
+    let gap = s(8);
+    let ok_x = cw - margin - btn_w;
+    let cancel_x = ok_x - gap - btn_w;
+
+    let cancel_btn = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls_button.as_ptr()),
+            PCWSTR(cancel_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            cancel_x,
+            btn_y,
+            btn_w,
+            btn_h,
+            Some(dlg),
+            Some(HMENU(IDCANCEL.0 as isize as *mut _)),
+            Some(instance),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    let ok_btn = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls_button.as_ptr()),
+            PCWSTR(ok_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            ok_x,
+            btn_y,
+            btn_w,
+            btn_h,
+            Some(dlg),
+            Some(HMENU(IDOK.0 as isize as *mut _)),
+            Some(instance),
+            None,
+        )
+        .unwrap_or_default()
+    };
+
+    for ctrl in [lbl, edit_hwnd, cancel_btn, ok_btn] {
+        if !ctrl.0.is_null() {
+            unsafe {
+                let _ = SendMessageW(
+                    ctrl,
+                    WM_SETFONT,
+                    Some(WPARAM(body_font.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            if !hc {
+                apply_control_theme(ctrl, dark);
+            }
+        }
+    }
+    if !edit_hwnd.0.is_null() {
+        unsafe {
+            let _ = SendMessageW(edit_hwnd, EM_SETSEL_MSG, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+
+    let state = InputDlgState {
+        palette: *palette,
+        paper_brush,
+        input_brush,
+        accepted: Cell::new(false),
+        done: Cell::new(false),
+    };
+    unsafe {
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, &state as *const InputDlgState as isize);
+    }
+    let was_enabled = !owner.0.is_null() && unsafe { IsWindowEnabled(owner).as_bool() };
+    if !owner.0.is_null() {
+        unsafe {
+            let _ = EnableWindow(owner, false);
+        }
+    }
+    unsafe {
+        let _ = ShowWindow(dlg, SW_SHOWNORMAL);
+        let _ = SetForegroundWindow(dlg);
+        if !edit_hwnd.0.is_null() {
+            let _ = SetFocus(Some(edit_hwnd));
+        }
+    }
+
+    let mut msg = MSG::default();
+    while !state.done.get() {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0).0 };
+        if ret <= 0 {
+            if ret == 0 {
+                unsafe {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+            }
+            break;
+        }
+        if !unsafe { IsDialogMessageW(dlg, &msg).as_bool() } {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    let result = if state.accepted.get() {
+        Some(get_window_text_string(edit_hwnd))
+    } else {
+        None
+    };
+    if was_enabled {
+        unsafe {
+            let _ = EnableWindow(owner, true);
+        }
+    }
+    unsafe {
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(dlg);
+        if !owner.0.is_null() && IsWindow(Some(owner)).as_bool() {
+            let _ = SetForegroundWindow(owner);
+        }
+        for obj in [
+            HGDIOBJ(paper_brush.0),
+            HGDIOBJ(input_brush.0),
+            HGDIOBJ(body_font.0),
+        ] {
+            if !obj.0.is_null() {
+                let _ = DeleteObject(obj);
+            }
+        }
+    }
+    result
 }
 
 pub fn format_window_title(loc: &Location) -> String {
@@ -11415,7 +16055,9 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
         this_pc_intended_visible,
         mut sync,
     ) = {
-        let mut inner = state.borrow_mut();
+        let Ok(mut inner) = state.try_borrow_mut() else {
+            return;
+        };
         if inner.pending_sync.is_empty() {
             return;
         }
@@ -11619,7 +16261,8 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
 
     if let Some(lv_sync) = sync.lv_sync {
         if let Some(sort) = lv_sync.sort {
-            apply_sort_header(hwnd_lv, sort);
+            let active_cols = state.borrow().listview.active_columns.clone();
+            apply_sort_header(hwnd_lv, sort, &active_cols);
         }
         state.borrow_mut().listview.suppressing_sel_events = true;
         apply_virtual_count_and_selection(
@@ -11630,9 +16273,13 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
             lv_sync.selection.as_ref(),
         );
         state.borrow_mut().listview.suppressing_sel_events = false;
-        state.borrow_mut().request_visible_thumbnails();
-        if state.borrow_mut().sync_scroll_top_pill() {
-            sync.repaint_main = true;
+        {
+            let mut inner = state.borrow_mut();
+            inner.request_visible_thumbnails();
+            inner.request_visible_shell_props();
+            if inner.sync_scroll_top_pill() {
+                sync.repaint_main = true;
+            }
         }
     }
 
@@ -11706,8 +16353,15 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
     }
     if sync.force_update_window {
         unsafe {
+            let _ = UpdateWindow(hwnd_lv);
             let _ = UpdateWindow(hwnd_main);
         }
+    }
+    if let Some(ql) = sync.close_quicklook {
+        ql.close();
+    }
+    if let Some(tw) = sync.close_transfer_win {
+        tw.close();
     }
 }
 
@@ -12187,7 +16841,7 @@ mod window_helper_tests {
             .iter()
             .filter_map(|entry| match entry {
                 PopupMenuEntry::Item(item) => Some(item.id),
-                PopupMenuEntry::Separator => None,
+                PopupMenuEntry::Separator | PopupMenuEntry::Submenu(_) => None,
             })
             .collect();
         assert_eq!(
@@ -12206,7 +16860,7 @@ mod window_helper_tests {
             .iter()
             .filter_map(|entry| match entry {
                 PopupMenuEntry::Item(item) => Some(item.id),
-                PopupMenuEntry::Separator => None,
+                PopupMenuEntry::Separator | PopupMenuEntry::Submenu(_) => None,
             })
             .collect();
         assert_eq!(
@@ -12667,5 +17321,315 @@ mod window_helper_tests {
     #[test]
     fn new_tab_opens_at_this_pc_root() {
         assert_eq!(new_tab_default_location(), Location::ThisPc);
+    }
+
+    #[test]
+    fn live_listview_right_click_selection_sync_replaces_stale_selection() {
+        use crate::model::entry::{DirSnapshot, EntryRecord, FILE_ATTR_DIRECTORY, RawBatch};
+        use crate::model::sort::{SortColumn, SortDirection, SortSpec};
+        use crate::model::tab::CommittedView;
+        use crate::ui::listview::build_selection_only_plan;
+        use windows::Win32::UI::Controls::{
+            LVIF_STATE, LVM_GETITEMRECT, LVM_SETITEMCOUNT, LVS_OWNERDATA, LVS_REPORT,
+            LVS_SHOWSELALWAYS, WC_LISTVIEWW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MoveWindow, WS_CHILD, WS_POPUP, WS_VISIBLE,
+        };
+
+        let hinst: HINSTANCE =
+            unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
+        let host_cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let parent = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(host_cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                -2000,
+                -2000,
+                600,
+                400,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("host")
+        };
+        let lv_cls: Vec<u16> = unsafe { WC_LISTVIEWW.as_wide() }
+            .iter()
+            .copied()
+            .chain(Some(0))
+            .collect();
+        let lv = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(lv_cls.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                        LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+                    ),
+                0,
+                0,
+                600,
+                400,
+                Some(parent),
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("lv")
+        };
+        unsafe {
+            let ex = windows::Win32::UI::Controls::LVS_EX_FULLROWSELECT;
+            SendMessageW(
+                lv,
+                windows::Win32::UI::Controls::LVM_SETEXTENDEDLISTVIEWSTYLE,
+                Some(WPARAM(ex as usize)),
+                Some(LPARAM(ex as isize)),
+            );
+            for (idx, (title, cx)) in [("Name\0", 220i32), ("Date modified\0", 180i32)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut col_t: Vec<u16> = title.encode_utf16().collect();
+                let col = windows::Win32::UI::Controls::LVCOLUMNW {
+                    mask: windows::Win32::UI::Controls::LVCF_FMT
+                        | windows::Win32::UI::Controls::LVCF_WIDTH
+                        | windows::Win32::UI::Controls::LVCF_TEXT
+                        | windows::Win32::UI::Controls::LVCF_SUBITEM,
+                    fmt: windows::Win32::UI::Controls::LVCFMT_LEFT,
+                    cx,
+                    pszText: PWSTR(col_t.as_mut_ptr()),
+                    iSubItem: idx as i32,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    lv,
+                    windows::Win32::UI::Controls::LVM_INSERTCOLUMNW,
+                    Some(WPARAM(idx)),
+                    Some(LPARAM(&col as *const _ as isize)),
+                );
+            }
+            let _ = MoveWindow(lv, 0, 0, 600, 400, false);
+            SendMessageW(lv, LVM_SETITEMCOUNT, Some(WPARAM(2)), Some(LPARAM(0)));
+        }
+
+        let mut arena = Vec::new();
+        let mut entries = Vec::new();
+        for name in ["B550", "Telegram Desktop"] {
+            let u16s: Vec<u16> = name.encode_utf16().collect();
+            let off = arena.len() as u32;
+            arena.extend_from_slice(&u16s);
+            entries.push(EntryRecord {
+                name_offset: off,
+                name_len: u16s.len() as u16,
+                ext_offset: 0,
+                attrs: FILE_ATTR_DIRECTORY,
+                reparse_tag: 0,
+                size: 0,
+                modified_ft: 0,
+            });
+        }
+        let mut snap = DirSnapshot::new(Arc::new(WidePath::from_str_lossless(r"I:\Downloads")));
+        snap.append_batch(
+            &RawBatch {
+                name_arena: arena,
+                entries,
+                created_ft: Vec::new(),
+                accessed_ft: Vec::new(),
+                recycle_meta: None,
+            },
+            crate::model::entry::StorageLimits::default(),
+        )
+        .unwrap();
+        let k0 = snap.entry_key(0);
+        let k1 = snap.entry_key(1);
+        let mut selected = HashSet::new();
+        selected.insert(k0.clone());
+        let mut view = CommittedView {
+            location: Location::FsPath(WidePath::from_str_lossless(r"I:\Downloads")),
+            snapshot: Arc::new(snap),
+            ordered_indices: vec![0, 1],
+            base_sorted: None,
+            stats: Default::default(),
+            sort: SortSpec {
+                column: SortColumn::Name,
+                direction: SortDirection::Ascending,
+            },
+            filter_text: String::new(),
+            show_hidden: false,
+            selected_keys: selected,
+            focused_key: Some(k0.clone()),
+            top_anchor_key: None,
+            keep_focused_visible: true,
+            is_streaming: false,
+            is_dirty: false,
+        };
+
+        // Initially select row 0 ("B550")
+        let plan0 = build_selection_only_plan(&view);
+        crate::ui::listview::apply_selection_sync_plan(lv, &plan0);
+
+        // Hit-test row 1 ("Telegram Desktop") across subitem/whitespace x=320
+        let mut rc1 = RECT::default();
+        unsafe {
+            SendMessageW(
+                lv,
+                LVM_GETITEMRECT,
+                Some(WPARAM(1)),
+                Some(LPARAM(&mut rc1 as *mut _ as isize)),
+            );
+        }
+        let mut ht = LVHITTESTINFO {
+            pt: POINT {
+                x: 320,
+                y: (rc1.top + rc1.bottom) / 2,
+            },
+            ..Default::default()
+        };
+        let hit = unsafe {
+            SendMessageW(
+                lv,
+                LVM_SUBITEMHITTEST,
+                None,
+                Some(LPARAM(&mut ht as *mut _ as isize)),
+            )
+            .0
+        };
+        assert_eq!(hit, 1);
+
+        // Sync selection exclusively to hit row 1
+        let ei = view.entry_index_at_row(hit as usize).unwrap();
+        let hit_key = view.snapshot.entry_key(ei);
+        view.selected_keys.clear();
+        view.selected_keys.insert(hit_key.clone());
+        view.focused_key = Some(hit_key.clone());
+        let plan1 = build_selection_only_plan(&view);
+        crate::ui::listview::apply_selection_sync_plan(lv, &plan1);
+
+        let _ = LVIF_STATE;
+        let st0 = unsafe {
+            SendMessageW(
+                lv,
+                LVM_GETITEMSTATE,
+                Some(WPARAM(0)),
+                Some(LPARAM((LVIS_SELECTED.0 | LVIS_FOCUSED.0) as isize)),
+            )
+            .0 as u32
+        };
+        let st1 = unsafe {
+            SendMessageW(
+                lv,
+                LVM_GETITEMSTATE,
+                Some(WPARAM(1)),
+                Some(LPARAM((LVIS_SELECTED.0 | LVIS_FOCUSED.0) as isize)),
+            )
+            .0 as u32
+        };
+        assert_eq!(st0, 0, "old selection B550 must be cleared");
+        assert_eq!(
+            st1 & (LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+            LVIS_SELECTED.0 | LVIS_FOCUSED.0,
+            "right-clicked Telegram Desktop must be selected and focused"
+        );
+        assert_eq!(view.selected_keys.len(), 1);
+        assert!(view.selected_keys.contains(&k1));
+        assert!(!view.selected_keys.contains(&k0));
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn operation_summary_omits_zeros_groups_folder_and_avoids_orphan_bullets() {
+        let res = crate::shell::ops_sta::WriteResult {
+            operation_id: 42,
+            verb: WriteVerb::PermanentDelete,
+            outcomes: vec![
+                crate::shell::ops_sta::ItemOutcome {
+                    source: r"C:\Users\CDAND\Pictures\Screenshots\april.carter.official_2025.jpg"
+                        .to_string(),
+                    destination: None,
+                    status: ItemStatus::Skipped,
+                },
+                crate::shell::ops_sta::ItemOutcome {
+                    source: r"C:\Users\CDAND\Pictures\Screenshots\artistic_diffusion_2024.jpg"
+                        .to_string(),
+                    destination: None,
+                    status: ItemStatus::Cancelled,
+                },
+                crate::shell::ops_sta::ItemOutcome {
+                    source: r"C:\Users\CDAND\Pictures\Screenshots\another_cancelled.jpg"
+                        .to_string(),
+                    destination: None,
+                    status: ItemStatus::Cancelled,
+                },
+            ],
+            aborted: true,
+            affected_locations: Vec::new(),
+            error_message: Some("Operation cancelled.".to_string()),
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
+        };
+
+        let (title, heading, body, details, icon, copy_text) = format_operation_summary(&res);
+        assert_eq!(title, "Delete Summary");
+        assert_eq!(heading, "Delete cancelled");
+        assert_eq!(icon, MessageIcon::Warning);
+        assert!(body.contains("1 skipped"));
+        assert!(body.contains("2 cancelled"));
+        assert!(!body.contains("Completed:"));
+        assert!(!body.contains("Failed:"));
+        assert!(!body.contains("Unknown:"));
+        assert!(!body.contains("Operation cancelled."));
+        assert!(body.contains(r"Folder: C:\Users\CDAND\Pictures\Screenshots"));
+
+        let det = details.expect("expected affected item details");
+        assert!(!det.contains("•\n"));
+        assert!(det.contains("april.carter.official_2025.jpg — Skipped"));
+        assert!(det.contains("artistic_diffusion_2024.jpg — Cancelled"));
+
+        let copy = copy_text.expect("expected copy text");
+        assert!(copy.contains(
+            r"C:\Users\CDAND\Pictures\Screenshots\april.carter.official_2025.jpg — Skipped"
+        ));
+    }
+
+    #[test]
+    fn drag_tab_hover_transition_starts_keeps_and_cancels_correctly() {
+        // Inactive tab starts countdown
+        assert_eq!(
+            resolve_drag_tab_hover_transition(None, Some((1, 200)), 0),
+            DragTabHoverAction::Start(200)
+        );
+        // Repeating DragOver inside the same inactive tab does not reset countdown
+        assert_eq!(
+            resolve_drag_tab_hover_transition(Some(200), Some((1, 200)), 0),
+            DragTabHoverAction::Keep
+        );
+        // Moving to a different inactive tab restarts countdown for that tab
+        assert_eq!(
+            resolve_drag_tab_hover_transition(Some(200), Some((2, 300)), 0),
+            DragTabHoverAction::Start(300)
+        );
+        // Moving onto active tab cancels pending countdown
+        assert_eq!(
+            resolve_drag_tab_hover_transition(Some(200), Some((0, 100)), 0),
+            DragTabHoverAction::Cancel
+        );
+        // Leaving tabs / DragLeave cancels pending countdown, or keeps idle when none
+        assert_eq!(
+            resolve_drag_tab_hover_transition(Some(200), None, 0),
+            DragTabHoverAction::Cancel
+        );
+        assert_eq!(
+            resolve_drag_tab_hover_transition(None, None, 0),
+            DragTabHoverAction::Keep
+        );
     }
 }

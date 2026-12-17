@@ -1,13 +1,15 @@
-use crate::settings::clamp_rect_to_monitor;
+use crate::settings::center_and_clamp_dialog;
 use crate::shell::ops_sta::WriteVerb;
 use crate::shell::transfer::{
     ConflictDecision, ConflictPrompt, ConflictResolution, TransferControl, TransferPhase,
-    format_eta, format_transfer_bytes, format_transfer_speed,
+    TransferSnapshot, format_eta, format_transfer_bytes, format_transfer_speed,
 };
 use crate::ui::theme::{
     Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
+    read_text_scale_factor,
 };
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use windows::Win32::Foundation::{FILETIME, HINSTANCE, HWND, LPARAM, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -26,8 +28,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled,
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDCANCEL, IsDialogMessageW, IsWindow,
-    KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SendMessageW,
+    GetWindowLongPtrW, HMENU, IDC_ARROW, IDCANCEL, IsDialogMessageW, IsWindow, KillTimer,
+    LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT,
     WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
@@ -53,6 +55,157 @@ fn compute_pct(done: u64, total: u64) -> Option<u64> {
     done.saturating_mul(100)
         .checked_div(total)
         .map(|v| v.min(100))
+}
+
+fn verb_supports_pause(verb: WriteVerb) -> bool {
+    match verb {
+        WriteVerb::Copy
+        | WriteVerb::Move
+        | WriteVerb::PermanentDelete
+        | WriteVerb::CompressZip
+        | WriteVerb::Compress7z
+        | WriteVerb::ExtractArchive => true,
+        WriteVerb::Recycle
+        | WriteVerb::RestoreRecycle
+        | WriteVerb::DeleteFromRecycle
+        | WriteVerb::EmptyRecycleBin => false,
+    }
+}
+
+fn verb_title_noun(verb: WriteVerb) -> &'static str {
+    match verb {
+        WriteVerb::Copy => "Copying",
+        WriteVerb::Move => "Moving",
+        WriteVerb::Recycle | WriteVerb::PermanentDelete | WriteVerb::DeleteFromRecycle => {
+            "Deleting"
+        }
+        WriteVerb::EmptyRecycleBin => "Emptying Recycle Bin",
+        WriteVerb::RestoreRecycle => "Restoring",
+        WriteVerb::CompressZip => "Compressing to ZIP",
+        WriteVerb::Compress7z => "Compressing to 7z",
+        WriteVerb::ExtractArchive => "Extracting",
+    }
+}
+
+fn format_initial_title(verb: WriteVerb) -> String {
+    format!("{}… — LightCommander", verb_title_noun(verb))
+}
+
+fn verb_scanning_heading(verb: WriteVerb) -> &'static str {
+    match verb {
+        WriteVerb::Copy => "Scanning items to copy…",
+        WriteVerb::Move => "Scanning items to move…",
+        WriteVerb::Recycle | WriteVerb::PermanentDelete | WriteVerb::DeleteFromRecycle => {
+            "Scanning items to delete…"
+        }
+        WriteVerb::EmptyRecycleBin => "Preparing to empty Recycle Bin…",
+        WriteVerb::RestoreRecycle => "Scanning items to restore…",
+        WriteVerb::CompressZip | WriteVerb::Compress7z => "Scanning items to compress…",
+        WriteVerb::ExtractArchive => "Scanning archive…",
+    }
+}
+
+fn verb_active_heading(verb: WriteVerb) -> &'static str {
+    match verb {
+        WriteVerb::Copy => "Copying items…",
+        WriteVerb::Move => "Moving items…",
+        WriteVerb::Recycle => "Deleting items…",
+        WriteVerb::PermanentDelete => "Deleting items…",
+        WriteVerb::DeleteFromRecycle => "Deleting from Recycle Bin…",
+        WriteVerb::EmptyRecycleBin => "Emptying Recycle Bin…",
+        WriteVerb::RestoreRecycle => "Restoring items…",
+        WriteVerb::CompressZip => "Compressing to ZIP…",
+        WriteVerb::Compress7z => "Compressing to 7z…",
+        WriteVerb::ExtractArchive => "Extracting archive…",
+    }
+}
+
+fn progress_fraction(snap: &TransferSnapshot) -> (u64, u64) {
+    match snap.verb {
+        WriteVerb::Copy
+        | WriteVerb::Move
+        | WriteVerb::CompressZip
+        | WriteVerb::Compress7z
+        | WriteVerb::ExtractArchive => (snap.bytes_done, snap.bytes_total),
+        WriteVerb::Recycle => {
+            if snap.phase != TransferPhase::Scanning && snap.bytes_total > 0 {
+                (snap.bytes_done, snap.bytes_total)
+            } else if snap.phase != TransferPhase::Scanning && snap.files_total > 0 {
+                (snap.files_done, snap.files_total)
+            } else {
+                (0, 0)
+            }
+        }
+        WriteVerb::PermanentDelete
+        | WriteVerb::RestoreRecycle
+        | WriteVerb::DeleteFromRecycle
+        | WriteVerb::EmptyRecycleBin => {
+            if snap.phase != TransferPhase::Scanning && snap.files_total > 0 {
+                (snap.files_done, snap.files_total)
+            } else {
+                (0, 0)
+            }
+        }
+    }
+}
+
+fn format_stats_left(snap: &TransferSnapshot) -> String {
+    match snap.verb {
+        WriteVerb::Recycle => {
+            if snap.is_cancelled {
+                "Cancelling…".to_string()
+            } else {
+                "Moving to Recycle Bin…".to_string()
+            }
+        }
+        WriteVerb::PermanentDelete => {
+            if snap.is_cancelled {
+                "Cancelling…".to_string()
+            } else if snap.is_paused {
+                "Paused".to_string()
+            } else if snap.phase == TransferPhase::Scanning {
+                format!("Discovered {} items…", snap.files_total)
+            } else {
+                "Deleting permanently…".to_string()
+            }
+        }
+        WriteVerb::DeleteFromRecycle => {
+            if snap.is_cancelled {
+                "Cancelling…".to_string()
+            } else {
+                "Deleting permanently…".to_string()
+            }
+        }
+        WriteVerb::EmptyRecycleBin => "Emptying Recycle Bin…".to_string(),
+        WriteVerb::RestoreRecycle => {
+            if snap.is_cancelled {
+                "Cancelling…".to_string()
+            } else {
+                "Restoring to original location…".to_string()
+            }
+        }
+        WriteVerb::Copy
+        | WriteVerb::Move
+        | WriteVerb::CompressZip
+        | WriteVerb::Compress7z
+        | WriteVerb::ExtractArchive => {
+            if snap.bytes_total > 0 {
+                format!(
+                    "{} of {}  •  {}  •  {}",
+                    format_transfer_bytes(snap.bytes_done),
+                    format_transfer_bytes(snap.bytes_total),
+                    format_transfer_speed(snap.speed_bps),
+                    if snap.is_paused {
+                        "Paused".to_string()
+                    } else {
+                        format_eta(snap.eta_secs)
+                    }
+                )
+            } else {
+                format!("Discovered {} items…", snap.files_total)
+            }
+        }
+    }
 }
 
 fn wide_z(s: &str) -> Vec<u16> {
@@ -116,6 +269,7 @@ fn format_ft_short(ft_u64: u64) -> String {
 
 struct ProgressWndState {
     control: Arc<TransferControl>,
+    queued_count: Arc<AtomicUsize>,
     palette: Palette,
     dpi: u32,
     brush_page: HBRUSH,
@@ -149,10 +303,21 @@ impl Drop for ProgressWndState {
 
 pub struct TransferProgressWindow {
     hwnd: HWND,
+    queued_count: Arc<AtomicUsize>,
 }
 
 impl TransferProgressWindow {
+    #[allow(dead_code)]
     pub fn create(owner: HWND, control: Arc<TransferControl>, palette: Palette) -> Option<Self> {
+        Self::create_with_queued(owner, control, palette, 0)
+    }
+
+    pub fn create_with_queued(
+        owner: HWND,
+        control: Arc<TransferControl>,
+        palette: Palette,
+        initial_queued: usize,
+    ) -> Option<Self> {
         let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).ok()?.into() };
         let class_name = wide_z("LightCommanderTransferWnd");
 
@@ -174,27 +339,20 @@ impl TransferProgressWindow {
         });
 
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
+        let text_scale = read_text_scale_factor();
+        let sf = |dip: i32| ((scale_px(dip, dpi) * text_scale as i32 + 50) / 100).max(1);
         let win_w = scale_px(470, dpi);
         let win_h = scale_px(225, dpi);
 
-        let mut owner_rc = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(owner, &mut owner_rc);
-        }
-        let raw_x = owner_rc.left + ((owner_rc.right - owner_rc.left) - win_w) / 2;
-        let raw_y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - win_h) / 2;
-        let (x, y, cw, ch) = clamp_rect_to_monitor(raw_x, raw_y, win_w, win_h);
+        let placed = center_and_clamp_dialog(owner, win_w, win_h);
+        let x = placed.left;
+        let y = placed.top;
+        let cw = placed.right - placed.left;
+        let ch = placed.bottom - placed.top;
 
         let snap = control.snapshot();
-        let init_title = match snap.verb {
-            WriteVerb::Move => "Moving… — LightCommander",
-            WriteVerb::PermanentDelete => "Deleting… — LightCommander",
-            WriteVerb::CompressZip => "Compressing to ZIP… — LightCommander",
-            WriteVerb::Compress7z => "Compressing to 7z… — LightCommander",
-            WriteVerb::ExtractArchive => "Extracting… — LightCommander",
-            _ => "Copying… — LightCommander",
-        };
-        let title_w = wide_z(init_title);
+        let init_title = format_initial_title(snap.verb);
+        let title_w = wide_z(&init_title);
         let hwnd = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -221,9 +379,9 @@ impl TransferProgressWindow {
         let client_w = client.right - client.left;
         let client_h = client.bottom - client.top;
 
-        let font_title = make_dialog_font(-scale_px(16, dpi), 600);
-        let font_body = make_dialog_font(-scale_px(13, dpi), 400);
-        let font_secondary = make_dialog_font(-scale_px(12, dpi), 400);
+        let font_title = make_dialog_font(-sf(16), 600);
+        let font_body = make_dialog_font(-sf(13), 400);
+        let font_secondary = make_dialog_font(-sf(12), 400);
 
         let pad = scale_px(18, dpi);
         let btn_w = scale_px(96, dpi);
@@ -237,25 +395,31 @@ impl TransferProgressWindow {
         let pause_lbl = wide_z(if snap.is_paused { "Resume" } else { "Pause" });
         let cancel_lbl = wide_z("Cancel");
 
-        let btn_pause = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                PCWSTR(btn_cls.as_ptr()),
-                PCWSTR(pause_lbl.as_ptr()),
-                WS_CHILD
-                    | WS_VISIBLE
-                    | WS_TABSTOP
-                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                pause_x,
-                btn_y,
-                btn_w,
-                btn_h,
-                Some(hwnd),
-                Some(HMENU(IDC_PROGRESS_PAUSE as *mut _)),
-                Some(hinst),
-                None,
-            )
-            .unwrap_or_default()
+        let btn_pause = if verb_supports_pause(snap.verb) {
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(btn_cls.as_ptr()),
+                    PCWSTR(pause_lbl.as_ptr()),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_TABSTOP
+                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                            BS_PUSHBUTTON as u32,
+                        ),
+                    pause_x,
+                    btn_y,
+                    btn_w,
+                    btn_h,
+                    Some(hwnd),
+                    Some(HMENU(IDC_PROGRESS_PAUSE as *mut _)),
+                    Some(hinst),
+                    None,
+                )
+                .unwrap_or_default()
+            }
+        } else {
+            HWND::default()
         };
         let btn_cancel = unsafe {
             CreateWindowExW(
@@ -295,8 +459,10 @@ impl TransferProgressWindow {
 
         let is_paused = snap.is_paused;
         let paused_rgb = windows::Win32::Foundation::COLORREF(0x002896D2);
+        let queued_count = Arc::new(AtomicUsize::new(initial_queued));
         let state = Box::new(ProgressWndState {
             control,
+            queued_count: Arc::clone(&queued_count),
             palette,
             dpi,
             brush_page: unsafe { CreateSolidBrush(palette.page) },
@@ -310,7 +476,7 @@ impl TransferProgressWindow {
             btn_pause,
             btn_cancel,
             last_paused: is_paused,
-            last_title: init_title.to_string(),
+            last_title: init_title,
         });
         let raw_ptr = Box::into_raw(state) as isize;
         unsafe {
@@ -318,7 +484,11 @@ impl TransferProgressWindow {
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
             SetTimer(Some(hwnd), IDT_PROGRESS_POLL, 65, None);
         }
-        Some(Self { hwnd })
+        Some(Self { hwnd, queued_count })
+    }
+
+    pub fn set_queued_count(&self, count: usize) {
+        self.queued_count.store(count, Ordering::Relaxed);
     }
 
     pub fn close(&self) {
@@ -351,27 +521,16 @@ unsafe extern "system" fn transfer_wnd_proc(
             let snap = st.control.snapshot();
             if snap.is_paused != st.last_paused {
                 st.last_paused = snap.is_paused;
-                let lbl = wide_z(if snap.is_paused { "Resume" } else { "Pause" });
-                unsafe {
-                    let _ = SetWindowTextW(st.btn_pause, PCWSTR(lbl.as_ptr()));
+                if !st.btn_pause.is_invalid() {
+                    let lbl = wide_z(if snap.is_paused { "Resume" } else { "Pause" });
+                    unsafe {
+                        let _ = SetWindowTextW(st.btn_pause, PCWSTR(lbl.as_ptr()));
+                    }
                 }
             }
-            let verb_noun = match snap.verb {
-                WriteVerb::Move => "Moving",
-                WriteVerb::PermanentDelete => "Deleting",
-                WriteVerb::CompressZip => "Compressing to ZIP",
-                WriteVerb::Compress7z => "Compressing to 7z",
-                WriteVerb::ExtractArchive => "Extracting",
-                _ => "Copying",
-            };
-            let pct_opt = if snap.verb == WriteVerb::PermanentDelete
-                && snap.phase != TransferPhase::Scanning
-                && snap.files_total > 0
-            {
-                compute_pct(snap.files_done, snap.files_total)
-            } else {
-                compute_pct(snap.bytes_done, snap.bytes_total)
-            };
+            let verb_noun = verb_title_noun(snap.verb);
+            let (done, total) = progress_fraction(&snap);
+            let pct_opt = compute_pct(done, total);
             let next_title = if snap.is_cancelled {
                 "Cancelling… — LightCommander".to_string()
             } else if snap.is_paused {
@@ -398,9 +557,13 @@ unsafe extern "system" fn transfer_wnd_proc(
             let id = w.0 & 0xFFFF;
             if id == IDC_PROGRESS_PAUSE {
                 let paused = st.control.toggle_pause();
-                let lbl = wide_z(if paused { "Resume" } else { "Pause" });
+                if !st.btn_pause.is_invalid() {
+                    let lbl = wide_z(if paused { "Resume" } else { "Pause" });
+                    unsafe {
+                        let _ = SetWindowTextW(st.btn_pause, PCWSTR(lbl.as_ptr()));
+                    }
+                }
                 unsafe {
-                    let _ = SetWindowTextW(st.btn_pause, PCWSTR(lbl.as_ptr()));
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 return windows::Win32::Foundation::LRESULT(0);
@@ -408,7 +571,9 @@ unsafe extern "system" fn transfer_wnd_proc(
                 st.control.request_cancel();
                 let lbl = wide_z("Cancelling…");
                 unsafe {
-                    let _ = EnableWindow(st.btn_pause, false);
+                    if !st.btn_pause.is_invalid() {
+                        let _ = EnableWindow(st.btn_pause, false);
+                    }
                     let _ = EnableWindow(st.btn_cancel, false);
                     let _ = SetWindowTextW(st.btn_cancel, PCWSTR(lbl.as_ptr()));
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -447,7 +612,9 @@ unsafe extern "system" fn transfer_wnd_proc(
                 let st = unsafe { &*ptr };
                 st.control.request_cancel();
                 unsafe {
-                    let _ = EnableWindow(st.btn_pause, false);
+                    if !st.btn_pause.is_invalid() {
+                        let _ = EnableWindow(st.btn_pause, false);
+                    }
                     let _ = EnableWindow(st.btn_cancel, false);
                 }
             }
@@ -503,22 +670,9 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
     } else if snap.is_paused {
         "Paused"
     } else if snap.phase == TransferPhase::Scanning {
-        match snap.verb {
-            WriteVerb::Move => "Scanning items to move…",
-            WriteVerb::PermanentDelete => "Scanning items to delete…",
-            WriteVerb::CompressZip | WriteVerb::Compress7z => "Scanning items to compress…",
-            WriteVerb::ExtractArchive => "Scanning archive…",
-            _ => "Scanning items to copy…",
-        }
+        verb_scanning_heading(snap.verb)
     } else {
-        match snap.verb {
-            WriteVerb::Move => "Moving items…",
-            WriteVerb::PermanentDelete => "Deleting items…",
-            WriteVerb::CompressZip => "Compressing to ZIP…",
-            WriteVerb::Compress7z => "Compressing to 7z…",
-            WriteVerb::ExtractArchive => "Extracting archive…",
-            _ => "Copying items…",
-        }
+        verb_active_heading(snap.verb)
     };
 
     let y_title = pad;
@@ -537,14 +691,8 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
         DT_LEFT | DT_END_ELLIPSIS,
     );
 
-    let header_pct = if snap.verb == WriteVerb::PermanentDelete
-        && snap.phase != TransferPhase::Scanning
-        && snap.files_total > 0
-    {
-        compute_pct(snap.files_done, snap.files_total)
-    } else {
-        compute_pct(snap.bytes_done, snap.bytes_total)
-    };
+    let (bar_done, bar_total) = progress_fraction(&snap);
+    let header_pct = compute_pct(bar_done, bar_total);
     if let Some(pct) = header_pct {
         draw_text_line(
             hdc,
@@ -639,14 +787,6 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
     } else {
         st.brush_accent
     };
-    let (bar_done, bar_total) = if snap.verb == WriteVerb::PermanentDelete
-        && snap.phase != TransferPhase::Scanning
-        && snap.files_total > 0
-    {
-        (snap.files_done, snap.files_total)
-    } else {
-        (snap.bytes_done, snap.bytes_total)
-    };
     if let Some(filled) = (track_w as u64)
         .saturating_mul(bar_done.min(bar_total))
         .checked_div(bar_total)
@@ -680,29 +820,13 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
 
     // Telemetry line (bytes, speed, ETA) & items counter
     let y_stats = bar_rc.bottom + scale_px(10, dpi);
-    let stats_left = if snap.verb == WriteVerb::PermanentDelete {
-        if snap.is_paused {
-            "Paused".to_string()
-        } else if snap.phase == TransferPhase::Scanning {
-            format!("Discovered {} items…", snap.files_total)
-        } else {
-            "Deleting permanently…".to_string()
-        }
-    } else if snap.bytes_total > 0 {
-        format!(
-            "{} of {}  •  {}  •  {}",
-            format_transfer_bytes(snap.bytes_done),
-            format_transfer_bytes(snap.bytes_total),
-            format_transfer_speed(snap.speed_bps),
-            if snap.is_paused {
-                "Paused".to_string()
-            } else {
-                format_eta(snap.eta_secs)
-            }
-        )
-    } else {
-        format!("Discovered {} items…", snap.files_total)
-    };
+    let mut stats_left = format_stats_left(&snap);
+    let queued = snap
+        .queued_count
+        .max(st.queued_count.load(Ordering::Relaxed));
+    if queued > 0 {
+        stats_left.push_str(&format!("  •  {queued} queued"));
+    }
     let items_w = scale_px(120, dpi);
     draw_text_line(
         hdc,
@@ -822,9 +946,38 @@ unsafe extern "system" fn conflict_dlg_proc(
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
+fn format_conflict_comparison_tags(
+    this_size: u64,
+    other_size: u64,
+    this_ft: u64,
+    other_ft: u64,
+) -> String {
+    let mut tags = Vec::new();
+    if this_ft > 0 && other_ft > 0 && this_ft > other_ft {
+        tags.push("Newer");
+    }
+    if this_size > other_size {
+        tags.push("Larger");
+    }
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", tags.join(", "))
+    }
+}
+
 pub fn show_conflict_dialog(
     owner: HWND,
     prompt: &ConflictPrompt,
+    palette: &Palette,
+) -> ConflictDecision {
+    show_conflict_dialog_ex(owner, prompt, prompt.is_folder_merge, palette)
+}
+
+pub fn show_conflict_dialog_ex(
+    owner: HWND,
+    prompt: &ConflictPrompt,
+    is_folder_merge: bool,
     palette: &Palette,
 ) -> ConflictDecision {
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
@@ -847,17 +1000,21 @@ pub fn show_conflict_dialog(
     });
 
     let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
-    let dlg_w = scale_px(490, dpi);
+    let text_scale = read_text_scale_factor();
+    let sf = |dip: i32| ((scale_px(dip, dpi) * text_scale as i32 + 50) / 100).max(1);
+    let dlg_w = scale_px(510, dpi);
     let dlg_h = scale_px(268, dpi);
-    let mut owner_rc = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(owner, &mut owner_rc);
-    }
-    let raw_x = owner_rc.left + ((owner_rc.right - owner_rc.left) - dlg_w) / 2;
-    let raw_y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - dlg_h) / 2;
-    let (x, y, cw, ch) = clamp_rect_to_monitor(raw_x, raw_y, dlg_w, dlg_h);
+    let placed = center_and_clamp_dialog(owner, dlg_w, dlg_h);
+    let x = placed.left;
+    let y = placed.top;
+    let cw = placed.right - placed.left;
+    let ch = placed.bottom - placed.top;
 
-    let title_w = wide_z("File Already Exists — LightCommander");
+    let title_w = wide_z(if is_folder_merge {
+        "Folder Already Exists — LightCommander"
+    } else {
+        "File Already Exists — LightCommander"
+    });
     let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_DLGMODALFRAME,
@@ -892,9 +1049,9 @@ pub fn show_conflict_dialog(
     let client_h = client.bottom - client.top;
 
     let brush_page = unsafe { CreateSolidBrush(palette.page) };
-    let font_title = make_dialog_font(-scale_px(15, dpi), 600);
-    let font_body = make_dialog_font(-scale_px(13, dpi), 400);
-    let font_sub = make_dialog_font(-scale_px(12, dpi), 400);
+    let font_title = make_dialog_font(-sf(15), 600);
+    let font_body = make_dialog_font(-sf(13), 400);
+    let font_sub = make_dialog_font(-sf(12), 400);
     let is_dark = palette.kind == ThemeKind::Dark;
 
     let pad = scale_px(18, dpi);
@@ -930,17 +1087,43 @@ pub fn show_conflict_dialog(
         }
     };
 
-    let head = format!("A file named \"{}\" already exists.", prompt.file_name);
-    let src_line = format!(
-        "Source: {}  ({})",
-        format_transfer_bytes(prompt.src_size),
-        format_ft_short(prompt.src_modified_ft)
-    );
-    let dst_line = format!(
-        "Destination: {}  ({})",
-        format_transfer_bytes(prompt.dst_size),
-        format_ft_short(prompt.dst_modified_ft)
-    );
+    let (head, src_line, dst_line, chk_label, primary_label) = if is_folder_merge {
+        (
+            format!("Merge folder \"{}\"?", prompt.file_name),
+            "A folder with this name already exists at the destination.".to_string(),
+            "Files inside with matching names will be prompted separately.".to_string(),
+            "Do this for all remaining folder conflicts",
+            "Merge",
+        )
+    } else {
+        let src_tags = format_conflict_comparison_tags(
+            prompt.src_size,
+            prompt.dst_size,
+            prompt.src_modified_ft,
+            prompt.dst_modified_ft,
+        );
+        let dst_tags = format_conflict_comparison_tags(
+            prompt.dst_size,
+            prompt.src_size,
+            prompt.dst_modified_ft,
+            prompt.src_modified_ft,
+        );
+        (
+            format!("A file named \"{}\" already exists.", prompt.file_name),
+            format!(
+                "Source: {}  ({}){src_tags}",
+                format_transfer_bytes(prompt.src_size),
+                format_ft_short(prompt.src_modified_ft)
+            ),
+            format!(
+                "Destination: {}  ({}){dst_tags}",
+                format_transfer_bytes(prompt.dst_size),
+                format_ft_short(prompt.dst_modified_ft)
+            ),
+            "Do this for all remaining file conflicts",
+            "Replace",
+        )
+    };
 
     mk_static(
         IDC_CONFLICT_TITLE as usize,
@@ -971,7 +1154,7 @@ pub fn show_conflict_dialog(
         font_body,
     );
 
-    let chk_txt = wide_z("Do this for all remaining conflicts");
+    let chk_txt = wide_z(chk_label);
     let chk_all = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -1012,7 +1195,7 @@ pub fn show_conflict_dialog(
     let start_x = (client_w - pad - total_bw).max(pad);
 
     let defs = [
-        (ID_CONFLICT_REPLACE, "Replace", true),
+        (ID_CONFLICT_REPLACE, primary_label, true),
         (ID_CONFLICT_KEEPBOTH, "Keep both", false),
         (ID_CONFLICT_SKIP, "Skip", false),
         (IDCANCEL.0, "Cancel", false),
@@ -1120,5 +1303,100 @@ pub fn show_conflict_dialog(
     ConflictDecision {
         resolution: dlg_state.resolution.get(),
         apply_all: dlg_state.apply_all.get(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_comparison_tags_identify_newer_and_larger() {
+        assert_eq!(
+            format_conflict_comparison_tags(200, 100, 500, 400),
+            "  [Newer, Larger]"
+        );
+        assert_eq!(
+            format_conflict_comparison_tags(100, 200, 500, 400),
+            "  [Newer]"
+        );
+        assert_eq!(
+            format_conflict_comparison_tags(200, 100, 400, 500),
+            "  [Larger]"
+        );
+        assert_eq!(format_conflict_comparison_tags(100, 100, 400, 400), "");
+    }
+
+    fn snap_for(verb: WriteVerb) -> TransferSnapshot {
+        TransferSnapshot {
+            verb,
+            phase: TransferPhase::Transferring,
+            source_dir: "C:\\Src".to_string(),
+            dest_dir: "Recycle Bin".to_string(),
+            current_item: "sample.txt".to_string(),
+            files_done: 2,
+            files_total: 5,
+            bytes_done: 50,
+            bytes_total: 100,
+            current_file_done: 0,
+            current_file_total: 0,
+            speed_bps: 0.0,
+            eta_secs: None,
+            is_paused: false,
+            is_cancelled: false,
+            queued_count: 0,
+        }
+    }
+
+    #[test]
+    fn delete_and_recycle_verbs_never_display_copying_labels() {
+        for verb in [
+            WriteVerb::Recycle,
+            WriteVerb::PermanentDelete,
+            WriteVerb::DeleteFromRecycle,
+            WriteVerb::EmptyRecycleBin,
+            WriteVerb::RestoreRecycle,
+        ] {
+            let snap = snap_for(verb);
+            let title = format_initial_title(verb);
+            let noun = verb_title_noun(verb);
+            let scan = verb_scanning_heading(verb);
+            let active = verb_active_heading(verb);
+            let stats = format_stats_left(&snap);
+            for txt in [title.as_str(), noun, scan, active, stats.as_str()] {
+                assert!(
+                    !txt.to_ascii_lowercase().contains("copy"),
+                    "verb {verb:?} unexpectedly showed copy wording in {txt:?}"
+                );
+            }
+            assert!(!verb_supports_pause(verb) || verb == WriteVerb::PermanentDelete);
+        }
+        assert_eq!(verb_title_noun(WriteVerb::Recycle), "Deleting");
+        assert_eq!(verb_active_heading(WriteVerb::Recycle), "Deleting items…");
+        assert_eq!(
+            format_stats_left(&snap_for(WriteVerb::Recycle)),
+            "Moving to Recycle Bin…"
+        );
+    }
+
+    #[test]
+    fn recycle_progress_and_pause_support_match_verb_semantics() {
+        let mut recycle_with_shell_work = snap_for(WriteVerb::Recycle);
+        recycle_with_shell_work.bytes_done = 400;
+        recycle_with_shell_work.bytes_total = 1000;
+        assert_eq!(progress_fraction(&recycle_with_shell_work), (400, 1000));
+
+        let mut recycle_count_fallback = snap_for(WriteVerb::Recycle);
+        recycle_count_fallback.bytes_done = 0;
+        recycle_count_fallback.bytes_total = 0;
+        assert_eq!(progress_fraction(&recycle_count_fallback), (2, 5));
+
+        assert!(verb_supports_pause(WriteVerb::Copy));
+        assert!(verb_supports_pause(WriteVerb::Move));
+        assert!(verb_supports_pause(WriteVerb::PermanentDelete));
+        assert!(!verb_supports_pause(WriteVerb::Recycle));
+        assert!(!verb_supports_pause(WriteVerb::RestoreRecycle));
+        assert!(!verb_supports_pause(WriteVerb::DeleteFromRecycle));
+        assert!(!verb_supports_pause(WriteVerb::EmptyRecycleBin));
     }
 }

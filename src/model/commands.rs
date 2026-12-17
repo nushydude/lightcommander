@@ -84,6 +84,29 @@ pub enum Command {
     ExtractHere,
     ExtractToSubfolder,
     ExtractToFolder,
+    WindowsProperties,
+    ShellMoreOptions,
+    RunAsAdmin,
+    NewTextFile,
+    CreateShortcut,
+    PasteIntoFolder,
+    PasteShortcut,
+    DisconnectDrive,
+    CopyNames,
+    QuickDuplicate,
+    Undo,
+    Redo,
+    ToggleProtectedSystem,
+    SyncTreeToFolder,
+    ComputeFolderSizes,
+    InvertSelection,
+    SelectByPattern,
+    #[allow(dead_code)]
+    TabCloseOthers,
+    #[allow(dead_code)]
+    TabCloseRight,
+    OpenRecycleBinProperties,
+    MultiRename,
 }
 
 /// Immutable captured target resolved before any dialog or worker dispatch (SPEC §4).
@@ -126,21 +149,27 @@ impl CommandEligibility {
 
         let (
             is_fs_committed,
+            is_this_pc_committed,
             is_recycle_committed,
+            is_archive_committed,
             is_complete_and_clean,
             is_recycle_clean,
+            is_archive_clean,
             sel_count,
             has_focus,
             has_valid_list_context,
         ) = if let Some(ref c) = tab.committed {
             let is_fs = matches!(c.location, Location::FsPath(_));
+            let is_this_pc = matches!(c.location, Location::ThisPc);
             let is_rb = matches!(c.location, Location::RecycleBin);
+            let is_arc = matches!(c.location, Location::Archive { .. });
             let complete = !pending
                 && !has_err
                 && c.snapshot.is_complete
                 && c.snapshot.truncated_reason.is_none();
             let clean = is_fs && complete;
             let rb_clean = is_rb && complete;
+            let arc_clean = is_arc && complete;
             let sel = c.selected_keys.len();
             let foc = c
                 .focused_key
@@ -148,20 +177,26 @@ impl CommandEligibility {
                 .is_some_and(|k| c.snapshot.find_by_key(k).is_some());
             (
                 is_fs,
+                is_this_pc,
                 is_rb,
+                is_arc,
                 clean,
                 rb_clean,
+                arc_clean,
                 sel,
                 foc,
                 !pending && !has_err,
             )
         } else {
-            (false, false, false, false, 0, false, false)
+            (
+                false, false, false, false, false, false, false, 0, false, false,
+            )
         };
 
         let can_mutate = is_complete_and_clean && !mutation_active;
         let can_recycle_mutate = is_recycle_clean && !mutation_active;
         let has_targets = sel_count > 0 || has_focus;
+        let single_target = sel_count == 1 || (sel_count == 0 && has_focus);
 
         Self {
             can_back,
@@ -170,9 +205,9 @@ impl CommandEligibility {
             can_refresh: !pending,
             can_new_folder: can_mutate,
             can_cut: can_mutate && sel_count > 0,
-            can_copy: can_mutate && sel_count > 0,
+            can_copy: (is_complete_and_clean || is_archive_clean) && sel_count > 0,
             can_paste: can_mutate && has_clipboard_files,
-            can_rename: can_mutate && (sel_count == 1 || (sel_count == 0 && has_focus)),
+            can_rename: can_mutate && single_target,
             can_delete: (can_mutate || can_recycle_mutate) && sel_count > 0,
             can_drag: can_mutate && sel_count > 0,
             can_drop: can_mutate,
@@ -180,9 +215,12 @@ impl CommandEligibility {
             can_copy_to: can_mutate && sel_count > 0,
             can_open: has_valid_list_context && has_targets,
             can_properties: has_valid_list_context
-                && (is_fs_committed || is_recycle_committed)
-                && (sel_count == 1 || (sel_count == 0 && has_focus)),
-            can_copy_as_path: has_valid_list_context && is_fs_committed && sel_count > 0,
+                && (is_fs_committed
+                    || ((is_this_pc_committed || is_recycle_committed) && single_target)),
+            can_copy_as_path: has_valid_list_context
+                && (is_fs_committed
+                    || is_archive_committed
+                    || (is_this_pc_committed && has_targets)),
             can_open_in_everything: is_fs_committed && !pending,
         }
     }
@@ -251,6 +289,33 @@ pub fn capture_recycle_selection(tab: &TabState) -> Vec<WidePath> {
         && let Some(idx) = c.snapshot.find_by_key(fk)
     {
         out.push(c.snapshot.entry_full_path(idx));
+    }
+    out
+}
+
+pub fn capture_this_pc_selection(tab: &TabState) -> Vec<WidePath> {
+    if tab.pending.is_some() || tab.error.is_some() {
+        return Vec::new();
+    }
+    let Some(ref c) = tab.committed else {
+        return Vec::new();
+    };
+    if !matches!(c.location, Location::ThisPc) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &entry_idx in &c.ordered_indices {
+        let idx = entry_idx as usize;
+        let key = c.snapshot.entry_key(idx);
+        if c.selected_keys.contains(&key) {
+            out.push(WidePath::from_slice(c.snapshot.name_slice(idx)));
+        }
+    }
+    if out.is_empty()
+        && let Some(ref fk) = c.focused_key
+        && let Some(idx) = c.snapshot.find_by_key(fk)
+    {
+        out.push(WidePath::from_slice(c.snapshot.name_slice(idx)));
     }
     out
 }
@@ -511,6 +576,8 @@ mod tests {
                 size: 128,
                 modified_ft: 55,
             }],
+            created_ft: Vec::new(),
+            accessed_ft: Vec::new(),
             recycle_meta: Some(vec![RecycleItemMeta {
                 recycle_path: WidePath::from_str_lossless(r"C:\$Recycle.Bin\S-1\$R1.txt"),
                 original_dir: WidePath::from_str_lossless(r"C:\Temp"),
@@ -553,5 +620,177 @@ mod tests {
         assert_eq!(sel.len(), 1);
         assert_eq!(sel[0].to_string_lossy(), r"C:\$Recycle.Bin\S-1\$R1.txt");
         assert_eq!(capture_all_recycle_items(&tab), sel);
+    }
+
+    #[test]
+    fn this_pc_archive_and_busy_copy_properties_eligibility() {
+        use crate::fs::drives::{DRIVE_FIXED, DriveInfo, drives_to_raw_batch};
+        use crate::model::entry::StorageLimits;
+
+        // 1. This PC: single drive allows Properties + Copy as path; multi-drive allows Copy as path but not Properties
+        let drives = vec![
+            DriveInfo {
+                root: WidePath::from_str_lossless(r"C:\"),
+                volume_name: "OS".into(),
+                drive_type: DRIVE_FIXED,
+                total_bytes: None,
+                free_bytes: None,
+                ejectable: false,
+                is_system: true,
+                probed_label: true,
+                probed_space: false,
+                probed_space_at: None,
+                probed_bus: true,
+            },
+            DriveInfo {
+                root: WidePath::from_str_lossless(r"D:\"),
+                volume_name: "Data".into(),
+                drive_type: DRIVE_FIXED,
+                total_bytes: None,
+                free_bytes: None,
+                ejectable: false,
+                is_system: false,
+                probed_label: true,
+                probed_space: false,
+                probed_space_at: None,
+                probed_bus: true,
+            },
+        ];
+        let mut pc_snap = DirSnapshot::new(Arc::new(WidePath::from_str_lossless("This PC")));
+        pc_snap
+            .append_batch(&drives_to_raw_batch(&drives), StorageLimits::default())
+            .unwrap();
+        pc_snap.is_complete = true;
+        let pc_snap = Arc::new(pc_snap);
+        let (pc_ord, pc_stats) = build_projection(&pc_snap, "", true, SortSpec::default());
+        let kc = pc_snap.entry_key(0);
+        let kd = pc_snap.entry_key(1);
+        let mut pc_tab = TabState::new(1, Location::ThisPc, SortSpec::default(), true);
+        pc_tab.committed = Some(CommittedView {
+            location: Location::ThisPc,
+            snapshot: Arc::clone(&pc_snap),
+            ordered_indices: pc_ord,
+            base_sorted: None,
+            stats: pc_stats,
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: HashSet::from([kc.clone()]),
+            focused_key: Some(kc.clone()),
+            top_anchor_key: None,
+            keep_focused_visible: true,
+            is_streaming: false,
+            is_dirty: false,
+        });
+        let single_pc = CommandEligibility::compute(&pc_tab, false, false);
+        assert!(single_pc.can_properties);
+        assert!(single_pc.can_copy_as_path);
+        assert!(!single_pc.can_cut);
+        assert!(!single_pc.can_copy);
+        assert!(!single_pc.can_delete);
+        assert_eq!(capture_this_pc_selection(&pc_tab).len(), 1);
+
+        pc_tab
+            .committed
+            .as_mut()
+            .unwrap()
+            .selected_keys
+            .insert(kd.clone());
+        let multi_pc = CommandEligibility::compute(&pc_tab, false, false);
+        assert!(!multi_pc.can_properties);
+        assert!(multi_pc.can_copy_as_path);
+        assert_eq!(capture_this_pc_selection(&pc_tab).len(), 2);
+
+        // 2. FsPath: copy & copy-as-path stay enabled during mutation_active; 0-selection copy-as-path & multi-select properties allowed
+        let fs_dir = WidePath::from_str_lossless(r"C:\Work");
+        let mut fs_snap = DirSnapshot::new(Arc::new(fs_dir.clone()));
+        let n1: Vec<u16> = "a.txt".encode_utf16().collect();
+        let n2: Vec<u16> = "b.txt".encode_utf16().collect();
+        fs_snap.entries.push(EntryRecord {
+            name_offset: 0,
+            name_len: n1.len() as u16,
+            ext_offset: 1,
+            attrs: 0x20,
+            reparse_tag: 0,
+            size: 1,
+            modified_ft: 0,
+        });
+        fs_snap.name_arena.extend_from_slice(&n1);
+        fs_snap.entries.push(EntryRecord {
+            name_offset: n1.len() as u32,
+            name_len: n2.len() as u16,
+            ext_offset: 1,
+            attrs: 0x20,
+            reparse_tag: 0,
+            size: 2,
+            modified_ft: 0,
+        });
+        fs_snap.name_arena.extend_from_slice(&n2);
+        fs_snap.is_complete = true;
+        let fs_snap = Arc::new(fs_snap);
+        let (fs_ord, fs_stats) = build_projection(&fs_snap, "", true, SortSpec::default());
+        let fk0 = fs_snap.entry_key(0);
+        let fk1 = fs_snap.entry_key(1);
+        let mut fs_tab = TabState::new(
+            2,
+            Location::FsPath(fs_dir.clone()),
+            SortSpec::default(),
+            true,
+        );
+        fs_tab.committed = Some(CommittedView {
+            location: Location::FsPath(fs_dir),
+            snapshot: Arc::clone(&fs_snap),
+            ordered_indices: fs_ord,
+            base_sorted: None,
+            stats: fs_stats,
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: HashSet::from([fk0, fk1]),
+            focused_key: None,
+            top_anchor_key: None,
+            keep_focused_visible: true,
+            is_streaming: false,
+            is_dirty: false,
+        });
+        let fs_busy = CommandEligibility::compute(&fs_tab, false, true);
+        assert!(fs_busy.can_copy);
+        assert!(fs_busy.can_copy_as_path);
+        assert!(fs_busy.can_properties);
+        assert!(!fs_busy.can_cut);
+        assert!(!fs_busy.can_delete);
+
+        fs_tab.committed.as_mut().unwrap().selected_keys.clear();
+        let fs_empty_sel = CommandEligibility::compute(&fs_tab, false, false);
+        assert!(fs_empty_sel.can_copy_as_path);
+        assert!(fs_empty_sel.can_properties);
+
+        // 3. Archive: allows Copy when selected + Copy as path
+        let arc_loc = Location::Archive {
+            archive: WidePath::from_str_lossless(r"C:\Work\pkg.zip"),
+            inner: String::new(),
+        };
+        let mut arc_tab = TabState::new(3, arc_loc.clone(), SortSpec::default(), true);
+        arc_tab.committed = Some(CommittedView {
+            location: arc_loc,
+            snapshot: Arc::clone(&fs_snap),
+            ordered_indices: vec![0],
+            base_sorted: None,
+            stats: Default::default(),
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: HashSet::from([fs_snap.entry_key(0)]),
+            focused_key: Some(fs_snap.entry_key(0)),
+            top_anchor_key: None,
+            keep_focused_visible: true,
+            is_streaming: false,
+            is_dirty: false,
+        });
+        let arc_elig = CommandEligibility::compute(&arc_tab, false, true);
+        assert!(arc_elig.can_copy);
+        assert!(arc_elig.can_copy_as_path);
+        assert!(!arc_elig.can_cut);
+        assert!(!arc_elig.can_properties);
     }
 }

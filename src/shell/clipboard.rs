@@ -18,6 +18,7 @@ use windows::Win32::UI::Shell::{
 };
 
 const CF_HDROP_ID: u32 = 15;
+const CF_UNICODETEXT_ID: u32 = 13;
 
 #[derive(Clone, Debug)]
 pub struct ClipboardFiles {
@@ -95,6 +96,34 @@ pub fn write_clipboard_files(owner: HWND, paths: &[WidePath], is_cut: bool) -> R
                 let _ = GlobalUnlock(h_eff);
                 let _ = SetClipboardData(fmt_pref, Some(HANDLE(h_eff.0)));
             }
+        }
+        let _ = CloseClipboard();
+    }
+    Ok(())
+}
+
+/// Write UTF-16 text to the Windows clipboard with transient-contention retry.
+pub fn copy_unicode_text_to_clipboard(owner: HWND, text: &str) -> Result<(), String> {
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+
+    open_clipboard_retry(owner)?;
+    unsafe {
+        let _ = EmptyClipboard();
+        let h_mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes).map_err(|e| {
+            let _ = CloseClipboard();
+            format!("GlobalAlloc CF_UNICODETEXT: {}", e.message())
+        })?;
+        let ptr = GlobalLock(h_mem) as *mut u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return Err("GlobalLock CF_UNICODETEXT failed".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(h_mem);
+        if let Err(e) = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(h_mem.0))) {
+            let _ = CloseClipboard();
+            return Err(format!("SetClipboardData CF_UNICODETEXT: {}", e.message()));
         }
         let _ = CloseClipboard();
     }
@@ -244,8 +273,13 @@ mod tests {
         );
     }
 
+    static CLIPBOARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn clipboard_copy_and_cut_round_trip() {
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
 
         let p1 = WidePath::from_str_lossless(r"C:\Temp\alpha file.txt");
@@ -269,6 +303,37 @@ mod tests {
                 let _ = EmptyClipboard();
                 let _ = CloseClipboard();
             }
+        }
+    }
+
+    #[test]
+    fn unicode_text_clipboard_round_trip() {
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+        };
+
+        let sample = "C:\\Temp\\日本語 & notes.txt";
+        copy_unicode_text_to_clipboard(HWND::default(), sample).expect("copy text");
+
+        unsafe {
+            assert!(OpenClipboard(None).is_ok());
+            let h = GetClipboardData(CF_UNICODETEXT_ID).expect("CF_UNICODETEXT");
+            let hg = HGLOBAL(h.0);
+            let ptr = GlobalLock(hg) as *const u16;
+            assert!(!ptr.is_null());
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let got = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(hg);
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+            assert_eq!(got, sample);
         }
     }
 }

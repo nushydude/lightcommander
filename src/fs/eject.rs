@@ -1,7 +1,7 @@
 #[cfg(test)]
 use crate::fs::drives::DRIVE_REMOTE;
 use crate::fs::drives::{
-    DRIVE_FIXED, DRIVE_REMOVABLE, drive_letter, system_drive_letter, volume_is_usb,
+    DRIVE_CDROM, DRIVE_FIXED, DRIVE_REMOVABLE, drive_letter, system_drive_letter, volume_is_usb,
 };
 use crate::model::location::WidePath;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -28,6 +28,8 @@ pub(crate) enum EjectRoute {
     Removable,
     /// Fixed USB disk. PnP eject only; never lock or dismount the volume.
     PnpOnly,
+    /// Optical disc drive or mounted ISO virtual drive. Eject media via read-only IOCTL.
+    Optical,
 }
 
 /// Decide whether a volume may be ejected from its drive type and bus.
@@ -37,12 +39,14 @@ pub(crate) fn classify_eject(drive_type: u32, is_usb: bool) -> Result<EjectRoute
         Ok(EjectRoute::Removable)
     } else if drive_type == DRIVE_FIXED && is_usb {
         Ok(EjectRoute::PnpOnly)
+    } else if drive_type == DRIVE_CDROM {
+        Ok(EjectRoute::Optical)
     } else {
         Err("That drive cannot be ejected.")
     }
 }
 
-/// Ask Windows to safely remove a removable or USB volume.
+/// Ask Windows to safely remove a removable, optical/mounted-ISO, or USB volume.
 /// Runs blocking device IOCTL and PnP calls. Callers must not be the UI thread.
 pub fn eject_drive_root(root: &WidePath) -> Result<(), String> {
     let Some(letter) = drive_letter(root) else {
@@ -57,6 +61,9 @@ pub fn eject_drive_root(root: &WidePath) -> Result<(), String> {
     let drive_type = drive_type_of(letter);
     let usb = drive_type == DRIVE_FIXED && volume_is_usb(root);
     let route = classify_eject(drive_type, usb).map_err(str::to_string)?;
+    if route == EjectRoute::Optical {
+        return eject_optical_via_ioctl(letter);
+    }
     if let Some(dev) = disk_devinst_for_letter(letter) {
         match request_eject(dev) {
             Ok(()) => return Ok(()),
@@ -67,6 +74,7 @@ pub fn eject_drive_root(root: &WidePath) -> Result<(), String> {
     match route {
         EjectRoute::Removable => eject_via_ioctl(letter),
         EjectRoute::PnpOnly => Err("Windows could not find the device to eject.".to_string()),
+        EjectRoute::Optical => unreachable!(),
     }
 }
 
@@ -253,6 +261,42 @@ fn device_number(handle: HANDLE) -> Option<(u32, u32)> {
     }
 }
 
+fn eject_optical_via_ioctl(letter: char) -> Result<(), String> {
+    // Optical discs and mounted ISO virtual drives are read-only, so request read access only.
+    let path: Vec<u16> = format!("\\\\.\\{letter}:\0").encode_utf16().collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+        .ok()
+    };
+    let Some(handle) = handle.filter(|h| !h.is_invalid()) else {
+        return Err("LightCommander could not open the optical drive to eject it.".to_string());
+    };
+    let locked = ioctl_empty(handle, FSCTL_LOCK_VOLUME);
+    if locked {
+        let _ = ioctl_empty(handle, FSCTL_DISMOUNT_VOLUME);
+    }
+    let ejected = ioctl_empty(handle, IOCTL_STORAGE_EJECT_MEDIA);
+    if locked {
+        let _ = ioctl_empty(handle, FSCTL_UNLOCK_VOLUME);
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ejected {
+        Ok(())
+    } else {
+        Err("Windows could not eject the optical drive or disc image.".to_string())
+    }
+}
+
 fn eject_via_ioctl(letter: char) -> Result<(), String> {
     let Some(handle) = open_volume(letter, true) else {
         return Err("LightCommander could not open the drive to eject it.".to_string());
@@ -359,6 +403,10 @@ mod tests {
         assert_eq!(
             classify_eject(DRIVE_FIXED, true).unwrap(),
             EjectRoute::PnpOnly
+        );
+        assert_eq!(
+            classify_eject(DRIVE_CDROM, false).unwrap(),
+            EjectRoute::Optical
         );
     }
 }

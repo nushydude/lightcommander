@@ -78,6 +78,8 @@ pub fn build_candidates(
         }
         let loc = if raw.eq_ignore_ascii_case("This PC") {
             Location::ThisPc
+        } else if raw.eq_ignore_ascii_case("Recycle Bin") {
+            Location::RecycleBin
         } else {
             Location::FsPath(WidePath::from_str_lossless(raw))
         };
@@ -221,7 +223,9 @@ fn is_path_like_query(trimmed: &str) -> bool {
         || trimmed.contains(':')
         || trimmed.starts_with('.')
         || trimmed.starts_with('"')
+        || trimmed.starts_with('%')
         || trimmed.eq_ignore_ascii_case("this pc")
+        || trimmed.eq_ignore_ascii_case("recycle bin")
 }
 
 fn score_candidate(c: &PickerCandidate, tokens: &[String]) -> Option<i32> {
@@ -436,8 +440,23 @@ mod tests {
         assert_eq!(rel[0].source, PickerSourceKind::TypedPath);
         assert_eq!(rel[0].detail, r"C:\Users\Alex\Downloads");
 
-        // Typed "This PC"
+        // Typed "This PC" and "Recycle Bin"
         let pc = filter_and_rank(&cands, "This PC", Some(&base));
         assert_eq!(pc[0].location, Location::ThisPc);
+
+        let rb = filter_and_rank(&cands, "Recycle Bin", Some(&base));
+        assert_eq!(rb[0].location, Location::RecycleBin);
+
+        // Pinned Recycle Bin resolves to Location::RecycleBin
+        let pins_rb = vec![PinEntry {
+            label: "Recycle Bin".to_string(),
+            path: "Recycle Bin".to_string(),
+        }];
+        let cands_rb = build_candidates(&tabs, &pins_rb, None, &[]);
+        assert!(
+            cands_rb
+                .iter()
+                .any(|c| c.location == Location::RecycleBin && c.source == PickerSourceKind::Pin)
+        );
     }
 }

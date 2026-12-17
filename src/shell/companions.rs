@@ -109,6 +109,76 @@ pub fn file_ext_lower(path: &WidePath) -> String {
     }
 }
 
+/// Returns true when `path` refers to a Windows drive root such as `C:\`, `C:`, or `\\?\C:\`.
+pub fn is_drive_root(path: &WidePath) -> bool {
+    let s = path.as_slice();
+    let body = if s.len() >= 4
+        && s[0] == b'\\' as u16
+        && s[1] == b'\\' as u16
+        && s[2] == b'?' as u16
+        && s[3] == b'\\' as u16
+    {
+        &s[4..]
+    } else {
+        s
+    };
+    if body.len() < 2 || body.len() > 3 {
+        return false;
+    }
+    let first_ascii = u8::try_from(body[0]).is_ok_and(|b| b.is_ascii_alphabetic());
+    if !first_ascii || body[1] != b':' as u16 {
+        return false;
+    }
+    body.len() == 2 || body[2] == b'\\' as u16 || body[2] == b'/' as u16
+}
+
+/// LightFrame folder browsing makes sense for real folders, not entire drive roots like `C:\`.
+pub fn is_lightframe_folder_allowed(path: &WidePath) -> bool {
+    !path.as_slice().is_empty() && !is_drive_root(path)
+}
+
+/// Returns true for known text/source files and extensionless files (e.g. `README`, `Makefile`),
+/// while excluding binaries, images, media, archives, PDFs, etc.
+pub fn is_lightpad_candidate_file(name_or_path: &str) -> bool {
+    let trimmed = name_or_path.trim();
+    if trimmed.is_empty() || trimmed.ends_with(['\\', '/']) {
+        return false;
+    }
+    let file_name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    if file_name.is_empty() || (file_name.len() == 2 && file_name.as_bytes()[1] == b':') {
+        return false;
+    }
+    match file_name.rfind('.') {
+        None => true,
+        Some(0) => {
+            // Dotfiles like `.gitignore`, `.env`, `.bashrc`
+            let ext = &file_name[1..];
+            !ext.is_empty()
+                && (is_lightpad_text_ext(ext)
+                    || (!is_lightframe_image_ext(ext) && !is_known_binary_ext(ext)))
+        }
+        Some(idx) if idx + 1 < file_name.len() => is_lightpad_text_ext(&file_name[idx + 1..]),
+        Some(_) => false,
+    }
+}
+
+pub fn is_lightpad_candidate_path(path: &WidePath) -> bool {
+    if is_drive_root(path) {
+        return false;
+    }
+    let name = path.display_name();
+    is_lightpad_candidate_file(&name)
+}
+
+fn is_known_binary_ext(ext: &str) -> bool {
+    const BINARY_EXTS: &[&str] = &[
+        "exe", "dll", "sys", "msi", "cab", "zip", "7z", "rar", "tar", "gz", "xz", "iso", "img",
+        "vhd", "vhdx", "mp3", "mp4", "mkv", "avi", "mov", "wav", "flac", "pdf", "doc", "docx",
+        "xls", "xlsx", "ppt", "pptx", "bin", "dat", "lnk", "ico", "cur",
+    ];
+    BINARY_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
 pub fn resolve_companion_exe(
     app: CompanionApp,
     mode: EverythingMode,
@@ -432,5 +502,55 @@ mod tests {
             s,
             r#""C:\apps\Lightpad\Lightpad.exe" "C:\Docs\A & B\notes.md" "C:\Temp\café" "C:\\""#
         );
+    }
+
+    #[test]
+    fn filters_drive_roots_and_lightpad_candidates() {
+        // Drive roots vs normal folders
+        let c_root = WidePath::from_str_lossless(r"C:\");
+        let c_bare = WidePath::from_str_lossless("c:");
+        let c_ext = WidePath::from_str_lossless(r"\\?\D:\");
+        let photos = WidePath::from_str_lossless(r"C:\Users\Alex\Pictures");
+        let unc = WidePath::from_str_lossless(r"\\server\share");
+
+        assert!(is_drive_root(&c_root));
+        assert!(is_drive_root(&c_bare));
+        assert!(is_drive_root(&c_ext));
+        assert!(!is_drive_root(&photos));
+        assert!(!is_drive_root(&unc));
+
+        assert!(!is_lightframe_folder_allowed(&c_root));
+        assert!(!is_lightframe_folder_allowed(&c_bare));
+        assert!(is_lightframe_folder_allowed(&photos));
+        assert!(is_lightframe_folder_allowed(&unc));
+
+        // LightPad candidate files: text + extensionless allowed, binaries/media/archives/images rejected
+        assert!(is_lightpad_candidate_file("notes.txt"));
+        assert!(is_lightpad_candidate_file(r"C:\src\main.rs"));
+        assert!(is_lightpad_candidate_file("README"));
+        assert!(is_lightpad_candidate_file(r"C:\proj\Makefile"));
+        assert!(is_lightpad_candidate_file(".gitignore"));
+        assert!(is_lightpad_candidate_file(".bashrc"));
+        assert!(!is_lightpad_candidate_file("app.exe"));
+        assert!(!is_lightpad_candidate_file("module.dll"));
+        assert!(!is_lightpad_candidate_file("archive.zip"));
+        assert!(!is_lightpad_candidate_file("archive.7z"));
+        assert!(!is_lightpad_candidate_file("clip.mp4"));
+        assert!(!is_lightpad_candidate_file("manual.pdf"));
+        assert!(!is_lightpad_candidate_file("disk.iso"));
+        assert!(!is_lightpad_candidate_file("photo.png"));
+        assert!(!is_lightpad_candidate_file(r"C:\"));
+        assert!(!is_lightpad_candidate_file(""));
+
+        assert!(is_lightpad_candidate_path(&WidePath::from_str_lossless(
+            r"C:\proj\Cargo.toml"
+        )));
+        assert!(is_lightpad_candidate_path(&WidePath::from_str_lossless(
+            r"C:\proj\Dockerfile"
+        )));
+        assert!(!is_lightpad_candidate_path(&c_root));
+        assert!(!is_lightpad_candidate_path(&WidePath::from_str_lossless(
+            r"C:\setup.exe"
+        )));
     }
 }

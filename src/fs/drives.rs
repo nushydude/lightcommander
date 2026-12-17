@@ -2,10 +2,11 @@ use crate::model::entry::{EntryRecord, FILE_ATTR_DIRECTORY, RawBatch};
 use crate::model::location::WidePath;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FreeLibrary, HMODULE};
 use windows::Win32::Storage::FileSystem::{
     BusTypeUsb, CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
+    SetVolumeLabelW,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::IO::DeviceIoControl;
@@ -13,12 +14,13 @@ use windows::Win32::System::Ioctl::{
     IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
     STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Profile,
     KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
-use windows::core::{GUID, PCWSTR};
+use windows::core::{BOOL, GUID, PCWSTR, s, w};
 
 pub const DRIVE_REMOVABLE: u32 = 2;
 pub const DRIVE_FIXED: u32 = 3;
@@ -195,7 +197,7 @@ pub fn eject_allowed(info: &DriveInfo) -> bool {
     if matches!(letter, 'A' | 'B' | '?') {
         return false;
     }
-    matches!(info.drive_type, DRIVE_REMOVABLE | DRIVE_FIXED)
+    matches!(info.drive_type, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_CDROM)
 }
 
 pub fn query_known_folder(folder_id: &GUID) -> Option<WidePath> {
@@ -284,8 +286,9 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
         } else {
             (String::new(), false)
         };
-        let ejectable =
-            drive_type == DRIVE_REMOVABLE && should_probe_media(drive_type, letter) && !is_system;
+        let ejectable = !is_system
+            && ((drive_type == DRIVE_REMOVABLE && should_probe_media(drive_type, letter))
+                || (drive_type == DRIVE_CDROM && !matches!(letter, 'A' | 'B')));
         drives.push(DriveInfo {
             root,
             volume_name,
@@ -313,7 +316,8 @@ pub fn probe_drive_details(info: &mut DriveInfo) {
         info.probed_label = true;
         info.probed_space = true;
         info.probed_bus = true;
-        info.ejectable = false;
+        info.ejectable =
+            !info.is_system && info.drive_type == DRIVE_CDROM && !matches!(letter, 'A' | 'B');
         return;
     }
     if !info.probed_label {
@@ -498,12 +502,101 @@ pub(crate) fn volume_is_usb(root: &WidePath) -> bool {
     desc.BusType == BusTypeUsb
 }
 
+/// Validate a volume label before passing it to `SetVolumeLabelW`.
+/// An empty label is valid and clears the volume's custom label back to the OS default.
+pub fn validate_volume_label(new_label: &str) -> Result<String, &'static str> {
+    let trimmed = new_label.trim();
+    if trimmed.encode_utf16().count() > 32 {
+        return Err("Volume label cannot exceed 32 characters.");
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Err("Volume label contains invalid characters.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Rename a drive's volume label via `SetVolumeLabelW`.
+pub fn set_drive_volume_label(root: &WidePath, new_label: &str) -> Result<(), String> {
+    let Some(letter) = drive_letter(root) else {
+        return Err("That item is not a drive.".to_string());
+    };
+    let clean = validate_volume_label(new_label).map_err(str::to_string)?;
+    let root_z: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+    let label_z: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
+    let label_ptr = if clean.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(label_z.as_ptr())
+    };
+    let res = unsafe { SetVolumeLabelW(PCWSTR(root_z.as_ptr()), label_ptr) };
+    res.map_err(|e| {
+        if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+            format!("Administrator permission is required to rename drive {letter}:.")
+        } else {
+            format!("Could not rename drive {letter}:: {}", e.message())
+        }
+    })
+}
+
+struct ModuleGuard(HMODULE);
+impl Drop for ModuleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
+/// Disconnect a mapped network drive (`DRIVE_REMOTE`) via `WNetCancelConnection2W`.
+pub fn disconnect_network_drive(root: &WidePath) -> Result<(), String> {
+    const CONNECT_UPDATE_PROFILE: u32 = 0x0000_0001;
+    const ERROR_OPEN_FILES: u32 = 2401;
+    const ERROR_DEVICE_IN_USE: u32 = 2404;
+
+    let Some(letter) = drive_letter(root) else {
+        return Err("That item is not a drive.".to_string());
+    };
+    let root_z: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+    let dtype = unsafe { GetDriveTypeW(PCWSTR(root_z.as_ptr())) };
+    if dtype != DRIVE_REMOTE {
+        return Err("Only mapped network drives can be disconnected.".to_string());
+    }
+
+    type WNetCancelConnection2WFn =
+        unsafe extern "system" fn(lpname: PCWSTR, dwflags: u32, fforce: BOOL) -> u32;
+
+    let hmod = unsafe { LoadLibraryW(w!("mpr.dll")) }
+        .map_err(|e| format!("Could not load mpr.dll: {}", e.message()))?;
+    let _guard = ModuleGuard(hmod);
+    let proc = unsafe { GetProcAddress(hmod, s!("WNetCancelConnection2W")) }
+        .ok_or_else(|| "WNetCancelConnection2W is unavailable on this system.".to_string())?;
+    let cancel_fn: WNetCancelConnection2WFn = unsafe { std::mem::transmute(proc) };
+
+    let local_name: Vec<u16> = format!("{letter}:\0").encode_utf16().collect();
+    let rc = unsafe { cancel_fn(PCWSTR(local_name.as_ptr()), CONNECT_UPDATE_PROFILE, BOOL(0)) };
+    match rc {
+        0 => Ok(()),
+        ERROR_OPEN_FILES | ERROR_DEVICE_IN_USE => {
+            Err("The network drive is in use. Close files on it and try again.".to_string())
+        }
+        _ => Err(format!(
+            "Windows could not disconnect network drive {letter}: (error {rc})."
+        )),
+    }
+}
+
 /// Convert logical drives into a RawBatch for the `This PC` virtual listing.
 /// The name arena keeps `C:\` so navigation stays a path, not a display label.
 pub fn drives_to_raw_batch(drives: &[DriveInfo]) -> RawBatch {
     let mut batch = RawBatch {
         name_arena: Vec::new(),
         entries: Vec::with_capacity(drives.len()),
+        created_ft: Vec::new(),
+        accessed_ft: Vec::new(),
         recycle_meta: None,
     };
     for d in drives {
@@ -794,5 +887,34 @@ mod tests {
         assert_eq!(after_fresh[0].free_bytes, Some(420));
         assert_eq!(after_fresh[0].total_bytes, Some(1000));
         assert_eq!(after_fresh[0].probed_space_at, Some(fresh_at));
+    }
+
+    #[test]
+    fn optical_drive_is_ejectable_and_label_disconnect_guards_work() {
+        let mut cd = drive('D', DRIVE_CDROM, "", None, None, false, false, false);
+        probe_drive_details(&mut cd);
+        assert!(cd.probed_label);
+        assert!(cd.probed_space);
+        assert!(cd.probed_bus);
+        assert!(cd.ejectable);
+        assert!(eject_allowed(&cd));
+
+        assert_eq!(
+            validate_volume_label("  Media Drive  ").unwrap(),
+            "Media Drive"
+        );
+        assert_eq!(validate_volume_label("").unwrap(), "");
+        assert!(validate_volume_label("Bad:Name").is_err());
+        assert!(validate_volume_label("Bad\\Slash").is_err());
+        assert!(validate_volume_label(&"A".repeat(33)).is_err());
+
+        let not_a_drive = WidePath::from_str_lossless(r"\\server\share");
+        assert!(set_drive_volume_label(&not_a_drive, "Label").is_err());
+        assert!(disconnect_network_drive(&not_a_drive).is_err());
+        if let Some(sys) = system_drive_letter() {
+            let sys_root = WidePath::from_str_lossless(&format!("{sys}:\\"));
+            let err = disconnect_network_drive(&sys_root).unwrap_err();
+            assert!(err.contains("network drives"));
+        }
     }
 }

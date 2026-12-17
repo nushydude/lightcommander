@@ -777,6 +777,36 @@ impl ThisPcView {
             inner.repaint();
         }
     }
+
+    /// Resolve the drive root under client coordinates `(x, y)` (for drag-and-drop onto drive tiles).
+    pub fn drive_root_at_client_pt(&self, x: i32, y: i32) -> Option<WidePath> {
+        let inner = self.inner.borrow();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let layout = compute_grid_layout(
+            (rc.right - rc.left).max(1),
+            inner.items.len(),
+            inner.collapsed,
+            inner.dpi,
+        );
+        match hit_test_grid(
+            &layout,
+            &inner.items,
+            inner.collapsed,
+            inner.scroll_y,
+            x,
+            y,
+            inner.dpi,
+            None,
+        ) {
+            ThisPcHit::Tile(idx) | ThisPcHit::TileEject(idx) => {
+                inner.items.get(idx).map(|it| it.root.clone())
+            }
+            _ => None,
+        }
+    }
 }
 
 fn register_this_pc_class(hinst: HINSTANCE) {

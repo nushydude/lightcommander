@@ -1,13 +1,19 @@
 use crate::fs::drives::{DRIVE_FIXED, is_likely_local_fixed};
 use crate::model::location::WidePath;
 use std::os::windows::process::CommandExt;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, WIN32_ERROR};
+use std::sync::Once;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, FreeLibrary, HANDLE, HINSTANCE, HMODULE,
+    HWND, LPARAM, LRESULT, POINT, S_OK, WIN32_ERROR, WPARAM,
+};
 #[cfg(test)]
 use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError};
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_NONE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetFileAttributesW,
+    GetFileInformationByHandle, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
     INVALID_FILE_ATTRIBUTES, MoveFileExW, OPEN_EXISTING,
 };
 #[cfg(test)]
@@ -15,13 +21,29 @@ use windows::Win32::Storage::FileSystem::{
     DeleteFileW, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW,
     FindNextFileW, RemoveDirectoryW, SetFileAttributesW, WIN32_FIND_DATAW,
 };
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize, IDataObject, IPersistFile, STGM_READ,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE,
-    RRF_RT_REG_DWORD, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    RRF_RT_REG_DWORD, RegCloseKey, RegGetValueW, RegOpenKeyExW,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    BHID_DataObject, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2,
+    IContextMenu3, ILFree, IShellFolder, IShellLinkW, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE,
+    SHBindToParent, SHCreateShellItemArrayFromIDLists, SHELLEXECUTEINFOW, SHGetPathFromIDListW,
+    SHMultiFileProperties, SHParseDisplayName, ShellExecuteExW, ShellExecuteW, ShellLink,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA,
+    GetWindowLongPtrW, RegisterClassExW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP,
+    WM_MEASUREITEM, WM_MENUCHAR, WNDCLASSEXW, WS_POPUP,
+};
+use windows::core::{HRESULT, Interface, PCSTR, PCWSTR, s};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileIdentity {
@@ -220,9 +242,10 @@ pub fn check_recycle_safety(paths: &[WidePath]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("No items selected.".to_string());
     }
-    if is_recycle_policy_disabled() {
+    if is_global_recycle_policy_disabled() {
         return Err("Recycle Bin is disabled by Windows policy.".to_string());
     }
+    let mut checked_volumes: Vec<String> = Vec::new();
     for p in paths {
         if !is_likely_local_fixed(p) {
             return Err("Safe recycling is restricted to local fixed drives.".to_string());
@@ -233,6 +256,16 @@ pub fn check_recycle_safety(paths: &[WidePath]) -> Result<(), String> {
             if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_FIXED {
                 return Err("Safe recycling is not available on this drive type.".to_string());
             }
+        }
+        if let Some(vol_guid) = volume_guid_for_path(p)
+            && !checked_volumes
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(&vol_guid))
+        {
+            if is_volume_nuke_on_delete(&vol_guid) {
+                return Err("Recycle Bin is disabled on this drive.".to_string());
+            }
+            checked_volumes.push(vol_guid);
         }
     }
     Ok(())
@@ -341,8 +374,8 @@ fn delete_dir_children_no_follow(dir: &WidePath) -> Result<(), String> {
     result
 }
 
-fn is_recycle_policy_disabled() -> bool {
-    // 1. Explorer policy NoRecycleFiles
+fn is_global_recycle_policy_disabled() -> bool {
+    // Explorer policy NoRecycleFiles (HKCU / HKLM)
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         if read_reg_dword(
             root,
@@ -354,62 +387,784 @@ fn is_recycle_policy_disabled() -> bool {
             return true;
         }
     }
-    // 2. BitBucket NukeOnDelete on any configured volume? Check if ANY volume has NukeOnDelete == 1
-    // Wait: better to check HKCU BitBucket\Volume\* if NukeOnDelete == 1 when matching volume,
-    // or check conservative global policy: if global BitBucket\NukeOnDelete == 1.
-    let bitbucket_key: Vec<u16> =
-        r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume"
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(bitbucket_key.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut hkey,
-        )
-        .is_ok()
-        {
-            let mut idx = 0u32;
-            let mut name_buf = [0u16; 128];
-            let mut nuke_all = false;
-            loop {
-                let mut len = name_buf.len() as u32;
-                let res = RegEnumKeyExW(
-                    hkey,
-                    idx,
-                    Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
-                    &mut len,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
-                if res.is_err() {
-                    break;
-                }
-                let sub = String::from_utf16_lossy(&name_buf[..len as usize]);
-                let full_sub = format!(
-                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{sub}"
-                );
-                if read_reg_dword(HKEY_CURRENT_USER, &full_sub, "NukeOnDelete")
-                    .is_some_and(|v| v != 0)
-                {
-                    nuke_all = true;
-                    break;
-                }
-                idx += 1;
-            }
-            let _ = RegCloseKey(hkey);
-            if nuke_all {
-                return true;
+    false
+}
+
+/// Extract `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` from a Win32 volume GUID path (`\\?\Volume{...}\`).
+fn extract_volume_guid_from_name(vol_name: &str) -> Option<String> {
+    let start = vol_name.find('{')?;
+    let end = vol_name[start..].find('}')? + start;
+    if end <= start + 1 {
+        return None;
+    }
+    Some(vol_name[start..=end].to_string())
+}
+
+/// Resolve the volume GUID (`{...}`) for a path's mount point via `GetVolumePathNameW` +
+/// `GetVolumeNameForVolumeMountPointW` so `BitBucket\Volume\{GUID}\NukeOnDelete` is checked
+/// ONLY for the path's own volume.
+fn volume_guid_for_path(path: &WidePath) -> Option<String> {
+    let ext = path.to_extended_wide_z();
+    let mut mount_buf = vec![0u16; ext.len().max(260) + 16];
+    let got_mount = unsafe { GetVolumePathNameW(PCWSTR(ext.as_ptr()), &mut mount_buf) }.is_ok();
+    let mount_w: Vec<u16> = if got_mount {
+        mount_buf
+    } else {
+        // Fallback to drive root `X:\` if path itself doesn't exist or mount lookup failed
+        let clean = strip_extended_prefix_string(path);
+        let bytes = clean.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            vec![bytes[0] as u16, b':' as u16, b'\\' as u16, 0]
+        } else {
+            return None;
+        }
+    };
+    let mut vol_buf = [0u16; 128];
+    if unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(mount_w.as_ptr()), &mut vol_buf) }.is_err()
+    {
+        return None;
+    }
+    let len = vol_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_buf.len());
+    let vol_str = String::from_utf16_lossy(&vol_buf[..len]);
+    extract_volume_guid_from_name(&vol_str)
+}
+
+fn is_volume_nuke_on_delete(vol_guid: &str) -> bool {
+    let full_sub =
+        format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{vol_guid}");
+    read_reg_dword(HKEY_CURRENT_USER, &full_sub, "NukeOnDelete").is_some_and(|v| v != 0)
+}
+
+/// Format a Win32 error code (e.g. `5`, `32`) or HRESULT (e.g. `0x80070005`) into a human-readable
+/// system message using Windows `FormatMessageW` (via `windows_core::HRESULT::message`), stripping
+/// trailing line breaks and falling back cleanly if unavailable.
+pub fn format_win32_error(code: u32) -> String {
+    if code == 0 {
+        return "The operation completed successfully.".to_string();
+    }
+    let hr = if (code & 0x8000_0000) != 0 {
+        HRESULT(code as i32)
+    } else {
+        HRESULT::from_win32(code)
+    };
+    let msg = hr.message();
+    let trimmed = msg.trim_end_matches(['\r', '\n', ' ']);
+    if trimmed.is_empty() {
+        format!("Windows error {code} (0x{code:08X})")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Dynamically query Windows Restart Manager (`rstrtmgr.dll`) to identify processes locking `path`.
+/// Never blocks the UI thread if called from a worker/error path; returns an empty Vec on any error.
+pub fn find_locking_processes(path: &WidePath) -> Vec<String> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RmUniqueProcess {
+        dw_process_id: u32,
+        process_start_time: windows::Win32::Foundation::FILETIME,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RmProcessInfo {
+        process: RmUniqueProcess,
+        str_app_name: [u16; 256],          // CCH_RM_MAX_APP_NAME + 1
+        str_service_short_name: [u16; 64], // CCH_RM_MAX_SVC_NAME + 1
+        application_type: u32,
+        app_status: u32,
+        ts_session_id: u32,
+        b_restartable: i32,
+    }
+
+    impl Default for RmProcessInfo {
+        fn default() -> Self {
+            Self {
+                process: RmUniqueProcess::default(),
+                str_app_name: [0u16; 256],
+                str_service_short_name: [0u16; 64],
+                application_type: 0,
+                app_status: 0,
+                ts_session_id: 0,
+                b_restartable: 0,
             }
         }
     }
-    false
+
+    type FnRmStartSession = unsafe extern "system" fn(*mut u32, u32, *mut u16) -> u32;
+    type FnRmRegisterResources = unsafe extern "system" fn(
+        u32,
+        u32,
+        *const *const u16,
+        u32,
+        *const RmUniqueProcess,
+        u32,
+        *const *const u16,
+    ) -> u32;
+    type FnRmGetList =
+        unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut RmProcessInfo, *mut u32) -> u32;
+    type FnRmEndSession = unsafe extern "system" fn(u32) -> u32;
+
+    struct LibGuard(HMODULE);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    let dll_w: Vec<u16> = "rstrtmgr.dll\0".encode_utf16().collect();
+    let Ok(hmod) = (unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }) else {
+        return Vec::new();
+    };
+    let _lib_guard = LibGuard(hmod);
+
+    let Some(p_start) = (unsafe { GetProcAddress(hmod, s!("RmStartSession")) }) else {
+        return Vec::new();
+    };
+    let Some(p_reg) = (unsafe { GetProcAddress(hmod, s!("RmRegisterResources")) }) else {
+        return Vec::new();
+    };
+    let Some(p_list) = (unsafe { GetProcAddress(hmod, s!("RmGetList")) }) else {
+        return Vec::new();
+    };
+    let Some(p_end) = (unsafe { GetProcAddress(hmod, s!("RmEndSession")) }) else {
+        return Vec::new();
+    };
+
+    let rm_start: FnRmStartSession = unsafe { std::mem::transmute(p_start) };
+    let rm_reg: FnRmRegisterResources = unsafe { std::mem::transmute(p_reg) };
+    let rm_list: FnRmGetList = unsafe { std::mem::transmute(p_list) };
+    let rm_end: FnRmEndSession = unsafe { std::mem::transmute(p_end) };
+
+    let mut session_handle: u32 = 0;
+    let mut session_key = [0u16; 33]; // CCH_RM_SESSION_KEY + 1
+    if unsafe { rm_start(&mut session_handle, 0, session_key.as_mut_ptr()) } != 0 {
+        return Vec::new();
+    }
+
+    struct SessionGuard {
+        handle: u32,
+        end_fn: FnRmEndSession,
+    }
+    impl Drop for SessionGuard {
+        fn drop(&mut self) {
+            unsafe {
+                (self.end_fn)(self.handle);
+            }
+        }
+    }
+    let _sess = SessionGuard {
+        handle: session_handle,
+        end_fn: rm_end,
+    };
+
+    let clean = strip_extended_prefix_string(path);
+    let path_w: Vec<u16> = if clean.len() < 260 {
+        clean.encode_utf16().chain(Some(0)).collect()
+    } else {
+        path.to_extended_wide_z()
+    };
+    let res_ptr = path_w.as_ptr();
+    if unsafe {
+        rm_reg(
+            session_handle,
+            1,
+            &res_ptr,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Vec::new();
+    }
+
+    const ERROR_MORE_DATA_CODE: u32 = 234;
+    let mut needed: u32 = 0;
+    let mut count: u32 = 0;
+    let mut reason: u32 = 0;
+    let first = unsafe {
+        rm_list(
+            session_handle,
+            &mut needed,
+            &mut count,
+            std::ptr::null_mut(),
+            &mut reason,
+        )
+    };
+    if first != ERROR_MORE_DATA_CODE || needed == 0 {
+        return Vec::new();
+    }
+
+    let cap = (needed as usize).min(64);
+    let mut infos = vec![RmProcessInfo::default(); cap];
+    count = cap as u32;
+    let second = unsafe {
+        rm_list(
+            session_handle,
+            &mut needed,
+            &mut count,
+            infos.as_mut_ptr(),
+            &mut reason,
+        )
+    };
+    if second != 0 && second != ERROR_MORE_DATA_CODE {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for info in infos.iter().take((count as usize).min(cap)) {
+        let len = info
+            .str_app_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.str_app_name.len());
+        let name = String::from_utf16_lossy(&info.str_app_name[..len])
+            .trim()
+            .to_string();
+        let label = if name.is_empty() {
+            format!("Process (PID {})", info.process.dw_process_id)
+        } else {
+            name
+        };
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&label))
+        {
+            out.push(label);
+        }
+    }
+    out
+}
+
+struct ComStaGuard(bool);
+
+impl ComStaGuard {
+    fn enter() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr == S_OK || hr.0 == 1)
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Open the native Windows Shell Properties dialog for a single file or folder.
+pub fn open_shell_properties(owner: HWND, path: &WidePath) -> Result<(), String> {
+    let clean = strip_extended_prefix_string(path);
+    let verb: Vec<u16> = "properties\0".encode_utf16().collect();
+    let file: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd: owner,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| {
+        format!(
+            "Failed to open Properties for '{}': {}",
+            path.display_name(),
+            e.message()
+        )
+    })
+}
+
+/// Open the native Windows Shell multi-item Properties dialog for multiple selected paths.
+pub fn open_multi_shell_properties(owner: HWND, paths: &[WidePath]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("No items selected.".to_string());
+    }
+    if paths.len() == 1 {
+        return open_shell_properties(owner, &paths[0]);
+    }
+    let _com = ComStaGuard::enter();
+    let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if let Some(pidl) = parse_path_to_pidl(p) {
+            pidls.push(pidl);
+        }
+    }
+    if pidls.is_empty() {
+        return Err("Could not resolve selected items for Properties.".to_string());
+    }
+    let const_pidls: Vec<*const ITEMIDLIST> = pidls.iter().map(|&p| p as *const _).collect();
+    unsafe {
+        let arr = SHCreateShellItemArrayFromIDLists(&const_pidls)
+            .map_err(|e| format!("SHCreateShellItemArrayFromIDLists: {}", e.message()));
+        for p in pidls {
+            ILFree(Some(p));
+        }
+        let arr = arr?;
+        let data_obj: IDataObject = arr
+            .BindToHandler(None, &BHID_DataObject)
+            .map_err(|e| format!("BindToHandler(BHID_DataObject): {}", e.message()))?;
+        SHMultiFileProperties(&data_obj, 0)
+            .map_err(|e| format!("SHMultiFileProperties: {}", e.message()))
+    }
+}
+
+/// Launch a file or executable elevated via Windows Shell `runas` verb (UAC prompt).
+pub fn run_as_administrator(owner: HWND, path: &WidePath) -> Result<(), String> {
+    let clean = strip_extended_prefix_string(path);
+    let parent = path.parent().map(|p| strip_extended_prefix_string(&p));
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
+    let dir_w: Option<Vec<u16>> = parent.map(|d| d.encode_utf16().chain(Some(0)).collect());
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: 0,
+        hwnd: owner,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpDirectory: dir_w
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| {
+        format!(
+            "Failed to run '{}' as administrator: {}",
+            path.display_name(),
+            e.message()
+        )
+    })
+}
+
+/// Atomically create a new empty text file (`New Text Document.txt`, `New Text Document (2).txt`, …)
+/// inside `dir` using `CREATE_NEW` and extended-length Win32 paths.
+pub fn create_new_text_file(dir: &WidePath) -> Result<WidePath, String> {
+    let base = "New Text Document";
+    let ext_s = ".txt";
+    for n in 1..10_000u32 {
+        let name = if n == 1 {
+            format!("{base}{ext_s}")
+        } else {
+            format!("{base} ({n}){ext_s}")
+        };
+        let name_u16: Vec<u16> = name.encode_utf16().collect();
+        let full = dir.join_child(&name_u16);
+        let full_ext = full.to_extended_wide_z();
+        match unsafe {
+            CreateFileW(
+                PCWSTR(full_ext.as_ptr()),
+                FILE_GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        } {
+            Ok(h) => {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                return Ok(full);
+            }
+            Err(e) => {
+                let we = WIN32_ERROR((e.code().0 as u32) & 0xFFFF);
+                if we == ERROR_FILE_EXISTS || we == ERROR_ALREADY_EXISTS {
+                    continue;
+                }
+                return Err(format!(
+                    "Could not create text document: {}",
+                    format_win32_error(e.code().0 as u32)
+                ));
+            }
+        }
+    }
+    Err("Could not find a unique name for the new text document.".to_string())
+}
+
+fn suggest_unique_shortcut_path(target: &WidePath, dest_dir: &WidePath) -> WidePath {
+    let raw_name = target.display_name();
+    let stem = if target.is_drive_root() {
+        raw_name.trim_end_matches(':').to_string()
+    } else if let Some(dot) = raw_name.rfind('.')
+        && dot > 0
+        && dot + 1 < raw_name.len()
+    {
+        raw_name[..dot].to_string()
+    } else {
+        raw_name
+    };
+    let clean_stem = if stem.is_empty() {
+        "Shortcut".to_string()
+    } else {
+        stem
+    };
+    let first = format!("{clean_stem} - Shortcut.lnk");
+    let first_u16: Vec<u16> = first.encode_utf16().collect();
+    let first_path = dest_dir.join_child(&first_u16);
+    if !path_exists_no_follow(&first_path) {
+        return first_path;
+    }
+    for n in 2..10_000u32 {
+        let cand = format!("{clean_stem} - Shortcut ({n}).lnk");
+        let cand_u16: Vec<u16> = cand.encode_utf16().collect();
+        let cand_path = dest_dir.join_child(&cand_u16);
+        if !path_exists_no_follow(&cand_path) {
+            return cand_path;
+        }
+    }
+    first_path
+}
+
+/// Create a Windows `.lnk` shortcut to `target` inside `dest_dir` via `IShellLinkW` + `IPersistFile`.
+pub fn create_shortcut_lnk(target: &WidePath, dest_dir: &WidePath) -> Result<WidePath, String> {
+    let _com = ComStaGuard::enter();
+    let lnk_path = suggest_unique_shortcut_path(target, dest_dir);
+    let target_clean = strip_extended_prefix_string(target);
+    let target_w: Vec<u16> = target_clean.encode_utf16().chain(Some(0)).collect();
+
+    let target_ext = target.to_extended_wide_z();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(target_ext.as_ptr())) };
+    let is_dir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let work_dir = if is_dir {
+        Some(target_clean)
+    } else {
+        target.parent().map(|p| strip_extended_prefix_string(&p))
+    };
+
+    let lnk_save = strip_extended_prefix_string(&lnk_path);
+    let lnk_w: Vec<u16> = if lnk_save.len() < 260 {
+        lnk_save.encode_utf16().chain(Some(0)).collect()
+    } else {
+        lnk_path.to_extended_wide_z()
+    };
+
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("Failed to create ShellLink: {}", e.message()))?;
+        link.SetPath(PCWSTR(target_w.as_ptr()))
+            .map_err(|e| format!("IShellLinkW::SetPath: {}", e.message()))?;
+        if let Some(wd) = work_dir {
+            let wd_w: Vec<u16> = wd.encode_utf16().chain(Some(0)).collect();
+            let _ = link.SetWorkingDirectory(PCWSTR(wd_w.as_ptr()));
+        }
+        let persist: IPersistFile = link
+            .cast()
+            .map_err(|e| format!("QueryInterface(IPersistFile): {}", e.message()))?;
+        persist
+            .Save(PCWSTR(lnk_w.as_ptr()), true)
+            .map_err(|e| format!("IPersistFile::Save: {}", e.message()))?;
+    }
+    Ok(lnk_path)
+}
+
+/// Resolve a Windows `.lnk` shortcut whose target is an existing directory.
+/// Returns `None` for non-`.lnk` files, broken targets, or shortcuts to regular files/URLs.
+pub fn resolve_shortcut_target_dir(lnk_path: &WidePath) -> Option<WidePath> {
+    if crate::shell::companions::file_ext_lower(lnk_path) != "lnk" {
+        return None;
+    }
+    let _com = ComStaGuard::enter();
+    let lnk_clean = strip_extended_prefix_string(lnk_path);
+    let load_w: Vec<u16> = if lnk_clean.len() < 260 {
+        lnk_clean.encode_utf16().chain(Some(0)).collect()
+    } else {
+        lnk_path.to_extended_wide_z()
+    };
+
+    let link: IShellLinkW =
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let persist: IPersistFile = link.cast().ok()?;
+    if unsafe { persist.Load(PCWSTR(load_w.as_ptr()), STGM_READ) }.is_err() {
+        return None;
+    }
+
+    let mut resolved = String::new();
+    let mut path_buf = [0u16; 1024];
+    if unsafe { link.GetPath(&mut path_buf, std::ptr::null_mut(), 0) }.is_ok() {
+        let len = path_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(path_buf.len());
+        if len > 0 {
+            resolved = String::from_utf16_lossy(&path_buf[..len]);
+        }
+    }
+
+    if resolved.is_empty()
+        && let Ok(pidl) = unsafe { link.GetIDList() }
+        && !pidl.is_null()
+    {
+        let mut id_buf = [0u16; 260];
+        let ok = unsafe { SHGetPathFromIDListW(pidl, &mut id_buf) }.as_bool();
+        unsafe {
+            ILFree(Some(pidl));
+        }
+        if ok {
+            let len = id_buf.iter().position(|&c| c == 0).unwrap_or(id_buf.len());
+            if len > 0 {
+                resolved = String::from_utf16_lossy(&id_buf[..len]);
+            }
+        }
+    }
+
+    let trimmed = resolved.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut clean_target = trimmed.to_string();
+    while clean_target.len() > 3 && clean_target.ends_with('\\') {
+        clean_target.pop();
+    }
+    let candidate = WidePath::from_str_lossless(&clean_target);
+    let ext_z = candidate.to_extended_wide_z();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(ext_z.as_ptr())) };
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn parse_path_to_pidl(path: &WidePath) -> Option<*mut ITEMIDLIST> {
+    let clean = strip_extended_prefix_string(path);
+    let clean_w: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    if unsafe { SHParseDisplayName(PCWSTR(clean_w.as_ptr()), None, &mut pidl, 0, None) }.is_ok()
+        && !pidl.is_null()
+    {
+        return Some(pidl);
+    }
+    let ext = path.to_extended_wide_z();
+    if unsafe { SHParseDisplayName(PCWSTR(ext.as_ptr()), None, &mut pidl, 0, None) }.is_ok()
+        && !pidl.is_null()
+    {
+        return Some(pidl);
+    }
+    None
+}
+
+struct ShellMenuHost {
+    cm2: Option<IContextMenu2>,
+    cm3: Option<IContextMenu3>,
+}
+
+unsafe extern "system" fn shell_menu_helper_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ShellMenuHost;
+    if !ptr.is_null() {
+        let host = unsafe { &*ptr };
+        if let Some(ref cm3) = host.cm3
+            && matches!(
+                msg,
+                WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+            )
+        {
+            let mut lres = LRESULT(0);
+            if unsafe { cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut lres)) }.is_ok() {
+                return lres;
+            }
+        }
+        if let Some(ref cm2) = host.cm2
+            && matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM)
+            && unsafe { cm2.HandleMenuMsg(msg, wparam, lparam) }.is_ok()
+        {
+            return LRESULT(0);
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Show the native Windows Shell `IContextMenu` on demand (e.g. "More options…" / `Shift+Right-Click`)
+/// for one or more selected filesystem items.
+pub fn open_shell_context_menu(
+    owner: HWND,
+    paths: &[WidePath],
+    screen_x: i32,
+    screen_y: i32,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("No items selected.".to_string());
+    }
+    let _com = ComStaGuard::enter();
+
+    let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if let Some(pidl) = parse_path_to_pidl(p) {
+            full_pidls.push(pidl);
+        }
+    }
+    if full_pidls.is_empty() {
+        return Err("Could not resolve items for Shell context menu.".to_string());
+    }
+
+    struct PidlListGuard(Vec<*mut ITEMIDLIST>);
+    impl Drop for PidlListGuard {
+        fn drop(&mut self) {
+            for p in self.0.drain(..) {
+                unsafe {
+                    ILFree(Some(p));
+                }
+            }
+        }
+    }
+    let pidl_guard = PidlListGuard(full_pidls);
+
+    // Bind parent folder from the first item and collect relative child PIDLs.
+    // All items in a folder selection share the same parent; if mixed (e.g. search results),
+    // fall back cleanly to the first item so IContextMenu stays valid.
+    let mut first_child: *mut ITEMIDLIST = std::ptr::null_mut();
+    let parent_folder: IShellFolder =
+        unsafe { SHBindToParent(pidl_guard.0[0] as *const _, Some(&mut first_child)) }
+            .map_err(|e| format!("SHBindToParent: {}", e.message()))?;
+
+    let mut rel_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(pidl_guard.0.len());
+    if !first_child.is_null() {
+        rel_pidls.push(first_child as *const _);
+    }
+    let first_parent = paths[0].parent();
+    for (idx, &full_p) in pidl_guard.0.iter().enumerate().skip(1) {
+        if paths[idx].parent() == first_parent {
+            let mut child_ptr: *mut ITEMIDLIST = std::ptr::null_mut();
+            if unsafe { SHBindToParent::<IShellFolder>(full_p as *const _, Some(&mut child_ptr)) }
+                .is_ok()
+                && !child_ptr.is_null()
+            {
+                rel_pidls.push(child_ptr as *const _);
+            }
+        }
+    }
+    if rel_pidls.is_empty() {
+        return Err("Could not obtain child item IDs for Shell menu.".to_string());
+    }
+
+    let ctx: IContextMenu = unsafe { parent_folder.GetUIObjectOf(owner, &rel_pidls, None) }
+        .map_err(|e| format!("GetUIObjectOf(IContextMenu): {}", e.message()))?;
+
+    let hmenu =
+        unsafe { CreatePopupMenu() }.map_err(|e| format!("CreatePopupMenu: {}", e.message()))?;
+    struct MenuGuard(windows::Win32::UI::WindowsAndMessaging::HMENU);
+    impl Drop for MenuGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyMenu(self.0);
+            }
+        }
+    }
+    let _menu_guard = MenuGuard(hmenu);
+
+    let q_hr = unsafe { ctx.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE) };
+    if q_hr.is_err() {
+        return Err(format!("QueryContextMenu: {}", q_hr.message()));
+    }
+
+    let host = ShellMenuHost {
+        cm2: ctx.cast::<IContextMenu2>().ok(),
+        cm3: ctx.cast::<IContextMenu3>().ok(),
+    };
+
+    let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
+    let cls_w: Vec<u16> = "LightCommanderShellMenuHost\0".encode_utf16().collect();
+    static REG: Once = Once::new();
+    REG.call_once(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(shell_menu_helper_proc),
+            hInstance: hinst,
+            lpszClassName: PCWSTR(cls_w.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassExW(&wc);
+        }
+    });
+
+    let helper_hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls_w.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            Some(owner),
+            None,
+            Some(hinst),
+            None,
+        )
+    }
+    .unwrap_or(owner);
+
+    let owns_helper = helper_hwnd != owner && !helper_hwnd.0.is_null();
+    if owns_helper {
+        unsafe {
+            SetWindowLongPtrW(helper_hwnd, GWLP_USERDATA, &host as *const _ as isize);
+        }
+    }
+
+    unsafe {
+        let _ = SetForegroundWindow(owner);
+    }
+    let selected = unsafe {
+        TrackPopupMenuEx(
+            hmenu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+            screen_x,
+            screen_y,
+            helper_hwnd,
+            None,
+        )
+    };
+
+    if owns_helper {
+        unsafe {
+            SetWindowLongPtrW(helper_hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(helper_hwnd);
+        }
+    }
+
+    let cmd_id = selected.0 as u32;
+    if cmd_id >= 1 {
+        let offset = (cmd_id - 1) as usize;
+        let ici = CMINVOKECOMMANDINFOEX {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: SEE_MASK_UNICODE,
+            hwnd: owner,
+            lpVerb: PCSTR(offset as *const u8),
+            lpVerbW: PCWSTR(offset as *const u16),
+            nShow: SW_SHOWNORMAL.0,
+            ptInvoke: POINT {
+                x: screen_x,
+                y: screen_y,
+            },
+            ..Default::default()
+        };
+        unsafe { ctx.InvokeCommand(&ici as *const _ as *const _) }
+            .map_err(|e| format!("InvokeCommand: {}", e.message()))?;
+    }
+
+    Ok(())
 }
 
 fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
@@ -791,6 +1546,97 @@ mod tests {
             ),
             r"..\..\other\x.txt"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn volume_guid_extraction_and_win32_error_formatting() {
+        assert_eq!(
+            extract_volume_guid_from_name(r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\"),
+            Some("{12345678-1234-1234-1234-123456789abc}".to_string())
+        );
+        assert_eq!(extract_volume_guid_from_name(r"C:\"), None);
+
+        let sys_root = WidePath::from_str_lossless(r"C:\");
+        let guid = volume_guid_for_path(&sys_root);
+        assert!(
+            guid.as_deref()
+                .is_some_and(|g| g.starts_with('{') && g.ends_with('}')),
+            "expected volume GUID for C:\\, got {guid:?}"
+        );
+
+        let err5 = format_win32_error(5);
+        assert!(!err5.is_empty() && !err5.ends_with('\n'));
+        let err32 = format_win32_error(32);
+        assert!(!err32.is_empty() && !err32.ends_with('\n'));
+        let hr5 = format_win32_error(0x8007_0005);
+        assert!(!hr5.is_empty() && !hr5.ends_with('\n'));
+    }
+
+    #[test]
+    fn create_new_text_file_shortcut_and_locking_processes() {
+        let base = std::env::temp_dir().join(format!("lc-fops-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base_wp = WidePath::from_os_str(base.as_os_str());
+
+        // New text file increments cleanly
+        let f1 = create_new_text_file(&base_wp).unwrap();
+        assert_eq!(f1.display_name(), "New Text Document.txt");
+        assert!(path_exists_no_follow(&f1));
+        let f2 = create_new_text_file(&base_wp).unwrap();
+        assert_eq!(f2.display_name(), "New Text Document (2).txt");
+        assert!(path_exists_no_follow(&f2));
+
+        // Shortcut creation (.lnk) + unique suffix
+        let lnk1 = create_shortcut_lnk(&f1, &base_wp).unwrap();
+        assert_eq!(lnk1.display_name(), "New Text Document - Shortcut.lnk");
+        assert!(path_exists_no_follow(&lnk1));
+        let lnk2 = create_shortcut_lnk(&f1, &base_wp).unwrap();
+        assert_eq!(lnk2.display_name(), "New Text Document - Shortcut (2).lnk");
+        assert!(path_exists_no_follow(&lnk2));
+
+        // Restart Manager query succeeds cleanly on locked file (best-effort; must not panic)
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(f1.to_os_string())
+            .unwrap();
+        let _lockers = find_locking_processes(&f1);
+        drop(_lock);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_shortcut_target_dir_resolves_folders_and_ignores_files() {
+        let base = std::env::temp_dir().join(format!(
+            "lc-fops-lnk-resolve-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub_dir = base.join("TargetFolder");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let file_path = base.join("note.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let base_wp = WidePath::from_os_str(base.as_os_str());
+        let dir_wp = WidePath::from_os_str(sub_dir.as_os_str());
+        let file_wp = WidePath::from_os_str(file_path.as_os_str());
+
+        let dir_lnk = create_shortcut_lnk(&dir_wp, &base_wp).unwrap();
+        let file_lnk = create_shortcut_lnk(&file_wp, &base_wp).unwrap();
+
+        let resolved =
+            resolve_shortcut_target_dir(&dir_lnk).expect("folder shortcut should resolve");
+        assert_eq!(
+            std::fs::canonicalize(resolved.to_string_lossy()).unwrap(),
+            std::fs::canonicalize(&sub_dir).unwrap()
+        );
+        assert_eq!(resolve_shortcut_target_dir(&file_lnk), None);
+        assert_eq!(resolve_shortcut_target_dir(&file_wp), None);
 
         let _ = std::fs::remove_dir_all(&base);
     }

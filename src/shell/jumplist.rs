@@ -99,8 +99,8 @@ pub fn plan_jump_list(input: &JumpListInput) -> JumpListPlan {
 
     let reserved = usize::from(!drives.is_empty()) + usize::from(!folders.is_empty());
     let pin_budget = max_slots.saturating_sub(reserved.min(max_slots / 2));
-    let (pin_open, pin_unpin) = allocate_pin_pairs(pins.len(), pin_budget);
-    let remain = max_slots.saturating_sub(pin_open + pin_unpin);
+    let pin_open = pins.len().min(pin_budget);
+    let remain = max_slots.saturating_sub(pin_open);
     let drive_n = if drives.is_empty() {
         0
     } else if folders.is_empty() {
@@ -109,29 +109,15 @@ pub fn plan_jump_list(input: &JumpListInput) -> JumpListPlan {
         drives.len().min(remain.div_ceil(2))
     };
     let folder_n = folders.len().min(remain.saturating_sub(drive_n));
+    let leftover = remain.saturating_sub(drive_n + folder_n);
+    let drive_n = (drive_n + leftover).min(drives.len());
 
     JumpListPlan {
         pinned: jump_items(JumpKind::PinOpen, &pins[..pin_open]),
         drives: jump_items(JumpKind::Drive, &drives[..drive_n]),
         folders: jump_items(JumpKind::Folder, &folders[..folder_n]),
-        tasks: jump_items(JumpKind::Unpin, &pins[..pin_unpin]),
+        tasks: Vec::new(),
     }
-}
-
-fn allocate_pin_pairs(count: usize, budget: usize) -> (usize, usize) {
-    if count == 0 || budget == 0 {
-        return (0, 0);
-    }
-    if budget == 1 {
-        return (1.min(count), 0);
-    }
-    let pairs = (budget / 2).min(count);
-    let mut open = pairs;
-    let unpin = pairs;
-    if budget - pairs * 2 > 0 && open < count {
-        open += 1;
-    }
-    (open, unpin)
 }
 
 fn jump_items(kind: JumpKind, rows: &[(String, String)]) -> Vec<JumpItem> {
@@ -540,20 +526,15 @@ mod tests {
             folders: folders(4),
             max_slots: 10,
         });
-        assert_eq!(plan.pinned.len(), 4);
-        assert_eq!(plan.tasks.len(), 4);
-        assert_eq!(plan.drives.len(), 1);
-        assert_eq!(plan.folders.len(), 1);
+        assert_eq!(plan.pinned.len(), 6);
+        assert!(plan.tasks.is_empty());
+        assert_eq!(plan.drives.len(), 2);
+        assert_eq!(plan.folders.len(), 2);
         assert!(plan.slot_count() <= 10);
         assert!(
             plan.pinned
                 .iter()
                 .all(|item| item.kind == JumpKind::PinOpen)
-        );
-        assert!(
-            plan.tasks
-                .iter()
-                .all(|item| item.arguments.starts_with("--unpin-folder "))
         );
         assert!(
             plan.drives
@@ -578,7 +559,7 @@ mod tests {
                 plan.drives.len(),
                 plan.folders.len()
             ),
-            (2, 2, 3, 3)
+            (2, 0, 5, 3)
         );
     }
 
@@ -597,7 +578,7 @@ mod tests {
                 plan.drives.len(),
                 plan.folders.len()
             ),
-            (1, 1, 1, 1)
+            (2, 0, 1, 1)
         );
         let tighter = plan_jump_list(&JumpListInput {
             pins: pins(1),
@@ -639,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn removed_pin_unpins_only_that_pin_and_removed_unpin_task_resets() {
+    fn removed_pin_unpins_only_that_pin_without_redundant_unpin_tasks() {
         let pins = vec![
             ("Docs".to_string(), "C:\\Docs".to_string()),
             ("Pics".to_string(), "C:\\Pics".to_string()),
@@ -659,12 +640,9 @@ mod tests {
             folders: vec![],
             max_slots: 8,
         });
-        assert!(removed_unpin_tasks_need_reset(
-            &["--unpin-folder C:\\Pics".to_string()],
-            &plan
-        ));
+        assert!(plan.tasks.is_empty());
         assert!(!removed_unpin_tasks_need_reset(
-            &["--jump-pin C:\\Docs".to_string()],
+            &["--unpin-folder C:\\Pics".to_string()],
             &plan
         ));
     }
@@ -714,7 +692,7 @@ mod tests {
         });
         assert_eq!(plan.pinned.len(), 1);
         assert!(plan.folders.is_empty());
-        assert_eq!(plan.tasks.len(), 1);
+        assert!(plan.tasks.is_empty());
     }
 
     #[test]
@@ -728,8 +706,7 @@ mod tests {
             max_slots: 4,
         });
         assert_eq!(plan.pinned[0].title.chars().count(), TITLE_CHARS);
-        assert!(plan.tasks[0].title.starts_with("Unpin "));
-        assert!(plan.tasks[0].title.chars().count() <= TITLE_CHARS);
+        assert!(plan.tasks.is_empty());
     }
 
     #[test]
@@ -755,7 +732,7 @@ mod tests {
             max_slots: 10,
             ..input.clone()
         });
-        assert_eq!(plan.slot_count(), 4);
+        assert_eq!(plan.slot_count(), 3);
         let committed = commit_jump_list_for_app(TEST_APP_USER_MODEL_ID, &wide, &input);
         let clear = clear_test_list();
         match committed {

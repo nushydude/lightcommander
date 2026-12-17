@@ -1080,6 +1080,17 @@ pub fn classify_shell_open_target(raw: Option<&str>, cwd: &Path) -> ShellOpenDec
         };
     }
 
+    if lower == "recycle bin"
+        || lower == "::{645ff040-5081-101b-9f08-00aa002f954e}"
+        || lower == "shell:::{645ff040-5081-101b-9f08-00aa002f954e}"
+        || lower == "shell:recyclebinfolder"
+    {
+        return ShellOpenDecision::OpenInLightCommander {
+            location: Some(Location::RecycleBin),
+            select_entry: None,
+        };
+    }
+
     if lower.starts_with("::{")
         || lower.starts_with("shell:")
         || lower.starts_with("ms-")
@@ -1428,9 +1439,23 @@ mod tests {
             }
         );
 
-        // Virtual shell folders must fall back to Explorer
+        // Recycle Bin targets open directly inside LightCommander
+        for recycle_target in [
+            "::{645FF040-5081-101B-9F08-00AA002F954E}",
+            "shell:::{645ff040-5081-101b-9f08-00aa002f954e}",
+            "shell:RecycleBinFolder",
+        ] {
+            assert_eq!(
+                classify_shell_open_target(Some(recycle_target), cwd),
+                ShellOpenDecision::OpenInLightCommander {
+                    location: Some(Location::RecycleBin),
+                    select_entry: None
+                }
+            );
+        }
+
+        // Other virtual shell folders must fall back to Explorer
         for virtual_target in [
-            "::{645FF040-5081-101B-9F08-00AA002F954E}", // Recycle Bin
             "::{26EE0668-A00A-44D7-9371-BEB064C98683}", // Control Panel
             "shell:AppsFolder",
             "ms-settings:defaultapps",

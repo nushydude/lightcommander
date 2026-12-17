@@ -1,6 +1,13 @@
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
+use windows::Win32::Foundation::{ERROR_SUCCESS, FreeLibrary};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW,
+    RegOpenKeyExW, RegQueryValueExW,
+};
+use windows::core::{PCSTR, PCWSTR};
 
 /// Lossless Windows UTF-16 path without trailing NUL.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -119,6 +126,22 @@ impl WidePath {
             && self.0[2] == b'\\' as u16
     }
 
+    pub fn is_unc_server_root(&self) -> bool {
+        if !self.is_unc() {
+            return false;
+        }
+        let rest = &self.0[2..];
+        !rest.is_empty() && !rest.contains(&(b'\\' as u16))
+    }
+
+    pub fn is_wsl_root(&self) -> bool {
+        if !self.is_unc_server_root() {
+            return false;
+        }
+        let server = String::from_utf16_lossy(&self.0[2..]);
+        is_wsl_server(&server)
+    }
+
     pub fn is_unc_share_root(&self) -> bool {
         if !self.is_unc() {
             return false;
@@ -134,7 +157,7 @@ impl WidePath {
     }
 
     pub fn is_root(&self) -> bool {
-        self.is_drive_root() || self.is_unc_share_root()
+        self.is_drive_root() || self.is_unc_server_root()
     }
 
     pub fn parent(&self) -> Option<Self> {
@@ -150,11 +173,7 @@ impl WidePath {
             return None;
         }
         let parent_slice = &self.0[..idx];
-        let p = Self(parent_slice.to_vec());
-        if self.is_unc() && !p.0[2..].contains(&slash) {
-            return None;
-        }
-        Some(p)
+        Some(Self(parent_slice.to_vec()))
     }
 
     pub fn file_name_u16(&self) -> &[u16] {
@@ -172,6 +191,9 @@ impl WidePath {
         if self.is_drive_root() {
             let letter = (self.0[0] as u8 as char).to_ascii_uppercase();
             return format!("{letter}:");
+        }
+        if self.is_unc_server_root() {
+            return self.to_string_lossy();
         }
         String::from_utf16_lossy(self.file_name_u16())
     }
@@ -289,6 +311,7 @@ pub enum AddressParseError {
     Empty,
     UnsupportedSchemeOrDevice(&'static str),
     AlternateDataStream,
+    #[allow(dead_code)]
     EnvironmentExpansionUnsupported,
     InvalidRelativeWithoutBase,
     InvalidPathSyntax,
@@ -333,6 +356,19 @@ pub fn parse_address_input(
     if trimmed.contains('"') {
         return Err(AddressParseError::InvalidPathSyntax);
     }
+    // Expand %ENV% path variables safely (pure string lookup, never shell/command execution)
+    let expanded_owned;
+    let trimmed = if trimmed.contains('%') {
+        expanded_owned = expand_env_vars(trimmed);
+        let t = expanded_owned.trim();
+        if t.is_empty() {
+            return Err(AddressParseError::Empty);
+        }
+        t
+    } else {
+        trimmed
+    };
+
     if trimmed.eq_ignore_ascii_case("This PC") {
         return Ok(Location::ThisPc);
     }
@@ -370,21 +406,26 @@ pub fn parse_address_input(
             return Err(AddressParseError::AlternateDataStream);
         }
     }
-    // Reject arbitrary %ENV% expressions
-    if has_env_expression(trimmed) {
-        return Err(AddressParseError::EnvironmentExpansionUnsupported);
-    }
 
     let normalized = trimmed.replace('/', "\\");
 
-    // Check UNC: \\server\share...
+    // Check UNC: \\server or \\server\share... (including \\wsl.localhost and \\wsl$)
     if let Some(rest) = normalized.strip_prefix(r"\\") {
         let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
-        if parts.len() < 2 {
+        if parts.is_empty() || parts[0] == "." || parts[0] == ".." {
             return Err(AddressParseError::InvalidPathSyntax);
         }
+        if parts.len() == 1 {
+            return Ok(Location::FsPath(WidePath::from_str_lossless(&format!(
+                r"\\{}",
+                parts[0]
+            ))));
+        }
         let resolved = resolve_dots_unc(parts[0], parts[1], &parts[2..])?;
-        return Ok(Location::FsPath(WidePath::from_str_lossless(&resolved)));
+        let wp = WidePath::from_str_lossless(&resolved);
+        return Ok(split_archive_inner_path(&wp)
+            .map(|(archive, inner)| Location::Archive { archive, inner })
+            .unwrap_or(Location::FsPath(wp)));
     }
 
     // Check drive-qualified absolute path: C:\... or C:
@@ -401,7 +442,10 @@ pub fn parse_address_input(
             ""
         };
         let resolved = resolve_dots_drive(drive, rest)?;
-        return Ok(Location::FsPath(WidePath::from_str_lossless(&resolved)));
+        let wp = WidePath::from_str_lossless(&resolved);
+        return Ok(split_archive_inner_path(&wp)
+            .map(|(archive, inner)| Location::Archive { archive, inner })
+            .unwrap_or(Location::FsPath(wp)));
     }
 
     // Reject single leading backslash (drive-relative root)
@@ -414,24 +458,310 @@ pub fn parse_address_input(
         return Err(AddressParseError::InvalidRelativeWithoutBase);
     };
     let joined = resolve_relative_against_base(base, &normalized)?;
-    Ok(Location::FsPath(joined))
+    Ok(split_archive_inner_path(&joined)
+        .map(|(archive, inner)| Location::Archive { archive, inner })
+        .unwrap_or(Location::FsPath(joined)))
 }
 
-fn has_env_expression(s: &str) -> bool {
-    let mut first = None;
-    for (idx, b) in s.bytes().enumerate() {
-        if b == b'%' {
-            if let Some(prev) = first {
-                if idx > prev + 1 {
-                    return true;
+/// Expand Windows `%VAR%` environment variables using pure process environment lookup.
+/// Unset variables are preserved verbatim (matching `ExpandEnvironmentStringsW`).
+pub fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(rel_end) = input[i + 1..].find('%')
+        {
+            let end = i + 1 + rel_end;
+            let var_name = &input[i + 1..end];
+            if !var_name.is_empty()
+                && var_name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'(' | b')' | b'-' | b'.' | b' ')
+                })
+                && let Ok(val) = std::env::var(var_name)
+            {
+                out.push_str(&val);
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// If `path` traverses into an archive subfolder (e.g. `C:\Temp\bundle.zip\docs\sub`),
+/// splits it into `(archive_path, normalized_inner_dir)`.
+pub fn split_archive_inner_path(path: &WidePath) -> Option<(WidePath, String)> {
+    let raw = path.to_string_lossy();
+    let (prefix, tail) = if let Some(rest) = raw.strip_prefix(r"\\") {
+        let mut iter = rest.splitn(3, '\\');
+        let srv = iter.next()?;
+        let share = iter.next()?;
+        let tail = iter.next()?;
+        (format!(r"\\{srv}\{share}"), tail)
+    } else if raw.len() > 3 && raw.as_bytes()[1] == b':' && raw.as_bytes()[2] == b'\\' {
+        (raw[..2].to_string(), &raw[3..])
+    } else {
+        return None;
+    };
+
+    let segs: Vec<&str> = tail.split('\\').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return None;
+    }
+
+    for i in 0..segs.len() - 1 {
+        if has_supported_archive_ext(segs[i]) {
+            let archive_str = format!(r"{prefix}\{}", segs[..=i].join(r"\"));
+            let inner = segs[i + 1..].join("/");
+            return Some((WidePath::from_str_lossless(&archive_str), inner));
+        }
+    }
+    None
+}
+
+fn has_supported_archive_ext(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar")
+}
+
+pub fn is_wsl_server(server_name: &str) -> bool {
+    server_name.eq_ignore_ascii_case("wsl.localhost") || server_name.eq_ignore_ascii_case("wsl$")
+}
+
+/// Enumerate visible shares on a bare UNC server (`\\server`) or installed WSL distributions
+/// on `\\wsl.localhost` / `\\wsl$`.
+pub fn enumerate_unc_server_shares(
+    server: &WidePath,
+    show_hidden: bool,
+) -> Result<Vec<String>, String> {
+    if !server.is_unc_server_root() {
+        return Err("Not a UNC server root.".to_string());
+    }
+    let server_name = String::from_utf16_lossy(&server.as_slice()[2..]);
+    if is_wsl_server(&server_name) {
+        return enumerate_wsl_distros();
+    }
+    enumerate_smb_shares(server, show_hidden)
+}
+
+fn enumerate_wsl_distros() -> Result<Vec<String>, String> {
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Lxss\0"
+        .encode_utf16()
+        .collect();
+    let val_name: Vec<u16> = "DistributionName\0".encode_utf16().collect();
+    let mut hkey = HKEY::default();
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_status != ERROR_SUCCESS {
+        return Ok(Vec::new());
+    }
+
+    let mut distros = Vec::new();
+    let mut index = 0u32;
+    let mut name_buf = [0u16; 256];
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let enum_status = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if enum_status != ERROR_SUCCESS {
+            break;
+        }
+        index += 1;
+
+        let mut child_key = HKEY::default();
+        if unsafe {
+            RegOpenKeyExW(
+                hkey,
+                PCWSTR(name_buf.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut child_key,
+            )
+        } == ERROR_SUCCESS
+        {
+            let mut reg_type = REG_VALUE_TYPE(0);
+            let mut data_buf = [0u16; 256];
+            let mut data_bytes = (data_buf.len() * 2) as u32;
+            if unsafe {
+                RegQueryValueExW(
+                    child_key,
+                    PCWSTR(val_name.as_ptr()),
+                    None,
+                    Some(&mut reg_type),
+                    Some(data_buf.as_mut_ptr() as *mut u8),
+                    Some(&mut data_bytes),
+                )
+            } == ERROR_SUCCESS
+                && reg_type == REG_SZ
+            {
+                let u16_len = (data_bytes as usize / 2).min(data_buf.len());
+                let slice = &data_buf[..u16_len];
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let distro = String::from_utf16_lossy(&slice[..end]);
+                if !distro.is_empty() {
+                    distros.push(distro);
                 }
-                first = Some(idx);
-            } else {
-                first = Some(idx);
+            }
+            unsafe {
+                let _ = RegCloseKey(child_key);
             }
         }
     }
-    false
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    distros.sort_by_key(|s| s.to_ascii_lowercase());
+    distros.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    Ok(distros)
+}
+
+#[repr(C)]
+struct ShareInfo1 {
+    shi1_netname: *const u16,
+    shi1_type: u32,
+    shi1_remark: *const u16,
+}
+
+type NetShareEnumFn = unsafe extern "system" fn(
+    servername: *const u16,
+    level: u32,
+    bufptr: *mut *mut u8,
+    prefmaxlen: u32,
+    entriesread: *mut u32,
+    totalentries: *mut u32,
+    resume_handle: *mut u32,
+) -> u32;
+
+type NetApiBufferFreeFn = unsafe extern "system" fn(buffer: *mut c_void) -> u32;
+
+fn enumerate_smb_shares(server: &WidePath, show_hidden: bool) -> Result<Vec<String>, String> {
+    const STYPE_DISKTREE: u32 = 0;
+    const STYPE_SPECIAL: u32 = 0x8000_0000;
+    const STYPE_MASK: u32 = 0x0FFF_FFFF;
+    const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
+    const ERROR_MORE_DATA_U32: u32 = 234;
+
+    let dll_name: Vec<u16> = "netapi32.dll\0".encode_utf16().collect();
+    let module = unsafe { LoadLibraryW(PCWSTR(dll_name.as_ptr())) }
+        .map_err(|e| format!("Failed to load netapi32.dll: {e}"))?;
+
+    struct LibGuard(windows::Win32::Foundation::HMODULE);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+    let _guard = LibGuard(module);
+
+    let enum_proc = unsafe { GetProcAddress(module, PCSTR(c"NetShareEnum".as_ptr() as *const u8)) }
+        .ok_or_else(|| "NetShareEnum unavailable.".to_string())?;
+    let free_proc =
+        unsafe { GetProcAddress(module, PCSTR(c"NetApiBufferFree".as_ptr() as *const u8)) }
+            .ok_or_else(|| "NetApiBufferFree unavailable.".to_string())?;
+
+    let net_share_enum: NetShareEnumFn = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, NetShareEnumFn>(enum_proc)
+    };
+    let net_api_buffer_free: NetApiBufferFreeFn = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, NetApiBufferFreeFn>(free_proc)
+    };
+
+    let server_z = server.to_wide_z();
+    let mut shares = Vec::new();
+    let mut resume_handle = 0u32;
+
+    loop {
+        let mut buf: *mut u8 = std::ptr::null_mut();
+        let mut entries_read = 0u32;
+        let mut total_entries = 0u32;
+        let status = unsafe {
+            net_share_enum(
+                server_z.as_ptr(),
+                1,
+                &mut buf,
+                MAX_PREFERRED_LENGTH,
+                &mut entries_read,
+                &mut total_entries,
+                &mut resume_handle,
+            )
+        };
+        if !buf.is_null() {
+            if status == 0 || status == ERROR_MORE_DATA_U32 {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(buf as *const ShareInfo1, entries_read as usize)
+                };
+                for entry in slice {
+                    if entry.shi1_netname.is_null() {
+                        continue;
+                    }
+                    if (entry.shi1_type & STYPE_MASK) != STYPE_DISKTREE {
+                        continue;
+                    }
+                    let mut len = 0usize;
+                    unsafe {
+                        while *entry.shi1_netname.add(len) != 0 && len < 512 {
+                            len += 1;
+                        }
+                    }
+                    let name = String::from_utf16_lossy(unsafe {
+                        std::slice::from_raw_parts(entry.shi1_netname, len)
+                    });
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let is_hidden_share =
+                        (entry.shi1_type & STYPE_SPECIAL) != 0 || name.ends_with('$');
+                    if !is_hidden_share || show_hidden {
+                        shares.push(name);
+                    }
+                }
+            }
+            unsafe {
+                let _ = net_api_buffer_free(buf as *mut c_void);
+            }
+        }
+        if status == ERROR_MORE_DATA_U32 {
+            continue;
+        }
+        if status != 0 {
+            return Err(format!(
+                "Could not enumerate shares (Windows error {status})."
+            ));
+        }
+        break;
+    }
+
+    shares.sort_by_key(|s| s.to_ascii_lowercase());
+    Ok(shares)
 }
 
 fn resolve_dots_drive(drive: char, rest: &str) -> Result<String, AddressParseError> {
@@ -614,13 +944,58 @@ mod tests {
     }
 
     #[test]
-    fn reject_urls_ads_env_and_devices() {
+    fn reject_urls_ads_and_devices_and_expand_env_archive_and_unc_roots() {
         let base = Location::FsPath(WidePath::from_str_lossless(r"C:\Temp"));
         assert!(parse_address_input("https://example.com", Some(&base)).is_err());
         assert!(parse_address_input("shell:AppsFolder", Some(&base)).is_err());
         assert!(parse_address_input(r"\\.\PhysicalDrive0", Some(&base)).is_err());
         assert!(parse_address_input(r"C:\Temp\file.txt:stream", Some(&base)).is_err());
-        assert!(parse_address_input(r"%USERPROFILE%\Downloads", Some(&base)).is_err());
+
+        // %ENV% expansion
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let expected = Location::FsPath(WidePath::from_str_lossless(&format!(
+                r"{profile}\Downloads"
+            )));
+            assert_eq!(
+                parse_address_input(r"%USERPROFILE%\Downloads", Some(&base)),
+                Ok(expected)
+            );
+        }
+
+        // Archive subfolder round-trip
+        assert_eq!(
+            parse_address_input(r"C:\Temp\bundle.zip\docs\sub", Some(&base)),
+            Ok(Location::Archive {
+                archive: WidePath::from_str_lossless(r"C:\Temp\bundle.zip"),
+                inner: "docs/sub".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_address_input(r"C:\Temp\pkg.tar.gz\src\lib", Some(&base)),
+            Ok(Location::Archive {
+                archive: WidePath::from_str_lossless(r"C:\Temp\pkg.tar.gz"),
+                inner: "src/lib".to_string(),
+            })
+        );
+
+        // Bare UNC server & WSL roots
+        assert_eq!(
+            parse_address_input(r"\\fileserver", Some(&base)),
+            Ok(Location::FsPath(WidePath::from_str_lossless(
+                r"\\fileserver"
+            )))
+        );
+        let wsl = WidePath::from_str_lossless(r"\\wsl.localhost");
+        assert!(wsl.is_unc_server_root());
+        assert!(wsl.is_wsl_root());
+        assert_eq!(
+            parse_address_input(r"\\wsl.localhost", Some(&base)),
+            Ok(Location::FsPath(wsl))
+        );
+        assert_eq!(
+            WidePath::from_str_lossless(r"\\fileserver\share").parent(),
+            Some(WidePath::from_str_lossless(r"\\fileserver"))
+        );
     }
 
     #[test]
