@@ -46,3 +46,4 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-016 | P2 | ux | ui | S | done | Default delete confirmations to Yes and restore pane focus after dialogs or reactivation | 2026-12-18: Defaulted delete confirmations to Yes and restored last focused child (or active list) on reactivation and after modal dialogs. |

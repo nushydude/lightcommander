@@ -165,10 +165,10 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_2, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetDoubleClickTime, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_NEXT,
+    VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
@@ -177,20 +177,21 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
-    DefWindowProcW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessagePos,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEWE, IsIconic, IsWindow, IsZoomed,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW,
-    SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXDRAG, SM_CYBORDER, SM_CYDRAG, SW_HIDE, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW,
-    WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    DefWindowProcW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetMessagePos, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEWE, IsChild,
+    IsIconic, IsWindow, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RemovePropW, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXDRAG, SM_CYBORDER,
+    SM_CYDRAG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED,
+    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -743,6 +744,7 @@ struct WindowInner {
     hover_target: Option<ChromeTarget>,
     pressed_target: Option<ChromeTarget>,
     focused_chrome_idx: Option<usize>,
+    last_focused_child: Option<HWND>,
     address_editing: bool,
     inline_mode: Option<InlineEditMode>,
     pending_click_rename: Option<PendingClickRename>,
@@ -1064,6 +1066,7 @@ impl AppWindow {
             hover_target: None,
             pressed_target: None,
             focused_chrome_idx: None,
+            last_focused_child: None,
             address_editing: false,
             inline_mode: None,
             pending_click_rename: None,
@@ -4064,6 +4067,34 @@ impl WindowInner {
             self.this_pc_view.hwnd
         } else {
             self.listview.hwnd
+        }
+    }
+
+    fn remember_current_focus_child(&mut self) {
+        let foc = unsafe { GetFocus() };
+        let is_child = !foc.0.is_null() && unsafe { IsChild(self.hwnd, foc).as_bool() };
+        if let Some(child) = should_remember_focused_child(foc, self.hwnd, is_child) {
+            self.last_focused_child = Some(child);
+        }
+    }
+
+    fn compute_restore_focus_target(&self) -> Option<HWND> {
+        if unsafe { !IsWindowEnabled(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() } {
+            return None;
+        }
+        let hwnd_main = self.hwnd;
+        let is_restorable = |h: HWND| is_restorable_child_hwnd(hwnd_main, h);
+        let resolved = resolve_restore_focus_target(
+            self.last_focused_child,
+            self.focused_chrome_idx,
+            hwnd_main,
+            self.active_list_hwnd(),
+            is_restorable,
+        );
+        if resolved != hwnd_main && is_restorable(resolved) {
+            Some(resolved)
+        } else {
+            None
         }
     }
 
@@ -12471,11 +12502,97 @@ fn get_window_text_string(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..copied.max(0) as usize])
 }
 
+fn is_restorable_child_hwnd(hwnd_main: HWND, h: HWND) -> bool {
+    !h.0.is_null()
+        && unsafe {
+            IsWindow(Some(h)).as_bool()
+                && IsChild(hwnd_main, h).as_bool()
+                && is_hwnd_visible(h)
+                && IsWindowEnabled(h).as_bool()
+        }
+}
+
+fn should_remember_focused_child(focus: HWND, hwnd_main: HWND, is_child: bool) -> Option<HWND> {
+    if !focus.0.is_null() && focus != hwnd_main && is_child {
+        Some(focus)
+    } else {
+        None
+    }
+}
+
+fn resolve_restore_focus_target<F>(
+    saved: Option<HWND>,
+    focused_chrome_idx: Option<usize>,
+    hwnd_main: HWND,
+    active_list_hwnd: HWND,
+    is_restorable_child: F,
+) -> HWND
+where
+    F: Fn(HWND) -> bool,
+{
+    if focused_chrome_idx.is_some() {
+        return hwnd_main;
+    }
+    if let Some(candidate) = saved
+        && candidate != hwnd_main
+        && is_restorable_child(candidate)
+    {
+        return candidate;
+    }
+    active_list_hwnd
+}
+
+fn restore_focus_if_main_focused(state: &Rc<RefCell<WindowInner>>) {
+    let target = {
+        let Ok(inner) = state.try_borrow() else {
+            return;
+        };
+        if inner.in_modal_prompt
+            || inner.focused_chrome_idx.is_some()
+            || inner.inline_mode.is_some()
+            || inner.address_editing
+        {
+            return;
+        }
+        if unsafe { GetForegroundWindow() } != inner.hwnd {
+            return;
+        }
+        let foc = unsafe { GetFocus() };
+        if foc != inner.hwnd && !foc.0.is_null() {
+            return;
+        }
+        inner.compute_restore_focus_target()
+    };
+    if let Some(target_hwnd) = target {
+        unsafe {
+            let _ = SetFocus(Some(target_hwnd));
+            let _ = InvalidateRect(Some(target_hwnd), None, false);
+        }
+    }
+}
+
+fn build_delete_confirm_options<'a>(title: &'a str, body: &'a str) -> MessageDialogOptions<'a> {
+    MessageDialogOptions {
+        title,
+        heading: None,
+        body,
+        details: None,
+        icon: MessageIcon::Warning,
+        buttons: MessageButtons::YesNo,
+        default_button: MessageResult::Yes,
+        copy_text: None,
+    }
+}
+
 struct ModalPromptGuard<'a>(&'a Rc<RefCell<WindowInner>>);
 
 impl<'a> ModalPromptGuard<'a> {
     fn enter(state: &'a Rc<RefCell<WindowInner>>) -> Self {
-        state.borrow_mut().in_modal_prompt = true;
+        {
+            let mut inner = state.borrow_mut();
+            inner.remember_current_focus_child();
+            inner.in_modal_prompt = true;
+        }
         Self(state)
     }
 }
@@ -12490,11 +12607,13 @@ impl Drop for ModalPromptGuard<'_> {
 
 fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
     flush_win_sync(state);
+    let mut ran_any = false;
     loop {
         let action = state.borrow_mut().deferred_ui.take();
         let Some(action) = action else {
             break;
         };
+        ran_any = true;
         let hwnd = state.borrow().hwnd;
         match action {
             DeferredUiAction::PopupMenu {
@@ -12585,19 +12704,10 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 let prompt = format!(
                     "Move {desc} in \"{folder_name}\" to the Recycle Bin?\n\nYou can restore items from the Recycle Bin later."
                 );
-                let opts = MessageDialogOptions {
-                    title: "Confirm Delete",
-                    heading: None,
-                    body: &prompt,
-                    details: None,
-                    icon: MessageIcon::Warning,
-                    buttons: MessageButtons::OkCancel,
-                    default_button: MessageResult::Cancel,
-                    copy_text: None,
-                };
+                let opts = build_delete_confirm_options("Confirm Delete", &prompt);
                 let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
-                if res == MessageResult::Ok {
+                if res == MessageResult::Yes {
                     let mut inner = state.borrow_mut();
                     let hwnd_main = inner.hwnd;
                     let sources_meta = sources.clone();
@@ -12650,16 +12760,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         "Permanently delete {desc} in \"{folder_name}\"?\n\nThis skips the Recycle Bin and cannot be undone."
                     )
                 };
-                let opts = MessageDialogOptions {
-                    title: "Confirm Permanent Delete",
-                    heading: None,
-                    body: &prompt,
-                    details: None,
-                    icon: MessageIcon::Warning,
-                    buttons: MessageButtons::YesNo,
-                    default_button: MessageResult::No,
-                    copy_text: None,
-                };
+                let opts = build_delete_confirm_options("Confirm Permanent Delete", &prompt);
                 let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
                 if res == MessageResult::Yes {
@@ -13491,16 +13592,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 let prompt = format!(
                     "Are you sure you want to permanently delete {desc} from the Recycle Bin?\n\nThis cannot be undone."
                 );
-                let opts = MessageDialogOptions {
-                    title: "Delete from Recycle Bin",
-                    heading: None,
-                    body: &prompt,
-                    details: None,
-                    icon: MessageIcon::Warning,
-                    buttons: MessageButtons::YesNo,
-                    default_button: MessageResult::No,
-                    copy_text: None,
-                };
+                let opts = build_delete_confirm_options("Delete from Recycle Bin", &prompt);
                 let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
                 if res == MessageResult::Yes {
@@ -13542,16 +13634,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     }
                     None => "Are you sure you want to permanently empty the Recycle Bin?\n\nThis cannot be undone.".to_string(),
                 };
-                let opts = MessageDialogOptions {
-                    title: "Empty Recycle Bin",
-                    heading: None,
-                    body: &prompt,
-                    details: None,
-                    icon: MessageIcon::Warning,
-                    buttons: MessageButtons::YesNo,
-                    default_button: MessageResult::No,
-                    copy_text: None,
-                };
+                let opts = build_delete_confirm_options("Empty Recycle Bin", &prompt);
                 let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
                 if res == MessageResult::Yes {
@@ -13611,6 +13694,9 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             }
         }
         flush_win_sync(state);
+    }
+    if ran_any {
+        restore_focus_if_main_focused(state);
     }
 }
 
@@ -13749,6 +13835,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if let Ok(mut inner) = state.try_borrow_mut() {
                 inner.window_active = active;
                 if !active {
+                    inner.remember_current_focus_child();
                     inner.cancel_pending_click_rename();
                 }
                 inner.this_pc_view.set_window_active(active);
@@ -13765,6 +13852,29 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             if updated {
                 flush_win_sync(&state);
+            }
+        }
+        WM_SETFOCUS => {
+            let target = state
+                .try_borrow()
+                .ok()
+                .and_then(|inner| inner.compute_restore_focus_target());
+            if let Some(target_hwnd) = target {
+                unsafe {
+                    let _ = SetFocus(Some(target_hwnd));
+                    let _ = InvalidateRect(Some(target_hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_KILLFOCUS => {
+            let next_focus = HWND(wparam.0 as *mut _);
+            if !next_focus.0.is_null()
+                && unsafe { IsChild(hwnd, next_focus).as_bool() }
+                && let Ok(mut inner) = state.try_borrow_mut()
+            {
+                inner.focused_chrome_idx = None;
+                inner.last_focused_child = Some(next_focus);
             }
         }
         WM_SETCURSOR => {
@@ -15675,7 +15785,7 @@ fn show_text_input_modal(
         FONT_OUTPUT_PRECISION, HBRUSH, HDC, SetBkColor,
     };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         BS_DEFPUSHBUTTON, BS_PUSHBUTTON, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL,
         ES_PASSWORD, GetMessageW, IDCANCEL, IDOK, IsDialogMessageW, MSG, TranslateMessage,
@@ -17631,5 +17741,188 @@ mod window_helper_tests {
             resolve_drag_tab_hover_transition(None, None, 0),
             DragTabHoverAction::Keep
         );
+    }
+
+    #[test]
+    fn delete_confirm_options_default_to_yes() {
+        let opts = build_delete_confirm_options(
+            "Confirm Permanent Delete",
+            "Permanently delete 2 selected items?",
+        );
+        assert_eq!(opts.title, "Confirm Permanent Delete");
+        assert_eq!(opts.body, "Permanently delete 2 selected items?");
+        assert_eq!(opts.icon, MessageIcon::Warning);
+        assert_eq!(opts.buttons, MessageButtons::YesNo);
+        assert_eq!(opts.default_button, MessageResult::Yes);
+        assert!(opts.heading.is_none());
+        assert!(opts.details.is_none());
+        assert!(opts.copy_text.is_none());
+    }
+
+    #[test]
+    fn focus_restore_resolution_remembers_child_and_falls_back_to_active_list() {
+        let hwnd_main = HWND(100 as *mut _);
+        let hwnd_list = HWND(200 as *mut _);
+        let hwnd_tree = HWND(300 as *mut _);
+        let hwnd_hidden = HWND(400 as *mut _);
+        let hwnd_other = HWND(500 as *mut _);
+
+        assert_eq!(
+            should_remember_focused_child(HWND::default(), hwnd_main, false),
+            None
+        );
+        assert_eq!(
+            should_remember_focused_child(hwnd_main, hwnd_main, false),
+            None
+        );
+        assert_eq!(
+            should_remember_focused_child(hwnd_other, hwnd_main, false),
+            None
+        );
+        assert_eq!(
+            should_remember_focused_child(hwnd_tree, hwnd_main, true),
+            Some(hwnd_tree)
+        );
+
+        let restorable = |h: HWND| h == hwnd_list || h == hwnd_tree;
+        assert_eq!(
+            resolve_restore_focus_target(
+                Some(hwnd_tree),
+                Some(0),
+                hwnd_main,
+                hwnd_list,
+                restorable
+            ),
+            hwnd_main
+        );
+        assert_eq!(
+            resolve_restore_focus_target(Some(hwnd_tree), None, hwnd_main, hwnd_list, restorable),
+            hwnd_tree
+        );
+        assert_eq!(
+            resolve_restore_focus_target(None, None, hwnd_main, hwnd_list, restorable),
+            hwnd_list
+        );
+        assert_eq!(
+            resolve_restore_focus_target(Some(hwnd_main), None, hwnd_main, hwnd_list, restorable),
+            hwnd_list
+        );
+        assert_eq!(
+            resolve_restore_focus_target(Some(hwnd_hidden), None, hwnd_main, hwnd_list, restorable),
+            hwnd_list
+        );
+    }
+
+    #[test]
+    fn focus_restore_win32_predicate_skips_hidden_child_and_falls_back_to_visible_list() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WS_CHILD, WS_POPUP,
+            WS_VISIBLE,
+        };
+
+        let hinst: HINSTANCE =
+            unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
+        let cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let parent = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                -2000,
+                -2000,
+                200,
+                200,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("parent")
+        };
+        let child_visible = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                50,
+                50,
+                Some(parent),
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("child_visible")
+        };
+        let child_saved = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE,
+                60,
+                0,
+                50,
+                50,
+                Some(parent),
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("child_saved")
+        };
+        let child_hidden = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD,
+                120,
+                0,
+                50,
+                50,
+                Some(parent),
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("child_hidden")
+        };
+
+        // Note: IsWindowVisible requires parent to be visible too.
+        unsafe {
+            let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+        }
+
+        let pred = |h: HWND| is_restorable_child_hwnd(parent, h);
+        assert!(pred(child_visible));
+        assert!(pred(child_saved));
+        assert!(!pred(child_hidden));
+
+        assert_eq!(
+            resolve_restore_focus_target(Some(child_saved), None, parent, child_visible, pred),
+            child_saved
+        );
+        assert_eq!(
+            resolve_restore_focus_target(Some(child_hidden), None, parent, child_visible, pred),
+            child_visible
+        );
+
+        unsafe {
+            let _ = EnableWindow(child_saved, false);
+        }
+        assert!(!pred(child_saved));
+        assert_eq!(
+            resolve_restore_focus_target(Some(child_saved), None, parent, child_visible, pred),
+            child_visible
+        );
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
     }
 }
