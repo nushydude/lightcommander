@@ -3,12 +3,13 @@ use crate::shell::file_ops::{
     FileIdentity, capture_file_identity, find_locking_processes, format_win32_error,
 };
 use crate::shell::ops_sta::{ItemOutcome, ItemStatus, WriteRequest, WriteResult, WriteVerb};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_NO_MORE_FILES, FILETIME,
-    GetLastError, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE,
@@ -742,6 +743,19 @@ struct TransferCtx<'a> {
 
 impl<'a> TransferCtx<'a> {
     fn new(control: &'a Arc<TransferControl>, owner_hwnd: HWND, rename_on_collision: bool) -> Self {
+        Self::new_with_buf_cap(control, owner_hwnd, rename_on_collision, COPY_BUFFER_BYTES)
+    }
+
+    fn new_without_buffer(control: &'a Arc<TransferControl>, owner_hwnd: HWND) -> Self {
+        Self::new_with_buf_cap(control, owner_hwnd, false, 0)
+    }
+
+    fn new_with_buf_cap(
+        control: &'a Arc<TransferControl>,
+        owner_hwnd: HWND,
+        rename_on_collision: bool,
+        buf_cap: usize,
+    ) -> Self {
         let now = Instant::now();
         Self {
             control,
@@ -750,7 +764,7 @@ impl<'a> TransferCtx<'a> {
             remembered_file_conflict: None,
             remembered_folder_conflict: None,
             skip_all_locked: false,
-            buf: vec![0u8; COPY_BUFFER_BYTES],
+            buf: vec![0u8; buf_cap],
             active_started: now,
             paused_accum: Duration::ZERO,
             last_publish: now.checked_sub(PROGRESS_PUBLISH_INTERVAL).unwrap_or(now),
@@ -2308,20 +2322,37 @@ fn delete_entry_no_follow(
     ctx: &mut TransferCtx<'_>,
     path: &WidePath,
 ) -> (ItemStatus, Option<String>) {
+    delete_entry_no_follow_inner(ctx, path, None, true)
+}
+
+fn delete_entry_no_follow_inner(
+    ctx: &mut TransferCtx<'_>,
+    path: &WidePath,
+    known_meta: Option<(u32, u32)>,
+    count_progress: bool,
+) -> (ItemStatus, Option<String>) {
     if ctx.wait_pause_or_cancel() {
         return (ItemStatus::Cancelled, None);
     }
     let ext = path.to_extended_wide_z();
-    let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
-    if attrs == INVALID_FILE_ATTRIBUTES {
-        let code = unsafe { GetLastError() }.0.max(2) as i32;
-        return (
-            ItemStatus::Failed(code),
-            Some(format!("Item not found: {}", path.display_name())),
-        );
-    }
-    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-    let is_surrogate = is_name_surrogate_path(path, attrs);
+    let (attrs, is_dir, is_surrogate) = if let Some((attrs, reparse_tag)) = known_meta {
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        let is_surrogate =
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 && is_name_surrogate_reparse(reparse_tag);
+        (attrs, is_dir, is_surrogate)
+    } else {
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            let code = unsafe { GetLastError() }.0.max(2) as i32;
+            return (
+                ItemStatus::Failed(code),
+                Some(format!("Item not found: {}", path.display_name())),
+            );
+        }
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        let is_surrogate = is_name_surrogate_path(path, attrs);
+        (attrs, is_dir, is_surrogate)
+    };
 
     if is_dir && !is_surrogate {
         let star = [b'*' as u16];
@@ -2340,7 +2371,7 @@ fn delete_entry_no_follow(
             Ok(h) if !h.is_invalid() => h,
             Ok(_) => {
                 // Empty / no handle -> fall through to RemoveDirectoryW
-                return remove_leaf_no_follow(ctx, path, &ext, attrs, is_dir);
+                return remove_leaf_no_follow_inner(ctx, path, &ext, attrs, is_dir, count_progress);
             }
             Err(e) => {
                 return (
@@ -2364,7 +2395,9 @@ fn delete_entry_no_follow(
                 let child_u16 = find_entry_name(&find);
                 if !is_dot_or_dotdot(&child_u16) {
                     let child = path.join_child(&child_u16);
-                    let (st, detail) = delete_entry_no_follow(ctx, &child);
+                    let child_meta = Some((find.dwFileAttributes, find.dwReserved0));
+                    let (st, detail) =
+                        delete_entry_no_follow_inner(ctx, &child, child_meta, count_progress);
                     if st == ItemStatus::Cancelled {
                         return (ItemStatus::Cancelled, None);
                     }
@@ -2389,7 +2422,9 @@ fn delete_entry_no_follow(
             }
         }
         if let Some(fail) = first_failure {
-            ctx.files_done += 1;
+            if count_progress {
+                ctx.files_done += 1;
+            }
             ctx.publish_progress(
                 TransferPhase::Transferring,
                 &path.display_name(),
@@ -2401,15 +2436,16 @@ fn delete_entry_no_follow(
         }
     }
 
-    remove_leaf_no_follow(ctx, path, &ext, attrs, is_dir)
+    remove_leaf_no_follow_inner(ctx, path, &ext, attrs, is_dir, count_progress)
 }
 
-fn remove_leaf_no_follow(
+fn remove_leaf_no_follow_inner(
     ctx: &mut TransferCtx<'_>,
     path: &WidePath,
     ext: &[u16],
     attrs: u32,
     is_dir: bool,
+    count_progress: bool,
 ) -> (ItemStatus, Option<String>) {
     loop {
         if ctx.wait_pause_or_cancel() {
@@ -2430,7 +2466,9 @@ fn remove_leaf_no_follow(
         };
         match res {
             Ok(()) => {
-                ctx.files_done += 1;
+                if count_progress {
+                    ctx.files_done += 1;
+                }
                 ctx.publish_progress(
                     TransferPhase::Transferring,
                     &path.display_name(),
@@ -2446,7 +2484,9 @@ fn remove_leaf_no_follow(
                     match choice {
                         LockedFileResolution::Retry => continue,
                         LockedFileResolution::Skip | LockedFileResolution::SkipAll => {
-                            ctx.files_done += 1;
+                            if count_progress {
+                                ctx.files_done += 1;
+                            }
                             ctx.publish_progress(
                                 TransferPhase::Transferring,
                                 &path.display_name(),
@@ -2461,7 +2501,9 @@ fn remove_leaf_no_follow(
                         }
                     }
                 }
-                ctx.files_done += 1;
+                if count_progress {
+                    ctx.files_done += 1;
+                }
                 ctx.publish_progress(
                     TransferPhase::Transferring,
                     &path.display_name(),
@@ -2516,7 +2558,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
     }
 
     let owner = HWND(req.owner_hwnd as *mut _);
-    let mut ctx = TransferCtx::new(control, owner, false);
+    let mut ctx = TransferCtx::new_without_buffer(control, owner);
     let mut first_error: Option<String> = None;
 
     for src in &req.sources {
@@ -2571,6 +2613,933 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
         outcomes,
         aborted,
         affected_locations: affected,
+        error_message: first_error,
+        completed_pairs: Vec::new(),
+        archive_password_needed: None,
+    }
+}
+
+const EMPTY_RECYCLE_CHUNK_SIZE: usize = 64;
+
+struct RecycleDeleteUnit {
+    r_path: Option<WidePath>,
+    r_meta: Option<(u32, u32)>,
+    i_path: Option<WidePath>,
+    i_meta: Option<(u32, u32)>,
+}
+
+struct EmptyPublishState {
+    last_publish: Instant,
+    last_rate_at: Instant,
+    last_rate_done: u64,
+    smoothed_ips: f64,
+}
+
+struct EmptyRecycleShared<'a> {
+    control: &'a Arc<TransferControl>,
+    owner_hwnd_raw: isize,
+    skip_all_locked: AtomicBool,
+    locked_prompt_mu: Mutex<()>,
+    files_done: AtomicU64,
+    files_total: AtomicU64,
+    publish_mu: Mutex<EmptyPublishState>,
+}
+
+impl<'a> EmptyRecycleShared<'a> {
+    fn new(control: &'a Arc<TransferControl>, owner_hwnd_raw: isize) -> Self {
+        let now = Instant::now();
+        Self {
+            control,
+            owner_hwnd_raw,
+            skip_all_locked: AtomicBool::new(false),
+            locked_prompt_mu: Mutex::new(()),
+            files_done: AtomicU64::new(0),
+            files_total: AtomicU64::new(0),
+            publish_mu: Mutex::new(EmptyPublishState {
+                last_publish: now.checked_sub(PROGRESS_PUBLISH_INTERVAL).unwrap_or(now),
+                last_rate_at: now,
+                last_rate_done: 0,
+                smoothed_ips: 0.0,
+            }),
+        }
+    }
+
+    fn is_publish_due(&self) -> bool {
+        self.publish_mu
+            .try_lock()
+            .is_ok_and(|st| st.last_publish.elapsed() >= PROGRESS_PUBLISH_INTERVAL)
+    }
+
+    fn maybe_publish_progress(
+        &self,
+        phase: TransferPhase,
+        name_fn: impl FnOnce() -> String,
+        force: bool,
+    ) {
+        let mut st = if force {
+            self.publish_mu.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            let Ok(g) = self.publish_mu.try_lock() else {
+                return;
+            };
+            g
+        };
+        if !force && st.last_publish.elapsed() < PROGRESS_PUBLISH_INTERVAL {
+            return;
+        }
+        let now = Instant::now();
+        st.last_publish = now;
+        let files_done = self.files_done.load(Ordering::Relaxed);
+        let files_total = self.files_total.load(Ordering::Relaxed);
+        let is_paused = self.control.is_paused();
+        let is_cancelled = self.control.is_cancelled();
+
+        if !is_paused && phase == TransferPhase::Transferring {
+            let elapsed = now.duration_since(st.last_rate_at);
+            if elapsed >= Duration::from_millis(250) {
+                let delta = files_done.saturating_sub(st.last_rate_done);
+                let instant_ips = delta as f64 / elapsed.as_secs_f64();
+                st.smoothed_ips = if st.smoothed_ips <= 0.0 {
+                    instant_ips
+                } else {
+                    st.smoothed_ips * 0.7 + instant_ips * 0.3
+                };
+                st.last_rate_at = now;
+                st.last_rate_done = files_done;
+            }
+        } else if is_paused {
+            st.last_rate_at = now;
+            st.last_rate_done = files_done;
+        }
+
+        let ips = st.smoothed_ips;
+        let eta_secs = if phase == TransferPhase::Transferring && ips >= 1.0 {
+            let rem = files_total.saturating_sub(files_done);
+            Some(((rem as f64) / ips).ceil() as u64)
+        } else {
+            None
+        };
+        let eff_phase = if is_paused && phase != TransferPhase::Done {
+            TransferPhase::Paused
+        } else {
+            phase
+        };
+        drop(st);
+
+        let current_item = name_fn();
+        self.control.update_state(|s| {
+            s.phase = eff_phase;
+            if !current_item.is_empty() {
+                s.current_item = current_item;
+            }
+            s.files_done = files_done;
+            s.files_total = files_total;
+            s.speed_bps = ips;
+            s.eta_secs = eta_secs;
+            s.is_paused = is_paused;
+            s.is_cancelled = is_cancelled;
+        });
+    }
+
+    fn ask_retry_if_locked(&self, path: &WidePath, code: i32) -> Option<LockedFileResolution> {
+        if !is_sharing_or_lock_error(code) || self.owner_hwnd_raw == 0 {
+            return None;
+        }
+        if self.skip_all_locked.load(Ordering::Acquire) {
+            return Some(LockedFileResolution::Skip);
+        }
+        let _guard = self
+            .locked_prompt_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.skip_all_locked.load(Ordering::Acquire) {
+            return Some(LockedFileResolution::Skip);
+        }
+        if self.control.is_cancelled() {
+            return Some(LockedFileResolution::Cancel);
+        }
+        let prompt = LockedFilePrompt {
+            file_name: path.display_name(),
+            path: path.to_string_lossy(),
+            error_message: format_win32_error(code as u32),
+            locking_processes: find_locking_processes(path),
+        };
+        let res = self
+            .control
+            .ask_locked_file(prompt, HWND(self.owner_hwnd_raw as *mut _));
+        match res {
+            LockedFileResolution::SkipAll => {
+                self.skip_all_locked.store(true, Ordering::Release);
+                Some(LockedFileResolution::Skip)
+            }
+            LockedFileResolution::Cancel => {
+                self.control.request_cancel();
+                Some(LockedFileResolution::Cancel)
+            }
+            other => Some(other),
+        }
+    }
+}
+
+fn lowercase_u16_key(units: &[u16]) -> Vec<u16> {
+    units
+        .iter()
+        .map(|&u| {
+            if u < 128 {
+                (u as u8 as char).to_ascii_lowercase() as u16
+            } else {
+                u
+            }
+        })
+        .collect()
+}
+
+fn rb_dir_display_label(rb_dir: &WidePath) -> String {
+    rb_dir
+        .parent()
+        .map(|p| p.to_string_lossy())
+        .unwrap_or_else(|| rb_dir.to_string_lossy())
+}
+
+fn unit_display_label(unit: &RecycleDeleteUnit) -> String {
+    if let Some(ref ip) = unit.i_path
+        && let Some(orig) = crate::fs::recycle_bin::read_recycle_original_name(ip)
+    {
+        return orig;
+    }
+    unit.r_path
+        .as_ref()
+        .or(unit.i_path.as_ref())
+        .map(|p| p.display_name())
+        .unwrap_or_default()
+}
+
+fn scan_recycle_dir_units(
+    shared: &EmptyRecycleShared<'_>,
+    rb_dir: &WidePath,
+) -> Option<Vec<RecycleDeleteUnit>> {
+    if shared.control.wait_if_paused_or_cancelled().0 {
+        return None;
+    }
+    let star = [b'*' as u16];
+    let pat = rb_dir.join_child(&star).to_extended_wide_z();
+    let mut find = WIN32_FIND_DATAW::default();
+    let handle = match unsafe {
+        FindFirstFileExW(
+            PCWSTR(pat.as_ptr()),
+            FindExInfoBasic,
+            &mut find as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    } {
+        Ok(h) if !h.is_invalid() => h,
+        _ => return Some(Vec::new()),
+    };
+    let _fg = FindGuard(handle);
+
+    // Preserve FindNextFileW (NTFS B-tree) order for $R* entries so disk deletes stay sequential.
+    let mut r_list: Vec<(Vec<u16>, Vec<u16>, u32, u32)> = Vec::new();
+    let mut i_map: HashMap<Vec<u16>, (Vec<u16>, u32, u32)> = HashMap::new();
+    let dollar = b'$' as u16;
+    let i_lo = b'i' as u16;
+    let i_hi = b'I' as u16;
+    let r_lo = b'r' as u16;
+    let r_hi = b'R' as u16;
+    let dir_label = rb_dir_display_label(rb_dir);
+    let mut local_reported: u64 = 0;
+
+    loop {
+        if shared.control.wait_if_paused_or_cancelled().0 {
+            return None;
+        }
+        let name = find_entry_name(&find);
+        if name.len() >= 3 && name[0] == dollar {
+            let prefix = name[1];
+            if prefix == r_lo || prefix == r_hi {
+                r_list.push((
+                    lowercase_u16_key(&name[2..]),
+                    name,
+                    find.dwFileAttributes,
+                    find.dwReserved0,
+                ));
+            } else if prefix == i_lo || prefix == i_hi {
+                i_map.insert(
+                    lowercase_u16_key(&name[2..]),
+                    (name, find.dwFileAttributes, find.dwReserved0),
+                );
+            }
+        }
+        if shared.is_publish_due() {
+            let est = r_list.len().max(i_map.len()) as u64;
+            if est > local_reported {
+                shared
+                    .files_total
+                    .fetch_add(est - local_reported, Ordering::Relaxed);
+                local_reported = est;
+            }
+            shared.maybe_publish_progress(TransferPhase::Scanning, || dir_label.clone(), false);
+        }
+        if unsafe { FindNextFileW(handle, &mut find) }.is_err() {
+            break;
+        }
+    }
+
+    let mut units = Vec::with_capacity(r_list.len() + i_map.len());
+    for (key, r_name, r_attrs, r_tag) in r_list {
+        let (i_path, i_meta) = match i_map.remove(&key) {
+            Some((i_name, i_attrs, i_tag)) => {
+                (Some(rb_dir.join_child(&i_name)), Some((i_attrs, i_tag)))
+            }
+            None => (None, None),
+        };
+        units.push(RecycleDeleteUnit {
+            r_path: Some(rb_dir.join_child(&r_name)),
+            r_meta: Some((r_attrs, r_tag)),
+            i_path,
+            i_meta,
+        });
+    }
+    if !i_map.is_empty() {
+        let mut orphans: Vec<(Vec<u16>, Vec<u16>, u32, u32)> = i_map
+            .into_iter()
+            .map(|(k, (n, a, t))| (k, n, a, t))
+            .collect();
+        orphans.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (_, i_name, i_attrs, i_tag) in orphans {
+            units.push(RecycleDeleteUnit {
+                r_path: None,
+                r_meta: None,
+                i_path: Some(rb_dir.join_child(&i_name)),
+                i_meta: Some((i_attrs, i_tag)),
+            });
+        }
+    }
+
+    let final_est = units.len() as u64;
+    if final_est > local_reported {
+        shared
+            .files_total
+            .fetch_add(final_est - local_reported, Ordering::Relaxed);
+    } else if local_reported > final_est {
+        shared
+            .files_total
+            .fetch_sub(local_reported - final_est, Ordering::Relaxed);
+    }
+    Some(units)
+}
+
+fn delete_recycle_entry_fast(
+    shared: &EmptyRecycleShared<'_>,
+    path: &WidePath,
+    known_meta: Option<(u32, u32)>,
+    is_nested_child: bool,
+) -> (ItemStatus, Option<String>) {
+    if shared.control.wait_if_paused_or_cancelled().0 {
+        return (ItemStatus::Cancelled, None);
+    }
+    let ext = path.to_extended_wide_z();
+    let (attrs, is_dir, is_surrogate) = if let Some((attrs, reparse_tag)) = known_meta {
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        let is_surrogate =
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 && is_name_surrogate_reparse(reparse_tag);
+        (attrs, is_dir, is_surrogate)
+    } else {
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            let code = unsafe { GetLastError() }.0.max(2) as i32;
+            return (
+                ItemStatus::Failed(code),
+                Some(format!("Item not found: {}", path.display_name())),
+            );
+        }
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        let is_surrogate = is_name_surrogate_path(path, attrs);
+        (attrs, is_dir, is_surrogate)
+    };
+
+    if is_dir && !is_surrogate {
+        let star = [b'*' as u16];
+        let pat = path.join_child(&star).to_extended_wide_z();
+        let mut find = WIN32_FIND_DATAW::default();
+        let handle = match unsafe {
+            FindFirstFileExW(
+                PCWSTR(pat.as_ptr()),
+                FindExInfoBasic,
+                &mut find as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        } {
+            Ok(h) if !h.is_invalid() => h,
+            Ok(_) => {
+                return remove_recycle_leaf_fast(
+                    shared,
+                    path,
+                    &ext,
+                    attrs,
+                    is_dir,
+                    is_nested_child,
+                );
+            }
+            Err(e) => {
+                return (
+                    ItemStatus::Failed(e.code().0),
+                    Some(format!(
+                        "Could not inspect '{}': {}",
+                        path.display_name(),
+                        format_win32_error(e.code().0 as u32)
+                    )),
+                );
+            }
+        };
+
+        let mut first_failure: Option<(ItemStatus, Option<String>)> = None;
+        {
+            let _fg = FindGuard(handle);
+            loop {
+                if shared.control.wait_if_paused_or_cancelled().0 {
+                    return (ItemStatus::Cancelled, None);
+                }
+                let child_u16 = find_entry_name(&find);
+                if !is_dot_or_dotdot(&child_u16) {
+                    let child = path.join_child(&child_u16);
+                    let child_meta = Some((find.dwFileAttributes, find.dwReserved0));
+                    let (st, detail) = delete_recycle_entry_fast(shared, &child, child_meta, true);
+                    if st == ItemStatus::Cancelled {
+                        return (ItemStatus::Cancelled, None);
+                    }
+                    if st != ItemStatus::Completed && first_failure.is_none() {
+                        first_failure = Some((st, detail));
+                    }
+                }
+                if unsafe { FindNextFileW(handle, &mut find) }.is_err() {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_FILES && first_failure.is_none() {
+                        first_failure = Some((
+                            ItemStatus::Failed(err.0 as i32),
+                            Some(format!(
+                                "Could not finish enumerating '{}': {}",
+                                path.display_name(),
+                                format_win32_error(err.0)
+                            )),
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(fail) = first_failure {
+            if is_nested_child {
+                shared.maybe_publish_progress(
+                    TransferPhase::Transferring,
+                    || path.display_name(),
+                    false,
+                );
+            }
+            return fail;
+        }
+    }
+
+    remove_recycle_leaf_fast(shared, path, &ext, attrs, is_dir, is_nested_child)
+}
+
+fn remove_recycle_leaf_fast(
+    shared: &EmptyRecycleShared<'_>,
+    path: &WidePath,
+    ext: &[u16],
+    attrs: u32,
+    is_dir: bool,
+    is_nested_child: bool,
+) -> (ItemStatus, Option<String>) {
+    loop {
+        if shared.control.wait_if_paused_or_cancelled().0 {
+            return (ItemStatus::Cancelled, None);
+        }
+        if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+            let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+            let _ = unsafe {
+                SetFileAttributesW(PCWSTR(ext.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared))
+            };
+        }
+        let res = unsafe {
+            if is_dir {
+                RemoveDirectoryW(PCWSTR(ext.as_ptr()))
+            } else {
+                DeleteFileW(PCWSTR(ext.as_ptr()))
+            }
+        };
+        match res {
+            Ok(()) => {
+                if is_nested_child {
+                    shared.maybe_publish_progress(
+                        TransferPhase::Transferring,
+                        || path.display_name(),
+                        false,
+                    );
+                }
+                return (ItemStatus::Completed, None);
+            }
+            Err(e) => {
+                let code = e.code().0;
+                if let Some(choice) = shared.ask_retry_if_locked(path, code) {
+                    match choice {
+                        LockedFileResolution::Retry => continue,
+                        LockedFileResolution::Skip | LockedFileResolution::SkipAll => {
+                            if is_nested_child {
+                                shared.maybe_publish_progress(
+                                    TransferPhase::Transferring,
+                                    || path.display_name(),
+                                    false,
+                                );
+                            }
+                            return (ItemStatus::Skipped, None);
+                        }
+                        LockedFileResolution::Cancel => {
+                            return (ItemStatus::Cancelled, None);
+                        }
+                    }
+                }
+                if is_nested_child {
+                    shared.maybe_publish_progress(
+                        TransferPhase::Transferring,
+                        || path.display_name(),
+                        false,
+                    );
+                }
+                return (
+                    ItemStatus::Failed(code),
+                    Some(format!(
+                        "Could not delete '{}': {}",
+                        path.display_name(),
+                        format_win32_error(code as u32)
+                    )),
+                );
+            }
+        }
+    }
+}
+
+fn delete_companion_i_fast(
+    path: &WidePath,
+    known_meta: Option<(u32, u32)>,
+) -> (ItemStatus, Option<String>) {
+    let ext = path.to_extended_wide_z();
+    let attrs = if let Some((attrs, _)) = known_meta {
+        attrs
+    } else {
+        let a = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+        if a == INVALID_FILE_ATTRIBUTES {
+            let code = unsafe { GetLastError() }.0.max(2) as i32;
+            if ((code as u32) & 0xFFFF) == ERROR_FILE_NOT_FOUND.0 {
+                return (ItemStatus::Completed, None);
+            }
+            return (
+                ItemStatus::Failed(code),
+                Some(format!(
+                    "Could not delete '{}': {}",
+                    path.display_name(),
+                    format_win32_error(code as u32)
+                )),
+            );
+        }
+        a
+    };
+    if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+        let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+        let _ =
+            unsafe { SetFileAttributesW(PCWSTR(ext.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared)) };
+    }
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let res = unsafe {
+        if is_dir {
+            RemoveDirectoryW(PCWSTR(ext.as_ptr()))
+        } else {
+            DeleteFileW(PCWSTR(ext.as_ptr()))
+        }
+    };
+    match res {
+        Ok(()) => (ItemStatus::Completed, None),
+        Err(e) => {
+            let code = e.code().0;
+            if ((code as u32) & 0xFFFF) == ERROR_FILE_NOT_FOUND.0 {
+                (ItemStatus::Completed, None)
+            } else {
+                (
+                    ItemStatus::Failed(code),
+                    Some(format!(
+                        "Could not delete '{}': {}",
+                        path.display_name(),
+                        format_win32_error(code as u32)
+                    )),
+                )
+            }
+        }
+    }
+}
+
+pub fn execute_empty_recycle_bin(
+    req: &WriteRequest,
+    control: &Arc<TransferControl>,
+) -> WriteResult {
+    if control.is_cancelled() {
+        control.update_state(|s| s.phase = TransferPhase::Done);
+        return WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes: Vec::new(),
+            aborted: true,
+            affected_locations: Vec::new(),
+            error_message: Some("Operation cancelled.".to_string()),
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
+        };
+    }
+
+    if let Some(rb_dirs) = crate::fs::recycle_bin::recycle_bin_user_dirs() {
+        return execute_empty_recycle_bin_in_dirs(req, control, &rb_dirs, true);
+    }
+
+    control.update_state(|s| {
+        s.phase = TransferPhase::Transferring;
+        s.files_total = 1;
+        s.current_item = "Emptying Recycle Bin…".to_string();
+    });
+    let owner = HWND(req.owner_hwnd as *mut _);
+    let (outcomes, error_message) = match crate::fs::recycle_bin::empty_recycle_bin_sta(owner) {
+        Ok(()) => (
+            vec![ItemOutcome {
+                source: "Recycle Bin".to_string(),
+                destination: None,
+                status: ItemStatus::Completed,
+            }],
+            None,
+        ),
+        Err(err) => (
+            vec![ItemOutcome {
+                source: "Recycle Bin".to_string(),
+                destination: None,
+                status: ItemStatus::Failed(-1),
+            }],
+            Some(err),
+        ),
+    };
+    control.update_state(|s| {
+        s.phase = TransferPhase::Done;
+        s.files_done = s.files_total;
+    });
+    WriteResult {
+        operation_id: req.operation_id,
+        verb: req.verb,
+        outcomes,
+        aborted: false,
+        affected_locations: Vec::new(),
+        error_message,
+        completed_pairs: Vec::new(),
+        archive_password_needed: None,
+    }
+}
+
+pub fn execute_empty_recycle_bin_in_dirs(
+    req: &WriteRequest,
+    control: &Arc<TransferControl>,
+    rb_dirs: &[WidePath],
+    notify_shell: bool,
+) -> WriteResult {
+    const MAX_FAILURE_OUTCOME_SOURCES: usize = 256;
+
+    if control.is_cancelled() {
+        control.update_state(|s| s.phase = TransferPhase::Done);
+        return WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes: Vec::new(),
+            aborted: true,
+            affected_locations: Vec::new(),
+            error_message: Some("Operation cancelled.".to_string()),
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
+        };
+    }
+
+    let shared = EmptyRecycleShared::new(control, req.owner_hwnd);
+
+    let drive_units: Vec<Option<Vec<RecycleDeleteUnit>>> = if rb_dirs.len() <= 1 {
+        rb_dirs
+            .iter()
+            .map(|dir| scan_recycle_dir_units(&shared, dir))
+            .collect()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = rb_dirs
+                .iter()
+                .map(|dir| scope.spawn(|| scan_recycle_dir_units(&shared, dir)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(None))
+                .collect()
+        })
+    };
+
+    if drive_units.iter().any(Option::is_none) {
+        shared.maybe_publish_progress(TransferPhase::Done, String::new, true);
+        return WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes: Vec::new(),
+            aborted: true,
+            affected_locations: Vec::new(),
+            error_message: Some("Operation cancelled.".to_string()),
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
+        };
+    }
+
+    let drive_units: Vec<Vec<RecycleDeleteUnit>> = drive_units.into_iter().flatten().collect();
+    let total_units: usize = drive_units.iter().map(Vec::len).sum();
+    shared
+        .files_total
+        .store(total_units as u64, Ordering::Relaxed);
+
+    let first_label = drive_units
+        .iter()
+        .find_map(|v| v.first())
+        .map(unit_display_label)
+        .unwrap_or_default();
+    shared.maybe_publish_progress(TransferPhase::Transferring, || first_label, true);
+
+    let chunks: Vec<&[RecycleDeleteUnit]> = drive_units
+        .iter()
+        .flat_map(|v| v.chunks(EMPTY_RECYCLE_CHUNK_SIZE))
+        .collect();
+
+    let mut total_ok = 0usize;
+    let mut failed_skipped: Vec<ItemOutcome> = Vec::new();
+    let mut first_error: Option<String> = None;
+    let mut any_cancelled = false;
+
+    if !chunks.is_empty() {
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 8)
+            .min(chunks.len());
+        let next_chunk = AtomicUsize::new(0);
+        let detailed_failures = AtomicUsize::new(0);
+
+        struct EmptyWorkerResult {
+            ok_count: usize,
+            failed_skipped: Vec<ItemOutcome>,
+            first_error: Option<String>,
+            cancelled: bool,
+        }
+
+        let worker_results: Vec<EmptyWorkerResult> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut ok_count = 0usize;
+                        let mut local_failed = Vec::new();
+                        let mut local_err: Option<String> = None;
+                        let mut worker_cancelled = false;
+
+                        loop {
+                            if shared.control.wait_if_paused_or_cancelled().0 {
+                                worker_cancelled = true;
+                                break;
+                            }
+                            let c_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                            let Some(chunk) = chunks.get(c_idx).copied() else {
+                                break;
+                            };
+
+                            // Sub-pass 1: delete $R* payloads contiguously within the chunk.
+                            let mut sub1: Vec<(usize, ItemStatus, Option<String>)> =
+                                Vec::with_capacity(chunk.len());
+                            let mut chunk_cancelled = false;
+                            for (local_idx, unit) in chunk.iter().enumerate() {
+                                if shared.control.wait_if_paused_or_cancelled().0 {
+                                    chunk_cancelled = true;
+                                    break;
+                                }
+                                if let Some(ref rp) = unit.r_path {
+                                    let (st, detail) =
+                                        delete_recycle_entry_fast(&shared, rp, unit.r_meta, false);
+                                    if st == ItemStatus::Cancelled {
+                                        chunk_cancelled = true;
+                                        break;
+                                    }
+                                    sub1.push((local_idx, st, detail));
+                                } else {
+                                    sub1.push((local_idx, ItemStatus::Completed, None));
+                                }
+                            }
+
+                            // Sub-pass 2: clean up companion $I* metadata contiguously.
+                            for (local_idx, r_st, r_detail) in sub1 {
+                                let unit = &chunk[local_idx];
+                                let mut cached_label = if shared.is_publish_due() {
+                                    Some(unit_display_label(unit))
+                                } else {
+                                    None
+                                };
+
+                                let (final_st, final_detail) = if r_st == ItemStatus::Completed {
+                                    if let Some(ref ip) = unit.i_path {
+                                        if unit.r_path.is_some() {
+                                            delete_companion_i_fast(ip, unit.i_meta)
+                                        } else if shared.control.wait_if_paused_or_cancelled().0 {
+                                            chunk_cancelled = true;
+                                            break;
+                                        } else {
+                                            let (i_st, i_detail) = delete_recycle_entry_fast(
+                                                &shared,
+                                                ip,
+                                                unit.i_meta,
+                                                false,
+                                            );
+                                            match i_st {
+                                                ItemStatus::Failed(code)
+                                                    if ((code as u32) & 0xFFFF)
+                                                        == ERROR_FILE_NOT_FOUND.0 =>
+                                                {
+                                                    (ItemStatus::Completed, None)
+                                                }
+                                                other => (other, i_detail),
+                                            }
+                                        }
+                                    } else {
+                                        (ItemStatus::Completed, None)
+                                    }
+                                } else {
+                                    (r_st, r_detail)
+                                };
+
+                                if final_st == ItemStatus::Cancelled {
+                                    chunk_cancelled = true;
+                                    break;
+                                }
+
+                                if final_st == ItemStatus::Completed {
+                                    ok_count += 1;
+                                } else {
+                                    if local_err.is_none()
+                                        && let Some(d) = final_detail
+                                    {
+                                        local_err = Some(d);
+                                    }
+                                    let src_label = if detailed_failures
+                                        .fetch_add(1, Ordering::Relaxed)
+                                        < MAX_FAILURE_OUTCOME_SOURCES
+                                    {
+                                        cached_label
+                                            .take()
+                                            .unwrap_or_else(|| unit_display_label(unit))
+                                    } else {
+                                        String::new()
+                                    };
+                                    local_failed.push(ItemOutcome {
+                                        source: src_label,
+                                        destination: None,
+                                        status: final_st,
+                                    });
+                                }
+
+                                shared.files_done.fetch_add(1, Ordering::Relaxed);
+                                if let Some(disp) = cached_label {
+                                    shared.maybe_publish_progress(
+                                        TransferPhase::Transferring,
+                                        || disp,
+                                        false,
+                                    );
+                                } else if shared.is_publish_due() {
+                                    shared.maybe_publish_progress(
+                                        TransferPhase::Transferring,
+                                        String::new,
+                                        false,
+                                    );
+                                }
+                            }
+
+                            if chunk_cancelled {
+                                worker_cancelled = true;
+                                break;
+                            }
+                        }
+
+                        EmptyWorkerResult {
+                            ok_count,
+                            failed_skipped: local_failed,
+                            first_error: local_err,
+                            cancelled: worker_cancelled,
+                        }
+                    })
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or(EmptyWorkerResult {
+                        ok_count: 0,
+                        failed_skipped: Vec::new(),
+                        first_error: Some("Recycle Bin worker panicked.".to_string()),
+                        cancelled: false,
+                    })
+                })
+                .collect()
+        });
+
+        for wr in worker_results {
+            total_ok += wr.ok_count;
+            failed_skipped.extend(wr.failed_skipped);
+            if first_error.is_none() {
+                first_error = wr.first_error;
+            }
+            if wr.cancelled {
+                any_cancelled = true;
+            }
+        }
+    }
+
+    let aborted = control.is_cancelled() || any_cancelled;
+    let total_cancelled = if aborted {
+        total_units.saturating_sub(total_ok + failed_skipped.len())
+    } else {
+        0
+    };
+    let mut outcomes = Vec::with_capacity(total_ok + failed_skipped.len() + total_cancelled);
+    outcomes.resize_with(total_ok, || ItemOutcome {
+        source: String::new(),
+        destination: None,
+        status: ItemStatus::Completed,
+    });
+    outcomes.extend(failed_skipped);
+    let final_len = outcomes.len() + total_cancelled;
+    outcomes.resize_with(final_len, || ItemOutcome {
+        source: String::new(),
+        destination: None,
+        status: ItemStatus::Cancelled,
+    });
+
+    if notify_shell && (total_ok > 0 || total_units == 0) {
+        crate::fs::recycle_bin::notify_recycle_bin_changed();
+    }
+
+    if aborted && first_error.is_none() {
+        first_error = Some("Operation cancelled.".to_string());
+    }
+    shared.maybe_publish_progress(TransferPhase::Done, String::new, true);
+
+    WriteResult {
+        operation_id: req.operation_id,
+        verb: req.verb,
+        outcomes,
+        aborted,
+        affected_locations: Vec::new(),
         error_message: first_error,
         completed_pairs: Vec::new(),
         archive_password_needed: None,
@@ -3540,6 +4509,396 @@ mod tests {
         assert_eq!(res_m.completed_pairs.len(), 1);
         assert_eq!(res_m.completed_pairs[0].1.display_name(), "note.txt");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_test_recycle_i_v2(orig: &str) -> Vec<u8> {
+        let orig_u16: Vec<u16> = orig.encode_utf16().chain(Some(0)).collect();
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(&2u64.to_le_bytes());
+        v2.extend_from_slice(&128u64.to_le_bytes());
+        v2.extend_from_slice(&133_500_000_000_000_000u64.to_le_bytes());
+        v2.extend_from_slice(&(orig_u16.len() as u32).to_le_bytes());
+        for u in &orig_u16 {
+            v2.extend_from_slice(&u.to_le_bytes());
+        }
+        v2
+    }
+
+    #[test]
+    fn empty_recycle_bin_in_dirs_deletes_paired_nested_and_orphans_preserving_desktop_ini_and_junction_target()
+     {
+        let root = std::env::temp_dir().join(format!("lc-xfer-empty-rb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rb1 = root.join("rb1");
+        let rb2 = root.join("rb2");
+        let sentinel_dir = root.join("sentinel_target");
+        std::fs::create_dir_all(&rb1).unwrap();
+        std::fs::create_dir_all(&rb2).unwrap();
+        std::fs::create_dir_all(&sentinel_dir).unwrap();
+
+        let sentinel_file = sentinel_dir.join("keep.txt");
+        std::fs::write(&sentinel_file, b"sentinel-intact").unwrap();
+        std::fs::write(rb1.join("desktop.ini"), b"[.ShellClassInfo]\r\n").unwrap();
+
+        // Paired file in rb1
+        std::fs::write(
+            rb1.join("$IAAA111.txt"),
+            make_test_recycle_i_v2(r"C:\Temp\alpha.txt"),
+        )
+        .unwrap();
+        std::fs::write(rb1.join("$RAAA111.txt"), b"alpha").unwrap();
+
+        // Paired nested folder with readonly file + junction to sentinel_dir
+        std::fs::write(
+            rb1.join("$IBBB222"),
+            make_test_recycle_i_v2(r"C:\Temp\Folder"),
+        )
+        .unwrap();
+        let nested_sub = rb1.join("$RBBB222").join("sub");
+        std::fs::create_dir_all(&nested_sub).unwrap();
+        let ro_file = nested_sub.join("leaf.txt");
+        std::fs::write(&ro_file, b"leaf").unwrap();
+        let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, perms).unwrap();
+
+        let junction = rb1.join("$RBBB222").join("junc");
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &sentinel_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("mklink /J");
+        assert!(mk.status.success(), "mklink /J failed");
+
+        // Orphaned $I and orphaned $R in rb1
+        std::fs::write(
+            rb1.join("$IORPHAN_I.log"),
+            make_test_recycle_i_v2(r"C:\Temp\ghost.log"),
+        )
+        .unwrap();
+        std::fs::write(rb1.join("$RORPHAN_R.dat"), b"orphan").unwrap();
+
+        // Paired file in rb2
+        std::fs::write(
+            rb2.join("$ICCC333.bin"),
+            make_test_recycle_i_v2(r"D:\Data\cc.bin"),
+        )
+        .unwrap();
+        std::fs::write(rb2.join("$RCCC333.bin"), b"cc").unwrap();
+
+        let ctrl = TransferControl::new(
+            WriteVerb::EmptyRecycleBin,
+            "Recycle Bin".to_string(),
+            String::new(),
+        );
+        let req = WriteRequest {
+            operation_id: 21,
+            verb: WriteVerb::EmptyRecycleBin,
+            sources: Vec::new(),
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: 0,
+            password: None,
+        };
+        let rb_dirs = vec![
+            WidePath::from_os_str(rb1.as_os_str()),
+            WidePath::from_os_str(rb2.as_os_str()),
+        ];
+
+        let res = execute_empty_recycle_bin_in_dirs(&req, &ctrl, &rb_dirs, false);
+        assert!(!res.aborted, "err: {:?}", res.error_message);
+        assert!(res.error_message.is_none());
+        assert_eq!(res.summary_counts().0, 5);
+
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.phase, TransferPhase::Done);
+        assert_eq!(snap.files_total, 5);
+        assert_eq!(snap.files_done, 5);
+
+        assert!(rb1.join("desktop.ini").exists());
+        assert_eq!(std::fs::read_dir(&rb1).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&rb2).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&sentinel_file).unwrap(), b"sentinel-intact");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_recycle_bin_in_dirs_cancels_cleanly_and_preserves_unprocessed_items() {
+        let root =
+            std::env::temp_dir().join(format!("lc-xfer-empty-rb-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rb = root.join("rb");
+        std::fs::create_dir_all(&rb).unwrap();
+
+        for idx in 1..=3 {
+            let i_name = format!("$IDDD{idx}.txt");
+            let r_name = format!("$RDDD{idx}.txt");
+            std::fs::write(
+                rb.join(&i_name),
+                make_test_recycle_i_v2(&format!("C:\\Temp\\item{idx}.txt")),
+            )
+            .unwrap();
+            std::fs::write(rb.join(&r_name), b"payload").unwrap();
+        }
+        let rb_dirs = vec![WidePath::from_os_str(rb.as_os_str())];
+
+        // 1. Pre-cancelled
+        let ctrl_pre = TransferControl::new(
+            WriteVerb::EmptyRecycleBin,
+            "Recycle Bin".to_string(),
+            String::new(),
+        );
+        ctrl_pre.request_cancel();
+        let req_pre = WriteRequest {
+            operation_id: 22,
+            verb: WriteVerb::EmptyRecycleBin,
+            sources: Vec::new(),
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: 0,
+            password: None,
+        };
+        let res_pre = execute_empty_recycle_bin_in_dirs(&req_pre, &ctrl_pre, &rb_dirs, false);
+        assert!(res_pre.aborted);
+        assert_eq!(ctrl_pre.snapshot().phase, TransferPhase::Done);
+        assert!(rb.join("$IDDD1.txt").exists());
+        assert!(rb.join("$RDDD1.txt").exists());
+
+        // 2. Cancelled while paused
+        let ctrl_pause = TransferControl::new(
+            WriteVerb::EmptyRecycleBin,
+            "Recycle Bin".to_string(),
+            String::new(),
+        );
+        assert!(ctrl_pause.toggle_pause());
+        let req_pause = WriteRequest {
+            operation_id: 23,
+            verb: WriteVerb::EmptyRecycleBin,
+            sources: Vec::new(),
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: 0,
+            password: None,
+        };
+        let ctrl_w = Arc::clone(&ctrl_pause);
+        let rb_dirs_w = rb_dirs.clone();
+        let handle = std::thread::spawn(move || {
+            execute_empty_recycle_bin_in_dirs(&req_pause, &ctrl_w, &rb_dirs_w, false)
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        ctrl_pause.request_cancel();
+
+        let res_pause = handle.join().unwrap();
+        assert!(res_pause.aborted);
+        assert_eq!(ctrl_pause.snapshot().phase, TransferPhase::Done);
+        for idx in 1..=3 {
+            let r_exists = rb.join(format!("$RDDD{idx}.txt")).exists();
+            let i_exists = rb.join(format!("$IDDD{idx}.txt")).exists();
+            assert_eq!(
+                r_exists, i_exists,
+                "companion $I and $R must remain paired on cancel for idx {idx}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_recycle_bin_in_dirs_handles_empty_dirs_cleanly() {
+        let root =
+            std::env::temp_dir().join(format!("lc-xfer-empty-rb-zero-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rb = root.join("rb");
+        std::fs::create_dir_all(&rb).unwrap();
+        std::fs::write(rb.join("desktop.ini"), b"[.ShellClassInfo]\r\n").unwrap();
+
+        let ctrl = TransferControl::new(
+            WriteVerb::EmptyRecycleBin,
+            "Recycle Bin".to_string(),
+            String::new(),
+        );
+        let req = WriteRequest {
+            operation_id: 24,
+            verb: WriteVerb::EmptyRecycleBin,
+            sources: Vec::new(),
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: 0,
+            password: None,
+        };
+        let res = execute_empty_recycle_bin_in_dirs(
+            &req,
+            &ctrl,
+            &[WidePath::from_os_str(rb.as_os_str())],
+            false,
+        );
+        assert!(!res.aborted);
+        assert!(res.error_message.is_none());
+        assert!(res.outcomes.is_empty());
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.phase, TransferPhase::Done);
+        assert_eq!(snap.files_total, 0);
+        assert_eq!(snap.files_done, 0);
+        assert!(rb.join("desktop.ini").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_recycle_bin_in_dirs_parallel_multi_chunk_across_drives_uses_original_name() {
+        let root =
+            std::env::temp_dir().join(format!("lc-xfer-empty-rb-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rb1 = root.join("rb1");
+        let rb2 = root.join("rb2");
+        std::fs::create_dir_all(&rb1).unwrap();
+        std::fs::create_dir_all(&rb2).unwrap();
+        std::fs::write(rb1.join("desktop.ini"), b"keep1").unwrap();
+        std::fs::write(rb2.join("desktop.ini"), b"keep2").unwrap();
+
+        for idx in 0..100 {
+            let suffix = format!("M{idx:04}.txt");
+            std::fs::write(
+                rb1.join(format!("$I{suffix}")),
+                make_test_recycle_i_v2(&format!("C:\\Temp\\orig_a_{idx}.txt")),
+            )
+            .unwrap();
+            std::fs::write(rb1.join(format!("$R{suffix}")), b"a").unwrap();
+
+            std::fs::write(
+                rb2.join(format!("$I{suffix}")),
+                make_test_recycle_i_v2(&format!("D:\\Temp\\orig_b_{idx}.txt")),
+            )
+            .unwrap();
+            std::fs::write(rb2.join(format!("$R{suffix}")), b"b").unwrap();
+        }
+
+        let ctrl = TransferControl::new(
+            WriteVerb::EmptyRecycleBin,
+            "Recycle Bin".to_string(),
+            String::new(),
+        );
+        let req = WriteRequest {
+            operation_id: 25,
+            verb: WriteVerb::EmptyRecycleBin,
+            sources: Vec::new(),
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: 0,
+            password: None,
+        };
+        let res = execute_empty_recycle_bin_in_dirs(
+            &req,
+            &ctrl,
+            &[
+                WidePath::from_os_str(rb1.as_os_str()),
+                WidePath::from_os_str(rb2.as_os_str()),
+            ],
+            false,
+        );
+        assert!(!res.aborted, "err: {:?}", res.error_message);
+        assert!(res.error_message.is_none());
+        assert_eq!(res.summary_counts().0, 200);
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.phase, TransferPhase::Done);
+        assert_eq!(snap.files_total, 200);
+        assert_eq!(snap.files_done, 200);
+        assert!(
+            snap.current_item.starts_with("orig_"),
+            "expected original filename in current_item, got {:?}",
+            snap.current_item
+        );
+        assert!(rb1.join("desktop.ini").exists());
+        assert!(rb2.join("desktop.ini").exists());
+        assert_eq!(std::fs::read_dir(&rb1).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&rb2).unwrap().count(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_recycle_bin_in_dirs_skip_locked_preserves_companion_i_file() {
+        let root =
+            std::env::temp_dir().join(format!("lc-xfer-empty-rb-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rb = root.join("rb");
+        std::fs::create_dir_all(&rb).unwrap();
+
+        let locked_i = rb.join("$ILOCK1.txt");
+        let locked_r = rb.join("$RLOCK1.txt");
+        let free_i = rb.join("$IFREE2.txt");
+        let free_r = rb.join("$RFREE2.txt");
+        std::fs::write(&locked_i, make_test_recycle_i_v2(r"C:\Temp\locked.txt")).unwrap();
+        std::fs::write(&locked_r, b"locked").unwrap();
+        std::fs::write(&free_i, make_test_recycle_i_v2(r"C:\Temp\free.txt")).unwrap();
+        std::fs::write(&free_r, b"free").unwrap();
+
+        let wp_locked = WidePath::from_os_str(locked_r.as_os_str());
+        let ext_locked = wp_locked.to_extended_wide_z();
+        let lock_h = unsafe {
+            CreateFileW(
+                PCWSTR(ext_locked.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ, // blocks DeleteFileW with ERROR_SHARING_VIOLATION
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .unwrap()
+        };
+        let lock_guard = HandleGuard(lock_h);
+
+        let ctrl = TransferControl::new(
+            WriteVerb::EmptyRecycleBin,
+            "Recycle Bin".to_string(),
+            String::new(),
+        );
+        let req = WriteRequest {
+            operation_id: 26,
+            verb: WriteVerb::EmptyRecycleBin,
+            sources: Vec::new(),
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: 1,
+            password: None,
+        };
+        let ctrl_w = Arc::clone(&ctrl);
+        let rb_dirs = vec![WidePath::from_os_str(rb.as_os_str())];
+        let h = std::thread::spawn(move || {
+            execute_empty_recycle_bin_in_dirs(&req, &ctrl_w, &rb_dirs, false)
+        });
+
+        let prompt = loop {
+            if let Some(p) = ctrl.take_pending_locked_file() {
+                break p;
+            }
+            assert!(!h.is_finished(), "expected locked-file prompt");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(prompt.file_name, "$RLOCK1.txt");
+        ctrl.resolve_locked_file(LockedFileResolution::Skip);
+
+        let res = h.join().unwrap();
+        assert!(!res.aborted);
+        assert_eq!(res.summary_counts().0, 1); // free pair deleted
+        assert_eq!(res.summary_counts().1, 1); // locked pair skipped
+        assert!(locked_r.exists());
+        assert!(
+            locked_i.exists(),
+            "companion $I must be preserved when $R is skipped"
+        );
+        assert!(!free_r.exists());
+        assert!(!free_i.exists());
+
+        drop(lock_guard);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -62,13 +62,11 @@ fn verb_supports_pause(verb: WriteVerb) -> bool {
         WriteVerb::Copy
         | WriteVerb::Move
         | WriteVerb::PermanentDelete
+        | WriteVerb::EmptyRecycleBin
         | WriteVerb::CompressZip
         | WriteVerb::Compress7z
         | WriteVerb::ExtractArchive => true,
-        WriteVerb::Recycle
-        | WriteVerb::RestoreRecycle
-        | WriteVerb::DeleteFromRecycle
-        | WriteVerb::EmptyRecycleBin => false,
+        WriteVerb::Recycle | WriteVerb::RestoreRecycle | WriteVerb::DeleteFromRecycle => false,
     }
 }
 
@@ -176,7 +174,23 @@ fn format_stats_left(snap: &TransferSnapshot) -> String {
                 "Deleting permanently…".to_string()
             }
         }
-        WriteVerb::EmptyRecycleBin => "Emptying Recycle Bin…".to_string(),
+        WriteVerb::EmptyRecycleBin => {
+            if snap.is_cancelled {
+                "Cancelling…".to_string()
+            } else if snap.is_paused {
+                "Paused".to_string()
+            } else if snap.phase == TransferPhase::Scanning {
+                format!("Discovered {} items…", snap.files_total)
+            } else if snap.speed_bps.is_finite() && snap.speed_bps >= 1.0 {
+                format!(
+                    "Emptying Recycle Bin…  •  {} items/s  •  {}",
+                    snap.speed_bps.round() as u64,
+                    format_eta(snap.eta_secs)
+                )
+            } else {
+                "Emptying Recycle Bin…".to_string()
+            }
+        }
         WriteVerb::RestoreRecycle => {
             if snap.is_cancelled {
                 "Cancelling…".to_string()
@@ -827,7 +841,7 @@ fn paint_progress_contents(hdc: HDC, rc: &RECT, st: &ProgressWndState) {
     if queued > 0 {
         stats_left.push_str(&format!("  •  {queued} queued"));
     }
-    let items_w = scale_px(120, dpi);
+    let items_w = scale_px(155, dpi);
     draw_text_line(
         hdc,
         st.font_secondary,
@@ -1369,13 +1383,43 @@ mod tests {
                     "verb {verb:?} unexpectedly showed copy wording in {txt:?}"
                 );
             }
-            assert!(!verb_supports_pause(verb) || verb == WriteVerb::PermanentDelete);
+            assert!(
+                !verb_supports_pause(verb)
+                    || matches!(
+                        verb,
+                        WriteVerb::PermanentDelete | WriteVerb::EmptyRecycleBin
+                    )
+            );
         }
         assert_eq!(verb_title_noun(WriteVerb::Recycle), "Deleting");
         assert_eq!(verb_active_heading(WriteVerb::Recycle), "Deleting items…");
         assert_eq!(
             format_stats_left(&snap_for(WriteVerb::Recycle)),
             "Moving to Recycle Bin…"
+        );
+
+        let mut empty_scan = snap_for(WriteVerb::EmptyRecycleBin);
+        empty_scan.phase = TransferPhase::Scanning;
+        empty_scan.files_total = 42;
+        assert_eq!(format_stats_left(&empty_scan), "Discovered 42 items…");
+
+        let mut empty_paused = snap_for(WriteVerb::EmptyRecycleBin);
+        empty_paused.is_paused = true;
+        assert_eq!(format_stats_left(&empty_paused), "Paused");
+
+        let mut empty_cancelled = snap_for(WriteVerb::EmptyRecycleBin);
+        empty_cancelled.is_cancelled = true;
+        assert_eq!(format_stats_left(&empty_cancelled), "Cancelling…");
+
+        let empty_plain = snap_for(WriteVerb::EmptyRecycleBin);
+        assert_eq!(format_stats_left(&empty_plain), "Emptying Recycle Bin…");
+
+        let mut empty_rate = snap_for(WriteVerb::EmptyRecycleBin);
+        empty_rate.speed_bps = 1250.4;
+        empty_rate.eta_secs = Some(90);
+        assert_eq!(
+            format_stats_left(&empty_rate),
+            "Emptying Recycle Bin…  •  1250 items/s  •  1m 30s left"
         );
     }
 
@@ -1397,6 +1441,6 @@ mod tests {
         assert!(!verb_supports_pause(WriteVerb::Recycle));
         assert!(!verb_supports_pause(WriteVerb::RestoreRecycle));
         assert!(!verb_supports_pause(WriteVerb::DeleteFromRecycle));
-        assert!(!verb_supports_pause(WriteVerb::EmptyRecycleBin));
+        assert!(verb_supports_pause(WriteVerb::EmptyRecycleBin));
     }
 }
