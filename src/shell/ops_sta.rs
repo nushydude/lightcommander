@@ -1,15 +1,15 @@
 use crate::fs::archive::{
     ArchiveError, ArchiveFormat, compress_to_archive_sta, extract_archive_sta_with_password,
 };
-use crate::fs::recycle_bin::{
-    delete_recycle_items_sta, empty_recycle_bin_sta, restore_recycle_items_sta,
-};
+use crate::fs::recycle_bin::{delete_recycle_items_sta, restore_recycle_items_sta};
 use crate::model::location::WidePath;
 pub use crate::shell::transfer::{
     ConflictPrompt, LockedFilePrompt, LockedFileResolution, TransferControl, WM_APP_OPS_CONFLICT,
     WM_APP_OPS_LOCKED,
 };
-use crate::shell::transfer::{TransferPhase, execute_native_transfer, execute_permanent_delete};
+use crate::shell::transfer::{
+    TransferPhase, execute_empty_recycle_bin, execute_native_transfer, execute_permanent_delete,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -437,10 +437,7 @@ fn build_transfer_control(
     let ctrl = TransferControl::new(verb, src_dir, dst_dir);
     if matches!(
         verb,
-        WriteVerb::Recycle
-            | WriteVerb::RestoreRecycle
-            | WriteVerb::DeleteFromRecycle
-            | WriteVerb::EmptyRecycleBin
+        WriteVerb::Recycle | WriteVerb::RestoreRecycle | WriteVerb::DeleteFromRecycle
     ) {
         let total = sources.len().max(1) as u64;
         ctrl.update_state(|s| {
@@ -922,48 +919,13 @@ fn execute_on_sta_with_control(
     }
 
     if req.verb == WriteVerb::EmptyRecycleBin {
-        let owner = HWND(req.owner_hwnd as *mut _);
-        if let Some(ref ctrl) = transfer_control {
-            ctrl.update_state(|s| {
-                s.phase = TransferPhase::Transferring;
-                s.files_total = 1;
-                s.current_item = "Emptying Recycle Bin…".to_string();
-            });
+        let ctrl = transfer_control.unwrap_or_else(|| {
+            TransferControl::new(req.verb, "Recycle Bin".to_string(), String::new())
+        });
+        if cancel_requested.load(Ordering::Acquire) {
+            ctrl.request_cancel();
         }
-        let (outcomes, error_message) = match empty_recycle_bin_sta(owner) {
-            Ok(()) => (
-                vec![ItemOutcome {
-                    source: "Recycle Bin".to_string(),
-                    destination: None,
-                    status: ItemStatus::Completed,
-                }],
-                None,
-            ),
-            Err(err) => (
-                vec![ItemOutcome {
-                    source: "Recycle Bin".to_string(),
-                    destination: None,
-                    status: ItemStatus::Failed(-1),
-                }],
-                Some(err),
-            ),
-        };
-        if let Some(ref ctrl) = transfer_control {
-            ctrl.update_state(|s| {
-                s.phase = TransferPhase::Done;
-                s.files_done = s.files_total;
-            });
-        }
-        return WriteResult {
-            operation_id: req.operation_id,
-            verb: req.verb,
-            outcomes,
-            aborted: false,
-            affected_locations: Vec::new(),
-            error_message,
-            completed_pairs: Vec::new(),
-            archive_password_needed: None,
-        };
+        return execute_empty_recycle_bin(req, &ctrl);
     }
 
     let mut affected = Vec::new();

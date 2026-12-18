@@ -31,7 +31,8 @@ use windows::Win32::UI::Shell::{
     CMF_NORMAL, CMINVOKECOMMANDINFOEX, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     FOLDERID_RecycleBinFolder, FileOperation, IContextMenu, IEnumIDList, IFileOperation,
     IShellFolder, IShellItem, IShellItem2, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
-    SEE_MASK_UNICODE, SHBindToObject, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
+    SEE_MASK_UNICODE, SHBindToObject, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_IDLIST,
+    SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHChangeNotify,
     SHCreateItemWithParent, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
     SHERB_NOSOUND, SHEmptyRecycleBinW, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW,
@@ -348,6 +349,27 @@ fn recycle_bin_candidate_drives() -> Vec<WidePath> {
     sys_drives.extend(fixed_drives);
     sys_drives.extend(removable_drives);
     sys_drives
+}
+
+/// Return `<drive>:\$Recycle.Bin\<SID>` paths for the current user across candidate drives.
+pub fn recycle_bin_user_dirs() -> Option<Vec<WidePath>> {
+    let sid = current_user_sid_string()?;
+    let rb_name: Vec<u16> = "$Recycle.Bin".encode_utf16().collect();
+    let sid_u16: Vec<u16> = sid.encode_utf16().collect();
+    Some(
+        recycle_bin_candidate_drives()
+            .into_iter()
+            .map(|drive_root| drive_root.join_child(&rb_name).join_child(&sid_u16))
+            .collect(),
+    )
+}
+
+/// Read the original item display name from a Recycle Bin `$I` metadata file.
+pub fn read_recycle_original_name(i_path: &WidePath) -> Option<String> {
+    let bytes = read_small_file_wide(i_path)?;
+    let parsed = parse_recycle_i_file(&bytes)?;
+    let name = parsed.original_path.display_name();
+    if name.is_empty() { None } else { Some(name) }
 }
 
 fn read_small_file_wide(path: &WidePath) -> Option<Vec<u8>> {
@@ -767,13 +789,10 @@ where
     if cancel.load(Ordering::Acquire) {
         return Ok(0);
     }
-    if let Some(sid) = current_user_sid_string() {
+    if let Some(rb_dirs) = recycle_bin_user_dirs() {
         let mut total = 0usize;
         let mut first_batch = true;
-        let rb_name: Vec<u16> = "$Recycle.Bin".encode_utf16().collect();
-        let sid_u16: Vec<u16> = sid.encode_utf16().collect();
-        for drive_root in recycle_bin_candidate_drives() {
-            let rb_dir = drive_root.join_child(&rb_name).join_child(&sid_u16);
+        for rb_dir in rb_dirs {
             if !enumerate_single_recycle_dir_streaming(
                 &rb_dir,
                 cancel,
@@ -1222,6 +1241,30 @@ pub fn empty_recycle_bin_sta(owner: HWND) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(e) if e.code().0 == E_UNEXPECTED_HR => Ok(()),
         Err(e) => Err(format!("Failed to empty Recycle Bin: {}", e.message())),
+    }
+}
+
+/// Notify the Windows Shell that the Recycle Bin contents/icon state changed.
+pub fn notify_recycle_bin_changed() {
+    let _com = ComStaGuard::enter();
+    let Ok(pidl_rb) = (unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None) })
+    else {
+        return;
+    };
+    let _pidl_guard = OwnedPidl(pidl_rb);
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEDIR,
+            SHCNF_IDLIST,
+            Some(pidl_rb as *const _),
+            None,
+        );
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_IDLIST,
+            Some(pidl_rb as *const _),
+            None,
+        );
     }
 }
 
