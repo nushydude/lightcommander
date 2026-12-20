@@ -734,7 +734,7 @@ pub fn extract_archive_entries_for_clipboard(
     let clip_root = std::env::temp_dir()
         .join(PREVIEW_TEMP_SUBDIR)
         .join(format!("clip-{}-{seq}", std::process::id()));
-    let mut extracted = Vec::with_capacity(inner_paths.len());
+    let mut planned: Vec<(Vec<String>, PathBuf, PathBuf)> = Vec::with_capacity(inner_paths.len());
     for inner_path in inner_paths {
         let target_segs = sanitize_archive_member_path(inner_path)
             .ok_or_else(|| ArchiveError::Other("Invalid archive entry path.".to_string()))?;
@@ -747,6 +747,158 @@ pub fn extract_archive_entries_for_clipboard(
         fs::create_dir_all(parent).map_err(|e| {
             ArchiveError::Other(format!("Failed to prepare clipboard directory: {e}"))
         })?;
+        planned.push((target_segs, out_pb, out_ext));
+    }
+
+    // Single-pass batch extraction for ZIP, TAR, and TAR.GZ so copying K files never re-parses
+    // or re-decompresses the archive K times.
+    if planned.len() > 1
+        && matches!(
+            format,
+            ArchiveFormat::Zip | ArchiveFormat::Tar | ArchiveFormat::TarGz
+        )
+    {
+        let mut wanted: HashMap<String, usize> = HashMap::with_capacity(planned.len());
+        for (idx, (segs, _, _)) in planned.iter().enumerate() {
+            let key = segs
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("/");
+            wanted.insert(key, idx);
+        }
+        let mut extracted_slots: Vec<Option<WidePath>> = vec![None; planned.len()];
+        match format {
+            ArchiveFormat::Zip => {
+                let file = File::open(&archive_pb)
+                    .map_err(|e| ArchiveError::Other(format!("Failed to open ZIP archive: {e}")))?;
+                let mut zip = ZipArchive::new(BufReader::new(file))
+                    .map_err(|e| map_zip_error(e, "Invalid ZIP archive"))?;
+                let mut matched_indices: Vec<(usize, usize)> = Vec::with_capacity(planned.len());
+                for i in 0..zip.len() {
+                    if let Ok(raw) = zip.by_index_raw(i)
+                        && !raw.is_dir()
+                        && let Ok(name) = raw.name()
+                        && let Some(segs) = sanitize_archive_member_path(&name)
+                    {
+                        let key = segs
+                            .iter()
+                            .map(|s| s.to_ascii_lowercase())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        if let Some(&slot) = wanted.get(&key) {
+                            matched_indices.push((i, slot));
+                        }
+                    }
+                }
+                for (zip_idx, slot) in matched_indices {
+                    let (_, ref out_pb, ref out_ext) = planned[slot];
+                    let parent = out_ext.parent().unwrap_or_else(|| Path::new("."));
+                    let stage_base = out_pb
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "clip".to_string());
+                    let (tmp_ext, stage_file) = create_exclusive_stage_file(parent, &stage_base)?;
+                    let mut stage_guard = StageGuard::new(tmp_ext.clone());
+                    let mut out = BufWriter::new(stage_file);
+                    let mut entry = match password {
+                        Some(pw) if !pw.is_empty() => zip
+                            .by_index_decrypt(zip_idx, pw.as_bytes())
+                            .map_err(|e| map_zip_error(e, "Failed to open ZIP entry"))?,
+                        _ => zip
+                            .by_index(zip_idx)
+                            .map_err(|e| map_zip_error(e, "Failed to open ZIP entry"))?,
+                    };
+                    io::copy(&mut entry, &mut out).map_err(|e| {
+                        ArchiveError::Other(format!("Failed to extract ZIP entry: {e}"))
+                    })?;
+                    out.flush().map_err(|e| {
+                        ArchiveError::Other(format!("Failed to flush clipboard file: {e}"))
+                    })?;
+                    drop(out);
+                    move_stage_without_overwrite(&tmp_ext, out_ext).map_err(|e| {
+                        ArchiveError::Other(format!("Failed to finalize clipboard file: {e}"))
+                    })?;
+                    stage_guard.disarm();
+                    extracted_slots[slot] = Some(WidePath::from_os_str(out_pb.as_os_str()));
+                }
+            }
+            ArchiveFormat::Tar | ArchiveFormat::TarGz => {
+                let f = File::open(&archive_pb)
+                    .map_err(|e| ArchiveError::Other(format!("Failed to open TAR archive: {e}")))?;
+                let mut reader: Box<dyn Read> = if format == ArchiveFormat::TarGz {
+                    Box::new(GzDecoder::new(BufReader::new(f)))
+                } else {
+                    Box::new(BufReader::new(f))
+                };
+                let mut remaining = wanted.len();
+                while remaining > 0
+                    && let Some(hdr) = next_tar_entry(&mut reader)?
+                {
+                    let slot_opt = if hdr.is_regular {
+                        sanitize_archive_member_path(&hdr.name).and_then(|segs| {
+                            let key = segs
+                                .iter()
+                                .map(|s| s.to_ascii_lowercase())
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            wanted.get(&key).copied()
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(slot) = slot_opt
+                        && extracted_slots[slot].is_none()
+                    {
+                        let (_, ref out_pb, ref out_ext) = planned[slot];
+                        let parent = out_ext.parent().unwrap_or_else(|| Path::new("."));
+                        let stage_base = out_pb
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "clip".to_string());
+                        let (tmp_ext, stage_file) =
+                            create_exclusive_stage_file(parent, &stage_base)?;
+                        let mut stage_guard = StageGuard::new(tmp_ext.clone());
+                        let mut out = BufWriter::new(stage_file);
+                        let mut limited = reader.by_ref().take(hdr.size);
+                        io::copy(&mut limited, &mut out).map_err(|e| {
+                            ArchiveError::Other(format!("Failed to extract TAR entry: {e}"))
+                        })?;
+                        out.flush().map_err(|e| {
+                            ArchiveError::Other(format!("Failed to flush clipboard file: {e}"))
+                        })?;
+                        drop(out);
+                        let pad = tar_padding(hdr.size);
+                        if pad > 0 {
+                            skip_exact_bytes(&mut reader, pad).map_err(|e| {
+                                ArchiveError::Other(format!("Failed reading TAR padding: {e}"))
+                            })?;
+                        }
+                        move_stage_without_overwrite(&tmp_ext, out_ext).map_err(|e| {
+                            ArchiveError::Other(format!("Failed to finalize clipboard file: {e}"))
+                        })?;
+                        stage_guard.disarm();
+                        extracted_slots[slot] = Some(WidePath::from_os_str(out_pb.as_os_str()));
+                        remaining = remaining.saturating_sub(1);
+                    } else if hdr.size > 0 {
+                        skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?).map_err(|e| {
+                            ArchiveError::Other(format!("Failed skipping TAR entry: {e}"))
+                        })?;
+                    }
+                }
+            }
+            ArchiveFormat::SevenZ => unreachable!(),
+        }
+        let extracted: Vec<WidePath> = extracted_slots.into_iter().flatten().collect();
+        if extracted.len() == planned.len() {
+            return Ok(extracted);
+        }
+        return Err(ArchiveError::Other("Archive entry not found.".to_string()));
+    }
+
+    let mut extracted = Vec::with_capacity(planned.len());
+    for (target_segs, out_pb, out_ext) in planned {
+        let parent = out_ext.parent().unwrap_or_else(|| Path::new("."));
         let stage_base = out_pb
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1454,6 +1606,9 @@ fn extract_zip_sta(
     let mut total_bytes = 0u64;
     let mut indices = Vec::new();
     for i in 0..zip.len() {
+        if (i & 127) == 0 && ctrl.is_cancelled() {
+            return Ok(());
+        }
         let raw = zip
             .by_index_raw(i)
             .map_err(|e| map_zip_error(e, "Failed reading ZIP header"))?;

@@ -2662,7 +2662,7 @@ fn measure_dir_bytes_no_surrogate(
     shutdown: &AtomicBool,
 ) -> Option<u64> {
     let mut total: u64 = 0;
-    let mut queue = VecDeque::new();
+    let mut stack: Vec<WidePath> = Vec::with_capacity(64);
     // Skip root itself if it is a name-surrogate reparse point (junction/symlink)
     {
         let ext = root.to_extended_wide_z();
@@ -2686,12 +2686,12 @@ fn measure_dir_bytes_no_surrogate(
             }
         }
     }
-    queue.push_back(root.clone());
+    stack.push(root.clone());
     let star = [b'*' as u16];
     let mut dirs_visited = 0usize;
     const MAX_DIRS: usize = 250_000;
 
-    while let Some(dir) = queue.pop_front() {
+    while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             return None;
         }
@@ -2734,8 +2734,8 @@ fn measure_dir_bytes_no_surrogate(
                 let is_surrogate = (find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
                     && is_name_surrogate_reparse(find.dwReserved0);
                 if is_dir {
-                    if !is_surrogate {
-                        queue.push_back(dir.join_child(name));
+                    if !is_surrogate && dirs_visited.saturating_add(stack.len()) < MAX_DIRS {
+                        stack.push(dir.join_child(name));
                     }
                 } else {
                     let sz = ((find.nFileSizeHigh as u64) << 32) | (find.nFileSizeLow as u64);

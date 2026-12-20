@@ -144,7 +144,24 @@ pub fn decode_image_preview_with_factory(
             )
             .map_err(|e| format!("WIC decode: {e}"))?
     };
+    const MAX_PREVIEW_DIM: u32 = 32_768;
+    const MAX_PREVIEW_PIXELS: u64 = 100_000_000;
     let frame = unsafe { decoder.GetFrame(0).map_err(|e| format!("WIC frame: {e}"))? };
+    let mut raw_w = 0u32;
+    let mut raw_h = 0u32;
+    unsafe {
+        frame
+            .GetSize(&mut raw_w, &mut raw_h)
+            .map_err(|e| format!("WIC size: {e}"))?;
+    }
+    if raw_w == 0
+        || raw_h == 0
+        || raw_w > MAX_PREVIEW_DIM
+        || raw_h > MAX_PREVIEW_DIM
+        || (raw_w as u64).saturating_mul(raw_h as u64) > MAX_PREVIEW_PIXELS
+    {
+        return Ok(None);
+    }
     let source: IWICBitmapSource = apply_exif_orientation(factory, &frame)?;
     let mut src_w = 0u32;
     let mut src_h = 0u32;
@@ -388,6 +405,9 @@ pub fn decode_shell_thumbnail(
     }
     let w = bm.bmWidth as u32;
     let h = bm.bmHeight as u32;
+    if w > 4096 || h > 4096 || (w as u64).saturating_mul(h as u64) > 16_000_000 {
+        return Ok(None);
+    }
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

@@ -4,7 +4,6 @@ use crate::model::entry::{
     EntryRecord, FILE_ATTR_DIRECTORY, StorageLimits, is_entry_visible, is_name_surrogate_reparse,
 };
 use crate::model::location::WidePath;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, WIN32_ERROR};
 use windows::Win32::Storage::FileSystem::{
@@ -97,8 +96,8 @@ where
         root_prefix.push(b'\\' as u16);
     }
 
-    let mut queue: VecDeque<Vec<u16>> = VecDeque::new();
-    queue.push_back(Vec::new());
+    let mut stack: Vec<Vec<u16>> = Vec::with_capacity(64);
+    stack.push(Vec::new());
 
     let mut pattern_buf: Vec<u16> = Vec::with_capacity(root_prefix.len() + 64);
     let mut batch: Vec<FsSearchItem> = Vec::with_capacity(STREAM_BATCH_MAX);
@@ -110,7 +109,7 @@ where
     let mut last_flush_qpc = qpc_now();
     let mut stopped_by_consumer = false;
 
-    while let Some(rel_dir) = queue.pop_front() {
+    while let Some(rel_dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(FsSearchSummary {
                 matched,
@@ -288,7 +287,7 @@ where
                             child.extend_from_slice(name_u16);
                             child
                         };
-                        queue.push_back(child_rel);
+                        stack.push(child_rel);
                     }
                 }
             }
@@ -325,9 +324,9 @@ where
             });
         }
 
-        if !batch.is_empty()
-            && (dirs_since_flush >= FLUSH_DIRS_INTERVAL
-                || ticks_to_us(qpc_now().saturating_sub(last_flush_qpc)) >= FLUSH_INTERVAL_US)
+        if dirs_since_flush >= FLUSH_DIRS_INTERVAL
+            || (!batch.is_empty()
+                && ticks_to_us(qpc_now().saturating_sub(last_flush_qpc)) >= FLUSH_INTERVAL_US)
         {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(FsSearchSummary {

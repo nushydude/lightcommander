@@ -829,6 +829,19 @@ fn filter_and_enrich_everything_items(
     path_buf: &mut Vec<u16>,
     cancel: &AtomicBool,
 ) -> Vec<EverythingItem> {
+    // When both hidden and protected OS files are shown, no visibility filtering is needed,
+    // so skip per-item synchronous GetFileAttributesW disk I/O to preserve RAM-index speed.
+    if show_hidden && show_protected_system {
+        return items
+            .into_iter()
+            .map(|mut item| {
+                if item.attrs == 0 && item.is_dir {
+                    item.attrs = FILE_ATTR_DIRECTORY;
+                }
+                item
+            })
+            .collect();
+    }
     let mut out = Vec::with_capacity(items.len());
     for (i, mut item) in items.into_iter().enumerate() {
         if (i & 63) == 0 && cancel.load(Ordering::Relaxed) {
