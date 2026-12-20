@@ -1507,9 +1507,27 @@ impl AppWindow {
         }
 
         // File-level shortcuts when ListView or ThisPcView has focus
-        let (lv_hwnd, this_pc_hwnd) = {
+        let (
+            lv_hwnd,
+            this_pc_hwnd,
+            main_hwnd,
+            edit_addr,
+            edit_filt,
+            edit_inline,
+            lv_visible,
+            this_pc_visible,
+        ) = {
             let s = self.state.borrow();
-            (s.listview.hwnd, s.this_pc_view.hwnd)
+            (
+                s.listview.hwnd,
+                s.this_pc_view.hwnd,
+                s.hwnd,
+                s.edit_address,
+                s.edit_filter,
+                s.edit_inline,
+                s.list_view_intended_visible,
+                s.this_pc_intended_visible,
+            )
         };
         if focus == lv_hwnd || focus == this_pc_hwnd {
             if focus == lv_hwnd && !ctrl && !alt && !shift && vk == VK_OEM_2.0 {
@@ -1557,6 +1575,18 @@ impl AppWindow {
                 return true;
             }
             if ctrl && vk == b'V' as u16 {
+                self.dispatch_command(Command::Paste);
+                return true;
+            }
+        } else if ctrl && !alt && !shift && vk == b'V' as u16 {
+            let focus_is_edit = focus == edit_addr || focus == edit_filt || focus == edit_inline;
+            let focus_is_main_or_null = focus == main_hwnd || focus.0.is_null();
+            if should_route_empty_folder_paste(
+                focus_is_main_or_null,
+                focus_is_edit,
+                lv_visible,
+                this_pc_visible,
+            ) {
                 self.dispatch_command(Command::Paste);
                 return true;
             }
@@ -4525,7 +4555,10 @@ impl WindowInner {
         let cur_focus = unsafe { GetFocus() };
         if !show_overlay
             && ((was_this_pc && !show_this_pc && cur_focus == self.this_pc_view.hwnd)
-                || (was_lv && !self.list_view_intended_visible && cur_focus == self.listview.hwnd))
+                || (was_lv && !self.list_view_intended_visible && cur_focus == self.listview.hwnd)
+                || (!was_lv
+                    && self.list_view_intended_visible
+                    && (cur_focus == self.hwnd || cur_focus.0.is_null())))
         {
             self.pending_sync.focus_target = Some(self.active_list_hwnd());
         }
@@ -16976,6 +17009,15 @@ fn append_tree_folder_actions(
     );
 }
 
+fn should_route_empty_folder_paste(
+    focus_is_main_or_null: bool,
+    focus_is_edit: bool,
+    lv_visible: bool,
+    this_pc_visible: bool,
+) -> bool {
+    focus_is_main_or_null && !focus_is_edit && !lv_visible && !this_pc_visible
+}
+
 #[cfg(test)]
 mod window_helper_tests {
     use super::*;
@@ -18272,5 +18314,14 @@ mod window_helper_tests {
             true,
             true
         ));
+    }
+
+    #[test]
+    fn empty_folder_paste_routes_only_on_empty_surface_outside_edit_controls() {
+        assert!(should_route_empty_folder_paste(true, false, false, false));
+        assert!(!should_route_empty_folder_paste(true, true, false, false));
+        assert!(!should_route_empty_folder_paste(false, false, false, false));
+        assert!(!should_route_empty_folder_paste(true, false, true, false));
+        assert!(!should_route_empty_folder_paste(true, false, false, true));
     }
 }
