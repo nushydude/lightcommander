@@ -1,9 +1,16 @@
 use crate::model::location::WidePath;
+use crate::shell::file_ops::{FileIdentity, capture_file_identity};
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::PathBuf;
 
 /// Maximum number of reversible file operations retained in memory.
 /// Intentionally bounded and never persisted to `settings.json`.
 pub const MAX_UNDO_OPS: usize = 20;
+
+/// Maximum file payload retained in memory for replaying small created files (such as `.lnk` shortcuts).
+pub const MAX_UNDO_FILE_CONTENT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UndoOp {
@@ -11,26 +18,44 @@ pub enum UndoOp {
         dir: WidePath,
         old_name: String,
         new_name: String,
+        identity: Option<FileIdentity>,
     },
     BatchRename {
         dir: WidePath,
         /// `(old_name, new_name)` pairs in forward application order.
         items: Vec<(String, String)>,
+        /// Captured `FileIdentity` for each entry in `items`.
+        identities: Vec<Option<FileIdentity>>,
     },
     Move {
         /// `(from, to)` pairs in forward application order.
         items: Vec<(WidePath, WidePath)>,
+        /// Captured `FileIdentity` for each moved entry in `items`.
+        identities: Vec<Option<FileIdentity>>,
     },
     NewFolder {
         path: WidePath,
+        identity: Option<FileIdentity>,
     },
     NewFile {
         path: WidePath,
+        identity: Option<FileIdentity>,
+        /// Exact bytes to restore on Redo (e.g. `.lnk` shortcut payload).
+        contents: Option<Vec<u8>>,
     },
     Recycle {
-        original_paths: Vec<WidePath>,
-        recycle_paths: Vec<WidePath>,
+        /// Exact `(original_path, recycle_path)` pairs that completed.
+        pairs: Vec<(WidePath, WidePath)>,
     },
+}
+
+/// Deferred history transition for a queued `ops_sta` Undo or Redo operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingUndoTransition {
+    /// Queued Undo: push to redo on success, restore to undo on failure/cancel.
+    Undo(UndoOp),
+    /// Queued Redo: push to undo (keeping remaining redo) on success, restore to redo on failure/cancel.
+    Redo(UndoOp),
 }
 
 impl UndoOp {
@@ -48,7 +73,7 @@ impl UndoOp {
                     format!("Multi-rename {} items", items.len())
                 }
             }
-            UndoOp::Move { items } => {
+            UndoOp::Move { items, .. } => {
                 if items.len() == 1 {
                     let name = leaf_name(&items[0].0);
                     format!("Move '{name}'")
@@ -56,17 +81,17 @@ impl UndoOp {
                     format!("Move {} items", items.len())
                 }
             }
-            UndoOp::NewFolder { path } => {
+            UndoOp::NewFolder { path, .. } => {
                 format!("New folder '{}'", leaf_name(path))
             }
-            UndoOp::NewFile { path } => {
+            UndoOp::NewFile { path, .. } => {
                 format!("New file '{}'", leaf_name(path))
             }
-            UndoOp::Recycle { original_paths, .. } => {
-                if original_paths.len() == 1 {
-                    format!("Delete '{}'", leaf_name(&original_paths[0]))
+            UndoOp::Recycle { pairs } => {
+                if pairs.len() == 1 {
+                    format!("Delete '{}'", leaf_name(&pairs[0].0))
                 } else {
-                    format!("Delete {} items", original_paths.len())
+                    format!("Delete {} items", pairs.len())
                 }
             }
         }
@@ -157,11 +182,94 @@ impl UndoStack {
         self.redo.len()
     }
 
+    /// Commit or roll back a deferred Undo/Redo history transition after a queued `ops_sta` job finishes.
+    pub fn apply_queued_outcome(
+        &mut self,
+        transition: PendingUndoTransition,
+        succeeded: bool,
+        completed_pairs: &[(WidePath, WidePath)],
+    ) {
+        match (transition, succeeded) {
+            (PendingUndoTransition::Undo(op), true) => {
+                self.push_redo(op);
+            }
+            (PendingUndoTransition::Undo(op), false) => {
+                self.push_undo_keep_redo(op);
+            }
+            (PendingUndoTransition::Redo(mut op), true) => {
+                if let UndoOp::Recycle { ref mut pairs } = op
+                    && !completed_pairs.is_empty()
+                {
+                    *pairs = completed_pairs.to_vec();
+                }
+                self.push_undo_keep_redo(op);
+            }
+            (PendingUndoTransition::Redo(op), false) => {
+                self.push_redo(op);
+            }
+        }
+    }
+
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
     }
+}
+
+/// Verify that `path` still refers to the same filesystem object as `expected`.
+pub fn verify_undo_identity(path: &WidePath, expected: Option<FileIdentity>) -> Result<(), String> {
+    let Some(expected_id) = expected else {
+        return Ok(());
+    };
+    let current = capture_file_identity(path);
+    if current != Some(expected_id) {
+        return Err(format!(
+            "'{}' changed or was replaced since the original operation.",
+            path.display_name()
+        ));
+    }
+    Ok(())
+}
+
+/// Read up to `max_bytes` from `path`, returning `None` if unreadable or larger than `max_bytes`.
+pub fn read_bounded_file_bytes(path: &WidePath, max_bytes: usize) -> Option<Vec<u8>> {
+    let pb = PathBuf::from(path.to_string_lossy());
+    let mut f = File::open(&pb).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Create `path` exclusively (`CREATE_NEW`), optionally writing `contents` (e.g. `.lnk` shortcut bytes),
+/// and return the newly created file's `FileIdentity`.
+pub fn write_new_file_exclusive(
+    path: &WidePath,
+    contents: Option<&[u8]>,
+) -> Result<Option<FileIdentity>, String> {
+    let pb = PathBuf::from(path.to_string_lossy());
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pb)
+        .map_err(|e| format!("Could not recreate file '{}': {e}", path.display_name()))?;
+    if let Some(bytes) = contents
+        && !bytes.is_empty()
+        && let Err(e) = f.write_all(bytes).and_then(|_| f.flush())
+    {
+        drop(f);
+        let _ = std::fs::remove_file(&pb);
+        return Err(format!(
+            "Could not restore contents of '{}': {e}",
+            path.display_name()
+        ));
+    }
+    drop(f);
+    Ok(capture_file_identity(path))
 }
 
 #[cfg(test)]
@@ -182,9 +290,12 @@ mod tests {
 
         let op1 = UndoOp::NewFolder {
             path: wp(r"C:\Work\Alpha"),
+            identity: None,
         };
         let op2 = UndoOp::NewFile {
             path: wp(r"C:\Work\Notes.txt"),
+            identity: None,
+            contents: None,
         };
         stack.push(op1.clone());
         stack.push(op2.clone());
@@ -209,6 +320,7 @@ mod tests {
             dir: wp(r"C:\Work"),
             old_name: "Alpha".into(),
             new_name: "Beta".into(),
+            identity: None,
         };
         stack.push(op3.clone());
         assert!(!stack.can_redo());
@@ -224,6 +336,7 @@ mod tests {
         for i in 0..(MAX_UNDO_OPS + 5) {
             stack.push(UndoOp::NewFolder {
                 path: wp(&format!(r"C:\Work\Dir{i}")),
+                identity: None,
             });
         }
         assert_eq!(stack.undo_len(), MAX_UNDO_OPS);
@@ -253,6 +366,8 @@ mod tests {
         for i in 0..(MAX_UNDO_OPS + 3) {
             stack.push_redo(UndoOp::NewFile {
                 path: wp(&format!(r"C:\Work\f{i}.txt")),
+                identity: None,
+                contents: None,
             });
         }
         assert_eq!(stack.redo_len(), MAX_UNDO_OPS);
@@ -272,6 +387,7 @@ mod tests {
                 dir: wp(r"C:\D"),
                 old_name: "a.txt".into(),
                 new_name: "b.txt".into(),
+                identity: None,
             }
             .label(),
             "Rename 'a.txt' to 'b.txt'"
@@ -283,6 +399,7 @@ mod tests {
                     ("1.txt".into(), "a_1.txt".into()),
                     ("2.txt".into(), "a_2.txt".into()),
                 ],
+                identities: vec![None, None],
             }
             .label(),
             "Multi-rename 2 items"
@@ -290,6 +407,7 @@ mod tests {
         assert_eq!(
             UndoOp::Move {
                 items: vec![(wp(r"C:\A\pic.png"), wp(r"C:\B\pic.png"))],
+                identities: vec![None],
             }
             .label(),
             "Move 'pic.png'"
@@ -300,25 +418,105 @@ mod tests {
                     (wp(r"C:\A\1.png"), wp(r"C:\B\1.png")),
                     (wp(r"C:\A\2.png"), wp(r"C:\B\2.png")),
                 ],
+                identities: vec![None, None],
             }
             .label(),
             "Move 2 items"
         );
         assert_eq!(
             UndoOp::Recycle {
-                original_paths: vec![wp(r"C:\A\old.log")],
-                recycle_paths: Vec::new(),
+                pairs: vec![(wp(r"C:\A\old.log"), wp(r"C:\$Recycle.Bin\R1.log"))],
             }
             .label(),
             "Delete 'old.log'"
         );
         assert_eq!(
             UndoOp::Recycle {
-                original_paths: vec![wp(r"C:\A\1.log"), wp(r"C:\A\2.log"), wp(r"C:\A\3.log")],
-                recycle_paths: Vec::new(),
+                pairs: vec![
+                    (wp(r"C:\A\1.log"), wp(r"C:\$Recycle.Bin\R1.log")),
+                    (wp(r"C:\A\2.log"), wp(r"C:\$Recycle.Bin\R2.log")),
+                    (wp(r"C:\A\3.log"), wp(r"C:\$Recycle.Bin\R3.log")),
+                ],
             }
             .label(),
             "Delete 3 items"
         );
+    }
+
+    #[test]
+    fn queued_outcome_restores_stack_on_failure_and_updates_recycle_pairs_on_success() {
+        let mut stack = UndoStack::new();
+        let recycle_op = UndoOp::Recycle {
+            pairs: vec![(wp(r"C:\Work\a.txt"), wp(r"C:\$Recycle.Bin\R1.txt"))],
+        };
+        stack.push(recycle_op.clone());
+
+        // Failed queued Undo restores op to undo stack instead of pushing to redo.
+        let popped = stack.pop_undo().unwrap();
+        stack.apply_queued_outcome(PendingUndoTransition::Undo(popped), false, &[]);
+        assert_eq!(stack.undo_len(), 1);
+        assert_eq!(stack.redo_len(), 0);
+
+        // Successful queued Undo moves op to redo stack.
+        let popped = stack.pop_undo().unwrap();
+        stack.apply_queued_outcome(PendingUndoTransition::Undo(popped), true, &[]);
+        assert_eq!(stack.undo_len(), 0);
+        assert_eq!(stack.redo_len(), 1);
+
+        // Failed queued Redo restores op to redo stack.
+        let popped_redo = stack.pop_redo().unwrap();
+        stack.apply_queued_outcome(PendingUndoTransition::Redo(popped_redo), false, &[]);
+        assert_eq!(stack.undo_len(), 0);
+        assert_eq!(stack.redo_len(), 1);
+
+        // Successful queued Redo of Recycle updates exact recycle pairs from completed_pairs.
+        let popped_redo = stack.pop_redo().unwrap();
+        let new_pairs = vec![(wp(r"C:\Work\a.txt"), wp(r"C:\$Recycle.Bin\R2.txt"))];
+        stack.apply_queued_outcome(PendingUndoTransition::Redo(popped_redo), true, &new_pairs);
+        assert_eq!(stack.undo_len(), 1);
+        assert_eq!(stack.redo_len(), 0);
+        assert_eq!(stack.pop_undo(), Some(UndoOp::Recycle { pairs: new_pairs }));
+    }
+
+    #[test]
+    fn identity_check_rejects_replaced_path_and_shortcut_replay_preserves_bytes() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-undo-id-lnk-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Replaced path detection.
+        let fpath = root.join("item.txt");
+        std::fs::write(&fpath, b"original").unwrap();
+        let fwp = WidePath::from_os_str(fpath.as_os_str());
+        let orig_id = capture_file_identity(&fwp).expect("id");
+        assert!(verify_undo_identity(&fwp, Some(orig_id)).is_ok());
+
+        let replacement = root.join("replacement.txt");
+        std::fs::write(&replacement, b"replaced").unwrap();
+        std::fs::remove_file(&fpath).unwrap();
+        std::fs::rename(&replacement, &fpath).unwrap();
+        assert!(
+            verify_undo_identity(&fwp, Some(orig_id)).is_err(),
+            "replaced file must fail FileIdentity verification"
+        );
+
+        // 2. Shortcut (.lnk) content replay via write_new_file_exclusive.
+        let lnk_path = root.join("App.lnk");
+        let lnk_wp = WidePath::from_os_str(lnk_path.as_os_str());
+        let lnk_bytes = b"L\x00\x00\x00shortcut-binary-payload-v1";
+        std::fs::write(&lnk_path, lnk_bytes).unwrap();
+        let saved = read_bounded_file_bytes(&lnk_wp, MAX_UNDO_FILE_CONTENT_BYTES).expect("read");
+        assert_eq!(saved.as_slice(), lnk_bytes);
+
+        std::fs::remove_file(&lnk_path).unwrap();
+        let new_id = write_new_file_exclusive(&lnk_wp, Some(&saved)).expect("replay lnk");
+        assert!(new_id.is_some());
+        assert_eq!(std::fs::read(&lnk_path).unwrap(), lnk_bytes);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

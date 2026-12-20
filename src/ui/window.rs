@@ -43,7 +43,10 @@ use crate::model::tab::{
     ClosedTabRecord, CommittedView, FocusRegion, InPlaceRefreshState, InactiveViewCache,
     MAX_CLOSED_TABS, MAX_HISTORY_SELECTION_KEYS, NavError, PendingNav, SearchBackend, TabState,
 };
-use crate::model::undo::{UndoOp, UndoStack};
+use crate::model::undo::{
+    MAX_UNDO_FILE_CONTENT_BYTES, PendingUndoTransition, UndoOp, UndoStack, read_bounded_file_bytes,
+    verify_undo_identity, write_new_file_exclusive,
+};
 use crate::settings::{
     DirtyFields, EverythingMode, FolderViewMode, PinEntry, Settings, center_and_clamp_dialog,
     clamp_rect_to_monitor, clear_folder_sort, get_folder_sort, load_settings, save_settings_merged,
@@ -532,6 +535,7 @@ struct PendingOpMeta {
     sources: Vec<WidePath>,
     dest: Option<WidePath>,
     suppress_undo: bool,
+    undo_transition: Option<PendingUndoTransition>,
 }
 
 #[derive(Clone, Default)]
@@ -5567,8 +5571,11 @@ impl WindowInner {
         };
         match create_new_text_file(&dir) {
             Ok(created) => {
+                let identity = capture_file_identity(&created);
                 self.undo_stack.push(UndoOp::NewFile {
                     path: created.clone(),
+                    identity,
+                    contents: None,
                 });
                 let child_u16 = created.file_name_u16().to_vec();
                 self.reveal_created_or_renamed(&dir, &child_u16, "Created text file");
@@ -5686,8 +5693,12 @@ impl WindowInner {
         };
         match create_shortcut_lnk(&target, &dest_dir) {
             Ok(created) => {
+                let identity = capture_file_identity(&created);
+                let contents = read_bounded_file_bytes(&created, MAX_UNDO_FILE_CONTENT_BYTES);
                 self.undo_stack.push(UndoOp::NewFile {
                     path: created.clone(),
+                    identity,
+                    contents,
                 });
                 self.reveal_created_or_renamed(
                     &dest_dir,
@@ -5786,26 +5797,38 @@ impl WindowInner {
     }
 
     fn perform_undo(&mut self) {
-        let Some(op) = self.undo_stack.pop_undo() else {
+        let Some(mut op) = self.undo_stack.pop_undo() else {
             return;
         };
-        let result: Result<String, String> = match &op {
+        let mut deferred_history = false;
+        let result: Result<String, String> = match &mut op {
             UndoOp::Rename {
                 dir,
                 old_name,
                 new_name,
+                identity,
             } => {
                 let cur_u16: Vec<u16> = new_name.encode_utf16().collect();
-                rename_item_safe(dir, &cur_u16, old_name, None)
+                rename_item_safe(dir, &cur_u16, old_name, *identity)
                     .map(|_| format!("Undid rename: '{old_name}'"))
             }
-            UndoOp::BatchRename { dir, items } => {
+            UndoOp::BatchRename {
+                dir,
+                items,
+                identities,
+            } => {
                 let rev_pairs: Vec<(String, String)> = items
                     .iter()
                     .rev()
                     .map(|(old_n, new_n)| (new_n.clone(), old_n.clone()))
                     .collect();
-                match execute_batch_rename(dir, &rev_pairs, None) {
+                let rev_ids: Vec<Option<FileIdentity>> = identities.iter().rev().copied().collect();
+                let expected = if rev_ids.len() == rev_pairs.len() {
+                    Some(rev_ids.as_slice())
+                } else {
+                    None
+                };
+                match execute_batch_rename(dir, &rev_pairs, expected) {
                     BatchRenameOutcome::Completed { count, .. } => {
                         Ok(format!("Undid multi-rename ({count} items)"))
                     }
@@ -5814,12 +5837,17 @@ impl WindowInner {
                         .unwrap_or_else(|| "Multi-rename undo failed.".to_string())),
                 }
             }
-            UndoOp::Move { items } => {
+            UndoOp::Move { items, identities } => {
                 // ERROR_NOT_SAME_DEVICE as HRESULT (0x80070011): never copy bytes on UI thread.
                 const HRESULT_NOT_SAME_DEVICE: i32 = 0x8007_0011u32 as i32;
                 let mut failed = None;
                 let mut cross_vol: Vec<(WidePath, Vec<WidePath>)> = Vec::new();
-                for (orig_from, moved_to) in items.iter().rev() {
+                for (idx, (orig_from, moved_to)) in items.iter().enumerate().rev() {
+                    let expected_id = identities.get(idx).copied().flatten();
+                    if let Err(e) = verify_undo_identity(moved_to, expected_id) {
+                        failed = Some(e);
+                        break;
+                    }
                     if let (Some(orig_parent), Some(moved_parent)) =
                         (orig_from.parent(), moved_to.parent())
                     {
@@ -5830,7 +5858,7 @@ impl WindowInner {
                                 &moved_parent,
                                 moved_to.file_name_u16(),
                                 &old_name,
-                                None,
+                                expected_id,
                             ) {
                                 failed = Some(e);
                                 break;
@@ -5868,7 +5896,12 @@ impl WindowInner {
                 }
                 if failed.is_none() && !cross_vol.is_empty() {
                     let hwnd_main = self.hwnd;
-                    for (dest_dir, srcs) in cross_vol {
+                    let last_idx = cross_vol.len() - 1;
+                    let op_for_transition = UndoOp::Move {
+                        items: items.clone(),
+                        identities: identities.clone(),
+                    };
+                    for (i, (dest_dir, srcs)) in cross_vol.into_iter().enumerate() {
                         let sources_meta = srcs.clone();
                         let ops = self.ensure_ops_sta();
                         match ops.submit(
@@ -5879,12 +5912,19 @@ impl WindowInner {
                             hwnd_main,
                         ) {
                             Ok(op_id) => {
+                                let transition = if i == last_idx {
+                                    deferred_history = true;
+                                    Some(PendingUndoTransition::Undo(op_for_transition.clone()))
+                                } else {
+                                    None
+                                };
                                 self.pending_op_meta.insert(
                                     op_id,
                                     PendingOpMeta {
                                         sources: sources_meta,
                                         dest: Some(dest_dir),
                                         suppress_undo: true,
+                                        undo_transition: transition,
                                     },
                                 );
                                 if let Some(ref tw) = self.transfer_win {
@@ -5906,59 +5946,124 @@ impl WindowInner {
                     None => Ok(format!("Undid move ({} items)", items.len())),
                 }
             }
-            UndoOp::NewFolder { path } | UndoOp::NewFile { path } => {
-                let hwnd_main = self.hwnd;
-                let ops = self.ensure_ops_sta();
-                match ops.submit(
-                    WriteVerb::Recycle,
-                    vec![path.clone()],
-                    None,
-                    false,
-                    hwnd_main,
-                ) {
-                    Ok(op_id) => {
-                        self.pending_op_meta.insert(
-                            op_id,
-                            PendingOpMeta {
-                                sources: vec![path.clone()],
-                                dest: None,
-                                suppress_undo: true,
-                            },
-                        );
-                        if let Some(ref tw) = self.transfer_win {
-                            tw.set_queued_count(ops.queued_count());
+            UndoOp::NewFolder { path, identity } => {
+                if let Err(e) = verify_undo_identity(path, *identity) {
+                    Err(e)
+                } else {
+                    let hwnd_main = self.hwnd;
+                    let path_clone = path.clone();
+                    let op_for_transition = op.clone();
+                    let ops = self.ensure_ops_sta();
+                    match ops.submit(
+                        WriteVerb::Recycle,
+                        vec![path_clone.clone()],
+                        None,
+                        false,
+                        hwnd_main,
+                    ) {
+                        Ok(op_id) => {
+                            deferred_history = true;
+                            self.pending_op_meta.insert(
+                                op_id,
+                                PendingOpMeta {
+                                    sources: vec![path_clone.clone()],
+                                    dest: None,
+                                    suppress_undo: true,
+                                    undo_transition: Some(PendingUndoTransition::Undo(
+                                        op_for_transition,
+                                    )),
+                                },
+                            );
+                            if let Some(ref tw) = self.transfer_win {
+                                tw.set_queued_count(ops.queued_count());
+                            }
+                            unsafe {
+                                SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                            }
+                            Ok(format!("Undid creation of '{}'", path_clone.display_name()))
                         }
-                        unsafe {
-                            SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
-                        }
-                        Ok(format!("Undid creation of '{}'", path.display_name()))
+                        Err(e) => Err(e.message()),
                     }
-                    Err(e) => Err(e.message()),
                 }
             }
-            UndoOp::Recycle {
-                original_paths,
-                recycle_paths,
+            UndoOp::NewFile {
+                path,
+                identity,
+                contents,
             } => {
-                let targets = if !recycle_paths.is_empty() {
-                    recycle_paths.clone()
+                if let Err(e) = verify_undo_identity(path, *identity) {
+                    Err(e)
                 } else {
-                    original_paths.clone()
-                };
+                    if contents.is_none() {
+                        *contents = read_bounded_file_bytes(path, MAX_UNDO_FILE_CONTENT_BYTES);
+                    }
+                    let hwnd_main = self.hwnd;
+                    let path_clone = path.clone();
+                    let op_for_transition = op.clone();
+                    let ops = self.ensure_ops_sta();
+                    match ops.submit(
+                        WriteVerb::Recycle,
+                        vec![path_clone.clone()],
+                        None,
+                        false,
+                        hwnd_main,
+                    ) {
+                        Ok(op_id) => {
+                            deferred_history = true;
+                            self.pending_op_meta.insert(
+                                op_id,
+                                PendingOpMeta {
+                                    sources: vec![path_clone.clone()],
+                                    dest: None,
+                                    suppress_undo: true,
+                                    undo_transition: Some(PendingUndoTransition::Undo(
+                                        op_for_transition,
+                                    )),
+                                },
+                            );
+                            if let Some(ref tw) = self.transfer_win {
+                                tw.set_queued_count(ops.queued_count());
+                            }
+                            unsafe {
+                                SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                            }
+                            Ok(format!("Undid creation of '{}'", path_clone.display_name()))
+                        }
+                        Err(e) => Err(e.message()),
+                    }
+                }
+            }
+            UndoOp::Recycle { pairs } => {
+                let targets: Vec<WidePath> = pairs
+                    .iter()
+                    .map(|(orig, rec)| {
+                        if !rec.as_slice().is_empty() {
+                            rec.clone()
+                        } else {
+                            orig.clone()
+                        }
+                    })
+                    .collect();
                 if targets.is_empty() {
                     Err("Deleted item(s) could not be found in the Recycle Bin.".to_string())
                 } else {
                     let hwnd_main = self.hwnd;
                     let sources_meta = targets.clone();
+                    let pair_count = pairs.len();
+                    let op_for_transition = op.clone();
                     let ops = self.ensure_ops_sta();
                     match ops.submit(WriteVerb::RestoreRecycle, targets, None, false, hwnd_main) {
                         Ok(op_id) => {
+                            deferred_history = true;
                             self.pending_op_meta.insert(
                                 op_id,
                                 PendingOpMeta {
                                     sources: sources_meta,
                                     dest: None,
                                     suppress_undo: true,
+                                    undo_transition: Some(PendingUndoTransition::Undo(
+                                        op_for_transition,
+                                    )),
                                 },
                             );
                             if let Some(ref tw) = self.transfer_win {
@@ -5969,7 +6074,7 @@ impl WindowInner {
                             }
                             Ok(format!(
                                 "Restoring {} item(s) from Recycle Bin…",
-                                original_paths.len()
+                                pair_count
                             ))
                         }
                         Err(e) => Err(e.message()),
@@ -5980,13 +6085,18 @@ impl WindowInner {
 
         match result {
             Ok(notice) => {
-                self.undo_stack.push_redo(op);
+                if !deferred_history {
+                    self.undo_stack.push_redo(op);
+                }
                 self.status_banner_notice = Some(notice);
                 let active = self.active_tab;
                 self.start_in_place_refresh(active, true);
                 self.pending_sync.repaint_main = true;
             }
             Err(msg) => {
+                if !deferred_history {
+                    self.undo_stack.push_undo_keep_redo(op);
+                }
                 self.deferred_ui = Some(DeferredUiAction::MessageError {
                     title: "Undo".to_string(),
                     msg,
@@ -5999,30 +6109,48 @@ impl WindowInner {
         let Some(mut op) = self.undo_stack.pop_redo() else {
             return;
         };
-        let result: Result<String, String> = match &op {
+        let mut deferred_history = false;
+        let result: Result<String, String> = match &mut op {
             UndoOp::Rename {
                 dir,
                 old_name,
                 new_name,
+                identity,
             } => {
                 let old_u16: Vec<u16> = old_name.encode_utf16().collect();
-                rename_item_safe(dir, &old_u16, new_name, None)
+                rename_item_safe(dir, &old_u16, new_name, *identity)
                     .map(|_| format!("Redid rename: '{new_name}'"))
             }
-            UndoOp::BatchRename { dir, items } => match execute_batch_rename(dir, items, None) {
-                BatchRenameOutcome::Completed { count, .. } => {
-                    Ok(format!("Redid multi-rename ({count} items)"))
+            UndoOp::BatchRename {
+                dir,
+                items,
+                identities,
+            } => {
+                let expected = if identities.len() == items.len() {
+                    Some(identities.as_slice())
+                } else {
+                    None
+                };
+                match execute_batch_rename(dir, items, expected) {
+                    BatchRenameOutcome::Completed { count, .. } => {
+                        Ok(format!("Redid multi-rename ({count} items)"))
+                    }
+                    other => Err(other
+                        .format_error()
+                        .unwrap_or_else(|| "Multi-rename redo failed.".to_string())),
                 }
-                other => Err(other
-                    .format_error()
-                    .unwrap_or_else(|| "Multi-rename redo failed.".to_string())),
-            },
-            UndoOp::Move { items } => {
+            }
+            UndoOp::Move { items, identities } => {
                 // ERROR_NOT_SAME_DEVICE as HRESULT (0x80070011): never copy bytes on UI thread.
                 const HRESULT_NOT_SAME_DEVICE: i32 = 0x8007_0011u32 as i32;
                 let mut failed = None;
                 let mut cross_vol: Vec<(WidePath, Vec<WidePath>)> = Vec::new();
-                for (orig_from, moved_to) in items {
+                for (idx, (orig_from, moved_to)) in items.iter().enumerate() {
+                    let expected_id = identities.get(idx).copied().flatten();
+                    if let Err(e) = verify_undo_identity(orig_from, expected_id) {
+                        failed = Some(e);
+                        break;
+                    }
                     if let (Some(orig_parent), Some(moved_parent)) =
                         (orig_from.parent(), moved_to.parent())
                     {
@@ -6033,7 +6161,7 @@ impl WindowInner {
                                 &orig_parent,
                                 orig_from.file_name_u16(),
                                 &new_name,
-                                None,
+                                expected_id,
                             ) {
                                 failed = Some(e);
                                 break;
@@ -6070,7 +6198,12 @@ impl WindowInner {
                 }
                 if failed.is_none() && !cross_vol.is_empty() {
                     let hwnd_main = self.hwnd;
-                    for (dest_dir, srcs) in cross_vol {
+                    let last_idx = cross_vol.len() - 1;
+                    let op_for_transition = UndoOp::Move {
+                        items: items.clone(),
+                        identities: identities.clone(),
+                    };
+                    for (i, (dest_dir, srcs)) in cross_vol.into_iter().enumerate() {
                         let sources_meta = srcs.clone();
                         let ops = self.ensure_ops_sta();
                         match ops.submit(
@@ -6081,12 +6214,19 @@ impl WindowInner {
                             hwnd_main,
                         ) {
                             Ok(op_id) => {
+                                let transition = if i == last_idx {
+                                    deferred_history = true;
+                                    Some(PendingUndoTransition::Redo(op_for_transition.clone()))
+                                } else {
+                                    None
+                                };
                                 self.pending_op_meta.insert(
                                     op_id,
                                     PendingOpMeta {
                                         sources: sources_meta,
                                         dest: Some(dest_dir),
                                         suppress_undo: true,
+                                        undo_transition: transition,
                                     },
                                 );
                                 if let Some(ref tw) = self.transfer_win {
@@ -6108,55 +6248,49 @@ impl WindowInner {
                     None => Ok(format!("Redid move ({} items)", items.len())),
                 }
             }
-            UndoOp::NewFolder { path } => {
+            UndoOp::NewFolder { path, identity } => {
                 if let Some(parent) = path.parent() {
                     let name = String::from_utf16_lossy(path.file_name_u16());
-                    create_new_folder(&parent, &name).map(|_| format!("Recreated folder '{name}'"))
+                    create_new_folder(&parent, &name).map(|created| {
+                        *identity = capture_file_identity(&created);
+                        format!("Recreated folder '{name}'")
+                    })
                 } else {
                     Err("Cannot recreate folder without parent.".to_string())
                 }
             }
-            UndoOp::NewFile { path } => {
-                let ext = path.to_extended_wide_z();
-                let h = unsafe {
-                    windows::Win32::Storage::FileSystem::CreateFileW(
-                        PCWSTR(ext.as_ptr()),
-                        windows::Win32::Foundation::GENERIC_WRITE.0,
-                        windows::Win32::Storage::FileSystem::FILE_SHARE_READ
-                            | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
-                        None,
-                        windows::Win32::Storage::FileSystem::CREATE_NEW,
-                        windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
-                        None,
-                    )
-                };
-                match h {
-                    Ok(handle) => {
-                        unsafe {
-                            let _ = windows::Win32::Foundation::CloseHandle(handle);
-                        }
-                        Ok(format!("Recreated file '{}'", path.display_name()))
-                    }
-                    Err(e) => Err(format!("Could not recreate file: {}", e.message())),
-                }
-            }
-            UndoOp::Recycle { original_paths, .. } => {
+            UndoOp::NewFile {
+                path,
+                identity,
+                contents,
+            } => write_new_file_exclusive(path, contents.as_deref()).map(|new_id| {
+                *identity = new_id;
+                format!("Recreated file '{}'", path.display_name())
+            }),
+            UndoOp::Recycle { pairs } => {
+                let originals: Vec<WidePath> = pairs.iter().map(|(o, _)| o.clone()).collect();
                 let hwnd_main = self.hwnd;
+                let count = originals.len();
+                let op_for_transition = op.clone();
                 let ops = self.ensure_ops_sta();
                 match ops.submit(
                     WriteVerb::Recycle,
-                    original_paths.clone(),
+                    originals.clone(),
                     None,
                     false,
                     hwnd_main,
                 ) {
                     Ok(op_id) => {
+                        deferred_history = true;
                         self.pending_op_meta.insert(
                             op_id,
                             PendingOpMeta {
-                                sources: original_paths.clone(),
+                                sources: originals,
                                 dest: None,
                                 suppress_undo: true,
+                                undo_transition: Some(PendingUndoTransition::Redo(
+                                    op_for_transition,
+                                )),
                             },
                         );
                         if let Some(ref tw) = self.transfer_win {
@@ -6165,7 +6299,7 @@ impl WindowInner {
                         unsafe {
                             SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
                         }
-                        Ok(format!("Redid delete ({} item(s))", original_paths.len()))
+                        Ok(format!("Redid delete ({count} item(s))"))
                     }
                     Err(e) => Err(e.message()),
                 }
@@ -6174,20 +6308,18 @@ impl WindowInner {
 
         match result {
             Ok(notice) => {
-                if let UndoOp::Recycle {
-                    ref mut recycle_paths,
-                    ..
-                } = op
-                {
-                    recycle_paths.clear();
+                if !deferred_history {
+                    self.undo_stack.push_undo_keep_redo(op);
                 }
-                self.undo_stack.push_undo_keep_redo(op);
                 self.status_banner_notice = Some(notice);
                 let active = self.active_tab;
                 self.start_in_place_refresh(active, true);
                 self.pending_sync.repaint_main = true;
             }
             Err(msg) => {
+                if !deferred_history {
+                    self.undo_stack.push_redo(op);
+                }
                 self.deferred_ui = Some(DeferredUiAction::MessageError {
                     title: "Redo".to_string(),
                     msg,
@@ -6524,6 +6656,7 @@ impl WindowInner {
                     self.pending_sync.inline_hide = true;
                     self.undo_stack.push(UndoOp::NewFolder {
                         path: created.clone(),
+                        identity: capture_file_identity(&created),
                     });
                     self.reveal_created_or_renamed(&dir, created.file_name_u16(), "Created folder");
                 }
@@ -6755,6 +6888,7 @@ impl WindowInner {
                         dir: dir.clone(),
                         old_name: old_str,
                         new_name: new_str,
+                        identity: capture_file_identity(&renamed),
                     });
                 }
                 self.inline_mode = None;
@@ -6957,6 +7091,7 @@ impl WindowInner {
                         sources: sources_meta,
                         dest: Some(dest.clone()),
                         suppress_undo: false,
+                        undo_transition: None,
                     },
                 );
                 self.pending_transfer_dest = Some((op_id, dest));
@@ -7023,6 +7158,7 @@ impl WindowInner {
                             sources: sources_meta,
                             dest: None,
                             suppress_undo: false,
+                            undo_transition: None,
                         },
                     );
                     if let Some(ref tw) = self.transfer_win {
@@ -7115,28 +7251,32 @@ impl WindowInner {
             };
 
             let suppress_undo = op_meta.as_ref().is_some_and(|m| m.suppress_undo);
+            if let Some(transition) = op_meta.as_ref().and_then(|m| m.undo_transition.clone()) {
+                let succeeded = ok > 0 && fail == 0 && cancel == 0 && unk == 0;
+                self.undo_stack
+                    .apply_queued_outcome(transition, succeeded, &res.completed_pairs);
+            }
             if res.verb == WriteVerb::Move && ok > 0 {
                 self.cut_paths.clear();
                 if !suppress_undo && !res.completed_pairs.is_empty() {
+                    let identities = res
+                        .completed_pairs
+                        .iter()
+                        .map(|(_, dst)| capture_file_identity(dst))
+                        .collect();
                     self.undo_stack.push(UndoOp::Move {
                         items: res.completed_pairs.clone(),
+                        identities,
                     });
                 }
             }
             if res.verb == WriteVerb::Recycle
                 && ok > 0
                 && !suppress_undo
-                && let Some(ref meta) = op_meta
-                && !meta.sources.is_empty()
+                && !res.completed_pairs.is_empty()
             {
-                let recycle_paths: Vec<WidePath> = res
-                    .completed_pairs
-                    .iter()
-                    .map(|(_, dst)| dst.clone())
-                    .collect();
                 self.undo_stack.push(UndoOp::Recycle {
-                    original_paths: meta.sources.clone(),
-                    recycle_paths,
+                    pairs: res.completed_pairs.clone(),
                 });
             }
 
@@ -7541,6 +7681,7 @@ impl WindowInner {
                         sources,
                         dest: Some(destination),
                         suppress_undo: true,
+                        undo_transition: None,
                     },
                 );
                 self.pending_transfer_dest = Some((op_id, reveal_dir));
@@ -12752,6 +12893,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                                     sources: sources_meta,
                                     dest: None,
                                     suppress_undo: false,
+                                    undo_transition: None,
                                 },
                             );
                             if let Some(ref tw) = inner.transfer_win {
@@ -12808,6 +12950,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                                     sources: sources_meta,
                                     dest: None,
                                     suppress_undo: false,
+                                    undo_transition: None,
                                 },
                             );
                             if let Some(ref tw) = inner.transfer_win {
@@ -13255,10 +13398,12 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                                 msg,
                             });
                         }
-                        BatchRenameOutcome::Completed { count, .. } => {
-                            inner
-                                .undo_stack
-                                .push(UndoOp::BatchRename { dir, items: pairs });
+                        BatchRenameOutcome::Completed { count, identities } => {
+                            inner.undo_stack.push(UndoOp::BatchRename {
+                                dir,
+                                items: pairs,
+                                identities,
+                            });
                             inner.status_banner_notice = Some(format!("Renamed {count} items."));
                         }
                     }
