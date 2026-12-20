@@ -24,7 +24,7 @@ use crate::jobs::{
 };
 use crate::metrics::{MetricsSink, qpc_now};
 use crate::model::commands::{
-    Command, CommandEligibility, capture_all_recycle_items, capture_eligible_selection,
+    Command, CommandEligibility, capture_all_recycle_items, capture_conflict_free_selection,
     capture_recycle_selection, capture_selection, capture_this_pc_selection,
 };
 use crate::model::entry::{
@@ -84,9 +84,9 @@ use crate::shell::file_ops::{
     run_as_administrator, show_in_file_explorer, suggest_unique_folder_name, validate_entry_name,
 };
 use crate::shell::ops_sta::{
-    ConflictPrompt, ElevatedVerb, ItemStatus, LockedFilePrompt, LockedFileResolution, OpsStaHost,
-    TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb,
-    execute_elevated_file_op, should_acknowledge_ole_move,
+    ConflictPrompt, ElevatedVerb, InFlightOpsSnapshot, ItemStatus, LockedFilePrompt,
+    LockedFileResolution, OpsStaHost, TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE,
+    WM_APP_OPS_LOCKED, WriteVerb, execute_elevated_file_op, should_acknowledge_ole_move,
 };
 use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, StatusBarContext, filter_cue_for_location,
@@ -1619,11 +1619,7 @@ impl AppWindow {
         let modifiers_down = is_key_down(VK_CONTROL.0 as i32)
             || is_key_down(VK_SHIFT.0 as i32)
             || is_key_down(VK_MENU.0 as i32);
-        let elig = CommandEligibility::compute(
-            inner.active_tab(),
-            has_clipboard_files(),
-            inner.ops_is_busy(),
-        );
+        let elig = inner.active_eligibility(has_clipboard_files());
         let mut ht = LVHITTESTINFO {
             pt: POINT { x, y },
             ..Default::default()
@@ -1982,6 +1978,18 @@ impl WindowInner {
         self.ops_sta.as_ref().is_some_and(|o| o.is_busy())
     }
 
+    fn in_flight_ops(&self) -> InFlightOpsSnapshot {
+        self.ops_sta
+            .as_ref()
+            .map(|o| o.in_flight_snapshot())
+            .unwrap_or_default()
+    }
+
+    fn active_eligibility(&self, has_clip: bool) -> CommandEligibility {
+        let in_flight = self.in_flight_ops();
+        CommandEligibility::compute_with_in_flight(self.active_tab(), has_clip, &in_flight)
+    }
+
     fn ensure_ops_sta(&mut self) -> Arc<OpsStaHost> {
         if let Some(ref existing) = self.ops_sta {
             return Arc::clone(existing);
@@ -2103,11 +2111,7 @@ impl WindowInner {
     fn compute_chrome_and_tips(&mut self, w: i32, h: i32) {
         let d = self.dpi;
         let can_ev = self.is_everything_available();
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         let filter_txt = self.active_tab().saved_filter.clone();
         let search_subfolders = self.active_tab().search_subfolders;
         let search_regex = self.active_tab().search_regex;
@@ -5552,11 +5556,7 @@ impl WindowInner {
     }
 
     fn begin_inline_new_text_file(&mut self) {
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         if !elig.can_new_folder {
             return;
         }
@@ -5569,6 +5569,10 @@ impl WindowInner {
         else {
             return;
         };
+        let in_flight = self.in_flight_ops();
+        if in_flight.blocks_new_item_in_dir(&dir) {
+            return;
+        }
         match create_new_text_file(&dir) {
             Ok(created) => {
                 let identity = capture_file_identity(&created);
@@ -5656,9 +5660,21 @@ impl WindowInner {
         let Some((true, dest_dir)) = self.focused_row_target() else {
             return;
         };
+        let in_flight = self.in_flight_ops();
+        if in_flight.blocks_new_item_in_dir(&dest_dir) {
+            return;
+        }
         let Some(clip) = read_clipboard_files(self.hwnd) else {
             return;
         };
+        if in_flight.blocks_selection(&clip.paths, clip.is_move) {
+            self.status_banner_notice = Some(
+                "Skipped paste: selected items are currently in use by another transfer."
+                    .to_string(),
+            );
+            self.pending_sync.repaint_main = true;
+            return;
+        }
         self.dispatch_transfer(clip.paths, dest_dir, clip.is_move, clip.data_object);
     }
 
@@ -5749,16 +5765,25 @@ impl WindowInner {
         else {
             return;
         };
-        let Some(cap) = capture_selection(self.active_tab()) else {
-            return;
-        };
-        if cap.sources.is_empty() {
+        let in_flight = self.in_flight_ops();
+        if in_flight.blocks_new_item_in_dir(&dest_dir) {
             return;
         }
+        let Some(cap) = capture_conflict_free_selection(self.active_tab(), &in_flight, false)
+        else {
+            return;
+        };
         self.dispatch_transfer(cap.sources, dest_dir, false, None);
     }
 
     fn open_multi_rename(&mut self) {
+        let in_flight = self.in_flight_ops();
+        let Some(cap) = capture_conflict_free_selection(self.active_tab(), &in_flight, true) else {
+            return;
+        };
+        if cap.sources.len() < 2 {
+            return;
+        }
         let Some(view) = self.active_tab().committed.as_ref() else {
             return;
         };
@@ -6458,11 +6483,7 @@ impl WindowInner {
     }
 
     fn begin_inline_new_folder(&mut self) {
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         if !elig.can_new_folder {
             return;
         }
@@ -6500,11 +6521,7 @@ impl WindowInner {
     }
 
     fn begin_inline_rename(&mut self) {
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         if !elig.can_rename {
             return;
         }
@@ -6559,6 +6576,13 @@ impl WindowInner {
         };
 
         let old_path = dir.join_child(&old_name_u16);
+        if self.in_flight_ops().blocks_rename(&old_path, None) {
+            self.status_banner_notice = Some(
+                "Cannot rename while this item or folder is in use by a transfer.".to_string(),
+            );
+            self.pending_sync.repaint_main = true;
+            return;
+        }
         let expected_id = capture_file_identity(&old_path);
         let old_str = String::from_utf16_lossy(&old_name_u16);
         let (sel_start, sel_end) = rename_stem_selection(&old_str, is_dir);
@@ -6650,23 +6674,43 @@ impl WindowInner {
         let trimmed = new_name.trim_matches(['\r', '\n']);
 
         match mode {
-            InlineEditMode::NewFolder { dir } => match create_new_folder(&dir, trimmed) {
-                Ok(created) => {
-                    self.inline_mode = None;
-                    self.pending_sync.inline_hide = true;
-                    self.undo_stack.push(UndoOp::NewFolder {
-                        path: created.clone(),
-                        identity: capture_file_identity(&created),
-                    });
-                    self.reveal_created_or_renamed(&dir, created.file_name_u16(), "Created folder");
-                }
-                Err(msg) => {
+            InlineEditMode::NewFolder { dir } => {
+                let proposed_u16: Vec<u16> = trimmed.encode_utf16().collect();
+                let proposed = dir.join_child(&proposed_u16);
+                let in_flight = self.in_flight_ops();
+                if in_flight.blocks_new_item_in_dir(&dir)
+                    || in_flight.conflicts_with_proposed_child(&proposed)
+                {
                     self.deferred_ui = Some(DeferredUiAction::MessageError {
                         title: "New folder".to_string(),
-                        msg,
+                        msg: format!(
+                            "Cannot create '{trimmed}' because that path conflicts with an active transfer."
+                        ),
                     });
+                    return;
                 }
-            },
+                match create_new_folder(&dir, trimmed) {
+                    Ok(created) => {
+                        self.inline_mode = None;
+                        self.pending_sync.inline_hide = true;
+                        self.undo_stack.push(UndoOp::NewFolder {
+                            path: created.clone(),
+                            identity: capture_file_identity(&created),
+                        });
+                        self.reveal_created_or_renamed(
+                            &dir,
+                            created.file_name_u16(),
+                            "Created folder",
+                        );
+                    }
+                    Err(msg) => {
+                        self.deferred_ui = Some(DeferredUiAction::MessageError {
+                            title: "New folder".to_string(),
+                            msg,
+                        });
+                    }
+                }
+            }
             InlineEditMode::RenameVolume { root } => match set_drive_volume_label(&root, trimmed) {
                 Ok(()) => {
                     self.inline_mode = None;
@@ -6763,6 +6807,20 @@ impl WindowInner {
             });
             return;
         } else {
+            let old_path = dir.join_child(&old_name_u16);
+            let new_u16: Vec<u16> = trimmed.encode_utf16().collect();
+            let new_path = dir.join_child(&new_u16);
+            if self
+                .in_flight_ops()
+                .blocks_rename(&old_path, Some(&new_path))
+            {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Rename".to_string(),
+                    msg: "Cannot rename because the source or target conflicts with an active transfer."
+                        .to_string(),
+                });
+                return;
+            }
             match rename_item_safe(&dir, &old_name_u16, trimmed, expected_id) {
                 Ok(renamed) => {
                     let new_u16 = renamed.file_name_u16().to_vec();
@@ -6879,6 +6937,21 @@ impl WindowInner {
         new_name: &str,
         expected_id: Option<FileIdentity>,
     ) {
+        let old_path = dir.join_child(old_name_u16);
+        let new_u16: Vec<u16> = new_name.encode_utf16().collect();
+        let new_path = dir.join_child(&new_u16);
+        if self
+            .in_flight_ops()
+            .blocks_rename(&old_path, Some(&new_path))
+        {
+            self.deferred_ui = Some(DeferredUiAction::MessageError {
+                title: "Rename".to_string(),
+                msg:
+                    "Cannot rename because the source or target conflicts with an active transfer."
+                        .to_string(),
+            });
+            return;
+        }
         match rename_item_safe(dir, old_name_u16, new_name, expected_id) {
             Ok(renamed) => {
                 let old_str = String::from_utf16_lossy(old_name_u16);
@@ -6933,11 +7006,7 @@ impl WindowInner {
     }
 
     fn perform_clipboard_copy_cut(&mut self, is_cut: bool) {
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         let allowed = if is_cut { elig.can_cut } else { elig.can_copy };
         if !allowed {
             return;
@@ -7030,11 +7099,7 @@ impl WindowInner {
     }
 
     fn perform_clipboard_paste(&mut self) {
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         if !elig.can_paste {
             return;
         }
@@ -7050,6 +7115,16 @@ impl WindowInner {
         let Some(clip) = read_clipboard_files(self.hwnd) else {
             return;
         };
+        let in_flight = self.in_flight_ops();
+        if in_flight.blocks_new_item_in_dir(&dest_dir)
+            || in_flight.blocks_selection(&clip.paths, clip.is_move)
+        {
+            self.status_banner_notice = Some(
+                "Skipped paste: items or destination conflict with an active transfer.".to_string(),
+            );
+            self.pending_sync.repaint_main = true;
+            return;
+        }
         self.dispatch_transfer(clip.paths, dest_dir, clip.is_move, clip.data_object);
     }
 
@@ -7122,11 +7197,7 @@ impl WindowInner {
             self.perform_delete_from_recycle();
             return;
         }
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         if !elig.can_delete {
             return;
         }
@@ -7190,11 +7261,7 @@ impl WindowInner {
             self.perform_delete_from_recycle();
             return;
         }
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         if !elig.can_delete {
             return;
         }
@@ -7257,7 +7324,9 @@ impl WindowInner {
                     .apply_queued_outcome(transition, succeeded, &res.completed_pairs);
             }
             if res.verb == WriteVerb::Move && ok > 0 {
-                self.cut_paths.clear();
+                for (src, _) in &res.completed_pairs {
+                    self.cut_paths.remove(&src.to_wide_z());
+                }
                 if !suppress_undo && !res.completed_pairs.is_empty() {
                     let identities = res
                         .completed_pairs
@@ -7685,6 +7754,9 @@ impl WindowInner {
                     },
                 );
                 self.pending_transfer_dest = Some((op_id, reveal_dir));
+                if let Some(ref tw) = self.transfer_win {
+                    tw.set_queued_count(ops.queued_count());
+                }
                 self.refresh_chrome_only();
                 unsafe {
                     SetTimer(Some(self.hwnd), IDT_TRANSFER_SHOW, 180, None);
@@ -7700,11 +7772,18 @@ impl WindowInner {
     }
 
     fn perform_compress(&mut self, format: ArchiveFormat) {
-        let busy = self.ops_is_busy();
-        let Some(cap) = capture_eligible_selection(self.active_tab(), busy) else {
+        let in_flight = self.in_flight_ops();
+        let Some(cap) = capture_conflict_free_selection(self.active_tab(), &in_flight, false)
+        else {
             return;
         };
+        if in_flight.blocks_new_item_in_dir(&cap.committed_dir) {
+            return;
+        }
         let dest = unique_archive_destination(&cap.sources, &cap.committed_dir, format);
+        if in_flight.conflicts_with_proposed_child(&dest) {
+            return;
+        }
         let verb = match format {
             ArchiveFormat::Zip => WriteVerb::CompressZip,
             ArchiveFormat::SevenZ => WriteVerb::Compress7z,
@@ -7720,36 +7799,45 @@ impl WindowInner {
     }
 
     fn perform_extract_here(&mut self) {
-        if self.ops_is_busy() {
-            return;
-        }
         let Some(archive) = self.single_selected_or_focused_archive() else {
             return;
         };
         let Some(dest) = archive.parent() else {
             return;
         };
+        let in_flight = self.in_flight_ops();
+        if in_flight.blocks_selection(std::slice::from_ref(&archive), false)
+            || in_flight.blocks_new_item_in_dir(&dest)
+        {
+            return;
+        }
         self.submit_archive_op(WriteVerb::ExtractArchive, vec![archive], dest.clone(), dest);
     }
 
     fn perform_extract_to_subfolder(&mut self) {
-        if self.ops_is_busy() {
-            return;
-        }
         let Some(archive) = self.single_selected_or_focused_archive() else {
             return;
         };
         let dest = unique_extract_subfolder(&archive);
+        let in_flight = self.in_flight_ops();
+        if in_flight.blocks_selection(std::slice::from_ref(&archive), false)
+            || dest
+                .parent()
+                .is_some_and(|p| in_flight.blocks_new_item_in_dir(&p))
+        {
+            return;
+        }
         self.submit_archive_op(WriteVerb::ExtractArchive, vec![archive], dest.clone(), dest);
     }
 
     fn perform_extract_to_folder(&mut self) {
-        if self.ops_is_busy() {
-            return;
-        }
         let Some(archive) = self.single_selected_or_focused_archive() else {
             return;
         };
+        let in_flight = self.in_flight_ops();
+        if in_flight.blocks_selection(std::slice::from_ref(&archive), false) {
+            return;
+        }
         let inner_filter = self.collect_archive_inner_selection();
         self.deferred_ui = Some(DeferredUiAction::PickExtractFolder {
             archive,
@@ -8508,8 +8596,12 @@ impl WindowInner {
     }
 
     fn begin_picker_transfer(&mut self, is_move: bool) {
-        let busy = self.ops_is_busy();
-        let elig = CommandEligibility::compute(self.active_tab(), has_clipboard_files(), busy);
+        let in_flight = self.in_flight_ops();
+        let elig = CommandEligibility::compute_with_in_flight(
+            self.active_tab(),
+            has_clipboard_files(),
+            &in_flight,
+        );
         let allowed = if is_move {
             elig.can_move_to
         } else {
@@ -8518,7 +8610,8 @@ impl WindowInner {
         if !allowed {
             return;
         }
-        let Some(cap) = capture_eligible_selection(self.active_tab(), busy) else {
+        let Some(cap) = capture_conflict_free_selection(self.active_tab(), &in_flight, is_move)
+        else {
             return;
         };
         let count = cap.sources.len();
@@ -8876,9 +8969,6 @@ impl WindowInner {
     }
 
     fn perform_restore_from_recycle(&mut self, all: bool) {
-        if self.ops_is_busy() {
-            return;
-        }
         let sources = if all {
             capture_all_recycle_items(self.active_tab())
         } else {
@@ -8887,10 +8977,21 @@ impl WindowInner {
         if sources.is_empty() {
             return;
         }
+        if self.in_flight_ops().blocks_recycle_items(&sources) {
+            return;
+        }
         let hwnd_main = self.hwnd;
         let ops = self.ensure_ops_sta();
         match ops.submit(WriteVerb::RestoreRecycle, sources, None, false, hwnd_main) {
-            Ok(_) => self.refresh_chrome_only(),
+            Ok(_) => {
+                if let Some(ref tw) = self.transfer_win {
+                    tw.set_queued_count(ops.queued_count());
+                }
+                self.refresh_chrome_only();
+                unsafe {
+                    SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                }
+            }
             Err(e) => {
                 self.deferred_ui = Some(DeferredUiAction::MessageError {
                     title: "Restore from Recycle Bin".to_string(),
@@ -8901,23 +9002,19 @@ impl WindowInner {
     }
 
     fn perform_delete_from_recycle(&mut self) {
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         if !elig.can_delete {
             return;
         }
         let sources = capture_recycle_selection(self.active_tab());
-        if sources.is_empty() {
+        if sources.is_empty() || self.in_flight_ops().blocks_recycle_items(&sources) {
             return;
         }
         self.deferred_ui = Some(DeferredUiAction::ConfirmDeleteFromRecycle { sources });
     }
 
     fn perform_empty_recycle_bin(&mut self) {
-        if self.ops_is_busy() {
+        if self.in_flight_ops().blocks_recycle_bin_empty() {
             return;
         }
         let completed_view = self.tabs.iter().find_map(|t| {
@@ -9567,11 +9664,7 @@ impl WindowInner {
     }
 
     fn prepare_filter_menu(&mut self) {
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         let can_ev = elig.can_open_in_everything && self.is_everything_available();
         let has_filter = !self.active_tab().saved_filter.is_empty();
         let search_subfolders = self.active_tab().search_subfolders;
@@ -9627,11 +9720,7 @@ impl WindowInner {
     }
 
     fn prepare_more_menu(&mut self) {
-        let elig = CommandEligibility::compute(
-            self.active_tab(),
-            has_clipboard_files(),
-            self.ops_is_busy(),
-        );
+        let elig = self.active_eligibility(has_clipboard_files());
         let ov = self.chrome.overflow.clone();
         let is_pinned = self
             .active_tab()
@@ -9867,10 +9956,11 @@ impl WindowInner {
     }
 
     fn prepare_list_context_menu(&mut self, screen_pt: POINT) {
-        let elig = CommandEligibility::compute(
+        let in_flight = self.in_flight_ops();
+        let elig = CommandEligibility::compute_with_in_flight(
             self.active_tab(),
             has_clipboard_files(),
-            self.ops_is_busy(),
+            &in_flight,
         );
         let sel_count = self
             .active_tab()
@@ -10052,21 +10142,23 @@ impl WindowInner {
                         .glyph(0xE8C8)
                         .into(),
                 );
+                let can_extract_arc =
+                    !in_flight.blocks_selection(std::slice::from_ref(archive), false);
                 let extract_children = vec![
                     PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract selected to…")
                         .glyph(0xE8B7)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_extract_arc)
                         .into(),
                     PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract all here")
                         .glyph(0xE896)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_extract_arc)
                         .into(),
                     PopupMenuItem::new(
                         IDM_CMD_EXTRACT_SUBFOLDER,
                         format!("Extract all to \"{stem}\\\""),
                     )
                     .glyph(0xE8F4)
-                    .enabled(!self.ops_is_busy())
+                    .enabled(can_extract_arc)
                     .into(),
                 ];
                 items.push(
@@ -10086,22 +10178,24 @@ impl WindowInner {
                         .into(),
                 );
             } else {
+                let can_extract_arc =
+                    !in_flight.blocks_selection(std::slice::from_ref(archive), false);
                 let extract_children = vec![
                     PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract all here")
                         .glyph(0xE896)
                         .tone(MenuTone::Accent)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_extract_arc)
                         .into(),
                     PopupMenuItem::new(
                         IDM_CMD_EXTRACT_SUBFOLDER,
                         format!("Extract all to \"{stem}\\\""),
                     )
                     .glyph(0xE8F4)
-                    .enabled(!self.ops_is_busy())
+                    .enabled(can_extract_arc)
                     .into(),
                     PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract all to…")
                         .glyph(0xE8B7)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_extract_arc)
                         .into(),
                 ];
                 items.push(
@@ -10130,12 +10224,15 @@ impl WindowInner {
 
         if matches!(self.active_tab().visible_location(), Location::RecycleBin) {
             if has_sel {
+                let rb_sel = capture_recycle_selection(self.active_tab());
+                let can_restore_sel =
+                    !rb_sel.is_empty() && !in_flight.blocks_recycle_items(&rb_sel);
                 items.push(
                     PopupMenuItem::new(IDM_CMD_RECYCLE_RESTORE, "Restore")
                         .glyph(0xE777)
                         .tone(MenuTone::Accent)
                         .default_action(true)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_restore_sel)
                         .into(),
                 );
                 items.push(
@@ -10159,18 +10256,19 @@ impl WindowInner {
                     .committed
                     .as_ref()
                     .map_or(0, |c| c.ordered_indices.len());
+                let rb_all = capture_all_recycle_items(self.active_tab());
                 items.push(
                     PopupMenuItem::new(IDM_CMD_RECYCLE_RESTORE_ALL, "Restore all items")
                         .glyph(0xE777)
                         .tone(MenuTone::Accent)
-                        .enabled(total_items > 0 && !self.ops_is_busy())
+                        .enabled(total_items > 0 && !in_flight.blocks_recycle_items(&rb_all))
                         .into(),
                 );
                 items.push(
                     PopupMenuItem::new(IDM_CMD_RECYCLE_EMPTY, "Empty Recycle Bin")
                         .glyph(0xE74D)
                         .tone(MenuTone::Danger)
-                        .enabled(total_items > 0 && !self.ops_is_busy())
+                        .enabled(total_items > 0 && !in_flight.blocks_recycle_bin_empty())
                         .into(),
                 );
                 items.push(PopupMenuEntry::separator());
@@ -10252,7 +10350,7 @@ impl WindowInner {
                         items.push(
                             PopupMenuItem::new(IDM_CMD_PASTE_INTO, "Paste into folder")
                                 .glyph(0xE77F)
-                                .enabled(!self.ops_is_busy())
+                                .enabled(!in_flight.blocks_new_item_in_dir(fp))
                                 .into(),
                         );
                     }
@@ -10321,21 +10419,22 @@ impl WindowInner {
                 && is_archive_path(fp).is_some()
             {
                 let stem = archive_stem(fp);
+                let can_extract_fp = !in_flight.blocks_selection(std::slice::from_ref(fp), false);
                 let extract_children = vec![
                     PopupMenuItem::new(IDM_CMD_EXTRACT_HERE, "Extract here")
                         .glyph(0xE896)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_extract_fp)
                         .into(),
                     PopupMenuItem::new(
                         IDM_CMD_EXTRACT_SUBFOLDER,
                         format!("Extract to \"{stem}\\\""),
                     )
                     .glyph(0xE8F4)
-                    .enabled(!self.ops_is_busy())
+                    .enabled(can_extract_fp)
                     .into(),
                     PopupMenuItem::new(IDM_CMD_EXTRACT_TO, "Extract to…")
                         .glyph(0xE8B7)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_extract_fp)
                         .into(),
                 ];
                 items.push(PopupMenuEntry::separator());
@@ -10346,14 +10445,17 @@ impl WindowInner {
                 );
             }
             if has_fs && sel_count > 0 {
+                let can_compress =
+                    capture_conflict_free_selection(self.active_tab(), &in_flight, false)
+                        .is_some_and(|cap| !in_flight.blocks_new_item_in_dir(&cap.committed_dir));
                 let compress_children = vec![
                     PopupMenuItem::new(IDM_CMD_COMPRESS_ZIP, "Compress to ZIP")
                         .glyph(0xE7B8)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_compress)
                         .into(),
                     PopupMenuItem::new(IDM_CMD_COMPRESS_7Z, "Compress to 7z")
                         .glyph(0xE7B8)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_compress)
                         .into(),
                 ];
                 items.push(
@@ -10363,6 +10465,12 @@ impl WindowInner {
                 );
             }
             if has_fs {
+                let can_duplicate =
+                    capture_conflict_free_selection(self.active_tab(), &in_flight, false)
+                        .is_some_and(|cap| !in_flight.blocks_new_item_in_dir(&cap.committed_dir));
+                let can_multi_rename =
+                    capture_conflict_free_selection(self.active_tab(), &in_flight, true)
+                        .is_some_and(|cap| cap.sources.len() > 1);
                 items.push(PopupMenuEntry::separator());
                 items.push(
                     PopupMenuItem::new(IDM_CMD_CUT, "Cut\tCtrl+X")
@@ -10379,7 +10487,7 @@ impl WindowInner {
                 items.push(
                     PopupMenuItem::new(IDM_CMD_QUICK_DUPLICATE, "Duplicate\tCtrl+D")
                         .glyph(0xE8C8)
-                        .enabled(!self.ops_is_busy())
+                        .enabled(can_duplicate)
                         .into(),
                 );
                 items.push(
@@ -10405,7 +10513,7 @@ impl WindowInner {
                     items.push(
                         PopupMenuItem::new(IDM_CMD_MULTI_RENAME, "Multi-Rename…\tF2")
                             .glyph(0xE8AC)
-                            .enabled(!self.ops_is_busy())
+                            .enabled(can_multi_rename)
                             .into(),
                     );
                 } else {
@@ -10800,7 +10908,7 @@ impl WindowInner {
                     PopupMenuItem::new(IDM_TREE_EMPTY_RECYCLE, "Empty Recycle Bin")
                         .glyph(0xE74D)
                         .tone(MenuTone::Danger)
-                        .enabled(!known_empty && !self.ops_is_busy())
+                        .enabled(!known_empty && !self.in_flight_ops().blocks_recycle_bin_empty())
                         .into(),
                     PopupMenuItem::new(IDM_TREE_SHOW_EXPLORER, "Open in File Explorer")
                         .glyph(0xEC50)
@@ -15028,7 +15136,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     let Ok(s) = s_rc.try_borrow() else {
                         return false;
                     };
-                    CommandEligibility::compute(s.active_tab(), false, s.ops_is_busy()).can_drop
+                    s.active_eligibility(false).can_drop
                 }),
                 Box::new(move |row_opt| {
                     let s_rc = weak_res.upgrade()?;
@@ -15727,11 +15835,11 @@ unsafe fn handle_listview_notify(
         LVN_BEGINDRAG => {
             let mut inner = state.borrow_mut();
             inner.cancel_pending_click_rename();
-            let busy = inner.ops_is_busy();
-            let tab = inner.active_tab();
-            let elig = CommandEligibility::compute(tab, false, busy);
+            let in_flight = inner.in_flight_ops();
+            let elig =
+                CommandEligibility::compute_with_in_flight(inner.active_tab(), false, &in_flight);
             let sources = if elig.can_drag {
-                capture_eligible_selection(tab, busy)
+                capture_conflict_free_selection(inner.active_tab(), &in_flight, false)
                     .map(|c| c.sources)
                     .unwrap_or_default()
             } else {
