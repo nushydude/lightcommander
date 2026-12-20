@@ -108,6 +108,7 @@ pub enum Command {
     TabCloseRight,
     OpenRecycleBinProperties,
     MultiRename,
+    OpenCommandPalette,
 }
 
 /// Immutable captured target resolved before any dialog or worker dispatch (SPEC §4).

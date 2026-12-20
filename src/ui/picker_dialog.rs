@@ -50,6 +50,7 @@ pub enum PickerDialogMode {
     GoTo,
     MoveTo { count: usize },
     CopyTo { count: usize },
+    CommandPalette,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +89,7 @@ fn header_text(mode: PickerDialogMode) -> String {
                 format!("Copy {count} items to...")
             }
         }
+        PickerDialogMode::CommandPalette => "Commands & shortcuts".to_string(),
     }
 }
 
@@ -101,6 +103,9 @@ fn footer_hint_text(mode: PickerDialogMode) -> &'static str {
         }
         PickerDialogMode::CopyTo { .. } => {
             "Enter: Copy here   ·   ↑↓ / PgUp / PgDn: Select   ·   Esc: Cancel"
+        }
+        PickerDialogMode::CommandPalette => {
+            "Enter: Run command   ·   ↑↓ / PgUp / PgDn: Select   ·   Esc: Close"
         }
     }
 }
@@ -734,6 +739,7 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
         PickerDialogMode::GoTo => 0xE8B7,
         PickerDialogMode::MoveTo { .. } => 0xE8DE,
         PickerDialogMode::CopyTo { .. } => 0xE8C8,
+        PickerDialogMode::CommandPalette => 0xE756,
     };
     let hdr_ico_rc = RECT {
         left: lay.header_rect.left,

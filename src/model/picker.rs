@@ -1,3 +1,4 @@
+use crate::model::commands::{Command, CommandEligibility};
 use crate::model::location::{Location, WidePath, parse_address_input};
 use crate::model::tab::TabState;
 use crate::settings::PinEntry;
@@ -341,6 +342,330 @@ fn is_subsequence(haystack: &str, needle: &str) -> bool {
     false
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandReferenceEntry {
+    pub command: Command,
+    pub title: &'static str,
+    pub category: &'static str,
+    pub shortcut: &'static str,
+    pub keywords: &'static str,
+    pub enabled: bool,
+}
+
+/// Builds the live in-memory command & shortcut reference with current eligibility.
+pub fn build_command_reference(
+    elig: &CommandEligibility,
+    can_quicklook: bool,
+    can_undo: bool,
+    can_redo: bool,
+    is_fs_folder: bool,
+) -> Vec<CommandReferenceEntry> {
+    vec![
+        CommandReferenceEntry {
+            command: Command::ToggleQuickLook,
+            title: "Quick Look preview",
+            category: "Preview",
+            shortcut: "Space",
+            keywords: "preview inspect image pdf text markdown json html xml",
+            enabled: can_quicklook,
+        },
+        CommandReferenceEntry {
+            command: Command::FocusFilter,
+            title: "Filter current folder",
+            category: "Filter & Search",
+            shortcut: "Ctrl+F",
+            keywords: "search find wildcard size dir: file:",
+            enabled: true,
+        },
+        CommandReferenceEntry {
+            command: Command::ToggleSearchSubfolders,
+            title: "Toggle search subfolders",
+            category: "Filter & Search",
+            shortcut: "Ctrl+Shift+F",
+            keywords: "recursive subfolders deep search everything",
+            enabled: is_fs_folder,
+        },
+        CommandReferenceEntry {
+            command: Command::ToggleSearchRegex,
+            title: "Toggle regex filter mode",
+            category: "Filter & Search",
+            shortcut: "Alt+R",
+            keywords: "regular expression pattern match",
+            enabled: true,
+        },
+        CommandReferenceEntry {
+            command: Command::ClearFilter,
+            title: "Clear active filter",
+            category: "Filter & Search",
+            shortcut: "Esc",
+            keywords: "reset search query",
+            enabled: true,
+        },
+        CommandReferenceEntry {
+            command: Command::OpenInEverything,
+            title: "Search in Everything",
+            category: "Filter & Search",
+            shortcut: "",
+            keywords: "voidtools index external search",
+            enabled: elig.can_open_in_everything,
+        },
+        CommandReferenceEntry {
+            command: Command::SelectByPattern,
+            title: "Select items by pattern…",
+            category: "Selection",
+            shortcut: "Ctrl+Shift+S",
+            keywords: "wildcard glob mask select matching",
+            enabled: is_fs_folder,
+        },
+        CommandReferenceEntry {
+            command: Command::InvertSelection,
+            title: "Invert selection",
+            category: "Selection",
+            shortcut: "Ctrl+Shift+I",
+            keywords: "flip toggle selected items",
+            enabled: is_fs_folder,
+        },
+        CommandReferenceEntry {
+            command: Command::OpenFolderPicker,
+            title: "Go to folder…",
+            category: "Navigation",
+            shortcut: "Ctrl+K",
+            keywords: "jump quick switch palette tabs pins recents",
+            enabled: true,
+        },
+        CommandReferenceEntry {
+            command: Command::FocusAddress,
+            title: "Edit address bar",
+            category: "Navigation",
+            shortcut: "Ctrl+L / Alt+D",
+            keywords: "path location url breadcrumb",
+            enabled: true,
+        },
+        CommandReferenceEntry {
+            command: Command::Back,
+            title: "Navigate back",
+            category: "Navigation",
+            shortcut: "Alt+Left",
+            keywords: "history previous folder",
+            enabled: elig.can_back,
+        },
+        CommandReferenceEntry {
+            command: Command::Forward,
+            title: "Navigate forward",
+            category: "Navigation",
+            shortcut: "Alt+Right",
+            keywords: "history next folder",
+            enabled: elig.can_forward,
+        },
+        CommandReferenceEntry {
+            command: Command::Up,
+            title: "Go up to parent folder",
+            category: "Navigation",
+            shortcut: "Alt+Up",
+            keywords: "parent directory",
+            enabled: elig.can_up,
+        },
+        CommandReferenceEntry {
+            command: Command::Refresh,
+            title: "Refresh current folder",
+            category: "Navigation",
+            shortcut: "F5",
+            keywords: "reload directory",
+            enabled: elig.can_refresh,
+        },
+        CommandReferenceEntry {
+            command: Command::NewFolder,
+            title: "New folder",
+            category: "File",
+            shortcut: "Ctrl+Shift+N",
+            keywords: "mkdir create directory",
+            enabled: elig.can_new_folder,
+        },
+        CommandReferenceEntry {
+            command: Command::Rename,
+            title: "Rename selected item",
+            category: "File",
+            shortcut: "F2",
+            keywords: "inline edit filename",
+            enabled: elig.can_rename,
+        },
+        CommandReferenceEntry {
+            command: Command::MultiRename,
+            title: "Batch rename selected items…",
+            category: "File",
+            shortcut: "Ctrl+M",
+            keywords: "multi rename bulk pattern regex counter",
+            enabled: elig.can_copy,
+        },
+        CommandReferenceEntry {
+            command: Command::MoveSelectedTo,
+            title: "Move selected to folder…",
+            category: "File",
+            shortcut: "Ctrl+Shift+M",
+            keywords: "transfer picker destination",
+            enabled: elig.can_move_to,
+        },
+        CommandReferenceEntry {
+            command: Command::CopySelectedTo,
+            title: "Copy selected to folder…",
+            category: "File",
+            shortcut: "",
+            keywords: "transfer picker destination",
+            enabled: elig.can_copy_to,
+        },
+        CommandReferenceEntry {
+            command: Command::CopyAsPath,
+            title: "Copy as path",
+            category: "File",
+            shortcut: "Ctrl+Shift+C",
+            keywords: "clipboard full path",
+            enabled: elig.can_copy_as_path,
+        },
+        CommandReferenceEntry {
+            command: Command::DeleteRecycle,
+            title: "Delete to Recycle Bin",
+            category: "File",
+            shortcut: "Del",
+            keywords: "trash remove recycle",
+            enabled: elig.can_delete,
+        },
+        CommandReferenceEntry {
+            command: Command::DeletePermanent,
+            title: "Permanently delete",
+            category: "File",
+            shortcut: "Shift+Del",
+            keywords: "erase destroy permanent remove",
+            enabled: elig.can_delete,
+        },
+        CommandReferenceEntry {
+            command: Command::Properties,
+            title: "Properties",
+            category: "File",
+            shortcut: "Alt+Enter",
+            keywords: "metadata attributes details info",
+            enabled: elig.can_properties,
+        },
+        CommandReferenceEntry {
+            command: Command::Undo,
+            title: "Undo last file operation",
+            category: "File",
+            shortcut: "Ctrl+Z",
+            keywords: "revert rename move recycle",
+            enabled: can_undo,
+        },
+        CommandReferenceEntry {
+            command: Command::Redo,
+            title: "Redo file operation",
+            category: "File",
+            shortcut: "Ctrl+Y",
+            keywords: "reapply undo",
+            enabled: can_redo,
+        },
+        CommandReferenceEntry {
+            command: Command::OpenTerminalHere,
+            title: "Open terminal here",
+            category: "Tools",
+            shortcut: "",
+            keywords: "powershell cmd console wt shell",
+            enabled: is_fs_folder,
+        },
+        CommandReferenceEntry {
+            command: Command::ComputeFolderSizes,
+            title: "Compute folder sizes",
+            category: "View",
+            shortcut: "Alt+Shift+S",
+            keywords: "directory size disk usage",
+            enabled: is_fs_folder,
+        },
+        CommandReferenceEntry {
+            command: Command::ToggleHidden,
+            title: "Toggle hidden files",
+            category: "View",
+            shortcut: "Ctrl+H",
+            keywords: "show hide dotfiles",
+            enabled: true,
+        },
+        CommandReferenceEntry {
+            command: Command::ToggleCompactRows,
+            title: "Toggle compact rows",
+            category: "View",
+            shortcut: "",
+            keywords: "density spacing list height",
+            enabled: true,
+        },
+        CommandReferenceEntry {
+            command: Command::NewTab,
+            title: "New tab",
+            category: "Tabs",
+            shortcut: "Ctrl+T",
+            keywords: "open tab",
+            enabled: true,
+        },
+        CommandReferenceEntry {
+            command: Command::ReopenClosedTab,
+            title: "Reopen closed tab",
+            category: "Tabs",
+            shortcut: "Ctrl+Shift+T",
+            keywords: "restore tab history",
+            enabled: true,
+        },
+        CommandReferenceEntry {
+            command: Command::TogglePinCurrentOrFocused,
+            title: "Pin / unpin folder to sidebar",
+            category: "Navigation",
+            shortcut: "",
+            keywords: "favorite bookmark quick access",
+            enabled: is_fs_folder,
+        },
+    ]
+}
+
+/// Filters and ranks command reference entries by query tokens across title, category, shortcut,
+/// and keywords. Enabled commands rank ahead of disabled ones.
+pub fn filter_command_reference<'a>(
+    entries: &'a [CommandReferenceEntry],
+    query: &str,
+) -> Vec<(usize, &'a CommandReferenceEntry)> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut scored: Vec<(i32, usize, &'a CommandReferenceEntry)> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let title_l = entry.title.to_ascii_lowercase();
+        let cat_l = entry.category.to_ascii_lowercase();
+        let key_l = entry.shortcut.to_ascii_lowercase();
+        let kw_l = entry.keywords.to_ascii_lowercase();
+
+        let mut score = if entry.enabled { 100 } else { 0 };
+        let mut matched = true;
+        for tok in &tokens {
+            if title_l.starts_with(tok.as_str()) {
+                score += 60;
+            } else if title_l.contains(tok.as_str()) {
+                score += 40;
+            } else if key_l.contains(tok.as_str()) {
+                score += 35;
+            } else if cat_l.contains(tok.as_str()) {
+                score += 25;
+            } else if kw_l.contains(tok.as_str()) {
+                score += 15;
+            } else {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            scored.push((score, idx, entry));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, idx, e)| (idx, e)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,6 +782,71 @@ mod tests {
             cands_rb
                 .iter()
                 .any(|c| c.location == Location::RecycleBin && c.source == PickerSourceKind::Pin)
+        );
+    }
+
+    #[test]
+    fn command_reference_surfaces_shortcuts_eligibility_and_ranks_enabled_matches() {
+        let mut elig = CommandEligibility {
+            can_back: true,
+            can_forward: false,
+            can_up: true,
+            can_refresh: true,
+            can_new_folder: true,
+            can_cut: false,
+            can_copy: true,
+            can_paste: false,
+            can_rename: false,
+            can_delete: false,
+            can_drag: false,
+            can_drop: false,
+            can_move_to: false,
+            can_copy_to: true,
+            can_open: true,
+            can_properties: true,
+            can_copy_as_path: true,
+            can_open_in_everything: true,
+        };
+        let entries = build_command_reference(&elig, true, false, false, true);
+        assert!(entries.len() >= 24);
+
+        // Quick Look surfaces with Space shortcut and live eligibility
+        let ql = filter_command_reference(&entries, "quick look");
+        assert!(!ql.is_empty());
+        assert_eq!(ql[0].1.command, Command::ToggleQuickLook);
+        assert_eq!(ql[0].1.shortcut, "Space");
+        assert!(ql[0].1.enabled);
+
+        // Searching by shortcut finds Go to folder
+        let goto = filter_command_reference(&entries, "ctrl+k");
+        assert!(!goto.is_empty());
+        assert_eq!(goto[0].1.command, Command::OpenFolderPicker);
+
+        // Searching by category finds selection commands
+        let sel = filter_command_reference(&entries, "selection");
+        assert!(
+            sel.iter()
+                .any(|(_, e)| e.command == Command::InvertSelection)
+        );
+        assert!(
+            sel.iter()
+                .any(|(_, e)| e.command == Command::SelectByPattern)
+        );
+
+        // Disabled command is reflected accurately
+        let ren = filter_command_reference(&entries, "rename");
+        assert!(
+            ren.iter()
+                .any(|(_, e)| e.command == Command::Rename && !e.enabled)
+        );
+
+        elig.can_rename = true;
+        let entries_en = build_command_reference(&elig, true, true, true, true);
+        let ren_en = filter_command_reference(&entries_en, "rename");
+        assert!(
+            ren_en
+                .iter()
+                .any(|(_, e)| e.command == Command::Rename && e.enabled)
         );
     }
 }

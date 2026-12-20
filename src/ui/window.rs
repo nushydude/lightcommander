@@ -35,7 +35,10 @@ use crate::model::filter::{
     filter_sorted_indices_query, prune_selected_keys_to_visible, should_filter_cached_inline,
 };
 use crate::model::location::{Location, WidePath, eq_ignore_ascii_case_u16, parse_address_input};
-use crate::model::picker::{PickerCandidate, PickerSourceKind, build_candidates, filter_and_rank};
+use crate::model::picker::{
+    PickerCandidate, PickerSourceKind, build_candidates, build_command_reference, filter_and_rank,
+    filter_command_reference,
+};
 use crate::model::sort::{
     SortColumn, SortDirection, SortSpec, default_direction_for_column, sort_indices,
 };
@@ -175,9 +178,9 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F6, VK_F10, VK_HOME, VK_LEFT,
-    VK_MENU, VK_NEXT, VK_NUMLOCK, VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-    VK_TAB, VK_UP,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_F10, VK_HOME,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_NUMLOCK, VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
@@ -338,6 +341,7 @@ const IDM_CMD_COPY_REL_PATH: u32 = 12_253;
 const IDM_CMD_OPEN_TERMINAL: u32 = 12_254;
 const IDM_CMD_SHOW_EXPLORER: u32 = 12_255;
 const IDM_CMD_DEFAULT_EXPLORER: u32 = 12_256;
+const IDM_CMD_COMMAND_PALETTE: u32 = 12_258;
 const IDM_FILTER_SUBFOLDERS: u32 = 12_260;
 const IDM_FILTER_REGEX: u32 = 12_261;
 const IDM_FILTER_EVERYTHING_IDX: u32 = 12_262;
@@ -808,6 +812,7 @@ enum DeferredUiAction {
         detail: String,
         reveal_target: Option<(WidePath, Vec<EntryKey>)>,
     },
+    OpenCommandPalette,
 }
 
 struct WindowInner {
@@ -1347,6 +1352,12 @@ impl AppWindow {
         }
         if ctrl && !shift && !alt && vk == b'K' as u16 {
             self.dispatch_command(Command::OpenFolderPicker);
+            return true;
+        }
+        if (ctrl && shift && !alt && vk == b'P' as u16)
+            || (!ctrl && !shift && !alt && vk == VK_F1.0)
+        {
+            self.dispatch_command(Command::OpenCommandPalette);
             return true;
         }
         if ctrl && shift && !alt && vk == b'T' as u16 {
@@ -5574,6 +5585,9 @@ impl WindowInner {
                     mode: PickerDialogMode::GoTo,
                     captured: None,
                 });
+            }
+            Command::OpenCommandPalette => {
+                self.deferred_ui = Some(DeferredUiAction::OpenCommandPalette);
             }
             Command::MoveSelectedTo => self.begin_picker_transfer(true),
             Command::CopySelectedTo => self.begin_picker_transfer(false),
@@ -10300,6 +10314,14 @@ impl WindowInner {
         }
         items.push(PopupMenuEntry::separator());
         items.push(
+            PopupMenuItem::new(
+                IDM_CMD_COMMAND_PALETTE,
+                "Commands & shortcuts…\tCtrl+Shift+P",
+            )
+            .glyph(0xE756)
+            .into(),
+        );
+        items.push(
             PopupMenuItem::new(IDM_CMD_ABOUT, "About LightCommander")
                 .glyph(0xE946)
                 .into(),
@@ -12029,6 +12051,9 @@ impl WindowInner {
             }
             IDM_RECENT_OP_CLEAR => {
                 self.recent_ops.clear();
+            }
+            IDM_CMD_COMMAND_PALETTE => {
+                self.execute_command(Command::OpenCommandPalette);
             }
             id if (IDM_RECENT_OP_BASE..IDM_RECENT_OP_BASE + MAX_RECENT_OP_HISTORY as u32)
                 .contains(&id) =>
@@ -14191,6 +14216,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                                 );
                             }
                         }
+                        PickerDialogMode::CommandPalette => {}
                     }
                 }
             }
@@ -14451,6 +14477,71 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     && let Some((dest_dir, keys)) = reveal_target
                 {
                     state.borrow_mut().reveal_transfer_targets(dest_dir, keys);
+                }
+            }
+            DeferredUiAction::OpenCommandPalette => {
+                let (entries, palette, dpi) = {
+                    let s = state.borrow();
+                    let in_flight = s.in_flight_ops();
+                    let elig = CommandEligibility::compute_with_in_flight(
+                        s.active_tab(),
+                        has_clipboard_files(),
+                        &in_flight,
+                    );
+                    let can_ql = s.focused_row_target().is_some()
+                        || matches!(s.active_tab().visible_location(), Location::Archive { .. });
+                    let is_fs = s.active_tab().visible_location().as_fs_path().is_some();
+                    let entries = build_command_reference(
+                        &elig,
+                        can_ql,
+                        s.undo_stack.can_undo(),
+                        s.undo_stack.can_redo(),
+                        is_fs,
+                    );
+                    (entries, s.theme.palette, s.dpi)
+                };
+                let picker_theme = ThemeResources::new(palette, dpi.dpi);
+                let entries_for_query = entries.clone();
+                let _guard = ModalPromptGuard::enter(state);
+                let sel = show_folder_picker(
+                    hwnd,
+                    &picker_theme,
+                    &dpi,
+                    PickerDialogMode::CommandPalette,
+                    move |query| {
+                        filter_command_reference(&entries_for_query, query)
+                            .into_iter()
+                            .map(|(idx, entry)| {
+                                let status = if entry.enabled {
+                                    entry.category.to_string()
+                                } else {
+                                    format!("{} · Unavailable here", entry.category)
+                                };
+                                PickerDisplayItem {
+                                    id: idx,
+                                    title: entry.title.to_string(),
+                                    subtitle: status,
+                                    badge: entry.shortcut.to_string(),
+                                    path_display: String::new(),
+                                }
+                            })
+                            .collect()
+                    },
+                );
+                drop(_guard);
+                if let Some(choice) = sel
+                    && let Some(entry) = entries.get(choice.item_id)
+                {
+                    if entry.enabled {
+                        state.borrow_mut().execute_command(entry.command);
+                    } else {
+                        let mut s = state.borrow_mut();
+                        s.status_banner_notice = Some(format!(
+                            "\"{}\" is not available in the current view.",
+                            entry.title
+                        ));
+                        s.refresh_chrome_only();
+                    }
                 }
             }
         }
