@@ -166,21 +166,28 @@ impl ChromeLayout {
         let tab_bot = d.tab_bar_h;
         let plus_w = d.scale(34);
         let overflow_w = d.scale(28);
+        let tab_gap = d.scale(4);
         let avail_tab_w = (client_w - d.scale(16) - plus_w - overflow_w).max(d.scale(120));
         let max_tab_w = d.scale(200);
         let min_tab_w = d.scale(108);
-        let raw_w = if tabs.is_empty() {
+        let max_visible = ((avail_tab_w + tab_gap) / (min_tab_w + tab_gap)).max(1) as usize;
+        let visible_count = tabs.len().min(max_visible);
+        let gaps_total = (visible_count.saturating_sub(1) as i32) * tab_gap;
+        let raw_w = if visible_count == 0 {
             max_tab_w
         } else {
-            (avail_tab_w / tabs.len() as i32).clamp(min_tab_w, max_tab_w)
+            ((avail_tab_w - gaps_total) / visible_count as i32).clamp(min_tab_w, max_tab_w)
+        };
+        let has_overflow_tabs = visible_count < tabs.len();
+        let start_idx = if !has_overflow_tabs || active_tab < visible_count {
+            0
+        } else {
+            (active_tab + 1)
+                .saturating_sub(visible_count)
+                .min(tabs.len().saturating_sub(visible_count))
         };
         let mut tx = d.scale(8);
-        let mut has_overflow_tabs = false;
-        for (i, t) in tabs.iter().enumerate() {
-            if tx + raw_w > avail_tab_w + d.scale(8) && i > 0 {
-                has_overflow_tabs = true;
-                break;
-            }
+        for (i, t) in tabs.iter().enumerate().skip(start_idx).take(visible_count) {
             let r = RECT {
                 left: tx,
                 top: tab_top,
@@ -201,7 +208,7 @@ impl ChromeLayout {
                 title: t.visible_location().title_name(),
                 active: i == active_tab,
             });
-            tx += raw_w + d.scale(4);
+            tx += raw_w + tab_gap;
         }
         lay.new_tab_rect = Some(RECT {
             left: tx,
@@ -2097,5 +2104,68 @@ mod tests {
             ),
             Some((*sep_rc, sep_loc.clone()))
         );
+    }
+
+    #[test]
+    fn tab_strip_includes_gaps_and_keeps_active_tab_visible_on_overflow() {
+        let d = DpiMetrics::from_dpi(96, false, false);
+        let mk_tabs = |n: usize| -> Vec<TabState> {
+            (0..n)
+                .map(|i| {
+                    TabState::new(
+                        (i + 1) as u64,
+                        Location::FsPath(WidePath::from_str_lossless(&format!(r"C:\Tab{i}"))),
+                        SortSpec::default(),
+                        false,
+                    )
+                })
+                .collect()
+        };
+
+        for (width, count) in [(540, 3usize), (1080, 6usize), (1080, 12usize)] {
+            let tabs = mk_tabs(count);
+            let active = count - 1;
+            let elig = CommandEligibility::compute(&tabs[active], false, false);
+            let lay = ChromeLayout::compute(
+                width,
+                700,
+                &d,
+                &tabs,
+                active,
+                &elig,
+                false,
+                false,
+                "",
+                false,
+                false,
+                false,
+                false,
+                None,
+                FolderViewMode::Detailed,
+            );
+            assert!(
+                lay.tab_slots.iter().any(|s| s.index == active && s.active),
+                "last tab ({active}) must be visible at width={width} count={count}"
+            );
+            if count <= 6 {
+                assert_eq!(
+                    lay.tab_slots.len(),
+                    count,
+                    "all {count} tabs should fit cleanly at width={width} when gaps are accounted for"
+                );
+            } else {
+                assert!(lay.tab_overflow_rect.is_some());
+            }
+            let last_slot = lay.tab_slots.last().unwrap();
+            let new_tab = lay.new_tab_rect.unwrap();
+            assert!(
+                last_slot.rect.right < new_tab.left,
+                "tabs must not overlap + button"
+            );
+            assert!(
+                new_tab.right <= width,
+                "+ button must stay inside client width={width}"
+            );
+        }
     }
 }
