@@ -3,6 +3,7 @@ use crate::model::entry::{
     compute_ext_offset,
 };
 use crate::model::location::WidePath;
+use crate::shell::file_ops::{FileIdentity, capture_file_identity};
 use crate::shell::ops_sta::{ItemOutcome, ItemStatus};
 use crate::shell::transfer::{ConflictResolution, TransferControl, TransferPhase};
 use flate2::read::GzDecoder;
@@ -10,19 +11,28 @@ use sevenz_rust2::{Archive, ArchiveEntry, ArchiveReader, ArchiveWriter, Password
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, SYSTEMTIME};
-use windows::Win32::Storage::FileSystem::{FileTimeToLocalFileTime, SetFileTime};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, FILETIME, HANDLE, HWND, SYSTEMTIME, WIN32_ERROR,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES,
+    FileTimeToLocalFileTime, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
+    MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW, SetFileTime,
+};
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime,
 };
+use windows::core::PCWSTR;
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime as ZipDateTime, ZipArchive, ZipWriter};
@@ -34,6 +44,7 @@ const WIN_TICKS_PER_SEC: u64 = 10_000_000;
 const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
 const PREVIEW_TEMP_SUBDIR: &str = "LightCommander-ArchivePreview";
 const MAX_TAR_META_BYTES: u64 = 64 * 1024;
+static ARCHIVE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArchiveError {
@@ -789,47 +800,59 @@ pub fn compress_to_archive_sta(
         );
     }
 
-    let tmp_name = format!(
-        "{}.lctmp.{}",
-        dest_pb
-            .file_name()
-            .map(|s| s.to_string_lossy())
-            .unwrap_or_default(),
-        std::process::id()
-    );
-    let tmp_pb = dest_pb
-        .parent()
-        .map(|p| p.join(&tmp_name))
-        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+    if let Err(e) = check_target_not_symlink_or_dir(&dest_pb) {
+        ctrl.update_state(|s| s.phase = TransferPhase::Done);
+        return (outcomes, affected, Some(e.to_string()));
+    }
+    let expected_dst_id = if fs::symlink_metadata(&dest_pb).is_ok() {
+        capture_file_identity(&WidePath::from_os_str(dest_pb.as_os_str()))
+    } else {
+        None
+    };
+
+    let stage_parent = dest_pb.parent().unwrap_or_else(|| Path::new("."));
+    let stage_base = dest_pb
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let (tmp_pb, stage_file) = match create_exclusive_stage_file(stage_parent, &stage_base) {
+        Ok(pair) => pair,
+        Err(e) => {
+            ctrl.update_state(|s| s.phase = TransferPhase::Done);
+            return (outcomes, affected, Some(e.to_string()));
+        }
+    };
+    let mut stage_guard = StageGuard::new(tmp_pb);
 
     let write_res = match format {
-        ArchiveFormat::Zip => write_zip_archive(&tmp_pb, &items, ctrl, &dest_str, &mut outcomes),
+        ArchiveFormat::Zip => write_zip_archive(stage_file, &items, ctrl, &dest_str, &mut outcomes),
         ArchiveFormat::SevenZ => {
-            write_sevenz_archive(&tmp_pb, &items, ctrl, &dest_str, &mut outcomes)
+            drop(stage_file);
+            write_sevenz_archive(&stage_guard.path, &items, ctrl, &dest_str, &mut outcomes)
         }
         ArchiveFormat::Tar | ArchiveFormat::TarGz => {
+            drop(stage_file);
             Err("Creating TAR archives is not supported.".to_string())
         }
     };
 
     if ctrl.is_cancelled() || write_res.is_err() {
-        let _ = fs::remove_file(&tmp_pb);
         ctrl.update_state(|s| s.phase = TransferPhase::Done);
         return (outcomes, affected, write_res.err());
     }
 
-    if dest_pb.exists() {
-        let _ = fs::remove_file(&dest_pb);
-    }
-    if let Err(e) = fs::rename(&tmp_pb, &dest_pb) {
-        let _ = fs::remove_file(&tmp_pb);
+    let commit_res = if let Some(expected_id) = expected_dst_id {
+        atomic_replace_existing_file(&stage_guard.path, &dest_pb, expected_id)
+    } else {
+        move_stage_without_overwrite(&stage_guard.path, &dest_pb).map_err(|e| {
+            ArchiveError::Other(format!("Failed to finalize archive '{}': {e}", dest_str))
+        })
+    };
+    if let Err(e) = commit_res {
         ctrl.update_state(|s| s.phase = TransferPhase::Done);
-        return (
-            outcomes,
-            affected,
-            Some(format!("Failed to finalize archive '{}': {e}", dest_str)),
-        );
+        return (outcomes, affected, Some(e.to_string()));
     }
+    stage_guard.disarm();
 
     ctrl.update_state(|s| {
         s.phase = TransferPhase::Done;
@@ -904,14 +927,12 @@ fn collect_compress_entries(
 }
 
 fn write_zip_archive(
-    tmp_pb: &Path,
+    out_file: File,
     items: &[PendingCompressEntry],
     ctrl: &TransferControl,
     dest_str: &str,
     outcomes: &mut Vec<ItemOutcome>,
 ) -> Result<(), String> {
-    let out_file =
-        File::create(tmp_pb).map_err(|e| format!("Failed to create archive file: {e}"))?;
     let mut writer = ZipWriter::new(BufWriter::new(out_file));
     let mut buf = vec![0u8; IO_CHUNK_BYTES];
     let start = Instant::now();
@@ -1324,17 +1345,13 @@ fn extract_zip_sta(
             continue;
         };
         if is_dir {
-            fs::create_dir_all(&target_pb).map_err(|e| {
-                ArchiveError::Other(format!(
-                    "Failed to create folder '{}': {e}",
-                    target_pb.display()
-                ))
-            })?;
+            ensure_contained_dir(dest_pb, &target_pb)?;
             continue;
         }
 
         let mtime_ft = mtime_opt.map(zip_datetime_to_ft).unwrap_or(0);
-        let Some(final_pb) = resolve_extract_conflict(
+        let source_label = segs.join("/");
+        let Some(target) = resolve_extract_conflict(
             &target_pb,
             size,
             mtime_ft,
@@ -1342,8 +1359,9 @@ fn extract_zip_sta(
             ctrl,
             conflict_policy,
             outcomes,
-            &segs.join("/"),
-        ) else {
+            &source_label,
+        )?
+        else {
             if ctrl.is_cancelled() {
                 return Ok(());
             }
@@ -1361,34 +1379,31 @@ fn extract_zip_sta(
                 .map_err(|e| map_zip_error(e, "Failed to open ZIP entry"))?,
         };
 
-        if let Some(parent) = final_pb.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                ArchiveError::Other(format!(
-                    "Failed to create folder '{}': {e}",
-                    parent.display()
-                ))
-            })?;
-        }
+        let parent = target.final_pb.parent().unwrap_or(dest_pb);
+        ensure_contained_dir(dest_pb, parent)?;
 
         ctrl.update_state(|s| {
-            s.current_item = segs.join("/");
+            s.current_item = source_label.clone();
             s.current_file_done = 0;
             s.current_file_total = size;
         });
 
-        let mut out = File::create(&final_pb).map_err(|e| {
-            ArchiveError::Other(format!("Failed to create '{}': {e}", final_pb.display()))
-        })?;
+        let stage_base = target
+            .final_pb
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "entry".to_string());
+        let (stage_pb, mut out) = create_exclusive_stage_file(parent, &stage_base)?;
+        let mut stage_guard = StageGuard::new(stage_pb);
         let mut file_done = 0u64;
         loop {
             let (cancelled, wait_dur) = ctrl.wait_if_paused_or_cancelled();
             paused_dur += wait_dur;
             if cancelled {
                 drop(out);
-                let _ = fs::remove_file(&final_pb);
                 outcomes.push(ItemOutcome {
-                    source: segs.join("/"),
-                    destination: Some(final_pb.to_string_lossy().into_owned()),
+                    source: source_label,
+                    destination: Some(target.final_pb.to_string_lossy().into_owned()),
                     status: ItemStatus::Cancelled,
                 });
                 return Ok(());
@@ -1397,7 +1412,6 @@ fn extract_zip_sta(
                 Ok(n) => n,
                 Err(e) => {
                     drop(out);
-                    let _ = fs::remove_file(&final_pb);
                     if password.is_some_and(|p| !p.is_empty())
                         && e.kind() == std::io::ErrorKind::InvalidData
                     {
@@ -1412,7 +1426,10 @@ fn extract_zip_sta(
                 break;
             }
             out.write_all(&buf[..n]).map_err(|e| {
-                ArchiveError::Other(format!("Failed writing '{}': {e}", final_pb.display()))
+                ArchiveError::Other(format!(
+                    "Failed writing '{}': {e}",
+                    target.final_pb.display()
+                ))
             })?;
             file_done = file_done.saturating_add(n as u64);
             bytes_done = bytes_done.saturating_add(n as u64);
@@ -1424,14 +1441,37 @@ fn extract_zip_sta(
             }
         }
         out.flush().map_err(|e| {
-            ArchiveError::Other(format!("Failed flushing '{}': {e}", final_pb.display()))
+            ArchiveError::Other(format!(
+                "Failed flushing '{}': {e}",
+                target.final_pb.display()
+            ))
         })?;
         apply_file_mtime_ft(&out, mtime_ft);
+        drop(out);
+        let Some(committed_pb) = commit_staged_extract(
+            dest_pb,
+            &mut stage_guard,
+            &target,
+            size,
+            mtime_ft,
+            owner,
+            ctrl,
+            conflict_policy,
+            outcomes,
+            &source_label,
+        )?
+        else {
+            if ctrl.is_cancelled() {
+                return Ok(());
+            }
+            files_done += 1;
+            continue;
+        };
         files_done += 1;
         publish_progress(ctrl, files_done, bytes_done, size, size, start, paused_dur);
         outcomes.push(ItemOutcome {
-            source: segs.join("/"),
-            destination: Some(final_pb.to_string_lossy().into_owned()),
+            source: source_label,
+            destination: Some(committed_pb.to_string_lossy().into_owned()),
             status: ItemStatus::Completed,
         });
     }
@@ -1512,11 +1552,8 @@ fn extract_sevenz_sta(
         };
 
         if entry.is_directory() {
-            if let Err(e) = fs::create_dir_all(&target_pb) {
-                io_err = Some(ArchiveError::Other(format!(
-                    "Failed to create folder '{}': {e}",
-                    target_pb.display()
-                )));
+            if let Err(e) = ensure_contained_dir(dest_pb, &target_pb) {
+                io_err = Some(e);
                 return Ok(false);
             }
             return Ok(true);
@@ -1527,7 +1564,8 @@ fn extract_sevenz_sta(
         } else {
             0
         };
-        let Some(final_pb) = resolve_extract_conflict(
+        let source_label = segs.join("/");
+        let target = match resolve_extract_conflict(
             &target_pb,
             entry.size(),
             mtime_ft,
@@ -1535,42 +1573,48 @@ fn extract_sevenz_sta(
             ctrl,
             conflict_policy,
             outcomes,
-            &segs.join("/"),
-        ) else {
-            if ctrl.is_cancelled() {
+            &source_label,
+        ) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                if ctrl.is_cancelled() {
+                    return Ok(false);
+                }
+                files_done += 1;
+                bytes_done = bytes_done.saturating_add(entry.size());
+                return Ok(true);
+            }
+            Err(e) => {
+                io_err = Some(e);
                 return Ok(false);
             }
-            files_done += 1;
-            bytes_done = bytes_done.saturating_add(entry.size());
-            return Ok(true);
         };
 
-        if let Some(parent) = final_pb.parent()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            io_err = Some(ArchiveError::Other(format!(
-                "Failed to create folder '{}': {e}",
-                parent.display()
-            )));
+        let parent = target.final_pb.parent().unwrap_or(dest_pb);
+        if let Err(e) = ensure_contained_dir(dest_pb, parent) {
+            io_err = Some(e);
             return Ok(false);
         }
 
         ctrl.update_state(|s| {
-            s.current_item = segs.join("/");
+            s.current_item = source_label.clone();
             s.current_file_done = 0;
             s.current_file_total = entry.size();
         });
 
-        let mut out = match File::create(&final_pb) {
-            Ok(f) => f,
+        let stage_base = target
+            .final_pb
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "entry".to_string());
+        let (stage_pb, mut out) = match create_exclusive_stage_file(parent, &stage_base) {
+            Ok(pair) => pair,
             Err(e) => {
-                io_err = Some(ArchiveError::Other(format!(
-                    "Failed to create '{}': {e}",
-                    final_pb.display()
-                )));
+                io_err = Some(e);
                 return Ok(false);
             }
         };
+        let mut stage_guard = StageGuard::new(stage_pb);
 
         let mut file_done = 0u64;
         loop {
@@ -1578,10 +1622,9 @@ fn extract_sevenz_sta(
             paused_dur += wait_dur;
             if cancelled {
                 drop(out);
-                let _ = fs::remove_file(&final_pb);
                 outcomes.push(ItemOutcome {
-                    source: segs.join("/"),
-                    destination: Some(final_pb.to_string_lossy().into_owned()),
+                    source: source_label,
+                    destination: Some(target.final_pb.to_string_lossy().into_owned()),
                     status: ItemStatus::Cancelled,
                 });
                 return Ok(false);
@@ -1590,9 +1633,10 @@ fn extract_sevenz_sta(
                 Ok(0) => break,
                 Ok(n) => {
                     if let Err(e) = out.write_all(&buf[..n]) {
+                        drop(out);
                         io_err = Some(ArchiveError::Other(format!(
                             "Failed writing '{}': {e}",
-                            final_pb.display()
+                            target.final_pb.display()
                         )));
                         return Ok(false);
                     }
@@ -1612,6 +1656,7 @@ fn extract_sevenz_sta(
                     }
                 }
                 Err(e) => {
+                    drop(out);
                     io_err = Some(ArchiveError::Other(format!(
                         "Failed decompressing '{}': {e}",
                         entry.name()
@@ -1621,13 +1666,40 @@ fn extract_sevenz_sta(
             }
         }
         if let Err(e) = out.flush() {
+            drop(out);
             io_err = Some(ArchiveError::Other(format!(
                 "Failed flushing '{}': {e}",
-                final_pb.display()
+                target.final_pb.display()
             )));
             return Ok(false);
         }
         apply_file_mtime_ft(&out, mtime_ft);
+        drop(out);
+        let committed_pb = match commit_staged_extract(
+            dest_pb,
+            &mut stage_guard,
+            &target,
+            entry.size(),
+            mtime_ft,
+            owner,
+            ctrl,
+            conflict_policy,
+            outcomes,
+            &source_label,
+        ) {
+            Ok(Some(pb)) => pb,
+            Ok(None) => {
+                if ctrl.is_cancelled() {
+                    return Ok(false);
+                }
+                files_done += 1;
+                return Ok(true);
+            }
+            Err(e) => {
+                io_err = Some(e);
+                return Ok(false);
+            }
+        };
         files_done += 1;
         publish_progress(
             ctrl,
@@ -1639,8 +1711,8 @@ fn extract_sevenz_sta(
             paused_dur,
         );
         outcomes.push(ItemOutcome {
-            source: segs.join("/"),
-            destination: Some(final_pb.to_string_lossy().into_owned()),
+            source: source_label,
+            destination: Some(committed_pb.to_string_lossy().into_owned()),
             status: ItemStatus::Completed,
         });
         Ok(true)
@@ -2012,12 +2084,7 @@ fn extract_tar_sta(
         };
 
         if hdr.is_dir {
-            fs::create_dir_all(&target_pb).map_err(|e| {
-                ArchiveError::Other(format!(
-                    "Failed to create folder '{}': {e}",
-                    target_pb.display()
-                ))
-            })?;
+            ensure_contained_dir(dest_pb, &target_pb)?;
             if hdr.size > 0 {
                 skip_exact_bytes(&mut reader, hdr.size + tar_padding(hdr.size)).map_err(|e| {
                     ArchiveError::Other(format!("Failed skipping TAR dir data: {e}"))
@@ -2026,7 +2093,8 @@ fn extract_tar_sta(
             continue;
         }
 
-        let Some(final_pb) = resolve_extract_conflict(
+        let source_label = segs.join("/");
+        let Some(target) = resolve_extract_conflict(
             &target_pb,
             hdr.size,
             hdr.mtime_ft,
@@ -2034,8 +2102,9 @@ fn extract_tar_sta(
             ctrl,
             conflict_policy,
             outcomes,
-            &segs.join("/"),
-        ) else {
+            &source_label,
+        )?
+        else {
             if ctrl.is_cancelled() {
                 return Ok(());
             }
@@ -2048,24 +2117,22 @@ fn extract_tar_sta(
             continue;
         };
 
-        if let Some(parent) = final_pb.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                ArchiveError::Other(format!(
-                    "Failed to create folder '{}': {e}",
-                    parent.display()
-                ))
-            })?;
-        }
+        let parent = target.final_pb.parent().unwrap_or(dest_pb);
+        ensure_contained_dir(dest_pb, parent)?;
 
         ctrl.update_state(|s| {
-            s.current_item = segs.join("/");
+            s.current_item = source_label.clone();
             s.current_file_done = 0;
             s.current_file_total = hdr.size;
         });
 
-        let mut out = File::create(&final_pb).map_err(|e| {
-            ArchiveError::Other(format!("Failed to create '{}': {e}", final_pb.display()))
-        })?;
+        let stage_base = target
+            .final_pb
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "entry".to_string());
+        let (stage_pb, mut out) = create_exclusive_stage_file(parent, &stage_base)?;
+        let mut stage_guard = StageGuard::new(stage_pb);
         let mut remaining = hdr.size;
         let mut file_done = 0u64;
         while remaining > 0 {
@@ -2073,10 +2140,9 @@ fn extract_tar_sta(
             paused_dur += wait_dur;
             if cancelled {
                 drop(out);
-                let _ = fs::remove_file(&final_pb);
                 outcomes.push(ItemOutcome {
-                    source: segs.join("/"),
-                    destination: Some(final_pb.to_string_lossy().into_owned()),
+                    source: source_label,
+                    destination: Some(target.final_pb.to_string_lossy().into_owned()),
                     status: ItemStatus::Cancelled,
                 });
                 return Ok(());
@@ -2086,10 +2152,14 @@ fn extract_tar_sta(
                 .read(&mut buf[..want])
                 .map_err(|e| ArchiveError::Other(format!("Failed reading TAR entry: {e}")))?;
             if n == 0 {
+                drop(out);
                 return Err(ArchiveError::Other("Truncated TAR entry.".to_string()));
             }
             out.write_all(&buf[..n]).map_err(|e| {
-                ArchiveError::Other(format!("Failed writing '{}': {e}", final_pb.display()))
+                ArchiveError::Other(format!(
+                    "Failed writing '{}': {e}",
+                    target.final_pb.display()
+                ))
             })?;
             remaining -= n as u64;
             file_done = file_done.saturating_add(n as u64);
@@ -2107,21 +2177,379 @@ fn extract_tar_sta(
                 .map_err(|e| ArchiveError::Other(format!("Failed reading TAR padding: {e}")))?;
         }
         out.flush().map_err(|e| {
-            ArchiveError::Other(format!("Failed flushing '{}': {e}", final_pb.display()))
+            ArchiveError::Other(format!(
+                "Failed flushing '{}': {e}",
+                target.final_pb.display()
+            ))
         })?;
         apply_file_mtime_ft(&out, hdr.mtime_ft);
+        drop(out);
+        let Some(committed_pb) = commit_staged_extract(
+            dest_pb,
+            &mut stage_guard,
+            &target,
+            hdr.size,
+            hdr.mtime_ft,
+            owner,
+            ctrl,
+            conflict_policy,
+            outcomes,
+            &source_label,
+        )?
+        else {
+            if ctrl.is_cancelled() {
+                return Ok(());
+            }
+            files_done += 1;
+            continue;
+        };
         files_done += 1;
         publish_progress(
             ctrl, files_done, bytes_done, hdr.size, hdr.size, start, paused_dur,
         );
         outcomes.push(ItemOutcome {
-            source: segs.join("/"),
-            destination: Some(final_pb.to_string_lossy().into_owned()),
+            source: source_label,
+            destination: Some(committed_pb.to_string_lossy().into_owned()),
             status: ItemStatus::Completed,
         });
     }
 
     Ok(())
+}
+
+struct StageGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StageGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct ExtractTarget {
+    final_pb: PathBuf,
+    replace_identity: Option<FileIdentity>,
+    keep_both: bool,
+}
+
+fn is_meta_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+fn ensure_contained_dir(dest_root: &Path, dir: &Path) -> Result<(), ArchiveError> {
+    let rel = dir.strip_prefix(dest_root).map_err(|_| {
+        ArchiveError::Other(format!(
+            "Refusing to extract outside destination '{}'.",
+            dest_root.display()
+        ))
+    })?;
+    if !dest_root.exists() {
+        fs::create_dir_all(dest_root).map_err(|e| {
+            ArchiveError::Other(format!(
+                "Failed to create destination folder '{}': {e}",
+                dest_root.display()
+            ))
+        })?;
+    }
+    let mut cur = dest_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_meta_reparse_or_symlink(&meta) {
+                            return Err(ArchiveError::Other(format!(
+                                "Refusing to traverse symlink or reparse point '{}'.",
+                                cur.display()
+                            )));
+                        }
+                        if !meta.is_dir() {
+                            return Err(ArchiveError::Other(format!(
+                                "Path component '{}' is not a directory.",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
+                            let meta = fs::symlink_metadata(&cur).map_err(|me| {
+                                ArchiveError::Other(format!(
+                                    "Failed to inspect folder '{}': {me}",
+                                    cur.display()
+                                ))
+                            })?;
+                            if is_meta_reparse_or_symlink(&meta) || !meta.is_dir() {
+                                return Err(ArchiveError::Other(format!(
+                                    "Refusing to traverse non-directory or reparse point '{}'.",
+                                    cur.display()
+                                )));
+                            }
+                        }
+                        Err(ce) => {
+                            return Err(ArchiveError::Other(format!(
+                                "Failed to create folder '{}': {ce}",
+                                cur.display()
+                            )));
+                        }
+                    },
+                    Err(e) => {
+                        return Err(ArchiveError::Other(format!(
+                            "Failed to inspect folder '{}': {e}",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(ArchiveError::Other(format!(
+                    "Refusing invalid path component in '{}'.",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_target_not_symlink_or_dir(target_pb: &Path) -> Result<(), ArchiveError> {
+    match fs::symlink_metadata(target_pb) {
+        Ok(meta) => {
+            if is_meta_reparse_or_symlink(&meta) {
+                return Err(ArchiveError::Other(format!(
+                    "Refusing to overwrite symlink or reparse point '{}'.",
+                    target_pb.display()
+                )));
+            }
+            if meta.is_dir() {
+                return Err(ArchiveError::Other(format!(
+                    "Cannot overwrite directory '{}' with a file.",
+                    target_pb.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ArchiveError::Other(format!(
+            "Failed to inspect destination '{}': {e}",
+            target_pb.display()
+        ))),
+    }
+}
+
+fn create_exclusive_stage_file(
+    parent: &Path,
+    base_name: &str,
+) -> Result<(PathBuf, File), ArchiveError> {
+    let pid = std::process::id();
+    let short_base: String = base_name.chars().take(48).collect();
+    for _ in 0..64 {
+        let seq = ARCHIVE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_pb = parent.join(format!(".{short_base}.lctmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage_pb)
+        {
+            Ok(f) => return Ok((stage_pb, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(ArchiveError::Other(format!(
+                    "Failed to create staging file '{}': {e}",
+                    stage_pb.display()
+                )));
+            }
+        }
+    }
+    Err(ArchiveError::Other(format!(
+        "Could not allocate unique staging file in '{}'.",
+        parent.display()
+    )))
+}
+
+fn path_to_extended_wide_z(pb: &Path) -> Vec<u16> {
+    WidePath::from_os_str(pb.as_os_str()).to_extended_wide_z()
+}
+
+fn is_already_exists_win32(err: &windows::core::Error) -> bool {
+    let we = WIN32_ERROR((err.code().0 as u32) & 0xFFFF);
+    we == ERROR_ALREADY_EXISTS || we == ERROR_FILE_EXISTS
+}
+
+fn move_stage_without_overwrite(stage_pb: &Path, final_pb: &Path) -> windows::core::Result<()> {
+    let stage_ext = path_to_extended_wide_z(stage_pb);
+    let final_ext = path_to_extended_wide_z(final_pb);
+    unsafe {
+        MoveFileExW(
+            PCWSTR(stage_ext.as_ptr()),
+            PCWSTR(final_ext.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+}
+
+fn atomic_replace_existing_file(
+    stage_pb: &Path,
+    final_pb: &Path,
+    expected_id: FileIdentity,
+) -> Result<(), ArchiveError> {
+    check_target_not_symlink_or_dir(final_pb)?;
+    let final_wp = WidePath::from_os_str(final_pb.as_os_str());
+    let current_id = capture_file_identity(&final_wp);
+    if current_id != Some(expected_id) {
+        return Err(ArchiveError::Other(format!(
+            "Destination '{}' changed before replacement could complete.",
+            final_pb.display()
+        )));
+    }
+    let stage_ext = path_to_extended_wide_z(stage_pb);
+    let final_ext = path_to_extended_wide_z(final_pb);
+    let tgt_attrs = unsafe { GetFileAttributesW(PCWSTR(final_ext.as_ptr())) };
+    let mask = FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+    let cleared = tgt_attrs != INVALID_FILE_ATTRIBUTES && (tgt_attrs & mask) != 0;
+    if cleared {
+        unsafe {
+            let _ = SetFileAttributesW(
+                PCWSTR(final_ext.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES((tgt_attrs & !mask) | FILE_ATTRIBUTE_NORMAL.0),
+            );
+        }
+    }
+    if let Err(e) = unsafe {
+        MoveFileExW(
+            PCWSTR(stage_ext.as_ptr()),
+            PCWSTR(final_ext.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    } {
+        if cleared {
+            unsafe {
+                let _ = SetFileAttributesW(
+                    PCWSTR(final_ext.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(tgt_attrs),
+                );
+            }
+        }
+        return Err(ArchiveError::Other(format!(
+            "Failed to replace '{}': {e}",
+            final_pb.display()
+        )));
+    }
+    Ok(())
+}
+
+fn move_stage_keep_both(stage_pb: &Path, target_pb: &Path) -> Result<PathBuf, ArchiveError> {
+    let mut candidate = unique_extract_file_path(target_pb);
+    for attempt in 0..64 {
+        if attempt > 0 {
+            candidate = unique_extract_file_path(target_pb);
+        }
+        match move_stage_without_overwrite(stage_pb, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if is_already_exists_win32(&e) => continue,
+            Err(e) => {
+                return Err(ArchiveError::Other(format!(
+                    "Failed to commit '{}': {e}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(ArchiveError::Other(format!(
+        "Could not find unique filename for '{}'.",
+        target_pb.display()
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_staged_extract(
+    dest_root: &Path,
+    stage_guard: &mut StageGuard,
+    target: &ExtractTarget,
+    src_size: u64,
+    src_mtime_ft: u64,
+    owner: HWND,
+    ctrl: &TransferControl,
+    policy: &mut Option<ConflictResolution>,
+    outcomes: &mut Vec<ItemOutcome>,
+    source_label: &str,
+) -> Result<Option<PathBuf>, ArchiveError> {
+    let parent = target.final_pb.parent().unwrap_or(dest_root);
+    ensure_contained_dir(dest_root, parent)?;
+    check_target_not_symlink_or_dir(&target.final_pb)?;
+
+    if let Some(expected_id) = target.replace_identity {
+        atomic_replace_existing_file(&stage_guard.path, &target.final_pb, expected_id)?;
+        stage_guard.disarm();
+        return Ok(Some(target.final_pb.clone()));
+    }
+
+    match move_stage_without_overwrite(&stage_guard.path, &target.final_pb) {
+        Ok(()) => {
+            stage_guard.disarm();
+            Ok(Some(target.final_pb.clone()))
+        }
+        Err(e) if is_already_exists_win32(&e) => {
+            if target.keep_both {
+                let final_unique = move_stage_keep_both(&stage_guard.path, &target.final_pb)?;
+                stage_guard.disarm();
+                return Ok(Some(final_unique));
+            }
+            let Some(late_target) = resolve_extract_conflict(
+                &target.final_pb,
+                src_size,
+                src_mtime_ft,
+                owner,
+                ctrl,
+                policy,
+                outcomes,
+                source_label,
+            )?
+            else {
+                return Ok(None);
+            };
+            if let Some(late_id) = late_target.replace_identity {
+                atomic_replace_existing_file(&stage_guard.path, &late_target.final_pb, late_id)?;
+                stage_guard.disarm();
+                Ok(Some(late_target.final_pb))
+            } else if late_target.keep_both {
+                let final_unique = move_stage_keep_both(&stage_guard.path, &target.final_pb)?;
+                stage_guard.disarm();
+                Ok(Some(final_unique))
+            } else {
+                move_stage_without_overwrite(&stage_guard.path, &late_target.final_pb).map_err(
+                    |me| {
+                        ArchiveError::Other(format!(
+                            "Failed to commit '{}': {me}",
+                            late_target.final_pb.display()
+                        ))
+                    },
+                )?;
+                stage_guard.disarm();
+                Ok(Some(late_target.final_pb))
+            }
+        }
+        Err(e) => Err(ArchiveError::Other(format!(
+            "Failed to commit '{}': {e}",
+            target.final_pb.display()
+        ))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2134,25 +2562,47 @@ fn resolve_extract_conflict(
     policy: &mut Option<ConflictResolution>,
     outcomes: &mut Vec<ItemOutcome>,
     source_label: &str,
-) -> Option<PathBuf> {
-    if !target_pb.exists() {
-        return Some(target_pb.to_path_buf());
+) -> Result<Option<ExtractTarget>, ArchiveError> {
+    let meta = match fs::symlink_metadata(target_pb) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Some(ExtractTarget {
+                final_pb: target_pb.to_path_buf(),
+                replace_identity: None,
+                keep_both: false,
+            }));
+        }
+        Err(e) => {
+            return Err(ArchiveError::Other(format!(
+                "Failed to inspect '{}': {e}",
+                target_pb.display()
+            )));
+        }
+    };
+    if is_meta_reparse_or_symlink(&meta) {
+        return Err(ArchiveError::Other(format!(
+            "Refusing to overwrite symlink or reparse point '{}'.",
+            target_pb.display()
+        )));
     }
+    if meta.is_dir() {
+        return Err(ArchiveError::Other(format!(
+            "Cannot overwrite directory '{}' with a file.",
+            target_pb.display()
+        )));
+    }
+
+    let existing_id = capture_file_identity(&WidePath::from_os_str(target_pb.as_os_str()));
 
     let resolution = if let Some(p) = *policy {
         p
     } else {
-        let (dst_size, dst_mtime_ft) = fs::metadata(target_pb)
-            .map(|m| {
-                let ft = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| (d.as_secs() + EPOCH_DIFF_SECS) * WIN_TICKS_PER_SEC)
-                    .unwrap_or(0);
-                (m.len(), ft)
-            })
-            .unwrap_or((0, 0));
+        let dst_mtime_ft = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() + EPOCH_DIFF_SECS) * WIN_TICKS_PER_SEC)
+            .unwrap_or(0);
         let prompt = crate::shell::transfer::ConflictPrompt {
             file_name: target_pb
                 .file_name()
@@ -2160,7 +2610,7 @@ fn resolve_extract_conflict(
                 .unwrap_or_default(),
             dst_path: target_pb.to_string_lossy().into_owned(),
             src_size,
-            dst_size,
+            dst_size: meta.len(),
             src_modified_ft: src_mtime_ft,
             dst_modified_ft: dst_mtime_ft,
             is_folder_merge: false,
@@ -2173,16 +2623,32 @@ fn resolve_extract_conflict(
     };
 
     match resolution {
-        ConflictResolution::Replace => Some(target_pb.to_path_buf()),
+        ConflictResolution::Replace => {
+            let id = existing_id.ok_or_else(|| {
+                ArchiveError::Other(format!(
+                    "Could not verify identity of destination '{}'.",
+                    target_pb.display()
+                ))
+            })?;
+            Ok(Some(ExtractTarget {
+                final_pb: target_pb.to_path_buf(),
+                replace_identity: Some(id),
+                keep_both: false,
+            }))
+        }
         ConflictResolution::Skip => {
             outcomes.push(ItemOutcome {
                 source: source_label.to_string(),
                 destination: Some(target_pb.to_string_lossy().into_owned()),
                 status: ItemStatus::Skipped,
             });
-            None
+            Ok(None)
         }
-        ConflictResolution::KeepBoth => Some(unique_extract_file_path(target_pb)),
+        ConflictResolution::KeepBoth => Ok(Some(ExtractTarget {
+            final_pb: unique_extract_file_path(target_pb),
+            replace_identity: None,
+            keep_both: true,
+        })),
         ConflictResolution::Cancel => {
             ctrl.request_cancel();
             outcomes.push(ItemOutcome {
@@ -2190,7 +2656,7 @@ fn resolve_extract_conflict(
                 destination: Some(target_pb.to_string_lossy().into_owned()),
                 status: ItemStatus::Cancelled,
             });
-            None
+            Ok(None)
         }
     }
 }
@@ -2769,6 +3235,262 @@ mod tests {
             b"api-key-value-123"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_checksum_failure_after_replace_preserves_existing_file() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-archive-crc-replace-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let arch_path = root.join("bad_crc.zip");
+        let marker = b"PAYLOAD_MARKER_BYTES_1234567890";
+        {
+            let f = File::create(&arch_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("important.txt", opts).unwrap();
+            zw.write_all(marker).unwrap();
+            zw.finish().unwrap();
+        }
+        // Corrupt the stored payload bytes in the ZIP so CRC32 fails on read.
+        let mut raw_zip = fs::read(&arch_path).unwrap();
+        let pos = raw_zip
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("marker in stored zip");
+        raw_zip[pos] ^= 0xFF;
+        fs::write(&arch_path, &raw_zip).unwrap();
+
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let existing = out_dir.join("important.txt");
+        fs::write(&existing, b"original-precious-data").unwrap();
+
+        let ctrl = TransferControl::new(
+            WriteVerb::ExtractArchive,
+            arch_path.to_string_lossy().into_owned(),
+            out_dir.to_string_lossy().into_owned(),
+        );
+        let mut outcomes = Vec::new();
+        let mut policy = Some(ConflictResolution::Replace);
+        let res = extract_zip_sta(
+            &arch_path,
+            &out_dir,
+            &[],
+            0,
+            None,
+            HWND::default(),
+            &ctrl,
+            &mut policy,
+            &mut outcomes,
+        );
+        assert!(res.is_err(), "corrupted ZIP should fail CRC verification");
+        assert_eq!(
+            fs::read(&existing).unwrap(),
+            b"original-precious-data",
+            "original file must be preserved when replacement extraction fails"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".lctmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "staging files must be cleaned up");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_cancellation_after_replace_preserves_existing_file() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-archive-cancel-replace-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let arch_path = root.join("cancel.zip");
+        {
+            let f = File::create(&arch_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("doc.txt", opts).unwrap();
+            zw.write_all(&vec![b'X'; 512 * 1024]).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let existing = out_dir.join("doc.txt");
+        fs::write(&existing, b"keep-original").unwrap();
+
+        let ctrl = TransferControl::new(
+            WriteVerb::ExtractArchive,
+            arch_path.to_string_lossy().into_owned(),
+            out_dir.to_string_lossy().into_owned(),
+        );
+        ctrl.request_cancel();
+        let mut outcomes = Vec::new();
+        let mut policy = Some(ConflictResolution::Replace);
+        let _ = extract_zip_sta(
+            &arch_path,
+            &out_dir,
+            &[],
+            0,
+            None,
+            HWND::default(),
+            &ctrl,
+            &mut policy,
+            &mut outcomes,
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-original");
+        let leftovers: Vec<_> = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".lctmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_staged_extract_handles_late_collision_and_identity_mismatch() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-archive-late-collision-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let ctrl = TransferControl::new(
+            WriteVerb::ExtractArchive,
+            "src.zip".to_string(),
+            root.to_string_lossy().into_owned(),
+        );
+
+        // 1. Late collision with KeepBoth preserves colliding file and writes unique sibling.
+        let final_pb = root.join("report.txt");
+        let (stage_pb, mut stage_f) = create_exclusive_stage_file(&root, "report.txt").unwrap();
+        stage_f.write_all(b"extracted-data").unwrap();
+        drop(stage_f);
+        let mut guard = StageGuard::new(stage_pb);
+        // Simulate another process creating report.txt after initial non-existence check.
+        fs::write(&final_pb, b"late-arriving-file").unwrap();
+        let target = ExtractTarget {
+            final_pb: final_pb.clone(),
+            replace_identity: None,
+            keep_both: false,
+        };
+        let mut policy = Some(ConflictResolution::KeepBoth);
+        let mut outcomes = Vec::new();
+        let committed = commit_staged_extract(
+            &root,
+            &mut guard,
+            &target,
+            14,
+            0,
+            HWND::default(),
+            &ctrl,
+            &mut policy,
+            &mut outcomes,
+            "report.txt",
+        )
+        .unwrap()
+        .expect("KeepBoth should commit to unique path");
+        assert_ne!(committed, final_pb);
+        assert_eq!(fs::read(&final_pb).unwrap(), b"late-arriving-file");
+        assert_eq!(fs::read(&committed).unwrap(), b"extracted-data");
+
+        // 2. Identity mismatch on Replace refuses overwrite and cleans up staging file.
+        let old_id = capture_file_identity(&WidePath::from_os_str(final_pb.as_os_str())).unwrap();
+        // Replace final_pb with a brand-new file (different FileIdentity).
+        let other = root.join("other.tmp");
+        fs::write(&other, b"newer-replacement-content").unwrap();
+        fs::remove_file(&final_pb).unwrap();
+        fs::rename(&other, &final_pb).unwrap();
+
+        let (stage_pb2, mut stage_f2) = create_exclusive_stage_file(&root, "report.txt").unwrap();
+        stage_f2.write_all(b"stale-extract").unwrap();
+        drop(stage_f2);
+        let stage_pb2_check = stage_pb2.clone();
+        {
+            let mut guard2 = StageGuard::new(stage_pb2);
+            let target2 = ExtractTarget {
+                final_pb: final_pb.clone(),
+                replace_identity: Some(old_id),
+                keep_both: false,
+            };
+            let res = commit_staged_extract(
+                &root,
+                &mut guard2,
+                &target2,
+                13,
+                0,
+                HWND::default(),
+                &ctrl,
+                &mut policy,
+                &mut outcomes,
+                "report.txt",
+            );
+            assert!(res.is_err(), "stale FileIdentity must block replacement");
+        }
+        assert!(
+            !stage_pb2_check.exists(),
+            "StageGuard must delete stage file on error"
+        );
+        assert_eq!(fs::read(&final_pb).unwrap(), b"newer-replacement-content");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_contained_dir_rejects_junction_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-archive-junction-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dest_root = root.join("dest");
+        let outside = root.join("outside");
+        fs::create_dir_all(&dest_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let junction = dest_root.join("escape");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn mklink /J");
+        assert!(
+            status.success(),
+            "mklink /J should succeed without elevation"
+        );
+
+        let err = ensure_contained_dir(&dest_root, &junction.join("nested"));
+        assert!(err.is_err(), "junction under dest_root must be rejected");
+        assert!(
+            !outside.join("nested").exists(),
+            "must not create directories outside dest_root via junction"
+        );
+
+        let _ = fs::remove_dir(&junction);
         let _ = fs::remove_dir_all(&root);
     }
 }
