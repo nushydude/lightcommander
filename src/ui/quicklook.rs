@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::io::Read;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::thread;
 use windows::Win32::Foundation::{
     FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM,
@@ -441,6 +441,8 @@ enum PreviewContent {
     Image {
         width: u32,
         height: u32,
+        original_size: Option<(u32, u32)>,
+        is_shell_thumbnail: bool,
         bgra: Vec<u8>,
     },
     PdfPage {
@@ -495,7 +497,10 @@ struct QuickLookInner {
     btn_close: HWND,
     gen_counter: Arc<AtomicU64>,
     pending_payload: Arc<Mutex<Option<QuickLookPayload>>>,
+    worker: QuickLookWorker,
     current_hbmp: Option<(HBITMAP, u32, u32)>,
+    preview_original_size: Option<(u32, u32)>,
+    preview_is_shell_thumb: bool,
     zoom_actual_size: bool,
     current_text_active: bool,
     text_raw: String,
@@ -885,10 +890,14 @@ impl QuickLookInner {
             PreviewContent::Image {
                 width,
                 height,
+                original_size,
+                is_shell_thumbnail,
                 bgra,
             } => {
                 self.current_text_active = false;
                 self.pdf_page_count = 0;
+                self.preview_original_size = original_size;
+                self.preview_is_shell_thumb = is_shell_thumbnail;
                 let composited = composite_pbgra_over_colorref(&bgra, self.palette.page);
                 if let Some(hb) = create_bgra_bitmap(width, height, &composited) {
                     self.current_hbmp = Some((hb, width, height));
@@ -909,6 +918,8 @@ impl QuickLookInner {
                 self.current_text_active = false;
                 self.pdf_page_index = page_index;
                 self.pdf_page_count = page_count;
+                self.preview_original_size = Some((width, height));
+                self.preview_is_shell_thumb = false;
                 let composited = composite_pbgra_over_colorref(&bgra, self.palette.page);
                 if let Some(hb) = create_bgra_bitmap(width, height, &composited) {
                     self.current_hbmp = Some((hb, width, height));
@@ -1289,7 +1300,10 @@ impl QuickLookWindow {
                 btn_close,
                 gen_counter: Arc::new(AtomicU64::new(0)),
                 pending_payload: Arc::new(Mutex::new(None)),
+                worker: QuickLookWorker::start(),
                 current_hbmp: None,
+                preview_original_size: None,
+                preview_is_shell_thumb: false,
                 zoom_actual_size: false,
                 current_text_active: false,
                 text_raw: String::new(),
@@ -1396,6 +1410,8 @@ impl QuickLookWindow {
             st.stop_video();
             st.hide_all_mode_controls(false);
             st.zoom_actual_size = false;
+            st.preview_original_size = None;
+            st.preview_is_shell_thumb = false;
             st.current_text_active = false;
             st.text_raw.clear();
             st.text_format = TextFormatKind::Plain;
@@ -1446,22 +1462,22 @@ impl QuickLookWindow {
                         subline: "Online-only cloud PDF — open to download and view.".to_string(),
                     },
                 };
-                if let Ok(mut slot) = pending_arc.lock() {
-                    *slot = Some(payload);
-                }
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut _)),
-                        WM_APP_QUICKLOOK_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                if publish_latest_payload(&pending_arc, &gen_arc, payload) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            WM_APP_QUICKLOOK_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
                 return;
             }
 
             let doc_name = path.display_name();
             let pending_cb = Arc::clone(&pending_arc);
+            let gen_cb = Arc::clone(&gen_arc);
             let session = PdfSession::start(
                 path.clone(),
                 generation,
@@ -1498,16 +1514,15 @@ impl QuickLookWindow {
                             },
                         },
                     };
-                    if let Ok(mut slot) = pending_cb.lock() {
-                        *slot = Some(payload);
-                    }
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_raw as *mut _)),
-                            WM_APP_QUICKLOOK_READY,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                    if publish_latest_payload(&pending_cb, &gen_cb, payload) {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_APP_QUICKLOOK_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
                     }
                 },
             );
@@ -1520,14 +1535,14 @@ impl QuickLookWindow {
             return;
         }
 
-        spawn_quicklook_worker(
-            gen_arc,
-            pending_arc,
+        self.inner.borrow().worker.submit(QuickLookRequest {
+            gen_counter: gen_arc,
+            pending_payload: pending_arc,
             hwnd_raw,
             generation,
-            path.clone(),
+            path: path.clone(),
             is_dir,
-        );
+        });
     }
 
     pub fn handle_keydown(&self, msg_hwnd: HWND, vk: u16) -> bool {
@@ -1651,6 +1666,7 @@ impl QuickLookWindow {
         {
             let mut st = self.inner.borrow_mut();
             st.gen_counter.fetch_add(1, Ordering::AcqRel);
+            st.worker.shutdown();
             st.stop_pdf();
             st.stop_video();
         }
@@ -1660,38 +1676,143 @@ impl QuickLookWindow {
     }
 }
 
-fn spawn_quicklook_worker(
-    gen_arc: Arc<AtomicU64>,
-    pending_arc: Arc<Mutex<Option<QuickLookPayload>>>,
+struct QuickLookRequest {
+    gen_counter: Arc<AtomicU64>,
+    pending_payload: Arc<Mutex<Option<QuickLookPayload>>>,
     hwnd_raw: isize,
     generation: u64,
     path: WidePath,
     is_dir: bool,
-) {
-    let _ = thread::Builder::new()
-        .name("lc-quicklook".into())
-        .spawn(move || {
-            let _com =
-                ComAptGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
-            if gen_arc.load(Ordering::Acquire) != generation {
+}
+
+#[derive(Default)]
+struct QuickLookWorkerSlot {
+    pending: Option<QuickLookRequest>,
+    stopped: bool,
+}
+
+/// Persistent single-thread latest-slot worker for Quick Look previews (BL-010).
+/// Rapid stepping overwrites the pending slot instead of spawning unbounded threads.
+struct QuickLookWorker {
+    state: Arc<(Mutex<QuickLookWorkerSlot>, Condvar)>,
+}
+
+impl QuickLookWorker {
+    fn start() -> Self {
+        let state = Arc::new((Mutex::new(QuickLookWorkerSlot::default()), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("lc-quicklook".into())
+            .spawn(move || {
+                let _com =
+                    ComAptGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+                loop {
+                    let req = {
+                        let Ok(mut guard) = worker_state.0.lock() else {
+                            return;
+                        };
+                        while guard.pending.is_none() && !guard.stopped {
+                            match worker_state.1.wait(guard) {
+                                Ok(g) => guard = g,
+                                Err(_) => return,
+                            }
+                        }
+                        if guard.stopped {
+                            return;
+                        }
+                        guard.pending.take()
+                    };
+                    let Some(req) = req else {
+                        continue;
+                    };
+                    if req.gen_counter.load(Ordering::Acquire) != req.generation {
+                        continue;
+                    }
+                    let payload = build_quicklook_payload(req.generation, &req.path, req.is_dir);
+                    if publish_latest_payload(&req.pending_payload, &req.gen_counter, payload)
+                        && req.hwnd_raw != 0
+                    {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(req.hwnd_raw as *mut _)),
+                                WM_APP_QUICKLOOK_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            });
+        Self { state }
+    }
+
+    fn submit(&self, req: QuickLookRequest) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            if guard.stopped {
                 return;
             }
-            let payload = build_quicklook_payload(generation, &path, is_dir);
-            if gen_arc.load(Ordering::Acquire) != generation {
-                return;
-            }
-            if let Ok(mut slot) = pending_arc.lock() {
-                *slot = Some(payload);
-            }
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(hwnd_raw as *mut _)),
-                    WM_APP_QUICKLOOK_READY,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
+            guard.pending = Some(req);
+            self.state.1.notify_one();
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.pending = None;
+            guard.stopped = true;
+            self.state.1.notify_all();
+        }
+    }
+}
+
+impl Drop for QuickLookWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Publish `payload` only if it still matches `gen_counter` and is not older than
+/// any already-buffered payload waiting for the UI thread.
+fn publish_latest_payload(
+    pending: &Mutex<Option<QuickLookPayload>>,
+    gen_counter: &AtomicU64,
+    payload: QuickLookPayload,
+) -> bool {
+    if gen_counter.load(Ordering::Acquire) != payload.generation {
+        return false;
+    }
+    let Ok(mut slot) = pending.lock() else {
+        return false;
+    };
+    if gen_counter.load(Ordering::Acquire) != payload.generation {
+        return false;
+    }
+    if slot
+        .as_ref()
+        .is_some_and(|existing| existing.generation > payload.generation)
+    {
+        return false;
+    }
+    *slot = Some(payload);
+    true
+}
+
+pub fn format_zoom_footer(
+    base_footer: &str,
+    preview_w: u32,
+    preview_h: u32,
+    original_size: Option<(u32, u32)>,
+    is_shell_thumb: bool,
+) -> String {
+    if is_shell_thumb {
+        format!("{base_footer}   |   Thumbnail {preview_w}×{preview_h} (Z to fit)")
+    } else if let Some((ow, oh)) = original_size
+        && (ow > preview_w || oh > preview_h)
+    {
+        format!("{base_footer}   |   Preview 1:1 ({preview_w}×{preview_h} of {ow}×{oh}, Z to fit)")
+    } else {
+        format!("{base_footer}   |   1:1 (Z to fit)")
+    }
 }
 
 fn request_pdf_page_from_cell(cell: &RefCell<QuickLookInner>, hwnd: HWND, page_index: u32) {
@@ -1794,12 +1915,17 @@ fn build_quicklook_payload(generation: u64, path: &WidePath, is_dir: bool) -> Qu
                     content: PreviewContent::Image {
                         width: bmp.width,
                         height: bmp.height,
+                        original_size: Some((orig_w, orig_h)),
+                        is_shell_thumbnail: false,
                         bgra: bmp.bgra,
                     },
                 };
             }
             if let Ok(Some(bmp)) = decode_shell_thumbnail(path, 512, cloud) {
-                let mut parts = vec![format_human_bytes(size_bytes)];
+                let mut parts = vec![
+                    format!("Thumbnail {} × {}", bmp.width, bmp.height),
+                    format_human_bytes(size_bytes),
+                ];
                 if !date_str.is_empty() {
                     parts.push(date_str);
                 }
@@ -1809,6 +1935,8 @@ fn build_quicklook_payload(generation: u64, path: &WidePath, is_dir: bool) -> Qu
                     content: PreviewContent::Image {
                         width: bmp.width,
                         height: bmp.height,
+                        original_size: None,
+                        is_shell_thumbnail: true,
                         bgra: bmp.bgra,
                     },
                 };
@@ -1949,6 +2077,8 @@ fn fallback_other_payload(
             content: PreviewContent::Image {
                 width: bmp.width,
                 height: bmp.height,
+                original_size: None,
+                is_shell_thumbnail: true,
                 bgra: bmp.bgra,
             },
         };
@@ -2771,8 +2901,16 @@ unsafe extern "system" fn quicklook_wndproc(
             unsafe {
                 SelectObject(hdc, HGDIOBJ(st.font_ui.0));
                 SetTextColor(hdc, st.palette.secondary);
-                let footer_display = if st.current_hbmp.is_some() && st.zoom_actual_size {
-                    format!("{}   |   1:1 (Z to fit)", st.footer_text)
+                let footer_display = if let Some((_, iw, ih)) = st.current_hbmp
+                    && st.zoom_actual_size
+                {
+                    format_zoom_footer(
+                        &st.footer_text,
+                        iw,
+                        ih,
+                        st.preview_original_size,
+                        st.preview_is_shell_thumb,
+                    )
                 } else {
                     st.footer_text.clone()
                 };
@@ -2951,6 +3089,100 @@ mod tests {
         let dr = (dark_bg.0 & 0xFF) as u8;
         assert_eq!(&on_dark[0..4], &[db, dg, dr, 255]);
         assert_eq!(&on_dark[8..12], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn publish_latest_payload_guards_against_stale_late_results() {
+        let gen_counter = AtomicU64::new(5);
+        let pending = Mutex::new(None);
+
+        let mk = |g: u64| QuickLookPayload {
+            generation: g,
+            footer: format!("gen-{g}"),
+            content: PreviewContent::Info {
+                headline: format!("h-{g}"),
+                subline: String::new(),
+            },
+        };
+
+        // Late stale generation 3 is rejected.
+        assert!(!publish_latest_payload(&pending, &gen_counter, mk(3)));
+        assert!(pending.lock().unwrap().is_none());
+
+        // Current generation 5 is accepted.
+        assert!(publish_latest_payload(&pending, &gen_counter, mk(5)));
+        assert_eq!(pending.lock().unwrap().as_ref().unwrap().generation, 5);
+
+        // A late generation 4 cannot overwrite buffered generation 5 even if counter moved.
+        assert!(!publish_latest_payload(&pending, &gen_counter, mk(4)));
+        assert_eq!(pending.lock().unwrap().as_ref().unwrap().generation, 5);
+    }
+
+    #[test]
+    fn quicklook_worker_bounds_rapid_stepping_to_latest_generation() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-ql-worker-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let last_file = root.join("last.txt");
+        std::fs::write(&last_file, b"final-preview").unwrap();
+
+        let worker = QuickLookWorker::start();
+        let gen_counter = Arc::new(AtomicU64::new(0));
+        let pending = Arc::new(Mutex::new(None));
+
+        for i in 1..=20u64 {
+            gen_counter.store(i, Ordering::Release);
+            worker.submit(QuickLookRequest {
+                gen_counter: Arc::clone(&gen_counter),
+                pending_payload: Arc::clone(&pending),
+                hwnd_raw: 0,
+                generation: i,
+                path: WidePath::from_os_str(last_file.as_os_str()),
+                is_dir: false,
+            });
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let got = loop {
+            if let Some(p) = pending.lock().unwrap().take()
+                && p.generation == 20
+            {
+                break p;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for latest Quick Look generation"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(got.generation, 20);
+        worker.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zoom_footer_distinguishes_reduced_preview_small_image_and_shell_thumbnail() {
+        // 6000x4000 JPEG decoded into 1350x900 bounded preview
+        let large = format_zoom_footer(
+            "6000 × 4000   |   8.2 MB",
+            1350,
+            900,
+            Some((6000, 4000)),
+            false,
+        );
+        assert!(large.contains("Preview 1:1 (1350×900 of 6000×4000, Z to fit)"));
+
+        // Small 400x300 PNG at true 1:1
+        let small = format_zoom_footer("400 × 300   |   12 KB", 400, 300, Some((400, 300)), false);
+        assert!(small.ends_with("|   1:1 (Z to fit)"));
+
+        // 512px shell thumbnail fallback
+        let thumb = format_zoom_footer("Thumbnail 512 × 384   |   4.0 MB", 512, 384, None, true);
+        assert!(thumb.contains("Thumbnail 512×384 (Z to fit)"));
     }
 
     #[test]
