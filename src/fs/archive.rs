@@ -1023,58 +1023,60 @@ fn collect_compress_entries(
     total_files: &mut u64,
     total_bytes: &mut u64,
 ) -> Result<(), String> {
-    let (cancelled, _) = ctrl.wait_if_paused_or_cancelled();
-    if cancelled {
-        return Ok(());
-    }
-    let meta = fs::symlink_metadata(disk_path)
-        .map_err(|e| format!("Cannot read '{}': {e}", disk_path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    let norm_name = archive_name.replace('\\', "/");
-    let modified = meta.modified().ok();
-    if meta.is_dir() {
-        out.push(PendingCompressEntry {
-            disk_path: disk_path.to_path_buf(),
-            archive_name: norm_name.clone(),
-            is_dir: true,
-            size: 0,
-            modified,
-        });
-        let rd = fs::read_dir(disk_path)
-            .map_err(|e| format!("Cannot read folder '{}': {e}", disk_path.display()))?;
-        for entry_res in rd {
-            let entry = entry_res.map_err(|e| format!("Directory read error: {e}"))?;
-            let child_name = entry.file_name().to_string_lossy().into_owned();
-            let child_arch = format!("{norm_name}/{child_name}");
-            collect_compress_entries(
-                &entry.path(),
-                &child_arch,
-                ctrl,
-                out,
-                total_files,
-                total_bytes,
-            )?;
-            if ctrl.is_cancelled() {
-                return Ok(());
-            }
+    let mut stack: Vec<(PathBuf, String)> =
+        vec![(disk_path.to_path_buf(), archive_name.to_string())];
+    while let Some((cur_path, cur_arch)) = stack.pop() {
+        let (cancelled, _) = ctrl.wait_if_paused_or_cancelled();
+        if cancelled {
+            return Ok(());
         }
-    } else if meta.is_file() {
-        let len = meta.len();
-        *total_files += 1;
-        *total_bytes = total_bytes.saturating_add(len);
-        ctrl.update_state(|s| {
-            s.files_total = *total_files;
-            s.bytes_total = *total_bytes;
-        });
-        out.push(PendingCompressEntry {
-            disk_path: disk_path.to_path_buf(),
-            archive_name: norm_name,
-            is_dir: false,
-            size: len,
-            modified,
-        });
+        let meta = fs::symlink_metadata(&cur_path)
+            .map_err(|e| format!("Cannot read '{}': {e}", cur_path.display()))?;
+        // Never traverse symlinks or NTFS directory junctions (reparse points).
+        if is_meta_reparse_or_symlink(&meta) {
+            continue;
+        }
+        let norm_name = cur_arch.replace('\\', "/");
+        let modified = meta.modified().ok();
+        if meta.is_dir() {
+            out.push(PendingCompressEntry {
+                disk_path: cur_path.clone(),
+                archive_name: norm_name.clone(),
+                is_dir: true,
+                size: 0,
+                modified,
+            });
+            let rd = fs::read_dir(&cur_path)
+                .map_err(|e| format!("Cannot read folder '{}': {e}", cur_path.display()))?;
+            let mut children = Vec::new();
+            for entry_res in rd {
+                let entry = entry_res.map_err(|e| format!("Directory read error: {e}"))?;
+                let child_name = entry.file_name().to_string_lossy().into_owned();
+                let child_arch = format!("{norm_name}/{child_name}");
+                children.push((entry.path(), child_arch));
+                if ctrl.is_cancelled() {
+                    return Ok(());
+                }
+            }
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        } else if meta.is_file() {
+            let len = meta.len();
+            *total_files += 1;
+            *total_bytes = total_bytes.saturating_add(len);
+            ctrl.update_state(|s| {
+                s.files_total = *total_files;
+                s.bytes_total = *total_bytes;
+            });
+            out.push(PendingCompressEntry {
+                disk_path: cur_path,
+                archive_name: norm_name,
+                is_dir: false,
+                size: len,
+                modified,
+            });
+        }
     }
     Ok(())
 }
@@ -1112,7 +1114,8 @@ fn write_zip_archive(
             .unwrap_or_default();
         let opts = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
-            .last_modified_time(zip_time);
+            .last_modified_time(zip_time)
+            .large_file(item.size >= 0xFFFF_FFFF);
 
         if item.is_dir {
             writer
@@ -1969,27 +1972,45 @@ fn verify_tar_checksum(block: &[u8; 512]) -> bool {
     stored == unsigned_sum || (signed_sum >= 0 && stored == signed_sum as u64)
 }
 
-fn parse_pax_path(data: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(data).ok()?;
+fn tar_padded_size(size: u64) -> Result<u64, ArchiveError> {
+    size.checked_add(tar_padding(size))
+        .ok_or_else(|| ArchiveError::Other("Invalid TAR entry size.".to_string()))
+}
+
+fn parse_pax_headers(data: &[u8]) -> (Option<String>, Option<u64>) {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return (None, None);
+    };
+    let mut path_override = None;
+    let mut size_override = None;
     let mut rest = text;
     while !rest.is_empty() {
-        let sp = rest.find(' ')?;
-        let rec_len: usize = rest[..sp].parse().ok()?;
-        if rec_len == 0 || rec_len > rest.len() {
+        let Some(sp) = rest.find(' ') else {
+            break;
+        };
+        let Ok(rec_len) = rest[..sp].parse::<usize>() else {
+            break;
+        };
+        if rec_len <= sp + 1 || rec_len > rest.len() || !rest.is_char_boundary(rec_len) {
             break;
         }
         let kv = &rest[sp + 1..rec_len];
         if let Some(val) = kv.strip_prefix("path=") {
-            return Some(val.trim_end_matches('\n').to_string());
+            path_override = Some(val.trim_end_matches('\n').to_string());
+        } else if let Some(val) = kv.strip_prefix("size=")
+            && let Ok(sz) = val.trim_end_matches('\n').parse::<u64>()
+        {
+            size_override = Some(sz);
         }
         rest = &rest[rec_len..];
     }
-    None
+    (path_override, size_override)
 }
 
 fn next_tar_entry<R: Read>(reader: &mut R) -> Result<Option<TarEntryHeader>, ArchiveError> {
     let mut block = [0u8; 512];
     let mut long_name_override: Option<String> = None;
+    let mut pax_size_override: Option<u64> = None;
 
     loop {
         let got = read_exact_or_eof(reader, &mut block)
@@ -2006,7 +2027,7 @@ fn next_tar_entry<R: Read>(reader: &mut R) -> Result<Option<TarEntryHeader>, Arc
             ));
         }
 
-        let size = parse_tar_number(&block[124..136])
+        let raw_size = parse_tar_number(&block[124..136])
             .ok_or_else(|| ArchiveError::Other("Invalid TAR entry size.".to_string()))?;
         let mtime_secs = parse_tar_number(&block[136..148]).unwrap_or(0);
         let mtime_ft = if mtime_secs > 0 {
@@ -2020,20 +2041,26 @@ fn next_tar_entry<R: Read>(reader: &mut R) -> Result<Option<TarEntryHeader>, Arc
 
         // GNU LongName ('L') or PAX extended header ('x')
         if typeflag == b'L' || typeflag == b'x' {
-            if size <= MAX_TAR_META_BYTES {
-                let mut meta = vec![0u8; size as usize];
+            if raw_size <= MAX_TAR_META_BYTES {
+                let mut meta = vec![0u8; raw_size as usize];
                 reader.read_exact(&mut meta).map_err(|e| {
                     ArchiveError::Other(format!("Failed reading TAR metadata: {e}"))
                 })?;
-                skip_exact_bytes(reader, tar_padding(size))
+                skip_exact_bytes(reader, tar_padding(raw_size))
                     .map_err(|e| ArchiveError::Other(format!("Failed reading TAR padding: {e}")))?;
                 if typeflag == b'L' {
                     long_name_override = Some(parse_tar_cstr(&meta));
-                } else if let Some(p) = parse_pax_path(&meta) {
-                    long_name_override = Some(p);
+                } else {
+                    let (p, sz) = parse_pax_headers(&meta);
+                    if let Some(p) = p {
+                        long_name_override = Some(p);
+                    }
+                    if let Some(sz) = sz {
+                        pax_size_override = Some(sz);
+                    }
                 }
             } else {
-                skip_exact_bytes(reader, size + tar_padding(size)).map_err(|e| {
+                skip_exact_bytes(reader, tar_padded_size(raw_size)?).map_err(|e| {
                     ArchiveError::Other(format!("Failed skipping TAR metadata: {e}"))
                 })?;
             }
@@ -2042,11 +2069,12 @@ fn next_tar_entry<R: Read>(reader: &mut R) -> Result<Option<TarEntryHeader>, Arc
 
         // Skip PAX global header ('g') or GNU LongLink ('K')
         if typeflag == b'g' || typeflag == b'K' {
-            skip_exact_bytes(reader, size + tar_padding(size))
+            skip_exact_bytes(reader, tar_padded_size(raw_size)?)
                 .map_err(|e| ArchiveError::Other(format!("Failed skipping TAR metadata: {e}")))?;
             continue;
         }
 
+        let size = pax_size_override.take().unwrap_or(raw_size);
         let name = if let Some(ov) = long_name_override.take() {
             ov
         } else {
@@ -2108,7 +2136,7 @@ fn enumerate_tar_stream<R: Read>(
             );
         }
         if hdr.size > 0 {
-            skip_exact_bytes(&mut reader, hdr.size + tar_padding(hdr.size))
+            skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?)
                 .map_err(|e| ArchiveError::Other(format!("Failed reading TAR archive: {e}")))?;
         }
     }
@@ -2136,7 +2164,7 @@ fn extract_tar_entry_from_stream<R: Read>(
             return Ok(());
         }
         if hdr.size > 0 {
-            skip_exact_bytes(&mut reader, hdr.size + tar_padding(hdr.size))
+            skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?)
                 .map_err(|e| ArchiveError::Other(format!("Failed reading TAR archive: {e}")))?;
         }
     }
@@ -2178,7 +2206,7 @@ fn extract_tar_sta(
                 total_bytes = total_bytes.saturating_add(hdr.size);
             }
             if hdr.size > 0 {
-                skip_exact_bytes(&mut reader, hdr.size + tar_padding(hdr.size)).map_err(|e| {
+                skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?).map_err(|e| {
                     ArchiveError::Other(format!("Failed scanning TAR archive: {e}"))
                 })?;
             }
@@ -2220,14 +2248,14 @@ fn extract_tar_sta(
 
         let Some(segs) = sanitize_archive_member_path(&hdr.name) else {
             if hdr.size > 0 {
-                skip_exact_bytes(&mut reader, hdr.size + tar_padding(hdr.size))
+                skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?)
                     .map_err(|e| ArchiveError::Other(format!("Failed skipping TAR entry: {e}")))?;
             }
             continue;
         };
         if !member_matches_filters(&segs, filters) || (!hdr.is_dir && !hdr.is_regular) {
             if hdr.size > 0 {
-                skip_exact_bytes(&mut reader, hdr.size + tar_padding(hdr.size))
+                skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?)
                     .map_err(|e| ArchiveError::Other(format!("Failed skipping TAR entry: {e}")))?;
             }
             continue;
@@ -2236,7 +2264,7 @@ fn extract_tar_sta(
         let rel_segs = &segs[common_prefix_len.min(segs.len().saturating_sub(1))..];
         let Some(target_pb) = resolve_rel_path(dest_pb, rel_segs) else {
             if hdr.size > 0 {
-                skip_exact_bytes(&mut reader, hdr.size + tar_padding(hdr.size))
+                skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?)
                     .map_err(|e| ArchiveError::Other(format!("Failed skipping TAR entry: {e}")))?;
             }
             continue;
@@ -2245,7 +2273,7 @@ fn extract_tar_sta(
         if hdr.is_dir {
             ensure_contained_dir(dest_pb, &target_pb)?;
             if hdr.size > 0 {
-                skip_exact_bytes(&mut reader, hdr.size + tar_padding(hdr.size)).map_err(|e| {
+                skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?).map_err(|e| {
                     ArchiveError::Other(format!("Failed skipping TAR dir data: {e}"))
                 })?;
             }
@@ -2268,7 +2296,7 @@ fn extract_tar_sta(
                 return Ok(());
             }
             if hdr.size > 0 {
-                skip_exact_bytes(&mut reader, hdr.size + tar_padding(hdr.size))
+                skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?)
                     .map_err(|e| ArchiveError::Other(format!("Failed skipping TAR entry: {e}")))?;
             }
             files_done += 1;
@@ -3777,6 +3805,88 @@ mod tests {
         assert!(!full.truncated);
         assert_eq!(full.batch.entries.len(), 1_200);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pax_parser_handles_malformed_records_and_large_size_and_checked_padding() {
+        // Malformed records must never panic
+        assert_eq!(parse_pax_headers(b"1 a"), (None, None));
+        assert_eq!(parse_pax_headers(b"0 path=a\n"), (None, None));
+        assert_eq!(parse_pax_headers("6 path=é\n".as_bytes()), (None, None));
+
+        // Valid PAX path= and >8GiB size=
+        let rec1 = "21 path=dir/huge.bin\n";
+        let rec2 = "19 size=9000000000\n";
+        let combined = format!("{rec1}{rec2}");
+        let (p, sz) = parse_pax_headers(combined.as_bytes());
+        assert_eq!(p.as_deref(), Some("dir/huge.bin"));
+        assert_eq!(sz, Some(9_000_000_000));
+
+        // Checked tar_padded_size rejects overflow
+        assert!(tar_padded_size(u64::MAX).is_err());
+        assert_eq!(tar_padded_size(513).unwrap(), 1024);
+    }
+
+    #[test]
+    fn collect_compress_entries_skips_ntfs_junction_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-compress-junc-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let outside = root.join("outside");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(src.join("keep.txt"), b"keep").unwrap();
+        fs::write(outside.join("secret.txt"), b"secret").unwrap();
+
+        let junc = src.join("link_out");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let ctrl = TransferControl::new(
+            crate::shell::ops_sta::WriteVerb::CompressZip,
+            String::new(),
+            String::new(),
+        );
+        let mut out = Vec::new();
+        let mut total_files = 0u64;
+        let mut total_bytes = 0u64;
+        collect_compress_entries(
+            &src,
+            "src",
+            &ctrl,
+            &mut out,
+            &mut total_files,
+            &mut total_bytes,
+        )
+        .unwrap();
+
+        assert!(out.iter().any(|e| e.archive_name == "src/keep.txt"));
+        assert!(
+            !out.iter().any(|e| e.archive_name.contains("secret.txt")),
+            "compression must not traverse NTFS junctions"
+        );
+        assert!(
+            !out.iter().any(|e| e.archive_name.contains("link_out")),
+            "junction entry itself must be skipped"
+        );
+
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir", &junc.to_string_lossy()])
+            .status();
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -41,7 +41,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-039 | P1 | bug | fs | S | open | Block NTFS junctions in archive compression and harden TAR/PAX parser and ZIP64 |  |
 | BL-040 | P1 | bug | fs | M | open | Fix pending_icon_keys eviction deadlock, HICON leaks, per-tab LatestSlot drops, and watcher WAIT_FAILED spin |  |
 | BL-041 | P1 | bug | ui | S | open | Fix TreeView delete_children_of metadata leak, clipboard HGLOBAL leaks, shell context menu PIDL alignment, and update URL traversal |  |
 | BL-045 | P1 | bug | model | S | open | Fix natural_cmp_u16 transitivity, GetMessageW loop, clamp_rect_to_monitor panic, CLI args, and WidePath/RecycleBin bugs |  |
@@ -56,6 +55,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-039 | P1 | bug | fs | S | done | Block NTFS junctions in archive compression and harden TAR/PAX parser and ZIP64 | 2026-12-20: Converted collect_compress_entries to iterative DFS skipping NTFS reparse points/junctions, enabled ZIP64 large_file for >=4 GiB entries, and hardened TAR/PAX parsing (bounds/UTF-8 boundary checks, PAX size= support, checked padding arithmetic). |
 | BL-038 | P1 | bug | shell | S | done | Truncate staged copy to actual written bytes and tighten copy/delete symlink TOCTOU guards | 2026-12-20: Truncated pre-allocated staging files to cur_written when source shrinks during copy, opened source with FILE_FLAG_OPEN_REPARSE_POINT, re-verified directory attributes before recursive delete/recycle-empty descent, and recovered from poisoned TransferControl mutexes. |
 | BL-011 | P3 | feature | ui | M | done | Explore a searchable command and shortcut reference | 2026-12-20: Added searchable in-memory Command & Shortcut Reference (Ctrl+Shift+P, F1, More -> Commands & shortcuts) reusing PickerDialogMode::CommandPalette to surface Quick Look, filters, selection, navigation, view, and file commands with live CommandEligibility and shortcuts. |
 | BL-012 | P3 | feature | ui | M | done | Explore bounded session history for recent operation results | 2026-12-20: Added bounded in-memory-only RecentOpHistory (max 20 entries, max 64 reveal keys, max 2048-char detail) surfaced via More -> Recent operations submenu to reopen outcome details and reveal completed targets without persisting paths to settings.json. |
