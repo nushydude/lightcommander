@@ -101,7 +101,7 @@ use crate::ui::message_dialog::{
     MessageButtons, MessageDialogOptions, MessageIcon, MessageResult, show_message_dialog_palette,
 };
 use crate::ui::multi_rename_dialog::{
-    MultiRenameItem, plan_safe_rename_steps, show_multi_rename_dialog,
+    BatchRenameOutcome, MultiRenameItem, execute_batch_rename, show_multi_rename_dialog,
 };
 use crate::ui::picker_dialog::{PickerDialogMode, PickerDisplayItem, show_folder_picker};
 use crate::ui::popup_menu::{
@@ -5805,18 +5805,13 @@ impl WindowInner {
                     .rev()
                     .map(|(old_n, new_n)| (new_n.clone(), old_n.clone()))
                     .collect();
-                let steps = plan_safe_rename_steps(&rev_pairs);
-                let mut err = None;
-                for (from_n, to_n) in &steps {
-                    let from_u16: Vec<u16> = from_n.encode_utf16().collect();
-                    if let Err(e) = rename_item_safe(dir, &from_u16, to_n, None) {
-                        err = Some(e);
-                        break;
+                match execute_batch_rename(dir, &rev_pairs, None) {
+                    BatchRenameOutcome::Completed { count, .. } => {
+                        Ok(format!("Undid multi-rename ({count} items)"))
                     }
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(format!("Undid multi-rename ({} items)", items.len())),
+                    other => Err(other
+                        .format_error()
+                        .unwrap_or_else(|| "Multi-rename undo failed.".to_string())),
                 }
             }
             UndoOp::Move { items } => {
@@ -6014,21 +6009,14 @@ impl WindowInner {
                 rename_item_safe(dir, &old_u16, new_name, None)
                     .map(|_| format!("Redid rename: '{new_name}'"))
             }
-            UndoOp::BatchRename { dir, items } => {
-                let steps = plan_safe_rename_steps(items);
-                let mut err = None;
-                for (from_n, to_n) in &steps {
-                    let from_u16: Vec<u16> = from_n.encode_utf16().collect();
-                    if let Err(e) = rename_item_safe(dir, &from_u16, to_n, None) {
-                        err = Some(e);
-                        break;
-                    }
+            UndoOp::BatchRename { dir, items } => match execute_batch_rename(dir, items, None) {
+                BatchRenameOutcome::Completed { count, .. } => {
+                    Ok(format!("Redid multi-rename ({count} items)"))
                 }
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(format!("Redid multi-rename ({} items)", items.len())),
-                }
-            }
+                other => Err(other
+                    .format_error()
+                    .unwrap_or_else(|| "Multi-rename redo failed.".to_string())),
+            },
             UndoOp::Move { items } => {
                 // ERROR_NOT_SAME_DEVICE as HRESULT (0x80070011): never copy bytes on UI thread.
                 const HRESULT_NOT_SAME_DEVICE: i32 = 0x8007_0011u32 as i32;
@@ -13255,25 +13243,19 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 if let Some(pairs) = planned
                     && !pairs.is_empty()
                 {
-                    let steps = plan_safe_rename_steps(&pairs);
-                    let mut err_msg = None;
-                    for (from_n, to_n) in &steps {
-                        let from_u16: Vec<u16> = from_n.encode_utf16().collect();
-                        if let Err(e) = rename_item_safe(&dir, &from_u16, to_n, None) {
-                            err_msg = Some(e);
-                            break;
-                        }
-                    }
+                    let outcome = execute_batch_rename(&dir, &pairs, None);
                     let mut inner = state.borrow_mut();
-                    match err_msg {
-                        Some(msg) => {
+                    match outcome {
+                        BatchRenameOutcome::Failed { .. } => {
+                            let msg = outcome
+                                .format_error()
+                                .unwrap_or_else(|| "Multi-rename failed.".to_string());
                             inner.deferred_ui = Some(DeferredUiAction::MessageError {
                                 title: "Multi-Rename".to_string(),
                                 msg,
                             });
                         }
-                        None => {
-                            let count = pairs.len();
+                        BatchRenameOutcome::Completed { count, .. } => {
                             inner
                                 .undo_stack
                                 .push(UndoOp::BatchRename { dir, items: pairs });
