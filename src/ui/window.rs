@@ -6772,11 +6772,11 @@ impl WindowInner {
         if !elig.can_rename {
             return;
         }
-        let (row_idx, ordered_keys) = {
+        let row_idx = {
             let Some(view) = self.active_tab().committed.as_ref() else {
                 return;
             };
-            if !matches!(view.location, Location::FsPath(_)) {
+            if !matches!(view.location, Location::FsPath(_)) || view.ordered_indices.is_empty() {
                 return;
             }
             let row = if let Some(r) = self.listview.focused_row() {
@@ -6786,17 +6786,14 @@ impl WindowInner {
             } else {
                 return;
             };
-            let keys: Vec<EntryKey> = view
-                .ordered_indices
-                .iter()
-                .map(|&ei| view.snapshot.entry_key(ei as usize))
-                .collect();
-            (row, keys)
+            if row >= view.ordered_indices.len() {
+                return;
+            }
+            row
         };
-        if ordered_keys.is_empty() || row_idx >= ordered_keys.len() {
-            return;
-        }
-        self.begin_inline_rename_row(row_idx, ordered_keys, row_idx);
+        // Avoid allocating an O(N) Vec<EntryKey> on single-item F2; Tab-advance resolves rows
+        // directly from `view.ordered_indices` in O(1).
+        self.begin_inline_rename_row(row_idx, Vec::new(), row_idx);
     }
 
     fn begin_inline_rename_row(
@@ -7113,28 +7110,55 @@ impl WindowInner {
             return;
         }
 
-        let len = ordered_keys.len();
-        let mut next_pos = current_pos;
-        let mut target_row: Option<(usize, EntryKey)> = None;
-        for _ in 0..len {
-            next_pos = if forward {
-                (next_pos + 1) % len
-            } else if next_pos == 0 {
-                len - 1
+        let (next_pos, target_row) = if ordered_keys.is_empty() {
+            let total = self
+                .active_tab()
+                .committed
+                .as_ref()
+                .map(|v| v.ordered_indices.len())
+                .unwrap_or(0);
+            if total == 0 {
+                (0, None)
             } else {
-                next_pos - 1
-            };
-            let cand_key = ordered_keys[next_pos].clone();
-            if let Some(ref view) = self.active_tab().committed
-                && let Some(row) = view
-                    .ordered_indices
-                    .iter()
-                    .position(|&ei| view.snapshot.entry_key(ei as usize) == cand_key)
-            {
-                target_row = Some((row, cand_key));
-                break;
+                let np = if forward {
+                    (current_pos + 1) % total
+                } else if current_pos == 0 || current_pos >= total {
+                    total - 1
+                } else {
+                    current_pos - 1
+                };
+                let key = self
+                    .active_tab()
+                    .committed
+                    .as_ref()
+                    .and_then(|v| v.entry_index_at_row(np).map(|ei| v.snapshot.entry_key(ei)));
+                (np, key.map(|k| (np, k)))
             }
-        }
+        } else {
+            let len = ordered_keys.len();
+            let mut np = current_pos;
+            let mut found: Option<(usize, EntryKey)> = None;
+            for _ in 0..len {
+                np = if forward {
+                    (np + 1) % len
+                } else if np == 0 {
+                    len - 1
+                } else {
+                    np - 1
+                };
+                let cand_key = &ordered_keys[np];
+                if let Some(ref view) = self.active_tab().committed
+                    && let Some(row) = view
+                        .ordered_indices
+                        .iter()
+                        .position(|&ei| view.snapshot.entry_key_matches(ei as usize, cand_key))
+                {
+                    found = Some((row, cand_key.clone()));
+                    break;
+                }
+            }
+            (np, found)
+        };
 
         let Some((next_row, next_key)) = target_row else {
             self.inline_mode = None;
@@ -7157,6 +7181,7 @@ impl WindowInner {
             view.selected_keys.insert(next_key.clone());
             view.focused_key = Some(next_key);
             SelectionSyncPlan {
+                select_all: false,
                 selected_rows: vec![next_row],
                 focused_row: Some(next_row),
                 top_anchor_row: None,
@@ -8482,14 +8507,19 @@ impl WindowInner {
             v.focused_key = Some(key);
         }
         let plan = SelectionSyncPlan {
+            select_all: false,
             selected_rows: vec![next],
             focused_row: Some(next),
             top_anchor_row: None,
             ensure_visible_row: Some(next),
         };
-        self.listview.suppressing_sel_events = true;
-        crate::ui::listview::apply_selection_sync_plan(self.listview.hwnd, &plan);
-        self.listview.suppressing_sel_events = false;
+        self.pending_sync.lv_sync = Some(PendingLvSync {
+            count: total,
+            invalidate: false,
+            reset_scroll: false,
+            sort: None,
+            selection: Some(plan),
+        });
         self.refresh_chrome_only();
         self.update_quicklook_for_focused();
     }

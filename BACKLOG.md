@@ -41,7 +41,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-043 | P2 | perf | ui | M | open | Optimize ListView Select All, F2 inline rename allocations, and RefCell-safe ListView sync |  |
 | BL-044 | P2 | perf | fs | M | open | Bound recursive search/folder-size memory with DFS, cap thumbnail pixel dimensions, and optimize Everything and archive clipboard extraction |  |
 | BL-047 | P2 | perf | model | M | open | Precompute sort keys to eliminate O(N log N) heap allocations and tighten MultiMask/MultiRename/UNC-root gating |  |
 | BL-048 | P3 | perf | app | S | open | Avoid startup sleep in cleanup_old_binary and harden long-path/bounded reads in undo, recycle_bin, and archive |  |
@@ -50,6 +49,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-043 | P2 | perf | ui | M | done | Optimize ListView Select All, F2 inline rename allocations, and RefCell-safe ListView sync | 2026-12-20: Added select_all fast path using single LVM_SETITEMSTATE WPARAM(-1) in apply_selection_sync_plan, zero-alloc selection plan builders, O(1) F2 inline rename & Tab-advance without allocating O(N) EntryKey Vec, and deferred ListView sync in step_quicklook out of RefCell borrows. |
 | BL-042 | P2 | perf | shell | M | done | Eliminate InFlightOpsSnapshot O(N*M) UI freeze, fix active/pending race, cache DnD same_volume, and fix O(N^2) transfer/recycle loops | 2026-12-20: Indexed InFlightOpsSnapshot::blocks_selection via O(depth) ConflictPathSet with Unicode lowercase, locked pending_queue before active_request in in_flight_snapshot to close the handoff race, cached DnD volume_root_for and validated TYMED_HGLOBAL, and replaced O(N^2) affected/recycle-undo loops with HashSet/HashMap. |
 | BL-046 | P2 | perf | model | M | done | Add O(1) DirSnapshot key lookup and eliminate O(N)/O(K*N) UI-thread scans in chrome, commands, and window | 2026-12-20: Added Borrow<[u16]> for EntryKey, lazy OnceLock HashMap key index on DirSnapshot, zero-alloc is_idx_in_key_set/entry_key_matches, O(sel) format_status_text, empty-selection short-circuit in commands.rs, and O(1)/O(M) lookups in focused_row_target, all_sources_known_non_dirs_in_active_tab, and reveal_transfer_targets. |
 | BL-041 | P1 | bug | ui | S | done | Fix TreeView delete_children_of metadata leak, clipboard HGLOBAL leaks, shell context menu PIDL alignment, and update URL traversal | 2026-12-20: Removed TreeView subtree metadata before TVE_COLLAPSERESET, freed leaked clipboard HGLOBALs on error, paired PIDLs with WidePaths in open_shell_context_menu, fixed non-ASCII case-only rename and mounted-volume recycle safety, and blocked update URL path traversal. |
