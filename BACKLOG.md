@@ -41,6 +41,17 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-038 | P1 | bug | shell | S | open | Truncate staged copy to actual written bytes and tighten copy/delete symlink TOCTOU guards |  |
+| BL-039 | P1 | bug | fs | S | open | Block NTFS junctions in archive compression and harden TAR/PAX parser and ZIP64 |  |
+| BL-040 | P1 | bug | fs | M | open | Fix pending_icon_keys eviction deadlock, HICON leaks, per-tab LatestSlot drops, and watcher WAIT_FAILED spin |  |
+| BL-041 | P1 | bug | ui | S | open | Fix TreeView delete_children_of metadata leak, clipboard HGLOBAL leaks, shell context menu PIDL alignment, and update URL traversal |  |
+| BL-045 | P1 | bug | model | S | open | Fix natural_cmp_u16 transitivity, GetMessageW loop, clamp_rect_to_monitor panic, CLI args, and WidePath/RecycleBin bugs |  |
+| BL-042 | P2 | perf | shell | M | open | Eliminate InFlightOpsSnapshot O(N*M) UI freeze, fix active/pending race, cache DnD same_volume, and fix O(N^2) transfer/recycle loops |  |
+| BL-043 | P2 | perf | ui | M | open | Optimize ListView Select All, F2 inline rename allocations, and RefCell-safe ListView sync |  |
+| BL-044 | P2 | perf | fs | M | open | Bound recursive search/folder-size memory with DFS, cap thumbnail pixel dimensions, and optimize Everything and archive clipboard extraction |  |
+| BL-046 | P2 | perf | model | M | open | Add O(1) DirSnapshot key lookup and eliminate O(N)/O(K*N) UI-thread scans in chrome, commands, and window |  |
+| BL-047 | P2 | perf | model | M | open | Precompute sort keys to eliminate O(N log N) heap allocations and tighten MultiMask/MultiRename/UNC-root gating |  |
+| BL-048 | P3 | perf | app | S | open | Avoid startup sleep in cleanup_old_binary and harden long-path/bounded reads in undo, recycle_bin, and archive |  |
 
 ## Completed
 
