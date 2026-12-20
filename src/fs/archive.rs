@@ -1,5 +1,5 @@
 use crate::model::entry::{
-    EntryRecord, FILE_ATTR_DIRECTORY, FILE_ATTR_HIDDEN, FILE_ATTR_SYSTEM, RawBatch,
+    EntryRecord, FILE_ATTR_DIRECTORY, FILE_ATTR_HIDDEN, FILE_ATTR_SYSTEM, RawBatch, StorageLimits,
     compute_ext_offset,
 };
 use crate::model::location::WidePath;
@@ -355,6 +355,15 @@ struct DirChildItem {
     modified_ft: u64,
 }
 
+#[derive(Debug)]
+pub struct ArchiveListing {
+    pub batch: RawBatch,
+    #[allow(dead_code)]
+    pub truncated: bool,
+    #[allow(dead_code)]
+    pub peak_intermediate_bytes: usize,
+}
+
 pub fn enumerate_archive_dir(
     archive_path: &WidePath,
     inner_dir: &str,
@@ -370,6 +379,23 @@ pub fn enumerate_archive_dir_with_password(
     password: Option<&str>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<RawBatch, ArchiveError> {
+    enumerate_archive_dir_with_limits(
+        archive_path,
+        inner_dir,
+        password,
+        StorageLimits::default(),
+        cancel,
+    )
+    .map(|listing| listing.batch)
+}
+
+pub fn enumerate_archive_dir_with_limits(
+    archive_path: &WidePath,
+    inner_dir: &str,
+    password: Option<&str>,
+    limits: StorageLimits,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ArchiveListing, ArchiveError> {
     let format = is_archive_path(archive_path)
         .ok_or_else(|| ArchiveError::Other("Unsupported archive format.".to_string()))?;
     let target_segs: Vec<String> = normalize_inner_dir(inner_dir)
@@ -379,6 +405,8 @@ pub fn enumerate_archive_dir_with_password(
         .collect();
 
     let mut children: HashMap<String, DirChildItem> = HashMap::new();
+    let mut approx_bytes = 0usize;
+    let mut truncated = false;
     let archive_pb = wide_to_extended_path_buf(archive_path);
 
     match format {
@@ -403,6 +431,9 @@ pub fn enumerate_archive_dir_with_password(
                 {
                     record_direct_child(
                         &mut children,
+                        &mut approx_bytes,
+                        &mut truncated,
+                        limits,
                         &target_segs,
                         &segs,
                         is_dir_entry,
@@ -438,6 +469,9 @@ pub fn enumerate_archive_dir_with_password(
                 if let Some(segs) = sanitize_archive_member_path(entry.name()) {
                     record_direct_child(
                         &mut children,
+                        &mut approx_bytes,
+                        &mut truncated,
+                        limits,
                         &target_segs,
                         &segs,
                         entry.is_directory(),
@@ -451,7 +485,15 @@ pub fn enumerate_archive_dir_with_password(
         ArchiveFormat::Tar => {
             let file = File::open(&archive_pb)
                 .map_err(|e| ArchiveError::Other(format!("Failed to open TAR archive: {e}")))?;
-            enumerate_tar_stream(BufReader::new(file), &target_segs, cancel, &mut children)?;
+            enumerate_tar_stream(
+                BufReader::new(file),
+                &target_segs,
+                cancel,
+                &mut children,
+                &mut approx_bytes,
+                &mut truncated,
+                limits,
+            )?;
         }
         ArchiveFormat::TarGz => {
             let file = File::open(&archive_pb)
@@ -461,20 +503,44 @@ pub fn enumerate_archive_dir_with_password(
                 &target_segs,
                 cancel,
                 &mut children,
+                &mut approx_bytes,
+                &mut truncated,
+                limits,
             )?;
         }
     }
 
-    let mut name_arena = Vec::with_capacity(children.len() * 16);
-    let mut entries = Vec::with_capacity(children.len());
+    let peak_intermediate_bytes = approx_bytes;
+    let cap = children.len().min(limits.max_entries);
+    let mut name_arena = Vec::with_capacity(cap.saturating_mul(16).min(limits.max_bytes / 4));
+    let mut entries = Vec::with_capacity(cap);
     for item in children.into_values() {
+        if entries.len() >= limits.max_entries {
+            truncated = true;
+            break;
+        }
         let name_u16: Vec<u16> = item.name.encode_utf16().collect();
         let Ok(name_len) = u16::try_from(name_u16.len()) else {
             continue;
         };
         let Ok(name_offset) = u32::try_from(name_arena.len()) else {
+            truncated = true;
             break;
         };
+        let projected_bytes = name_arena
+            .len()
+            .saturating_add(name_u16.len())
+            .saturating_mul(2)
+            .saturating_add(
+                entries
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(std::mem::size_of::<EntryRecord>()),
+            );
+        if projected_bytes > limits.max_bytes {
+            truncated = true;
+            break;
+        }
         let ext_offset = compute_ext_offset(&name_u16, item.is_dir);
         name_arena.extend_from_slice(&name_u16);
         let base_attr = if item.is_dir {
@@ -493,18 +559,25 @@ pub fn enumerate_archive_dir_with_password(
         });
     }
 
-    Ok(RawBatch {
-        name_arena,
-        entries,
-        created_ft: Vec::new(),
-        accessed_ft: Vec::new(),
-        recycle_meta: None,
+    Ok(ArchiveListing {
+        batch: RawBatch {
+            name_arena,
+            entries,
+            created_ft: Vec::new(),
+            accessed_ft: Vec::new(),
+            recycle_meta: None,
+        },
+        truncated,
+        peak_intermediate_bytes,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn record_direct_child(
     children: &mut HashMap<String, DirChildItem>,
+    approx_bytes: &mut usize,
+    truncated: &mut bool,
+    limits: StorageLimits,
     prefix: &[String],
     member_segs: &[String],
     member_is_dir: bool,
@@ -544,6 +617,18 @@ fn record_direct_child(
             }
         }
         None => {
+            let entry_bytes = std::mem::size_of::<DirChildItem>()
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(key.len())
+                .saturating_add(child_name.len())
+                .saturating_add(32);
+            if children.len() >= limits.max_entries
+                || approx_bytes.saturating_add(entry_bytes) > limits.max_bytes
+            {
+                *truncated = true;
+                return;
+            }
+            *approx_bytes = approx_bytes.saturating_add(entry_bytes);
             children.insert(
                 key,
                 DirChildItem {
@@ -1996,6 +2081,9 @@ fn enumerate_tar_stream<R: Read>(
     target_segs: &[String],
     cancel: &Arc<AtomicBool>,
     children: &mut HashMap<String, DirChildItem>,
+    approx_bytes: &mut usize,
+    truncated: &mut bool,
+    limits: StorageLimits,
 ) -> Result<(), ArchiveError> {
     let mut i = 0usize;
     while let Some(hdr) = next_tar_entry(&mut reader)? {
@@ -2008,6 +2096,9 @@ fn enumerate_tar_stream<R: Read>(
         {
             record_direct_child(
                 children,
+                approx_bytes,
+                truncated,
+                limits,
                 target_segs,
                 &segs,
                 hdr.is_dir,
@@ -3611,6 +3702,80 @@ mod tests {
         );
         assert_eq!(fs::read(batch1[0].to_os_string()).unwrap(), b"# markdown");
         assert_eq!(fs::read(batch2[1].to_os_string()).unwrap(), b"plain text");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wide_archive_listing_caps_intermediate_entries_and_bytes_before_batch_build() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-archive-wide-cap-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let arch_path = root.join("wide.zip");
+        {
+            let f = File::create(&arch_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..1_200usize {
+                zw.start_file(format!("wide_entry_file_name_{i:05}.txt"), opts)
+                    .unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let arch_wp = WidePath::from_os_str(arch_path.as_os_str());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Entry count cap stops HashMap growth at max_entries
+        let by_count = enumerate_archive_dir_with_limits(
+            &arch_wp,
+            "",
+            None,
+            StorageLimits {
+                max_entries: 120,
+                max_bytes: 96 * 1024 * 1024,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(by_count.truncated);
+        assert_eq!(by_count.batch.entries.len(), 120);
+
+        // 2. Byte budget cap bounds peak intermediate memory strictly within max_bytes
+        let byte_cap = 16 * 1024;
+        let by_bytes = enumerate_archive_dir_with_limits(
+            &arch_wp,
+            "",
+            None,
+            StorageLimits {
+                max_entries: 100_000,
+                max_bytes: byte_cap,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(by_bytes.truncated);
+        assert!(by_bytes.peak_intermediate_bytes <= byte_cap);
+        assert!(by_bytes.batch.entries.len() < 1_200);
+        assert!(!by_bytes.batch.entries.is_empty());
+
+        // 3. Default limits return all 1,200 entries untruncated
+        let full = enumerate_archive_dir_with_limits(
+            &arch_wp,
+            "",
+            None,
+            StorageLimits::default(),
+            &cancel,
+        )
+        .unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.batch.entries.len(), 1_200);
 
         let _ = fs::remove_dir_all(&root);
     }
