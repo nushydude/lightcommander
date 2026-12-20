@@ -488,24 +488,30 @@ fn render_xml_body(out: &mut String, raw: &str) {
             rest = &rest[end..];
             continue;
         }
-        if rest.starts_with('<')
-            && let Some(gt) = find_tag_end(rest)
-        {
-            let tag = &rest[..=gt];
-            let inner = tag[1..tag.len() - 1].trim();
-            let is_closing = inner.starts_with('/');
-            let is_pi_or_decl = inner.starts_with('?') || inner.starts_with('!');
-            let is_self_closing = inner.ends_with('/');
-            if is_closing {
-                indent = indent.saturating_sub(1);
+        if rest.starts_with('<') {
+            if let Some(gt) = find_tag_end(rest) {
+                let tag = &rest[..=gt];
+                let inner = tag[1..tag.len() - 1].trim();
+                let is_closing = inner.starts_with('/');
+                let is_pi_or_decl = inner.starts_with('?') || inner.starts_with('!');
+                let is_self_closing = inner.ends_with('/');
+                if is_closing {
+                    indent = indent.saturating_sub(1);
+                }
+                emit_newline(out, indent, &mut first_line);
+                write_colored_xml_tag(out, tag);
+                if !is_closing && !is_pi_or_decl && !is_self_closing {
+                    indent = (indent + 1).min(24);
+                }
+                rest = &rest[gt + 1..];
+                continue;
             }
-            emit_newline(out, indent, &mut first_line);
-            write_colored_xml_tag(out, tag);
-            if !is_closing && !is_pi_or_decl && !is_self_closing {
-                indent = (indent + 1).min(24);
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                emit_newline(out, indent, &mut first_line);
+                push_colored(out, CF_TEXT, trimmed);
             }
-            rest = &rest[gt + 1..];
-            continue;
+            break;
         }
         let next_lt = rest.find('<').unwrap_or(rest.len());
         let text = &rest[..next_lt];
@@ -627,145 +633,155 @@ fn render_html_body(out: &mut String, raw: &str, base_pt: i32) {
             continue;
         }
 
-        if rest.starts_with('<')
-            && let Some(gt) = find_tag_end(rest)
-        {
-            let tag_inner = rest[1..gt].trim();
-            rest = &rest[gt + 1..];
-            let closing = tag_inner.starts_with('/');
-            let name = tag_inner
-                .trim_start_matches('/')
-                .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !closing {
+        if rest.starts_with('<') {
+            if let Some(gt) = find_tag_end(rest) {
+                let tag_inner = rest[1..gt].trim();
+                rest = &rest[gt + 1..];
+                let closing = tag_inner.starts_with('/');
+                let name = tag_inner
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !closing {
+                    match name.as_str() {
+                        "script" => {
+                            skip_until = Some("</script");
+                            continue;
+                        }
+                        "style" => {
+                            skip_until = Some("</style");
+                            continue;
+                        }
+                        "head" => {
+                            skip_until = Some("</head");
+                            continue;
+                        }
+                        "noscript" => {
+                            skip_until = Some("</noscript");
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 match name.as_str() {
-                    "script" => {
-                        skip_until = Some("</script");
-                        continue;
+                    "h1" | "h2" | "h3" | "h4" => {
+                        if !closing {
+                            if has_output {
+                                out.push_str(r"\par ");
+                            }
+                            let scale = match name.as_str() {
+                                "h1" => base_pt + 6,
+                                "h2" => base_pt + 4,
+                                "h3" => base_pt + 2,
+                                _ => base_pt + 1,
+                            };
+                            out.push_str(&format!(r"\b\cf{CF_KEY}\fs{} ", scale * 2));
+                            last_was_space = true;
+                        } else {
+                            out.push_str(&format!(r"\b0\cf{CF_TEXT}\fs{}\par ", base_pt * 2));
+                            last_was_space = true;
+                            has_output = true;
+                        }
                     }
-                    "style" => {
-                        skip_until = Some("</style");
-                        continue;
+                    "br" => {
+                        out.push_str(r"\line ");
+                        last_was_space = true;
+                        has_output = true;
                     }
-                    "head" => {
-                        skip_until = Some("</head");
-                        continue;
+                    "hr" => {
+                        if has_output {
+                            out.push_str(r"\par ");
+                        }
+                        push_colored(out, CF_MUTED, "────────────────────────────────────────");
+                        out.push_str(r"\par ");
+                        last_was_space = true;
+                        has_output = true;
                     }
-                    "noscript" => {
-                        skip_until = Some("</noscript");
-                        continue;
+                    "p" | "div" | "section" | "article" | "tr" | "blockquote" => {
+                        if has_output && (!last_was_space || closing) {
+                            out.push_str(r"\par ");
+                        }
+                        last_was_space = true;
+                    }
+                    "li" => {
+                        if !closing {
+                            if has_output {
+                                out.push_str(r"\par ");
+                            }
+                            push_colored(out, CF_KEY, "  • ");
+                            push_colored(out, CF_TEXT, "");
+                            last_was_space = true;
+                            has_output = true;
+                        }
+                    }
+                    "b" | "strong" => {
+                        if !closing {
+                            bold += 1;
+                            if bold == 1 {
+                                out.push_str(r"\b ");
+                            }
+                        } else if bold > 0 {
+                            bold -= 1;
+                            if bold == 0 {
+                                out.push_str(r"\b0 ");
+                            }
+                        }
+                    }
+                    "i" | "em" => {
+                        if !closing {
+                            italic += 1;
+                            if italic == 1 {
+                                out.push_str(r"\i ");
+                            }
+                        } else if italic > 0 {
+                            italic -= 1;
+                            if italic == 0 {
+                                out.push_str(r"\i0 ");
+                            }
+                        }
+                    }
+                    "code" | "pre" => {
+                        if !closing {
+                            code += 1;
+                            if code == 1 {
+                                out.push_str(&format!(r"\f1\cf{CF_NUMBER} "));
+                            }
+                            if name == "pre" && has_output {
+                                out.push_str(r"\par ");
+                            }
+                        } else if code > 0 {
+                            code -= 1;
+                            if code == 0 {
+                                out.push_str(&format!(r"\f0\cf{CF_TEXT} "));
+                            }
+                            if name == "pre" {
+                                out.push_str(r"\par ");
+                            }
+                        }
+                    }
+                    "a" => {
+                        if !closing {
+                            out.push_str(&format!(r"\ul\cf{CF_KEYWORD} "));
+                        } else {
+                            out.push_str(&format!(r"\ulnone\cf{CF_TEXT} "));
+                        }
                     }
                     _ => {}
                 }
+                continue;
             }
-            match name.as_str() {
-                "h1" | "h2" | "h3" | "h4" => {
-                    if !closing {
-                        if has_output {
-                            out.push_str(r"\par ");
-                        }
-                        let scale = match name.as_str() {
-                            "h1" => base_pt + 6,
-                            "h2" => base_pt + 4,
-                            "h3" => base_pt + 2,
-                            _ => base_pt + 1,
-                        };
-                        out.push_str(&format!(r"\b\cf{CF_KEY}\fs{} ", scale * 2));
-                        last_was_space = true;
-                    } else {
-                        out.push_str(&format!(r"\b0\cf{CF_TEXT}\fs{}\par ", base_pt * 2));
-                        last_was_space = true;
-                        has_output = true;
-                    }
-                }
-                "br" => {
-                    out.push_str(r"\line ");
-                    last_was_space = true;
-                    has_output = true;
-                }
-                "hr" => {
-                    if has_output {
-                        out.push_str(r"\par ");
-                    }
-                    push_colored(out, CF_MUTED, "────────────────────────────────────────");
-                    out.push_str(r"\par ");
-                    last_was_space = true;
-                    has_output = true;
-                }
-                "p" | "div" | "section" | "article" | "tr" | "blockquote" => {
-                    if has_output && (!last_was_space || closing) {
-                        out.push_str(r"\par ");
-                    }
-                    last_was_space = true;
-                }
-                "li" => {
-                    if !closing {
-                        if has_output {
-                            out.push_str(r"\par ");
-                        }
-                        push_colored(out, CF_KEY, "  • ");
-                        push_colored(out, CF_TEXT, "");
-                        last_was_space = true;
-                        has_output = true;
-                    }
-                }
-                "b" | "strong" => {
-                    if !closing {
-                        bold += 1;
-                        if bold == 1 {
-                            out.push_str(r"\b ");
-                        }
-                    } else if bold > 0 {
-                        bold -= 1;
-                        if bold == 0 {
-                            out.push_str(r"\b0 ");
-                        }
-                    }
-                }
-                "i" | "em" => {
-                    if !closing {
-                        italic += 1;
-                        if italic == 1 {
-                            out.push_str(r"\i ");
-                        }
-                    } else if italic > 0 {
-                        italic -= 1;
-                        if italic == 0 {
-                            out.push_str(r"\i0 ");
-                        }
-                    }
-                }
-                "code" | "pre" => {
-                    if !closing {
-                        code += 1;
-                        if code == 1 {
-                            out.push_str(&format!(r"\f1\cf{CF_NUMBER} "));
-                        }
-                        if name == "pre" && has_output {
-                            out.push_str(r"\par ");
-                        }
-                    } else if code > 0 {
-                        code -= 1;
-                        if code == 0 {
-                            out.push_str(&format!(r"\f0\cf{CF_TEXT} "));
-                        }
-                        if name == "pre" {
-                            out.push_str(r"\par ");
-                        }
-                    }
-                }
-                "a" => {
-                    if !closing {
-                        out.push_str(&format!(r"\ul\cf{CF_KEYWORD} "));
-                    } else {
-                        out.push_str(&format!(r"\ulnone\cf{CF_TEXT} "));
-                    }
-                }
-                _ => {}
+            let chunk = decode_html_entities(rest);
+            let text = if code > 0 {
+                chunk
+            } else {
+                collapse_html_whitespace(&chunk, &mut last_was_space)
+            };
+            if !text.is_empty() {
+                push_rtf_escaped(out, &text);
             }
-            continue;
+            break;
         }
 
         let next_lt = rest.find('<').unwrap_or(rest.len());
@@ -925,5 +941,43 @@ mod tests {
         assert!(html_rtf.contains(r"\b this\b0"));
         assert!(!html_rtf.contains("evil()"));
         assert!(!html_rtf.contains("color:red"));
+    }
+
+    #[test]
+    fn incomplete_html_and_xml_tags_terminate_without_hanging() {
+        let p = Palette::light();
+        let cases = [
+            // Trailing bare '<'
+            "<p>Hello</p><",
+            "<",
+            // Unclosed quoted attribute
+            r#"<div data-x="unclosed>after</div>"#,
+            r#"<node attr='unclosed><child/>"#,
+        ];
+        for sample in cases {
+            for kind in [TextFormatKind::Html, TextFormatKind::Xml] {
+                let rtf = render_text_to_rtf(kind, sample, &p, 10);
+                assert!(rtf.starts_with(r"{\rtf1"));
+                assert!(rtf.ends_with('}'));
+            }
+        }
+
+        // Valid tag split right at the 256 KiB Quick Look truncation boundary.
+        let cap = 256 * 1024;
+        let prefix = "<p>ok</p>".repeat(cap / 9);
+        let mut html_split = format!("{prefix}<div class=\"tail\" data-id=\"12345\">done</div>");
+        html_split.truncate(cap);
+        assert!(html_split.ends_with(|c: char| c != '>'));
+        let html_rtf = render_text_to_rtf(TextFormatKind::Html, &html_split, &p, 10);
+        assert!(html_rtf.contains("ok"));
+        assert!(html_rtf.ends_with('}'));
+
+        let xml_prefix = "<item>v</item>".repeat(cap / 14);
+        let mut xml_split = format!("{xml_prefix}<entry attr=\"abcdefghijklm\">end</entry>");
+        xml_split.truncate(cap);
+        assert!(xml_split.ends_with(|c: char| c != '>'));
+        let xml_rtf = render_text_to_rtf(TextFormatKind::Xml, &xml_split, &p, 10);
+        assert!(xml_rtf.contains("entry"));
+        assert!(xml_rtf.ends_with('}'));
     }
 }
