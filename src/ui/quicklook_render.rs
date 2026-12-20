@@ -61,6 +61,9 @@ const CF_KEY: usize = 3;
 const CF_STRING: usize = 4;
 const CF_NUMBER: usize = 5;
 const CF_KEYWORD: usize = 6;
+const CF_CODE_BG: usize = 7;
+const CF_QUOTE_BG: usize = 8;
+const CF_BORDER: usize = 9;
 
 fn rtf_color_entry(c: COLORREF) -> String {
     let r = c.0 & 0xFF;
@@ -101,6 +104,12 @@ fn rtf_header(palette: &Palette, default_font: usize, base_half_pt: i32) -> Stri
         ),
     };
 
+    let (c_code_bg, c_quote_bg) = match palette.kind {
+        ThemeKind::Dark => (COLORREF(0x2B2825), COLORREF(0x262421)),
+        ThemeKind::HighContrast => (palette.input_bg, palette.input_bg),
+        ThemeKind::Light => (COLORREF(0xF6F3F0), COLORREF(0xFBF8F5)),
+    };
+
     let mut hdr = String::with_capacity(512);
     hdr.push_str(r"{\rtf1\ansi\ansicpg65001\deff");
     hdr.push_str(&default_font.to_string());
@@ -112,6 +121,9 @@ fn rtf_header(palette: &Palette, default_font: usize, base_half_pt: i32) -> Stri
     hdr.push_str(&rtf_color_entry(c_str));
     hdr.push_str(&rtf_color_entry(c_num));
     hdr.push_str(&rtf_color_entry(c_kw));
+    hdr.push_str(&rtf_color_entry(c_code_bg));
+    hdr.push_str(&rtf_color_entry(c_quote_bg));
+    hdr.push_str(&rtf_color_entry(palette.divider));
     hdr.push('}');
     hdr.push_str(&format!(
         r"\viewkind4\uc1\pard\cf1\f{default_font}\fs{base_half_pt} "
@@ -169,83 +181,362 @@ pub fn render_text_to_rtf(
     out
 }
 
-fn render_markdown_body(out: &mut String, raw: &str, base_pt: i32) {
-    let mut in_code_block = false;
-    let normalized = raw.replace("\r\n", "\n");
-    for (idx, line) in normalized.split('\n').enumerate() {
-        if idx > 0 {
-            out.push_str(r"\par ");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MdAlign {
+    Left,
+    Center,
+    Right,
+}
+
+fn is_md_hr(trimmed: &str) -> bool {
+    let chars: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    chars.len() >= 3
+        && (chars.iter().all(|&c| c == '-')
+            || chars.iter().all(|&c| c == '*')
+            || chars.iter().all(|&c| c == '_'))
+}
+
+fn split_md_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
         }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_code_block = !in_code_block;
-            let lang = trimmed.trim_start_matches('`').trim();
-            if in_code_block && !lang.is_empty() {
-                out.push_str(&format!(r"\cf{CF_MUTED}\fs{} ", (base_pt - 1).max(7) * 2));
-                push_rtf_escaped(out, &format!("[{lang}]"));
+    }
+    cells.push(cur.trim().to_string());
+    if cells.len() >= 2 { Some(cells) } else { None }
+}
+
+fn parse_md_table_sep(line: &str) -> Option<Vec<MdAlign>> {
+    let cells = split_md_table_row(line)?;
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let s = cell.trim();
+        let left = s.starts_with(':');
+        let right = s.ends_with(':');
+        let core = s.trim_matches(':');
+        if core.len() < 3 || !core.chars().all(|c| c == '-') {
+            return None;
+        }
+        aligns.push(match (left, right) {
+            (true, true) => MdAlign::Center,
+            (false, true) => MdAlign::Right,
+            _ => MdAlign::Left,
+        });
+    }
+    Some(aligns)
+}
+
+fn render_markdown_table(
+    out: &mut String,
+    headers: &[String],
+    aligns: &[MdAlign],
+    rows: &[Vec<String>],
+    base_pt: i32,
+) {
+    let col_count = headers.len().max(aligns.len()).max(1);
+    let total_twips: i32 = 9000;
+    let col_w = (total_twips / col_count as i32).max(900);
+    let cell_borders = format!(
+        r"\clbrdrt\brdrs\brdrw10\brdrcf{CF_BORDER}\clbrdrb\brdrs\brdrw10\brdrcf{CF_BORDER}\clbrdrl\brdrs\brdrw10\brdrcf{CF_BORDER}\clbrdrr\brdrs\brdrw10\brdrcf{CF_BORDER}"
+    );
+
+    let emit_row = |o: &mut String, cells: &[String], is_header: bool| {
+        o.push_str(r"\trowd\trgaph108\trleft0");
+        for c in 0..col_count {
+            o.push_str(&cell_borders);
+            if is_header {
+                o.push_str(&format!(r"\clcbpat{CF_CODE_BG}"));
             }
-            continue;
+            o.push_str(&format!(r"\cellx{}", col_w * (c as i32 + 1)));
         }
-        if in_code_block {
-            out.push_str(&format!(
-                r"\f1\li240\cf{CF_NUMBER}\fs{} ",
-                (base_pt * 2 - 1).max(14)
+        for c in 0..col_count {
+            let align_ctrl = match aligns.get(c).copied().unwrap_or(MdAlign::Left) {
+                MdAlign::Left => r"\ql",
+                MdAlign::Center => r"\qc",
+                MdAlign::Right => r"\qr",
+            };
+            o.push_str(&format!(
+                r"\pard\intbl{align_ctrl}\cf{CF_TEXT}\fs{} ",
+                base_pt * 2
             ));
-            push_rtf_escaped(out, line);
-            out.push_str(&format!(r"\f0\li0\fs{} ", base_pt * 2));
+            if is_header {
+                o.push_str(&format!(r"\b\cf{CF_KEY} "));
+            }
+            if let Some(cell) = cells.get(c) {
+                render_markdown_inline(o, cell);
+            }
+            if is_header {
+                o.push_str(r"\b0 ");
+            }
+            o.push_str(r"\cell ");
+        }
+        o.push_str(r"\row ");
+    };
+
+    emit_row(out, headers, true);
+    for row in rows {
+        emit_row(out, row, false);
+    }
+    out.push_str(&format!(r"\pard\cf{CF_TEXT}\fs{}\sa60 ", base_pt * 2));
+}
+
+fn render_markdown_body(out: &mut String, raw: &str, base_pt: i32) {
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut i = 0usize;
+    let mut first_block = true;
+
+    let start_block = |o: &mut String, first: &mut bool| {
+        if !*first {
+            o.push_str(r"\par ");
+        }
+        *first = false;
+    };
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+
+        if trimmed.is_empty() {
+            i += 1;
             continue;
         }
 
+        // Fenced code block (``` or ~~~)
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fence_char = trimmed.as_bytes()[0] as char;
+            let fence_len = trimmed.chars().take_while(|&c| c == fence_char).count();
+            let lang = trimmed[fence_len..].trim();
+            i += 1;
+            if !lang.is_empty() {
+                start_block(out, &mut first_block);
+                out.push_str(&format!(
+                    r"\pard\li200\sb60\sa20\cf{CF_MUTED}\fs{} ",
+                    (base_pt - 1).max(7) * 2
+                ));
+                push_rtf_escaped(out, &format!("[{lang}]"));
+            }
+            let code_fs = (base_pt * 2 - 1).max(14);
+            let mut code_lines = Vec::new();
+            while i < lines.len() {
+                let ct = lines[i].trim_start();
+                if ct.chars().take_while(|&c| c == fence_char).count() >= fence_len
+                    && ct.trim_start_matches(fence_char).trim().is_empty()
+                {
+                    i += 1;
+                    break;
+                }
+                code_lines.push(lines[i]);
+                i += 1;
+            }
+            start_block(out, &mut first_block);
+            out.push_str(&format!(
+                r"\pard\li200\ri200\sb20\sa80\cbpat{CF_CODE_BG}\f1\cf{CF_NUMBER}\fs{code_fs} "
+            ));
+            for (ci, cl) in code_lines.iter().enumerate() {
+                if ci > 0 {
+                    out.push_str(r"\line ");
+                }
+                push_rtf_escaped(out, cl);
+            }
+            out.push_str(&format!(r"\pard\f0\li0\ri0\cf{CF_TEXT}\fs{} ", base_pt * 2));
+            continue;
+        }
+
+        // Heading (# .. ######)
         if let Some(level) = count_md_heading(trimmed) {
-            let title = trimmed[level..].trim_start();
+            let title = trimmed[level..]
+                .trim_start()
+                .trim_end_matches('#')
+                .trim_end();
             let scale = match level {
                 1 => base_pt + 6,
                 2 => base_pt + 4,
                 3 => base_pt + 2,
                 _ => base_pt + 1,
             };
-            out.push_str(&format!(r"\sb100\sa40\b\cf{CF_KEY}\fs{} ", scale * 2));
-            render_markdown_inline(out, title, base_pt);
+            start_block(out, &mut first_block);
+            out.push_str(&format!(r"\pard\sb120\sa60\b\cf{CF_KEY}\fs{} ", scale * 2));
+            render_markdown_inline(out, title);
             out.push_str(&format!(r"\b0\cf{CF_TEXT}\fs{}\sb0\sa0 ", base_pt * 2));
+            i += 1;
             continue;
         }
 
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            out.push_str(&format!(r"\cf{CF_MUTED} "));
-            push_rtf_escaped(out, "────────────────────────────────────────");
+        // Width-aware horizontal rule
+        if is_md_hr(trimmed) {
+            start_block(out, &mut first_block);
+            out.push_str(&format!(
+                r"\pard\brdrb\brdrs\brdrw15\brdrcf{CF_BORDER}\sb60\sa100\fs4  \fs{} ",
+                base_pt * 2
+            ));
+            i += 1;
             continue;
         }
 
-        if let Some(quote) = trimmed.strip_prefix("> ") {
-            out.push_str(&format!(r"\li240\cf{CF_MUTED}\i "));
-            push_rtf_escaped(out, "│ ");
-            render_markdown_inline(out, quote, base_pt);
-            out.push_str(r"\i0\li0 ");
+        // GFM Table (header row + separator row + 0..N body rows)
+        if i + 1 < lines.len()
+            && let Some(headers) = split_md_table_row(line)
+            && let Some(aligns) = parse_md_table_sep(lines[i + 1])
+        {
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() {
+                if lines[i].trim().is_empty() {
+                    break;
+                }
+                if let Some(cells) = split_md_table_row(lines[i]) {
+                    rows.push(cells);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            start_block(out, &mut first_block);
+            render_markdown_table(out, &headers, &aligns, &rows, base_pt);
             continue;
         }
 
+        // Blockquote (> ...)
+        if trimmed.starts_with('>') {
+            let mut depth = 0usize;
+            let mut qrest = trimmed;
+            while let Some(after) = qrest.strip_prefix('>') {
+                depth += 1;
+                qrest = after.strip_prefix(' ').unwrap_or(after);
+            }
+            let indent_twips = (depth.min(6) as i32) * 240;
+            start_block(out, &mut first_block);
+            out.push_str(&format!(
+                r"\pard\li{indent_twips}\sb40\sa40\cbpat{CF_QUOTE_BG}\brdrl\brdrs\brdrw30\brdrcf{CF_KEY}\brsp120\cf{CF_MUTED}\i "
+            ));
+            render_markdown_inline(out, qrest);
+            out.push_str(&format!(r"\i0\pard\li0\cf{CF_TEXT}\fs{} ", base_pt * 2));
+            i += 1;
+            continue;
+        }
+
+        // Unordered list & task boxes (- / * / +) with nesting depth
+        let leading_spaces = line.len() - trimmed.len();
+        let depth = (leading_spaces / 2).min(6);
         if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("+ "))
         {
-            out.push_str(&format!(r"\li240\cf{CF_KEY} • \cf{CF_TEXT} "));
-            render_markdown_inline(out, rest, base_pt);
-            out.push_str(r"\li0 ");
+            let indent_twips = 240 + (depth as i32) * 240;
+            start_block(out, &mut first_block);
+            if let Some(task_body) = rest
+                .strip_prefix("[x] ")
+                .or_else(|| rest.strip_prefix("[X] "))
+            {
+                out.push_str(&format!(
+                    r"\pard\li{indent_twips}\fi-180\sa40\cf{CF_STRING} "
+                ));
+                push_rtf_escaped(out, "☑ ");
+                out.push_str(&format!(r"\cf{CF_TEXT} "));
+                render_markdown_inline(out, task_body);
+            } else if let Some(task_body) = rest.strip_prefix("[ ] ") {
+                out.push_str(&format!(
+                    r"\pard\li{indent_twips}\fi-180\sa40\cf{CF_MUTED} "
+                ));
+                push_rtf_escaped(out, "☐ ");
+                out.push_str(&format!(r"\cf{CF_TEXT} "));
+                render_markdown_inline(out, task_body);
+            } else {
+                let bullet = match depth % 3 {
+                    0 => "• ",
+                    1 => "◦ ",
+                    _ => "▪ ",
+                };
+                out.push_str(&format!(r"\pard\li{indent_twips}\fi-180\sa40\cf{CF_KEY} "));
+                push_rtf_escaped(out, bullet);
+                out.push_str(&format!(r"\cf{CF_TEXT} "));
+                render_markdown_inline(out, rest);
+            }
+            out.push_str(r"\pard\li0 ");
+            i += 1;
             continue;
         }
 
+        // Ordered list (1. ...) with nesting depth
         if let Some((num_prefix, rest)) = split_ordered_list(trimmed) {
-            out.push_str(&format!(r"\li240\cf{CF_KEY} "));
+            let indent_twips = 240 + (depth as i32) * 240;
+            start_block(out, &mut first_block);
+            out.push_str(&format!(r"\pard\li{indent_twips}\fi-180\sa40\cf{CF_KEY} "));
             push_rtf_escaped(out, num_prefix);
             out.push_str(&format!(r"\cf{CF_TEXT} "));
-            render_markdown_inline(out, rest, base_pt);
-            out.push_str(r"\li0 ");
+            render_markdown_inline(out, rest);
+            out.push_str(r"\pard\li0 ");
+            i += 1;
             continue;
         }
 
-        out.push_str(&format!(r"\cf{CF_TEXT}\fs{} ", base_pt * 2));
-        render_markdown_inline(out, line, base_pt);
+        // Paragraph: coalesce consecutive soft-wrapped prose lines
+        start_block(out, &mut first_block);
+        out.push_str(&format!(r"\pard\sa80\cf{CF_TEXT}\fs{} ", base_pt * 2));
+        let mut first_in_para = true;
+        while i < lines.len() {
+            let pl = lines[i];
+            let pt = pl.trim_start();
+            if pt.is_empty()
+                || pt.starts_with("```")
+                || pt.starts_with("~~~")
+                || count_md_heading(pt).is_some()
+                || is_md_hr(pt)
+                || pt.starts_with('>')
+                || pt.starts_with("- ")
+                || pt.starts_with("* ")
+                || pt.starts_with("+ ")
+                || split_ordered_list(pt).is_some()
+                || (i + 1 < lines.len()
+                    && split_md_table_row(pl).is_some()
+                    && parse_md_table_sep(lines[i + 1]).is_some())
+            {
+                if first_in_para {
+                    render_markdown_inline(out, pl);
+                    i += 1;
+                }
+                break;
+            }
+            if !first_in_para {
+                out.push(' ');
+            }
+            let hard_break = pl.ends_with("  ") || pl.ends_with('\\');
+            let body = if let Some(s) = pl.strip_suffix('\\') {
+                s
+            } else {
+                pl.trim_end()
+            };
+            render_markdown_inline(out, body);
+            if hard_break {
+                out.push_str(r"\line ");
+                first_in_para = true;
+            } else {
+                first_in_para = false;
+            }
+            i += 1;
+        }
     }
 }
 
@@ -267,8 +558,9 @@ fn split_ordered_list(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn render_markdown_inline(out: &mut String, mut s: &str, _base_pt: i32) {
+fn render_markdown_inline(out: &mut String, mut s: &str) {
     while !s.is_empty() {
+        // Inline code: `code`
         if let Some(rest) = s.strip_prefix('`')
             && let Some(end) = rest.find('`')
         {
@@ -279,48 +571,86 @@ fn render_markdown_inline(out: &mut String, mut s: &str, _base_pt: i32) {
             s = &rest[end + 1..];
             continue;
         }
-        if let Some(rest) = s.strip_prefix("**")
-            && let Some(end) = rest.find("**")
+        // Image: ![alt](url)
+        if let Some(rest) = s.strip_prefix("![")
+            && let Some(mid) = rest.find("](")
+            && let Some(end) = rest[mid + 2..].find(')')
         {
-            let bold = &rest[..end];
-            out.push_str(r"{\b ");
-            push_rtf_escaped(out, bold);
-            out.push('}');
-            s = &rest[end + 2..];
+            let alt = rest[..mid].trim();
+            if !alt.is_empty() {
+                out.push_str(&format!(r"{{\cf{CF_MUTED} [Image: "));
+                push_rtf_escaped(out, alt);
+                out.push_str("]}");
+            }
+            s = &rest[mid + 2 + end + 1..];
             continue;
         }
-        if let Some(rest) = s.strip_prefix('*')
-            && !rest.starts_with('*')
-            && let Some(end) = rest.find('*')
-        {
-            let ital = &rest[..end];
-            out.push_str(r"{\i ");
-            push_rtf_escaped(out, ital);
-            out.push('}');
-            s = &rest[end + 1..];
-            continue;
-        }
+        // Link: [label](url) — render clean underlined label without appending raw URL
         if let Some(rest) = s.strip_prefix('[')
             && let Some(mid) = rest.find("](")
             && let Some(end) = rest[mid + 2..].find(')')
         {
             let label = &rest[..mid];
-            let url = &rest[mid + 2..mid + 2 + end];
             out.push_str(&format!(r"{{\ul\cf{CF_KEYWORD} "));
-            push_rtf_escaped(out, label);
+            render_markdown_inline(out, label);
             out.push('}');
-            if !url.is_empty() {
-                out.push_str(&format!(r"{{\cf{CF_MUTED} ("));
-                push_rtf_escaped(out, url);
-                out.push_str(")}");
-            }
             s = &rest[mid + 2 + end + 1..];
+            continue;
+        }
+        // Strikethrough: ~~text~~
+        if let Some(rest) = s.strip_prefix("~~")
+            && let Some(end) = rest.find("~~")
+            && end > 0
+        {
+            let inner = &rest[..end];
+            out.push_str(r"{\strike ");
+            render_markdown_inline(out, inner);
+            out.push('}');
+            s = &rest[end + 2..];
+            continue;
+        }
+        // Bold + Italic: ***text***
+        if let Some(rest) = s.strip_prefix("***")
+            && let Some(end) = rest.find("***")
+            && end > 0
+        {
+            let inner = &rest[..end];
+            out.push_str(r"{\b\i ");
+            render_markdown_inline(out, inner);
+            out.push('}');
+            s = &rest[end + 3..];
+            continue;
+        }
+        // Bold: **text** or __text__
+        if let Some(rest) = s.strip_prefix("**")
+            && let Some(end) = rest.find("**")
+            && end > 0
+        {
+            let inner = &rest[..end];
+            out.push_str(r"{\b ");
+            render_markdown_inline(out, inner);
+            out.push('}');
+            s = &rest[end + 2..];
+            continue;
+        }
+        // Italic: *text*
+        if let Some(rest) = s.strip_prefix('*')
+            && !rest.starts_with('*')
+            && !rest.starts_with(' ')
+            && let Some(end) = rest.find('*')
+            && end > 0
+        {
+            let inner = &rest[..end];
+            out.push_str(r"{\i ");
+            render_markdown_inline(out, inner);
+            out.push('}');
+            s = &rest[end + 1..];
             continue;
         }
         let next_special = s
             .char_indices()
             .skip(1)
-            .find(|&(_, ch)| matches!(ch, '`' | '*' | '['))
+            .find(|&(_, ch)| matches!(ch, '`' | '*' | '[' | '!' | '~'))
             .map(|(idx, _)| idx)
             .unwrap_or(s.len());
         push_rtf_escaped(out, &s[..next_special]);
@@ -1282,5 +1612,51 @@ mod tests {
         let cdata = "<doc><![CDATA[  raw <text>  ]]></doc>";
         let cdata_rtf = render_text_to_rtf(TextFormatKind::Xml, cdata, &p, 10);
         assert!(cdata_rtf.contains("<![CDATA[  raw <text>  ]]>"));
+    }
+
+    #[test]
+    fn markdown_renders_tables_task_boxes_strikethrough_nested_lists_soft_wraps_and_clean_links() {
+        let md = "\
+# Overview
+
+Soft wrapped
+paragraph with **bold *nested***, ~~old~~, and [Docs](https://example.com).
+
+- [x] Done task
+  - Nested bullet
+- [ ] Pending task
+
+> Shaded quote line
+
+| Name | Score |
+| :--- | ---: |
+| Alpha | 99 |
+
+---
+
+```rust
+fn hi() {}
+```
+";
+        for palette in [Palette::light(), Palette::dark()] {
+            let rtf = render_text_to_rtf(TextFormatKind::Markdown, md, &palette, 10);
+            assert!(
+                rtf.contains("Soft wrapped paragraph"),
+                "soft wrap coalesced"
+            );
+            assert!(rtf.contains(r"{\strike old}"), "strikethrough rendered");
+            assert!(rtf.contains("Docs"), "link label rendered");
+            assert!(
+                !rtf.contains("https://example.com"),
+                "raw URL must not clutter link label"
+            );
+            assert!(rtf.contains(r"\u9745?"), "checked task box rendered");
+            assert!(rtf.contains(r"\u9744?"), "unchecked task box rendered");
+            assert!(rtf.contains(r"\trowd"), "RTF table emitted");
+            assert!(rtf.contains(r"\qr"), "right-aligned table column emitted");
+            assert!(rtf.contains(r"\cbpat7"), "shaded code/header emitted");
+            assert!(rtf.contains(r"\cbpat8"), "shaded blockquote emitted");
+            assert!(rtf.contains(r"\brdrb\brdrs"), "width-aware rule emitted");
+        }
     }
 }
