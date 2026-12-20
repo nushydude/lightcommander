@@ -73,7 +73,8 @@ use crate::shell::default_explorer::{
     decode_unpin_copydata, inspect_default_explorer_status,
 };
 use crate::shell::dnd::{
-    DropAction, DropPayload, LcDropTarget, SimpleDropTarget, execute_link_drop, start_shell_drag,
+    DropAction, DropPayload, LcDropTarget, SimpleDropTarget, TreeDropOutcome, TreeDropTarget,
+    TreeDropTargetKind, execute_link_drop, start_shell_drag,
 };
 use crate::shell::everything::{launch_everything_for_dir_with_query, resolve_everything_exe};
 use crate::shell::file_ops::{
@@ -126,7 +127,10 @@ use crate::ui::this_pc_view::{
     THIS_PC_ACT_TOGGLE_SELECT, ThisPcDriveItem, ThisPcView, WM_APP_THIS_PC,
 };
 use crate::ui::transfer_dialog::{TransferProgressWindow, show_conflict_dialog};
-use crate::ui::treeview::{IDC_TREEVIEW, TreeNodeKind, TreeViewController};
+use crate::ui::treeview::{
+    IDC_TREEVIEW, TreeDropZone, TreeNodeKind, TreeViewController, apply_pin_folder_drop,
+    compute_pin_reorder,
+};
 use crate::ui::update_dialog::show_update_dialog;
 use crate::update::{self, UpdateChannel, UpdateInfo};
 use std::cell::RefCell;
@@ -164,8 +168,8 @@ use windows::Win32::UI::Controls::{
     NMHDR, NMHEADERW, NMITEMACTIVATE, NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW,
     NMLVFINDITEMW, NMLVODSTATECHANGE, NMTREEVIEWW, NMTVCUSTOMDRAW, TOOLTIPS_CLASSW, TTF_SUBCLASS,
     TTM_ADDTOOLW, TTM_DELTOOLW, TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW, TTTOOLINFOW, TVC_BYMOUSE,
-    TVHITTESTINFO, TVHT_ONITEMBUTTON, TVM_HITTEST, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
-    TVN_SELCHANGEDW,
+    TVHITTESTINFO, TVHT_ONITEMBUTTON, TVM_HITTEST, TVN_BEGINDRAGW, TVN_ITEMEXPANDEDW,
+    TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -192,8 +196,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED,
+    WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED,
     WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST,
     WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
@@ -447,6 +451,12 @@ struct TabDragState {
     start_x: i32,
     dragging: bool,
     drop_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PinDragState {
+    source_idx: usize,
+    drop_slot: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -775,6 +785,7 @@ struct WindowInner {
     status_action_label: Option<String>,
     scroll_top_visible: bool,
     tab_drag: Option<TabDragState>,
+    pin_drag: Option<PinDragState>,
     drag_hover_tab_id: Option<u64>,
     next_probe_gen: u64,
     pending_probes: HashMap<u64, u64>,
@@ -1099,6 +1110,7 @@ impl AppWindow {
             status_action_label: None,
             scroll_top_visible: false,
             tab_drag: None,
+            pin_drag: None,
             drag_hover_tab_id: None,
             next_probe_gen: 0,
             pending_probes: HashMap::new(),
@@ -1467,9 +1479,14 @@ impl AppWindow {
         }
         if vk == VK_ESCAPE.0 {
             let mut handled = false;
+            let mut release_capture = false;
             {
                 let mut inner = self.state.borrow_mut();
-                if inner.drawer_open {
+                if inner.pin_drag.take().is_some() {
+                    inner.treeview.clear_insert_mark();
+                    handled = true;
+                    release_capture = true;
+                } else if inner.drawer_open {
                     inner.drawer_open = false;
                     inner.layout_children();
                     handled = true;
@@ -1477,6 +1494,11 @@ impl AppWindow {
                     inner.narrow_filter_swapped = false;
                     inner.execute_command(Command::ClearFilter);
                     handled = true;
+                }
+            }
+            if release_capture {
+                unsafe {
+                    let _ = ReleaseCapture();
                 }
             }
             if handled {
@@ -8109,6 +8131,72 @@ impl WindowInner {
         self.persist_pins();
     }
 
+    /// Zero-I/O check: returns `true` when every dragged path is present in the active tab's
+    /// in-memory snapshot and none of them are directories, so hovering over the Pinned section
+    /// immediately declines non-folder drags without touching disk.
+    fn all_sources_known_non_dirs_in_active_tab(&self, sources: &[WidePath]) -> bool {
+        if sources.is_empty() {
+            return true;
+        }
+        let Some(dir) = self.active_tab().visible_location().as_fs_path() else {
+            return false;
+        };
+        let Some(committed) = self.active_tab().committed.as_ref() else {
+            return false;
+        };
+        let mut matched_all = true;
+        for src in sources {
+            let Some(parent) = src.parent() else {
+                return false;
+            };
+            if parent != *dir {
+                return false;
+            }
+            let key = crate::model::entry::EntryKey::from_slice(src.file_name_u16());
+            if let Some((_, entry)) =
+                committed
+                    .snapshot
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, _)| {
+                        crate::model::entry::EntryKey::from_slice(
+                            committed.snapshot.name_slice(*idx),
+                        ) == key
+                    })
+            {
+                if entry.is_dir() {
+                    return false;
+                }
+            } else {
+                matched_all = false;
+            }
+        }
+        matched_all
+    }
+
+    fn handle_pin_folder_drop(&mut self, sources: Vec<WidePath>, slot: usize) -> bool {
+        let mut dirs = Vec::new();
+        for wp in sources {
+            let ext = wp.to_extended_wide_z();
+            let attrs = unsafe { GetFileAttributesW(windows::core::PCWSTR(ext.as_ptr())) };
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                dirs.push(wp);
+            }
+        }
+        if dirs.is_empty() {
+            self.status_banner_notice =
+                Some("Only folders can be pinned to the sidebar.".to_string());
+            self.refresh_chrome_only();
+            return false;
+        }
+        let changed = apply_pin_folder_drop(&mut self.settings.pins, &dirs, Some(slot));
+        if changed {
+            self.persist_pins();
+        }
+        true
+    }
+
     fn toggle_pin(&mut self) {
         let Some(target_path) = self.active_tab().visible_location().as_fs_path().cloned() else {
             return;
@@ -14325,6 +14413,23 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         inner.pending_sync.repaint_main = true;
                         need_flush = true;
                     }
+                } else if let Some(mut drag) = inner.pin_drag {
+                    let mut pt = POINT { x, y };
+                    unsafe {
+                        let _ = ClientToScreen(hwnd, &mut pt);
+                        let _ = ScreenToClient(inner.treeview.hwnd, &mut pt);
+                    }
+                    if let Some((slot, anchor_hitem, after)) =
+                        inner.treeview.pin_reorder_slot_at_client_y(pt.y)
+                    {
+                        drag.drop_slot = slot;
+                        inner.pin_drag = Some(drag);
+                        inner.treeview.set_insert_mark(
+                            anchor_hitem,
+                            after,
+                            inner.theme.palette.focus,
+                        );
+                    }
                 } else if let Some(mut drag) = inner.tab_drag {
                     let threshold = inner.dpi.scale(6);
                     if !drag.dragging && (x - drag.start_x).abs() >= threshold {
@@ -14461,6 +14566,18 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     inner.dragging_splitter = false;
                     inner.request_settings_save();
                     release = true;
+                } else if let Some(drag) = inner.pin_drag.take() {
+                    release = true;
+                    inner.treeview.clear_insert_mark();
+                    if let Some(insert_idx) = compute_pin_reorder(
+                        inner.settings.pins.len(),
+                        drag.source_idx,
+                        drag.drop_slot,
+                    ) {
+                        let moved = inner.settings.pins.remove(drag.source_idx);
+                        inner.settings.pins.insert(insert_idx, moved);
+                        inner.persist_pins();
+                    }
                 } else if let Some(drag) = inner.tab_drag.take() {
                     release = true;
                     inner.chrome.set_drag_indicator(None);
@@ -14506,11 +14623,30 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 return LRESULT(0);
             }
         }
+        WM_RBUTTONDOWN => {
+            let mut release = false;
+            {
+                let mut inner = state.borrow_mut();
+                if inner.pin_drag.take().is_some() {
+                    inner.treeview.clear_insert_mark();
+                    release = true;
+                }
+            }
+            if release {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                return LRESULT(0);
+            }
+        }
         WM_CAPTURECHANGED => {
             let mut need_flush = false;
             {
                 let mut inner = state.borrow_mut();
                 inner.dragging_splitter = false;
+                if inner.pin_drag.take().is_some() {
+                    inner.treeview.clear_insert_mark();
+                }
                 if let Some(drag) = inner.tab_drag.take() {
                     if drag.dragging {
                         inner.chrome.set_drag_indicator(None);
@@ -15315,31 +15451,79 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 state.borrow_mut().drop_registered = true;
             }
 
-            // 2. TreeView drop target (pins, drives, expanded folders)
+            // 2. TreeView drop target (pin slots + pins/drives/expanded folders)
             let w_tv_res = Rc::downgrade(&state);
+            let w_tv_hover = Rc::downgrade(&state);
             let w_tv_drop = Rc::downgrade(&state);
-            let tv_dt = SimpleDropTarget::new(
+            let tv_dt = TreeDropTarget::new(
                 Box::new(|| true),
-                Box::new(move |screen_pt| {
+                Box::new(move |screen_pt, sources| {
                     let s_rc = w_tv_res.upgrade()?;
                     let s = s_rc.try_borrow().ok()?;
                     let mut pt = screen_pt;
                     unsafe {
                         let _ = ScreenToClient(s.treeview.hwnd, &mut pt);
                     }
-                    match s.treeview.hit_test_location(pt.x, pt.y)? {
-                        Location::FsPath(wp) => Some(wp),
-                        _ => None,
+                    match s.treeview.hit_test_drop_zone(pt.x, pt.y)? {
+                        TreeDropZone::PinSlot {
+                            slot,
+                            anchor_hitem,
+                            after,
+                        } => {
+                            if s.all_sources_known_non_dirs_in_active_tab(sources) {
+                                None
+                            } else {
+                                Some(TreeDropTargetKind::PinSlot {
+                                    slot,
+                                    anchor_hitem,
+                                    after,
+                                })
+                            }
+                        }
+                        TreeDropZone::FolderRow { path, hitem } => {
+                            Some(TreeDropTargetKind::FolderRow { path, hitem })
+                        }
                     }
                 }),
-                Box::new(|_| {}),
-                Box::new(move |payload| {
+                Box::new(move |hover| {
+                    let Some(s_rc) = w_tv_hover.upgrade() else {
+                        return;
+                    };
+                    let Ok(s) = s_rc.try_borrow() else {
+                        return;
+                    };
+                    match hover {
+                        Some(TreeDropTargetKind::PinSlot {
+                            anchor_hitem,
+                            after,
+                            ..
+                        }) => {
+                            s.treeview.clear_drop_highlight();
+                            s.treeview
+                                .set_insert_mark(anchor_hitem, after, s.theme.palette.focus);
+                        }
+                        Some(TreeDropTargetKind::FolderRow { hitem, .. }) => {
+                            s.treeview.clear_insert_mark();
+                            s.treeview.set_drop_highlight(hitem);
+                        }
+                        None => {
+                            s.treeview.clear_insert_mark();
+                            s.treeview.clear_drop_highlight();
+                        }
+                    }
+                }),
+                Box::new(move |outcome| {
                     let Some(s_rc) = w_tv_drop.upgrade() else {
                         return false;
                     };
                     let (ok, main_hwnd, has_deferred) = {
                         let mut s = s_rc.borrow_mut();
-                        let ok = s.handle_drop_payload(payload);
+                        let ok = match outcome {
+                            TreeDropOutcome::PinFolders { sources, slot } => {
+                                s.handle_pin_folder_drop(sources, slot)
+                            }
+                            TreeDropOutcome::Transfer(payload) => s.handle_drop_payload(payload),
+                        };
                         (ok, s.hwnd, s.deferred_ui.is_some())
                     };
                     if has_deferred {
@@ -15673,6 +15857,49 @@ unsafe fn handle_treeview_notify(
     lparam: LPARAM,
 ) -> LRESULT {
     match code {
+        TVN_BEGINDRAGW => {
+            let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
+            let capture_hwnd = {
+                let Ok(mut inner) = state.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                if inner
+                    .treeview
+                    .pin_path_at_point(nmtv.ptDrag.x, nmtv.ptDrag.y)
+                    .is_some()
+                {
+                    return LRESULT(0);
+                }
+                let hitem = nmtv.itemNew.hItem.0;
+                let Some(meta) = inner.treeview.node_by_hitem(hitem) else {
+                    return LRESULT(0);
+                };
+                if let TreeNodeKind::Pin { index, .. } = meta.kind
+                    && inner.settings.pins.len() > 1
+                {
+                    let (slot, anchor_hitem, after) = inner
+                        .treeview
+                        .pin_reorder_slot_at_client_y(nmtv.ptDrag.y)
+                        .unwrap_or((index, hitem, false));
+                    inner.pin_drag = Some(PinDragState {
+                        source_idx: index,
+                        drop_slot: slot,
+                    });
+                    inner
+                        .treeview
+                        .set_insert_mark(anchor_hitem, after, inner.theme.palette.focus);
+                    Some(inner.hwnd)
+                } else {
+                    None
+                }
+            };
+            if let Some(main_hwnd) = capture_hwnd {
+                unsafe {
+                    SetCapture(main_hwnd);
+                }
+            }
+            LRESULT(0)
+        }
         TVN_ITEMEXPANDINGW => {
             let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
             let mut inner = state.borrow_mut();

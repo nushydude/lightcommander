@@ -70,6 +70,29 @@ pub type SimpleHoverFn = Box<dyn Fn(Option<POINT>)>;
 pub type DropEligibilityFn = Box<dyn Fn() -> bool>;
 pub type GatedDropDispatchFn = Box<dyn Fn(DropPayload) -> bool>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeDropTargetKind {
+    PinSlot {
+        slot: usize,
+        anchor_hitem: isize,
+        after: bool,
+    },
+    FolderRow {
+        path: WidePath,
+        hitem: isize,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum TreeDropOutcome {
+    PinFolders { sources: Vec<WidePath>, slot: usize },
+    Transfer(DropPayload),
+}
+
+pub type TreeResolveTargetFn = Box<dyn Fn(POINT, &[WidePath]) -> Option<TreeDropTargetKind>>;
+pub type TreeHoverFn = Box<dyn Fn(Option<TreeDropTargetKind>)>;
+pub type TreeDropDispatchFn = Box<dyn Fn(TreeDropOutcome) -> bool>;
+
 /// Create `.lnk` shortcuts for dropped items inside `dest_dir`.
 pub fn execute_link_drop(
     sources: &[WidePath],
@@ -382,8 +405,7 @@ impl IDropTarget_Impl for LcDropTarget_Impl {
     }
 }
 
-/// Reusable `IDropTarget` for TreeView (sidebar pins/drives/folders), tab/breadcrumb chrome,
-/// and This PC drive tiles.
+/// Reusable `IDropTarget` for tab/breadcrumb chrome and This PC drive tiles.
 #[implement(IDropTarget)]
 pub struct SimpleDropTarget {
     eligibility_fn: DropEligibilityFn,
@@ -523,6 +545,203 @@ impl IDropTarget_Impl for SimpleDropTarget_Impl {
             });
             if !dispatched || right_drag || action == DropAction::Move {
                 final_eff = DROPEFFECT_NONE;
+            }
+        }
+        unsafe {
+            *pdweffect = final_eff;
+        }
+        Ok(())
+    }
+}
+
+/// TreeView-specific `IDropTarget` that supports both pinning/reordering folders in the Pinned
+/// section (`DROPEFFECT_LINK` + insert mark) and transferring files into pinned/drive/folder rows
+/// (`Copy`/`Move`/`Link` + `TVGN_DROPHILITE`).
+#[implement(IDropTarget)]
+pub struct TreeDropTarget {
+    eligibility_fn: DropEligibilityFn,
+    resolve_target: TreeResolveTargetFn,
+    on_hover: TreeHoverFn,
+    on_drop: TreeDropDispatchFn,
+    drag_sources: RefCell<Vec<WidePath>>,
+    is_right_drag: Cell<bool>,
+}
+
+impl TreeDropTarget {
+    pub fn new(
+        eligibility_fn: DropEligibilityFn,
+        resolve_target: TreeResolveTargetFn,
+        on_hover: TreeHoverFn,
+        on_drop: TreeDropDispatchFn,
+    ) -> Self {
+        Self {
+            eligibility_fn,
+            resolve_target,
+            on_hover,
+            on_drop,
+            drag_sources: RefCell::new(Vec::new()),
+            is_right_drag: Cell::new(false),
+        }
+    }
+
+    fn compute_target(
+        &self,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        allowed: DROPEFFECT,
+        notify_hover: bool,
+    ) -> (DROPEFFECT, Option<(TreeDropTargetKind, Option<DropAction>)>) {
+        if !(self.eligibility_fn)() {
+            if notify_hover {
+                (self.on_hover)(None);
+            }
+            return (DROPEFFECT_NONE, None);
+        }
+        let sources = self.drag_sources.borrow();
+        if sources.is_empty() {
+            if notify_hover {
+                (self.on_hover)(None);
+            }
+            return (DROPEFFECT_NONE, None);
+        }
+        let screen_pt = POINT { x: pt.x, y: pt.y };
+        let Some(target) = (self.resolve_target)(screen_pt, &sources) else {
+            if notify_hover {
+                (self.on_hover)(None);
+            }
+            return (DROPEFFECT_NONE, None);
+        };
+        match &target {
+            TreeDropTargetKind::PinSlot { .. } => {
+                let eff = if (allowed & DROPEFFECT_LINK) != DROPEFFECT_NONE {
+                    DROPEFFECT_LINK
+                } else if (allowed & DROPEFFECT_COPY) != DROPEFFECT_NONE {
+                    DROPEFFECT_COPY
+                } else if (allowed & DROPEFFECT_MOVE) != DROPEFFECT_NONE {
+                    DROPEFFECT_MOVE
+                } else {
+                    DROPEFFECT_NONE
+                };
+                if eff == DROPEFFECT_NONE {
+                    if notify_hover {
+                        (self.on_hover)(None);
+                    }
+                    return (DROPEFFECT_NONE, None);
+                }
+                if notify_hover {
+                    (self.on_hover)(Some(target.clone()));
+                }
+                (eff, Some((target, None)))
+            }
+            TreeDropTargetKind::FolderRow { path, .. } => {
+                let Some(action) = resolve_drop_action(&sources, path, grfkeystate, allowed) else {
+                    if notify_hover {
+                        (self.on_hover)(None);
+                    }
+                    return (DROPEFFECT_NONE, None);
+                };
+                if notify_hover {
+                    (self.on_hover)(Some(target.clone()));
+                }
+                (action.to_dropeffect(), Some((target, Some(action))))
+            }
+        }
+    }
+}
+
+impl IDropTarget_Impl for TreeDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        pdataobj: windows::core::Ref<'_, IDataObject>,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        self.is_right_drag.set((grfkeystate.0 & MK_RBUTTON.0) != 0);
+        let paths = pdataobj
+            .as_ref()
+            .map(extract_hdrop_paths)
+            .unwrap_or_default();
+        *self.drag_sources.borrow_mut() = paths;
+        let allowed = unsafe { *pdweffect };
+        let (eff, _) = self.compute_target(grfkeystate, pt, allowed, true);
+        unsafe {
+            *pdweffect = eff;
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        if (grfkeystate.0 & MK_RBUTTON.0) != 0 {
+            self.is_right_drag.set(true);
+        }
+        let allowed = unsafe { *pdweffect };
+        let (eff, _) = self.compute_target(grfkeystate, pt, allowed, true);
+        unsafe {
+            *pdweffect = eff;
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> Result<()> {
+        (self.on_hover)(None);
+        self.is_right_drag.set(false);
+        self.drag_sources.borrow_mut().clear();
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        pdataobj: windows::core::Ref<'_, IDataObject>,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        (self.on_hover)(None);
+        let right_drag = self.is_right_drag.replace(false);
+        let paths = pdataobj
+            .as_ref()
+            .map(extract_hdrop_paths)
+            .unwrap_or_default();
+        *self.drag_sources.borrow_mut() = paths;
+        let allowed = unsafe { *pdweffect };
+        let (mut final_eff, resolved) = self.compute_target(grfkeystate, pt, allowed, false);
+        let sources = std::mem::take(&mut *self.drag_sources.borrow_mut());
+        if let Some((target, action_opt)) = resolved {
+            match target {
+                TreeDropTargetKind::PinSlot { slot, .. } => {
+                    let dispatched = (self.on_drop)(TreeDropOutcome::PinFolders { sources, slot });
+                    // Always report DROPEFFECT_NONE/LINK without Move so the drag source never
+                    // deletes the pinned folder.
+                    final_eff = if dispatched && (allowed & DROPEFFECT_LINK) != DROPEFFECT_NONE {
+                        DROPEFFECT_LINK
+                    } else {
+                        DROPEFFECT_NONE
+                    };
+                }
+                TreeDropTargetKind::FolderRow { path, .. } => {
+                    if let Some(action) = action_opt {
+                        let data_obj = pdataobj.as_ref().cloned();
+                        let dispatched = (self.on_drop)(TreeDropOutcome::Transfer(DropPayload {
+                            sources,
+                            dest: path,
+                            action,
+                            is_right_drag: right_drag,
+                            screen_pt: POINT { x: pt.x, y: pt.y },
+                            data_object: data_obj,
+                        }));
+                        if !dispatched || right_drag || action == DropAction::Move {
+                            final_eff = DROPEFFECT_NONE;
+                        }
+                    } else {
+                        final_eff = DROPEFFECT_NONE;
+                    }
+                }
             }
         }
         unsafe {
