@@ -114,6 +114,13 @@ pub struct SearchResultEntry {
     pub accessed_ft: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveTempIntent {
+    Open,
+    Copy,
+    QuickLook,
+}
+
 #[derive(Clone, Debug)]
 pub enum SearchEvent {
     Started {
@@ -180,8 +187,9 @@ pub enum JobEvent {
         #[allow(dead_code)]
         tab_id: u64,
         archive: WidePath,
-        inner_path: String,
-        result: Result<WidePath, ArchiveError>,
+        inner_paths: Vec<String>,
+        intent: ArchiveTempIntent,
+        result: Result<Vec<WidePath>, ArchiveError>,
     },
     FolderSizeComputed {
         tab_id: u64,
@@ -1178,14 +1186,16 @@ impl JobRuntime {
             });
     }
 
-    /// Extract a single archive entry into a temp file off the UI thread so opening items inside
-    /// `.zip`/`.7z`/`.tar` archives never stalls the UI message pump.
+    /// Extract archive entry/entries into temp files off the UI thread so Open, Copy,
+    /// and Quick Look inside `.zip`/`.7z`/`.tar` archives never stall the UI message pump
+    /// and remain distinct across password retries (BL-005).
     pub fn spawn_extract_archive_temp(
         &self,
         tab_id: u64,
         archive: WidePath,
-        inner_path: String,
+        inner_paths: Vec<String>,
         password: Option<String>,
+        intent: ArchiveTempIntent,
     ) {
         let tx = self.ui_tx.clone();
         let hw = Arc::clone(&self.ui_hwnd);
@@ -1199,18 +1209,36 @@ impl JobRuntime {
                 if sd.load(Ordering::Acquire) {
                     return;
                 }
-                let result = extract_archive_entry_to_temp_with_password(
-                    &archive,
-                    &inner_path,
-                    password.as_deref(),
-                );
+                let result = match intent {
+                    ArchiveTempIntent::Copy => {
+                        crate::fs::archive::extract_archive_entries_for_clipboard(
+                            &archive,
+                            &inner_paths,
+                            password.as_deref(),
+                        )
+                    }
+                    ArchiveTempIntent::Open | ArchiveTempIntent::QuickLook => {
+                        match inner_paths.first() {
+                            Some(first) => extract_archive_entry_to_temp_with_password(
+                                &archive,
+                                first,
+                                password.as_deref(),
+                            )
+                            .map(|p| vec![p]),
+                            None => {
+                                Err(ArchiveError::Other("No archive item selected.".to_string()))
+                            }
+                        }
+                    }
+                };
                 let never_cancel = AtomicBool::new(false);
                 if send_cancellable(
                     &tx,
                     JobEvent::ArchiveTempExtracted {
                         tab_id,
                         archive,
-                        inner_path,
+                        inner_paths,
+                        intent,
                         result,
                     },
                     &never_cancel,

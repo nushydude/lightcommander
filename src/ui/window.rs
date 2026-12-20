@@ -1,7 +1,6 @@
 use crate::fs::archive::{
-    ArchiveError, ArchiveFormat, archive_stem, cleanup_archive_preview_temp,
-    extract_archive_entry_to_temp_with_password, is_archive_path, join_inner_path,
-    unique_archive_destination, unique_extract_subfolder,
+    ArchiveError, ArchiveFormat, archive_stem, cleanup_archive_preview_temp, is_archive_path,
+    join_inner_path, unique_archive_destination, unique_extract_subfolder,
 };
 use crate::fs::drives::{
     DRIVE_REMOTE, DRIVE_SPACE_CACHE_TTL, DriveInfo, KnownFolderSeed, default_startup_downloads,
@@ -20,7 +19,8 @@ use crate::fs::thumbs::{
 };
 use crate::fs::watcher::DirWatcher;
 use crate::jobs::{
-    AddressProbeResult, IconCache, JobEvent, JobRuntime, SearchEvent, SearchTask, WM_APP_WAKE,
+    AddressProbeResult, ArchiveTempIntent, IconCache, JobEvent, JobRuntime, SearchEvent,
+    SearchTask, WM_APP_WAKE,
 };
 use crate::metrics::{MetricsSink, qpc_now};
 use crate::model::commands::{
@@ -695,7 +695,8 @@ enum DeferredUiAction {
     SelectByPattern,
     ArchivePasswordPrompt {
         archive: WidePath,
-        inner_path: String,
+        inner_paths: Vec<String>,
+        intent: ArchiveTempIntent,
         wrong_prev: bool,
     },
     ArchiveExtractPasswordPrompt {
@@ -2673,14 +2674,54 @@ impl WindowInner {
             JobEvent::ArchiveTempExtracted {
                 tab_id: _,
                 archive,
-                inner_path,
+                inner_paths,
+                intent,
                 result,
             } => match result {
-                Ok(temp_path) => self.open_file_smart(&temp_path),
+                Ok(temp_paths) => match intent {
+                    ArchiveTempIntent::Open => {
+                        if let Some(temp_path) = temp_paths.first() {
+                            self.open_file_smart(temp_path);
+                        }
+                    }
+                    ArchiveTempIntent::Copy => {
+                        if !temp_paths.is_empty() {
+                            self.self_clipboard_write = true;
+                            if let Err(msg) = write_clipboard_files(self.hwnd, &temp_paths, false) {
+                                self.self_clipboard_write = false;
+                                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                                    title: "Clipboard".to_string(),
+                                    msg,
+                                });
+                            } else {
+                                self.cut_paths.clear();
+                                self.status_banner_notice = Some(format!(
+                                    "Copied {} item(s) from archive.",
+                                    temp_paths.len()
+                                ));
+                                self.refresh_chrome_only();
+                            }
+                        }
+                    }
+                    ArchiveTempIntent::QuickLook => {
+                        if let Some(temp_path) = temp_paths.into_iter().next() {
+                            if let Some(ref ql) = self.quicklook {
+                                ql.show_item(&temp_path, false, "Open");
+                            } else {
+                                self.deferred_ui = Some(DeferredUiAction::OpenQuickLook {
+                                    target: temp_path,
+                                    is_dir: false,
+                                    label: "Open",
+                                });
+                            }
+                        }
+                    }
+                },
                 Err(ArchiveError::PasswordRequired) => {
                     self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
                         archive,
-                        inner_path,
+                        inner_paths,
+                        intent,
                         wrong_prev: false,
                     });
                 }
@@ -2689,14 +2730,20 @@ impl WindowInner {
                         .remove(&archive.to_string_lossy().to_lowercase());
                     self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
                         archive,
-                        inner_path,
+                        inner_paths,
+                        intent,
                         wrong_prev: true,
                     });
                 }
                 Err(ArchiveError::Cancelled) => {}
                 Err(ArchiveError::Other(msg)) => {
+                    let title = match intent {
+                        ArchiveTempIntent::Open => "Open Archive Item",
+                        ArchiveTempIntent::Copy => "Copy from archive",
+                        ArchiveTempIntent::QuickLook => "Quick Look",
+                    };
                     self.deferred_ui = Some(DeferredUiAction::MessageError {
-                        title: "Open Archive Item".to_string(),
+                        title: title.to_string(),
                         msg,
                     });
                 }
@@ -5250,8 +5297,13 @@ impl WindowInner {
                         let key = archive.to_string_lossy().to_lowercase();
                         let password = self.archive_passwords.get(&key).cloned();
                         self.status_banner_notice = Some("Opening archive item…".to_string());
-                        self.jobs
-                            .spawn_extract_archive_temp(tab_id, archive, inner, password);
+                        self.jobs.spawn_extract_archive_temp(
+                            tab_id,
+                            archive,
+                            vec![inner],
+                            password,
+                            ArchiveTempIntent::Open,
+                        );
                         self.pending_sync.repaint_main = true;
                     }
                 } else if let Some((is_dir, target)) = self.focused_row_target() {
@@ -7081,55 +7133,19 @@ impl WindowInner {
             let archive_clone = archive.clone();
             let key = archive_clone.to_string_lossy().to_lowercase();
             let password = self.archive_passwords.get(&key).cloned();
-            let mut extracted = Vec::new();
-            for rel in &inner_items {
-                match crate::fs::archive::extract_archive_entry_to_temp_with_password(
-                    &archive_clone,
-                    rel,
-                    password.as_deref(),
-                ) {
-                    Ok(p) => extracted.push(p),
-                    Err(ArchiveError::PasswordRequired) => {
-                        self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
-                            archive: archive_clone,
-                            inner_path: rel.clone(),
-                            wrong_prev: false,
-                        });
-                        return;
-                    }
-                    Err(ArchiveError::WrongPassword) => {
-                        self.archive_passwords.remove(&key);
-                        self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
-                            archive: archive_clone,
-                            inner_path: rel.clone(),
-                            wrong_prev: true,
-                        });
-                        return;
-                    }
-                    Err(e) => {
-                        self.deferred_ui = Some(DeferredUiAction::MessageError {
-                            title: "Copy from archive".to_string(),
-                            msg: e.to_string(),
-                        });
-                        return;
-                    }
-                }
-            }
-            if !extracted.is_empty() {
-                self.self_clipboard_write = true;
-                if let Err(msg) = write_clipboard_files(self.hwnd, &extracted, false) {
-                    self.self_clipboard_write = false;
-                    self.deferred_ui = Some(DeferredUiAction::MessageError {
-                        title: "Clipboard".to_string(),
-                        msg,
-                    });
-                } else {
-                    self.cut_paths.clear();
-                    self.status_banner_notice =
-                        Some(format!("Copied {} item(s) from archive.", extracted.len()));
-                    self.refresh_chrome_only();
-                }
-            }
+            let tab_id = self.active_tab().tab_id;
+            self.status_banner_notice = Some(format!(
+                "Copying {} item(s) from archive…",
+                inner_items.len()
+            ));
+            self.jobs.spawn_extract_archive_temp(
+                tab_id,
+                archive_clone,
+                inner_items,
+                password,
+                ArchiveTempIntent::Copy,
+            );
+            self.pending_sync.repaint_main = true;
             return;
         }
         let Some(cap) = capture_selection(self.active_tab()) else {
@@ -8112,32 +8128,30 @@ impl WindowInner {
         ) {
             return;
         }
-        let (target, is_dir, label) =
-            if let Some((is_dir, archive, inner)) = self.focused_archive_entry() {
-                if is_dir {
-                    return;
-                }
-                let pw = self
-                    .archive_passwords
-                    .get(&archive.to_string_lossy().to_lowercase())
-                    .map(|s| s.as_str());
-                match extract_archive_entry_to_temp_with_password(&archive, &inner, pw) {
-                    Ok(temp_path) => (temp_path, false, "Open"),
-                    Err(msg) => {
-                        self.deferred_ui = Some(DeferredUiAction::MessageError {
-                            title: "Quick Look".to_string(),
-                            msg: msg.to_string(),
-                        });
-                        return;
-                    }
-                }
-            } else {
-                let Some((is_dir, target)) = self.focused_row_target() else {
-                    return;
-                };
-                let label = self.quicklook_open_label(&target, is_dir);
-                (target, is_dir, label)
-            };
+        if let Some((is_dir, archive, inner)) = self.focused_archive_entry() {
+            if is_dir {
+                return;
+            }
+            let pw = self
+                .archive_passwords
+                .get(&archive.to_string_lossy().to_lowercase())
+                .cloned();
+            let tab_id = self.active_tab().tab_id;
+            self.status_banner_notice = Some("Preparing Quick Look preview…".to_string());
+            self.jobs.spawn_extract_archive_temp(
+                tab_id,
+                archive,
+                vec![inner],
+                pw,
+                ArchiveTempIntent::QuickLook,
+            );
+            self.pending_sync.repaint_main = true;
+            return;
+        }
+        let Some((is_dir, target)) = self.focused_row_target() else {
+            return;
+        };
+        let label = self.quicklook_open_label(&target, is_dir);
         self.deferred_ui = Some(DeferredUiAction::OpenQuickLook {
             target,
             is_dir,
@@ -8156,30 +8170,29 @@ impl WindowInner {
             self.close_quicklook();
             return;
         }
-        let (target, is_dir, label) =
-            if let Some((is_dir, archive, inner)) = self.focused_archive_entry() {
-                if is_dir {
-                    self.close_quicklook();
-                    return;
-                }
-                let pw = self
-                    .archive_passwords
-                    .get(&archive.to_string_lossy().to_lowercase())
-                    .map(|s| s.as_str());
-                match extract_archive_entry_to_temp_with_password(&archive, &inner, pw) {
-                    Ok(temp_path) => (temp_path, false, "Open"),
-                    Err(_) => {
-                        self.close_quicklook();
-                        return;
-                    }
-                }
-            } else {
-                let Some((is_dir, target)) = self.focused_row_target() else {
-                    return;
-                };
-                let label = self.quicklook_open_label(&target, is_dir);
-                (target, is_dir, label)
-            };
+        if let Some((is_dir, archive, inner)) = self.focused_archive_entry() {
+            if is_dir {
+                self.close_quicklook();
+                return;
+            }
+            let pw = self
+                .archive_passwords
+                .get(&archive.to_string_lossy().to_lowercase())
+                .cloned();
+            let tab_id = self.active_tab().tab_id;
+            self.jobs.spawn_extract_archive_temp(
+                tab_id,
+                archive,
+                vec![inner],
+                pw,
+                ArchiveTempIntent::QuickLook,
+            );
+            return;
+        }
+        let Some((is_dir, target)) = self.focused_row_target() else {
+            return;
+        };
+        let label = self.quicklook_open_label(&target, is_dir);
         if let Some(ref ql) = self.quicklook {
             ql.show_item(&target, is_dir, label);
         }
@@ -13638,7 +13651,8 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             }
             DeferredUiAction::ArchivePasswordPrompt {
                 archive,
-                inner_path,
+                inner_paths,
+                intent,
                 wrong_prev,
             } => {
                 let _guard = ModalPromptGuard::enter(state);
@@ -13662,8 +13676,9 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     inner.jobs.spawn_extract_archive_temp(
                         tab_id,
                         archive,
-                        inner_path,
+                        inner_paths,
                         Some(password),
+                        intent,
                     );
                 }
             }
