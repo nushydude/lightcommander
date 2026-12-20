@@ -250,12 +250,20 @@ fn is_ascii_digit_u16(c: u16) -> bool {
     c >= b'0' as u16 && c <= b'9' as u16
 }
 
+#[inline]
+fn is_ascii_alnum_u16(c: u16) -> bool {
+    (c >= b'0' as u16 && c <= b'9' as u16)
+        || (c >= b'A' as u16 && c <= b'Z' as u16)
+        || (c >= b'a' as u16 && c <= b'z' as u16)
+}
+
 /// Zero-allocation natural sort on UTF-16 code units:
-/// - Fast zero-alloc ASCII path (`file2` < `file10`, case-insensitive)
-/// - Windows `StrCmpLogicalW` fallback for non-ASCII strings so accented letters (`é`, `ä`, `ñ`)
-///   sort naturally alongside their base letters like Windows Explorer.
+/// - Fast zero-alloc ASCII path when both strings are pure ASCII alphanumerics (`0-9`, `A-Z`, `a-z`),
+///   which is strictly order-isomorphic to Windows `StrCmpLogicalW`.
+/// - Zero-alloc stack-buffered `StrCmpLogicalW` for strings containing punctuation or non-ASCII
+///   code units so the comparator is strictly transitive across all mixed folders.
 pub fn natural_cmp_u16(a: &[u16], b: &[u16]) -> Ordering {
-    if !a.iter().all(|&c| c < 128) || !b.iter().all(|&c| c < 128) {
+    if !a.iter().all(|&c| is_ascii_alnum_u16(c)) || !b.iter().all(|&c| is_ascii_alnum_u16(c)) {
         return str_cmp_logical_u16(a, b);
     }
 
@@ -299,7 +307,7 @@ pub fn natural_cmp_u16(a: &[u16], b: &[u16]) -> Ordering {
                     return da.cmp(&db);
                 }
             }
-            // Equal numeric magnitude: more leading zeros sorts later (consistent with StrCmpLogicalW)
+            // Equal numeric magnitude: more leading zeros sorts earlier (consistent with StrCmpLogicalW: "01" < "1")
             if zeros_a != zeros_b {
                 return zeros_b.cmp(&zeros_a);
             }
@@ -629,5 +637,36 @@ mod tests {
             order_names(SortColumn::Extension, SortDirection::Ascending),
             vec!["gamma.doc", "beta.rs", "alpha.txt"]
         );
+    }
+
+    #[test]
+    fn natural_cmp_u16_is_strictly_transitive_across_ascii_punctuation_and_unicode() {
+        let samples: Vec<Vec<u16>> = [
+            "0", "01", "1", "2", "10", "_", "-", ".", "~", "{", "a", "A", "file2", "file10", "z",
+            "é", "Ä",
+        ]
+        .iter()
+        .map(|s| s.encode_utf16().collect())
+        .collect();
+
+        for (i, a) in samples.iter().enumerate() {
+            assert_eq!(natural_cmp_u16(a, a), Ordering::Equal);
+            for (j, b) in samples.iter().enumerate() {
+                let ab = natural_cmp_u16(a, b);
+                let ba = natural_cmp_u16(b, a);
+                assert_eq!(ab, ba.reverse(), "antisymmetry failed for ({i}, {j})");
+                for (k, c) in samples.iter().enumerate() {
+                    let bc = natural_cmp_u16(b, c);
+                    let ac = natural_cmp_u16(a, c);
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(
+                            ac,
+                            Ordering::Less,
+                            "transitivity failed for ({i}, {j}, {k})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

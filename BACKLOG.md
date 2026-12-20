@@ -43,7 +43,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 |---|---|---|---|---|---|---|---|
 | BL-040 | P1 | bug | fs | M | open | Fix pending_icon_keys eviction deadlock, HICON leaks, per-tab LatestSlot drops, and watcher WAIT_FAILED spin |  |
 | BL-041 | P1 | bug | ui | S | open | Fix TreeView delete_children_of metadata leak, clipboard HGLOBAL leaks, shell context menu PIDL alignment, and update URL traversal |  |
-| BL-045 | P1 | bug | model | S | open | Fix natural_cmp_u16 transitivity, GetMessageW loop, clamp_rect_to_monitor panic, CLI args, and WidePath/RecycleBin bugs |  |
 | BL-042 | P2 | perf | shell | M | open | Eliminate InFlightOpsSnapshot O(N*M) UI freeze, fix active/pending race, cache DnD same_volume, and fix O(N^2) transfer/recycle loops |  |
 | BL-043 | P2 | perf | ui | M | open | Optimize ListView Select All, F2 inline rename allocations, and RefCell-safe ListView sync |  |
 | BL-044 | P2 | perf | fs | M | open | Bound recursive search/folder-size memory with DFS, cap thumbnail pixel dimensions, and optimize Everything and archive clipboard extraction |  |
@@ -55,6 +54,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-045 | P1 | bug | model | S | done | Fix natural_cmp_u16 transitivity, GetMessageW loop, clamp_rect_to_monitor panic, CLI args, and WidePath/RecycleBin bugs | 2026-12-20: Fixed natural_cmp_u16 transitivity across ASCII punctuation/Unicode, GetMessageW error loop (.0 > 0), non-UTF-8 args_os(), clamp_rect_to_monitor small work area panic, WidePath <128 guard before u8 cast, and Recycle Bin entry_parent_dir. |
 | BL-039 | P1 | bug | fs | S | done | Block NTFS junctions in archive compression and harden TAR/PAX parser and ZIP64 | 2026-12-20: Converted collect_compress_entries to iterative DFS skipping NTFS reparse points/junctions, enabled ZIP64 large_file for >=4 GiB entries, and hardened TAR/PAX parsing (bounds/UTF-8 boundary checks, PAX size= support, checked padding arithmetic). |
 | BL-038 | P1 | bug | shell | S | done | Truncate staged copy to actual written bytes and tighten copy/delete symlink TOCTOU guards | 2026-12-20: Truncated pre-allocated staging files to cur_written when source shrinks during copy, opened source with FILE_FLAG_OPEN_REPARSE_POINT, re-verified directory attributes before recursive delete/recycle-empty descent, and recovered from poisoned TransferControl mutexes. |
 | BL-011 | P3 | feature | ui | M | done | Explore a searchable command and shortcut reference | 2026-12-20: Added searchable in-memory Command & Shortcut Reference (Ctrl+Shift+P, F1, More -> Commands & shortcuts) reusing PickerDialogMode::CommandPalette to surface Quick Look, filters, selection, navigation, view, and file commands with live CommandEligibility and shortcuts. |

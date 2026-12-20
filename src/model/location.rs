@@ -121,6 +121,7 @@ impl WidePath {
 
     pub fn is_drive_root(&self) -> bool {
         self.0.len() == 3
+            && self.0[0] < 128
             && (self.0[0] as u8).is_ascii_alphabetic()
             && self.0[1] == b':' as u16
             && self.0[2] == b'\\' as u16
@@ -874,7 +875,7 @@ fn normalize_separators_and_trailing(mut v: Vec<u16>) -> Vec<u16> {
         }
     }
     // Uppercase ASCII drive letter
-    if v.len() >= 2 && v[1] == b':' as u16 {
+    if v.len() >= 2 && v[0] < 128 && v[1] == b':' as u16 {
         let b = v[0] as u8;
         if b.is_ascii_lowercase() {
             v[0] = b.to_ascii_uppercase() as u16;

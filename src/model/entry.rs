@@ -396,6 +396,12 @@ impl DirSnapshot {
     }
 
     pub fn entry_parent_dir(&self, idx: usize) -> WidePath {
+        if let Some(ref meta) = self.recycle_meta
+            && let Some(m) = meta.get(idx)
+            && !m.original_dir.as_slice().is_empty()
+        {
+            return m.original_dir.clone();
+        }
         let rel = self.entry_rel_dir(idx);
         if rel.is_empty() {
             self.parent.as_ref().clone()
