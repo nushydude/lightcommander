@@ -52,13 +52,13 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 | BL-012 | P3 | feature | ui | M | open | Explore bounded session history for recent operation results | src/ui/window.rs 7154–7238. Reopen outcomes and reveal successful targets after queued batches. Keep paths in memory only and cap retained detail. |
 | BL-013 | P3 | ux | ui | S | open | Check keyboard and screen-reader access to custom controls | src/ui/chrome.rs and src/ui/this_pc_view.rs. Inspect names, roles, selected state and actions on tabs, breadcrumbs and drive tiles at narrow widths and high DPI. |
 | BL-014 | P3 | perf | fs | S | open | Measure peak memory before archive listing limits apply | src/fs/archive.rs 370–491 and src/jobs/mod.rs 2197. Profile wide synthetic archives before deciding whether to stream or cap intermediate collections. |
-| BL-015 | P3 | cleanup | docs | S | open | Align thumbnail documentation with current cache behavior | README.md, ARCHITECTURE.md and src/fs/thumbs.rs 28–31, 349–380. Document actual slot limits and shell thumbnail use. |
 | BL-025 | P3 | bug | quicklook | S | open | Distinguish preview bitmap zoom from original image size | src/ui/quicklook.rs build_quicklook_payload and zoom_actual_size. Z advertises 1:1 even for a 1400 by 900 bounded decode or 512 px shell thumbnail. Show when zoom refers to reduced preview pixels and retain original dimensions where known. Test a 6000 by 4000 JPEG, a small PNG and a shell fallback without raising decode limits. |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-015 | P3 | cleanup | docs | S | done | Align thumbnail documentation with current cache behavior | 2026-12-20: Updated README.md and ARCHITECTURE.md to match src/fs/thumbs.rs (128 px edge, 256 slot cap, 32 MiB WIC raster limit, and IShellItemImageFactory shell thumbnails up to 4 GiB with cache-only for cloud/offline). |
 | BL-008 | P2 | ux | ui | M | done | Keep the active tab visible when the strip overflows | 2026-12-20: Included inter-tab gaps in ChromeLayout tab width math and shifted the visible tab window to keep the active tab visible on overflow; added 540px/1080px 96 DPI tests. |
 | BL-022 | P2 | bug | quicklook | M | done | Preserve significant whitespace and mixed content in XML previews | 2026-12-20: Preserved inline mixed content, xml:space=preserve whitespace, and inline CDATA in XML previews while keeping block indentation for element-only XML. |
 | BL-021 | P2 | bug | quicklook | M | done | Keep HTML table cells, numbered lists and image descriptions readable | 2026-12-20: Added visible cell separators and header bolding for HTML tables, ordered/nested list numbering for ol/ul/li, and [Image: alt] descriptions for img elements. |
