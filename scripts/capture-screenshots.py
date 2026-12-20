@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
 from ctypes import wintypes
 from pathlib import Path
 
@@ -17,7 +19,6 @@ from PIL import Image
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXE_PATH = REPO_ROOT / "target" / "release" / "lightcommander.exe"
 OUT_DIR = REPO_ROOT / "docs" / "screenshots"
-WORKSPACE_DIR = Path(r"C:\Users\Public\Documents\Workspace")
 
 WM_CLOSE = 0x0010
 PW_RENDERFULLCONTENT = 0x00000002
@@ -59,21 +60,20 @@ except Exception:
     pass
 
 
-def populate_showcase_workspace() -> None:
-    if WORKSPACE_DIR.exists():
-        shutil.rmtree(WORKSPACE_DIR, ignore_errors=True)
+def populate_showcase_workspace(workspace_dir: Path) -> None:
+    workspace_dir.mkdir(parents=False, exist_ok=False)
     for sub in ("assets", "docs", "releases", "scripts", "src"):
-        (WORKSPACE_DIR / sub).mkdir(parents=True, exist_ok=True)
+        (workspace_dir / sub).mkdir(parents=True, exist_ok=True)
 
-    (WORKSPACE_DIR / "docs" / "architecture.md").write_text(
+    (workspace_dir / "docs" / "architecture.md").write_text(
         "# Architecture\n\nNative Win32 virtualized browser design.\n",
         encoding="utf-8",
     )
-    (WORKSPACE_DIR / "docs" / "shortcuts.md").write_text(
+    (workspace_dir / "docs" / "shortcuts.md").write_text(
         "# Shortcuts\n\nCtrl+T, Ctrl+W, Ctrl+L, F2, Delete.\n",
         encoding="utf-8",
     )
-    (WORKSPACE_DIR / "src" / "main.rs").write_text(
+    (workspace_dir / "src" / "main.rs").write_text(
         "fn main() {\n    println!(\"LightCommander\");\n}\n",
         encoding="utf-8",
     )
@@ -93,23 +93,23 @@ def populate_showcase_workspace() -> None:
         "benchmark.csv": "folder,entries,first_paint_ms\nworkspace,10000,14.2\n",
     }
     for name, body in sample_files.items():
-        (WORKSPACE_DIR / name).write_text(body, encoding="utf-8")
+        (workspace_dir / name).write_text(body, encoding="utf-8")
 
     ico_path = REPO_ROOT / "resources" / "lightcommander.ico"
-    png_path = WORKSPACE_DIR / "app-icon.png"
+    png_path = workspace_dir / "app-icon.png"
     with Image.open(ico_path) as ico:
         ico.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS).save(png_path)
 
 
-def write_showcase_settings(settings_path: Path) -> None:
+def write_showcase_settings(settings_path: Path, workspace_dir: Path) -> None:
     payload = {
         "version": 1,
         "pins": [
-            {"label": "Workspace", "path": str(WORKSPACE_DIR)},
-            {"label": "src", "path": str(WORKSPACE_DIR / "src")},
-            {"label": "docs", "path": str(WORKSPACE_DIR / "docs")},
-            {"label": "assets", "path": str(WORKSPACE_DIR / "assets")},
-            {"label": "releases", "path": str(WORKSPACE_DIR / "releases")},
+            {"label": "Workspace", "path": str(workspace_dir)},
+            {"label": "src", "path": str(workspace_dir / "src")},
+            {"label": "docs", "path": str(workspace_dir / "docs")},
+            {"label": "assets", "path": str(workspace_dir / "assets")},
+            {"label": "releases", "path": str(workspace_dir / "releases")},
         ],
         "pins_seeded": True,
         "nav_pane_visible": True,
@@ -118,6 +118,23 @@ def write_showcase_settings(settings_path: Path) -> None:
         "show_hidden": False,
     }
     settings_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+@contextlib.contextmanager
+def showcase_session(base_dir: Path | None = None) -> Iterator[tuple[Path, Path]]:
+    """Create a unique private temporary workspace and clean up only owned fixtures."""
+    root_kwargs: dict[str, str] = {"prefix": "lc_shots_"}
+    if base_dir is not None:
+        root_kwargs["dir"] = str(base_dir)
+    tmp_dir = Path(tempfile.mkdtemp(**root_kwargs))
+    workspace_dir = tmp_dir / "Workspace"
+    settings_path = tmp_dir / "settings.json"
+    try:
+        populate_showcase_workspace(workspace_dir)
+        write_showcase_settings(settings_path, workspace_dir)
+        yield workspace_dir, settings_path
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def find_main_hwnd_for_pid(pid: int, timeout_s: float = 10.0) -> int:
@@ -209,7 +226,14 @@ def capture_window(hwnd: int, out_path: Path) -> None:
     img.save(out_path, format="PNG", optimize=True)
 
 
-def run_shot(theme: str, select_name: str, extra_tab: str, out_name: str, settings_path: Path) -> None:
+def run_shot(
+    theme: str,
+    select_name: str,
+    extra_tab: str,
+    out_name: str,
+    settings_path: Path,
+    workspace_dir: Path,
+) -> None:
     args = [
         str(EXE_PATH),
         "--test-theme",
@@ -219,9 +243,9 @@ def run_shot(theme: str, select_name: str, extra_tab: str, out_name: str, settin
         "--test-settings",
         str(settings_path),
         "--select",
-        str(WORKSPACE_DIR / select_name),
+        str(workspace_dir / select_name),
         "--bench-action",
-        f"newtab:{WORKSPACE_DIR / extra_tab}",
+        f"newtab:{workspace_dir / extra_tab}",
         "--bench-action",
         "switchtab:0",
     ]
@@ -245,17 +269,10 @@ def main() -> None:
     if not EXE_PATH.exists():
         raise FileNotFoundError(f"Release binary not found: {EXE_PATH}")
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="lc_shots_"))
-    try:
-        populate_showcase_workspace()
-        settings_path = tmp_dir / "settings.json"
-        write_showcase_settings(settings_path)
-        run_shot("light", "README.md", "docs", "light-mode.png", settings_path)
-        run_shot("dark", "Cargo.toml", "src", "dark-mode.png", settings_path)
+    with showcase_session() as (workspace_dir, settings_path):
+        run_shot("light", "README.md", "docs", "light-mode.png", settings_path, workspace_dir)
+        run_shot("dark", "Cargo.toml", "src", "dark-mode.png", settings_path, workspace_dir)
         print("Captured light-mode.png and dark-mode.png")
-    finally:
-        shutil.rmtree(WORKSPACE_DIR, ignore_errors=True)
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
