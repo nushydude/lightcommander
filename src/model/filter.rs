@@ -319,6 +319,14 @@ impl CompiledQuery {
     }
 
     #[inline]
+    pub fn matcher_cost_multiplier(&self) -> usize {
+        match &self.matcher {
+            QueryMatcher::MultiMask(parts) => parts.len().max(1),
+            _ => 1,
+        }
+    }
+
+    #[inline]
     pub fn raw_pattern(&self) -> &str {
         &self.raw
     }
@@ -534,17 +542,18 @@ pub fn should_filter_cached_inline(
     if query.is_empty() {
         return true;
     }
+    let effective_entries = entry_count.saturating_mul(query.matcher_cost_multiplier());
     match query.mode() {
         SearchMatchMode::Regex => {
-            entry_count <= INLINE_FILTER_REGEX_MAX_ENTRIES
+            effective_entries <= INLINE_FILTER_REGEX_MAX_ENTRIES
                 && selected_count <= INLINE_FILTER_REGEX_MAX_SELECTED
         }
         SearchMatchMode::Wildcard => {
-            entry_count <= INLINE_FILTER_WILDCARD_MAX_ENTRIES
+            effective_entries <= INLINE_FILTER_WILDCARD_MAX_ENTRIES
                 && selected_count <= INLINE_FILTER_MAX_SELECTED
         }
         SearchMatchMode::Literal => {
-            entry_count <= INLINE_FILTER_LITERAL_MAX_ENTRIES
+            effective_entries <= INLINE_FILTER_LITERAL_MAX_ENTRIES
                 && selected_count <= INLINE_FILTER_MAX_SELECTED
         }
     }

@@ -161,7 +161,7 @@ impl CommandEligibility {
             has_focus,
             has_valid_list_context,
         ) = if let Some(ref c) = tab.committed {
-            let is_fs = matches!(c.location, Location::FsPath(_));
+            let is_fs = matches!(&c.location, Location::FsPath(p) if !p.is_unc_server_root());
             let is_this_pc = matches!(c.location, Location::ThisPc);
             let is_rb = matches!(c.location, Location::RecycleBin);
             let is_arc = matches!(c.location, Location::Archive { .. });

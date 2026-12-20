@@ -495,7 +495,7 @@ pub fn build_command_reference(
             category: "File",
             shortcut: "Ctrl+M",
             keywords: "multi rename bulk pattern regex counter",
-            enabled: elig.can_copy,
+            enabled: elig.can_cut,
         },
         CommandReferenceEntry {
             command: Command::MoveSelectedTo,

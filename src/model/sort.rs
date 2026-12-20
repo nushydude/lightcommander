@@ -74,9 +74,198 @@ pub fn sort_indices_with_context(
     spec: SortSpec,
     ctx: SortContext<'_>,
 ) {
+    // Precompute O(unique_ext) dense type ranks once so SortColumn::Type avoids O(N log N)
+    // String/Vec<u16> allocations per comparison.
+    let precomputed_type_ranks: Option<Vec<u32>> = if spec.column == SortColumn::Type
+        && indices.len() >= 16
+        && let Some(map) = ctx.type_names
+    {
+        let mut unique_exts: HashMap<&[u16], usize> = HashMap::new();
+        let mut ext_labels: Vec<(Vec<u16>, &[u16])> = Vec::new();
+        let mut entry_ext_id: Vec<u32> = vec![0; snap.entries.len()];
+        for &raw_idx in indices.iter() {
+            let idx = raw_idx as usize;
+            if snap.entries[idx].is_dir() {
+                continue;
+            }
+            let ext = snap.ext_slice(idx);
+            let id = *unique_exts.entry(ext).or_insert_with(|| {
+                let id = ext_labels.len();
+                let label_u16: Vec<u16> = resolve_type_label(ext, map).encode_utf16().collect();
+                ext_labels.push((label_u16, ext));
+                id
+            });
+            entry_ext_id[idx] = id as u32;
+        }
+        let mut order: Vec<usize> = (0..ext_labels.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let (ref la, ea) = ext_labels[a];
+            let (ref lb, eb) = ext_labels[b];
+            let ord = natural_cmp_u16(la, lb);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            if ea.is_empty() && !eb.is_empty() {
+                Ordering::Less
+            } else if !ea.is_empty() && eb.is_empty() {
+                Ordering::Greater
+            } else {
+                natural_cmp_u16(ea, eb)
+            }
+        });
+        let mut rank_of_ext = vec![0u32; ext_labels.len()];
+        for (rank, &ext_id) in order.iter().enumerate() {
+            rank_of_ext[ext_id] = rank as u32;
+        }
+        let mut entry_ranks = vec![0u32; snap.entries.len()];
+        for &raw_idx in indices.iter() {
+            let idx = raw_idx as usize;
+            if !snap.entries[idx].is_dir() {
+                entry_ranks[idx] = rank_of_ext[entry_ext_id[idx] as usize];
+            }
+        }
+        Some(entry_ranks)
+    } else {
+        None
+    };
+
+    // Precompute folder sizes once in O(N) when sorting recursive snapshots by Size.
+    let precomputed_folder_sizes: Option<Vec<Option<u64>>> = if spec.column == SortColumn::Size
+        && (snap.rel_dirs.is_some() || snap.recycle_meta.is_some())
+        && let Some(sizes) = ctx.folder_sizes
+    {
+        let mut table = vec![None; snap.entries.len()];
+        for &raw_idx in indices.iter() {
+            let idx = raw_idx as usize;
+            if snap.entries[idx].is_dir() {
+                table[idx] = sizes.get(&snap.entry_key(idx)).copied();
+            }
+        }
+        Some(table)
+    } else {
+        None
+    };
+
     indices.sort_unstable_by(|&ia, &ib| {
-        compare_entries_with_context(snap, ia as usize, ib as usize, spec, ctx)
+        let a_idx = ia as usize;
+        let b_idx = ib as usize;
+        if let Some(ref ranks) = precomputed_type_ranks {
+            return compare_entries_with_type_ranks(snap, a_idx, b_idx, spec, ranks);
+        }
+        if let Some(ref ftable) = precomputed_folder_sizes {
+            return compare_entries_with_folder_sizes(snap, a_idx, b_idx, spec, ftable);
+        }
+        compare_entries_with_context(snap, a_idx, b_idx, spec, ctx)
     });
+}
+
+fn finish_directed_compare(
+    snap: &DirSnapshot,
+    a_idx: usize,
+    b_idx: usize,
+    spec: SortSpec,
+    primary: Ordering,
+) -> Ordering {
+    let directed = match spec.direction {
+        SortDirection::Ascending => primary,
+        SortDirection::Descending => primary.reverse(),
+    };
+    if directed != Ordering::Equal {
+        return directed;
+    }
+    let name_a = snap.name_slice(a_idx);
+    let name_b = snap.name_slice(b_idx);
+    if spec.column != SortColumn::Name {
+        let name_ord = natural_cmp_u16(name_a, name_b);
+        if name_ord != Ordering::Equal {
+            return name_ord;
+        }
+    }
+    name_a.cmp(name_b)
+}
+
+fn compare_entries_with_type_ranks(
+    snap: &DirSnapshot,
+    a_idx: usize,
+    b_idx: usize,
+    spec: SortSpec,
+    ranks: &[u32],
+) -> Ordering {
+    let a = &snap.entries[a_idx];
+    let b = &snap.entries[b_idx];
+    match (a.is_dir(), b.is_dir()) {
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        _ => {}
+    }
+    let primary = if a.is_dir() && b.is_dir() {
+        Ordering::Equal
+    } else {
+        ranks[a_idx].cmp(&ranks[b_idx])
+    };
+    finish_directed_compare(snap, a_idx, b_idx, spec, primary)
+}
+
+fn compare_entries_with_folder_sizes(
+    snap: &DirSnapshot,
+    a_idx: usize,
+    b_idx: usize,
+    spec: SortSpec,
+    ftable: &[Option<u64>],
+) -> Ordering {
+    let a = &snap.entries[a_idx];
+    let b = &snap.entries[b_idx];
+    match (a.is_dir(), b.is_dir()) {
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        _ => {}
+    }
+    let primary = if a.is_dir() && b.is_dir() {
+        match (ftable[a_idx], ftable[b_idx]) {
+            (Some(va), Some(vb)) => va.cmp(&vb),
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    } else {
+        a.size.cmp(&b.size)
+    };
+    finish_directed_compare(snap, a_idx, b_idx, spec, primary)
+}
+
+#[inline]
+fn format_file_attributes_stack(attrs: u32) -> ([u8; 8], usize) {
+    let mut buf = [0u8; 8];
+    let mut n = 0usize;
+    if (attrs & 0x0001) != 0 {
+        buf[n] = b'R';
+        n += 1;
+    }
+    if (attrs & 0x0002) != 0 {
+        buf[n] = b'H';
+        n += 1;
+    }
+    if (attrs & 0x0004) != 0 {
+        buf[n] = b'S';
+        n += 1;
+    }
+    if (attrs & 0x0020) != 0 {
+        buf[n] = b'A';
+        n += 1;
+    }
+    if (attrs & 0x0800) != 0 {
+        buf[n] = b'C';
+        n += 1;
+    }
+    if (attrs & 0x4000) != 0 {
+        buf[n] = b'E';
+        n += 1;
+    }
+    if (attrs & 0x1000) != 0 {
+        buf[n] = b'O';
+        n += 1;
+    }
+    (buf, n)
 }
 
 #[allow(dead_code)]
@@ -115,8 +304,16 @@ pub fn compare_entries_with_context(
         SortColumn::Size => {
             if a.is_dir() && b.is_dir() {
                 if let Some(sizes) = ctx.folder_sizes {
-                    let sa = sizes.get(&snap.entry_key(a_idx)).copied();
-                    let sb = sizes.get(&snap.entry_key(b_idx)).copied();
+                    let sa = if snap.rel_dirs.is_none() && snap.recycle_meta.is_none() {
+                        sizes.get(snap.name_slice(a_idx)).copied()
+                    } else {
+                        sizes.get(&snap.entry_key(a_idx)).copied()
+                    };
+                    let sb = if snap.rel_dirs.is_none() && snap.recycle_meta.is_none() {
+                        sizes.get(snap.name_slice(b_idx)).copied()
+                    } else {
+                        sizes.get(&snap.entry_key(b_idx)).copied()
+                    };
                     match (sa, sb) {
                         (Some(va), Some(vb)) => va.cmp(&vb),
                         (Some(_), None) => return Ordering::Less, // computed sizes before uncomputed
@@ -159,9 +356,9 @@ pub fn compare_entries_with_context(
             }
         }
         SortColumn::Attributes => {
-            let attr_a = crate::shell::columns::format_file_attributes(a.attrs);
-            let attr_b = crate::shell::columns::format_file_attributes(b.attrs);
-            attr_a.cmp(&attr_b)
+            let (ba, la) = format_file_attributes_stack(a.attrs);
+            let (bb, lb) = format_file_attributes_stack(b.attrs);
+            ba[..la].cmp(&bb[..lb])
         }
         SortColumn::Extension => {
             if a.is_dir() && b.is_dir() {
