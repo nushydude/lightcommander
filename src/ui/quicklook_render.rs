@@ -329,15 +329,59 @@ fn render_markdown_inline(out: &mut String, mut s: &str, _base_pt: i32) {
 }
 
 fn render_json_body(out: &mut String, raw: &str) {
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-        write_json_value(out, &val, 0);
-        return;
-    }
-    // Fallback token colorizer for JSONC / truncated JSON previews.
+    let raw = raw.trim_start_matches('\u{FEFF}');
     let bytes = raw.as_bytes();
     let mut i = 0usize;
+    let mut indent = 0usize;
+
+    let skip_ws = |idx: usize| -> usize {
+        let mut j = idx;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j
+    };
+
     while i < bytes.len() {
         let ch = bytes[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // JSONC single-line comment
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            push_colored(out, CF_MUTED, &raw[start..i]);
+            if skip_ws(i) < bytes.len() {
+                out.push_str(r"\par ");
+                push_spaces(out, indent * 2);
+            }
+            continue;
+        }
+        // JSONC block comment
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < bytes.len() {
+                i + 2
+            } else {
+                bytes.len()
+            };
+            push_colored(out, CF_MUTED, &raw[start..i]);
+            let next = skip_ws(i);
+            if next < bytes.len() && !matches!(bytes[next], b',' | b'}' | b']') {
+                out.push_str(r"\par ");
+                push_spaces(out, indent * 2);
+            }
+            continue;
+        }
         if ch == b'"' {
             let start = i;
             i += 1;
@@ -352,11 +396,8 @@ fn render_json_body(out: &mut String, raw: &str) {
                 }
             }
             let slice = &raw[start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let color = if j < bytes.len() && bytes[j] == b':' {
+            let next = skip_ws(i);
+            let color = if bytes.get(next) == Some(&b':') {
                 CF_KEY
             } else {
                 CF_STRING
@@ -364,8 +405,49 @@ fn render_json_body(out: &mut String, raw: &str) {
             push_colored(out, color, slice);
             continue;
         }
+        if ch == b'{' || ch == b'[' {
+            let closing = if ch == b'{' { b'}' } else { b']' };
+            let next = skip_ws(i + 1);
+            if bytes.get(next) == Some(&closing) {
+                push_colored(out, CF_MUTED, if ch == b'{' { "{}" } else { "[]" });
+                i = next + 1;
+            } else {
+                push_colored(out, CF_MUTED, &raw[i..i + 1]);
+                indent = (indent + 1).min(24);
+                i += 1;
+                if skip_ws(i) < bytes.len() {
+                    out.push_str(r"\par ");
+                    push_spaces(out, indent * 2);
+                }
+            }
+            continue;
+        }
+        if ch == b'}' || ch == b']' {
+            indent = indent.saturating_sub(1);
+            out.push_str(r"\par ");
+            push_spaces(out, indent * 2);
+            push_colored(out, CF_MUTED, &raw[i..i + 1]);
+            i += 1;
+            continue;
+        }
+        if ch == b',' {
+            push_colored(out, CF_MUTED, ",");
+            i += 1;
+            let next = skip_ws(i);
+            if next < bytes.len() && !matches!(bytes[next], b'}' | b']') {
+                out.push_str(r"\par ");
+                push_spaces(out, indent * 2);
+            }
+            continue;
+        }
+        if ch == b':' {
+            push_colored(out, CF_MUTED, ": ");
+            i += 1;
+            continue;
+        }
         if ch == b'-' || ch.is_ascii_digit() {
             let start = i;
+            i += 1;
             while i < bytes.len()
                 && (bytes[i].is_ascii_digit()
                     || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
@@ -389,68 +471,9 @@ fn render_json_body(out: &mut String, raw: &str) {
             push_colored(out, color, word);
             continue;
         }
-        if matches!(ch, b'{' | b'}' | b'[' | b']' | b':' | b',') {
-            push_colored(out, CF_MUTED, &raw[i..i + 1]);
-            i += 1;
-            continue;
-        }
         let next = raw[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
         push_colored(out, CF_TEXT, &raw[i..i + next]);
         i += next;
-    }
-}
-
-fn write_json_value(out: &mut String, val: &serde_json::Value, indent: usize) {
-    match val {
-        serde_json::Value::Null => push_colored(out, CF_KEYWORD, "null"),
-        serde_json::Value::Bool(b) => {
-            push_colored(out, CF_KEYWORD, if *b { "true" } else { "false" })
-        }
-        serde_json::Value::Number(n) => push_colored(out, CF_NUMBER, &n.to_string()),
-        serde_json::Value::String(s) => {
-            let escaped = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
-            push_colored(out, CF_STRING, &escaped);
-        }
-        serde_json::Value::Array(arr) => {
-            if arr.is_empty() {
-                push_colored(out, CF_MUTED, "[]");
-                return;
-            }
-            push_colored(out, CF_MUTED, "[");
-            for (idx, item) in arr.iter().enumerate() {
-                out.push_str(r"\par ");
-                push_spaces(out, (indent + 1) * 2);
-                write_json_value(out, item, indent + 1);
-                if idx + 1 < arr.len() {
-                    push_colored(out, CF_MUTED, ",");
-                }
-            }
-            out.push_str(r"\par ");
-            push_spaces(out, indent * 2);
-            push_colored(out, CF_MUTED, "]");
-        }
-        serde_json::Value::Object(map) => {
-            if map.is_empty() {
-                push_colored(out, CF_MUTED, "{}");
-                return;
-            }
-            push_colored(out, CF_MUTED, "{");
-            let len = map.len();
-            for (idx, (k, v)) in map.iter().enumerate() {
-                out.push_str(r"\par ");
-                push_spaces(out, (indent + 1) * 2);
-                let key_json = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
-                push_colored(out, CF_KEY, &key_json);
-                push_colored(out, CF_MUTED, ": ");
-                write_json_value(out, v, indent + 1);
-                if idx + 1 < len {
-                    push_colored(out, CF_MUTED, ",");
-                }
-            }
-            out.push_str(r"\par ");
-            push_spaces(out, indent * 2);
-            push_colored(out, CF_MUTED, "}");
-        }
     }
 }
 
@@ -460,10 +483,24 @@ fn push_spaces(out: &mut String, count: usize) {
     }
 }
 
+fn xml_space_override(tag_inner: &str) -> Option<bool> {
+    if let Some(val) = extract_tag_attr(tag_inner, "xml:space") {
+        if val.eq_ignore_ascii_case("preserve") {
+            return Some(true);
+        }
+        if val.eq_ignore_ascii_case("default") {
+            return Some(false);
+        }
+    }
+    None
+}
+
 fn render_xml_body(out: &mut String, raw: &str) {
     let mut rest = raw.trim_start_matches('\u{FEFF}');
     let mut indent = 0usize;
     let mut first_line = true;
+    let mut preserve_stack: Vec<bool> = Vec::new();
+    let mut mixed_depth: Option<usize> = None;
 
     let emit_newline = |o: &mut String, ind: usize, first: &mut bool| {
         if !*first {
@@ -474,16 +511,27 @@ fn render_xml_body(out: &mut String, raw: &str) {
     };
 
     while !rest.is_empty() {
+        let preserve_space = preserve_stack.last().copied().unwrap_or(false);
+        let in_mixed = mixed_depth.is_some();
+
         if rest.starts_with("<!--") {
             let end = rest.find("-->").map(|i| i + 3).unwrap_or(rest.len());
-            emit_newline(out, indent, &mut first_line);
+            if !in_mixed && !preserve_space {
+                emit_newline(out, indent, &mut first_line);
+            } else {
+                first_line = false;
+            }
             push_colored(out, CF_MUTED, &rest[..end]);
             rest = &rest[end..];
             continue;
         }
         if rest.starts_with("<![CDATA[") {
             let end = rest.find("]]>").map(|i| i + 3).unwrap_or(rest.len());
-            emit_newline(out, indent, &mut first_line);
+            if !in_mixed && !preserve_space && !rest[end..].starts_with("</") {
+                emit_newline(out, indent, &mut first_line);
+            } else {
+                first_line = false;
+            }
             push_colored(out, CF_STRING, &rest[..end]);
             rest = &rest[end..];
             continue;
@@ -497,31 +545,72 @@ fn render_xml_body(out: &mut String, raw: &str) {
                 let is_self_closing = inner.ends_with('/');
                 if is_closing {
                     indent = indent.saturating_sub(1);
-                }
-                emit_newline(out, indent, &mut first_line);
-                write_colored_xml_tag(out, tag);
-                if !is_closing && !is_pi_or_decl && !is_self_closing {
-                    indent = (indent + 1).min(24);
+                    let stayed_inline = preserve_space || mixed_depth.is_some_and(|d| indent >= d);
+                    if !stayed_inline {
+                        emit_newline(out, indent, &mut first_line);
+                    } else {
+                        first_line = false;
+                    }
+                    write_colored_xml_tag(out, tag);
+                    preserve_stack.pop();
+                    if mixed_depth.is_some_and(|d| indent <= d) {
+                        mixed_depth = None;
+                    }
+                } else {
+                    if !in_mixed && !preserve_space {
+                        emit_newline(out, indent, &mut first_line);
+                    } else {
+                        first_line = false;
+                    }
+                    write_colored_xml_tag(out, tag);
+                    if !is_pi_or_decl && !is_self_closing {
+                        let next_preserve = xml_space_override(inner).unwrap_or(preserve_space);
+                        preserve_stack.push(next_preserve);
+                        indent = (indent + 1).min(24);
+                    }
                 }
                 rest = &rest[gt + 1..];
                 continue;
             }
-            let trimmed = rest.trim();
+            let trimmed = if preserve_space { rest } else { rest.trim() };
             if !trimmed.is_empty() {
-                emit_newline(out, indent, &mut first_line);
+                if !in_mixed && !preserve_space {
+                    emit_newline(out, indent, &mut first_line);
+                }
                 push_colored(out, CF_TEXT, trimmed);
             }
             break;
         }
         let next_lt = rest.find('<').unwrap_or(rest.len());
         let text = &rest[..next_lt];
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            if trimmed.len() <= 80 && !trimmed.contains('\n') && rest[next_lt..].starts_with("</") {
-                push_colored(out, CF_TEXT, trimmed);
-            } else {
-                emit_newline(out, indent, &mut first_line);
-                push_colored(out, CF_TEXT, trimmed);
+        if preserve_space {
+            if !text.is_empty() {
+                first_line = false;
+                push_colored(out, CF_TEXT, text);
+            }
+        } else {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let next_is_close = rest[next_lt..].starts_with("</");
+                let inline_candidate = in_mixed || !text.contains('\n');
+                if inline_candidate {
+                    if mixed_depth.is_none() && indent > 0 {
+                        mixed_depth = Some(indent - 1);
+                    }
+                    first_line = false;
+                    let emit = if next_is_close && !in_mixed {
+                        trimmed
+                    } else {
+                        text
+                    };
+                    push_colored(out, CF_TEXT, emit);
+                } else {
+                    emit_newline(out, indent, &mut first_line);
+                    push_colored(out, CF_TEXT, trimmed);
+                }
+            } else if in_mixed && !text.is_empty() && !text.contains('\n') {
+                // Preserve inter-element whitespace inside mixed content (e.g. `<b>a</b> <i>b</i>`).
+                push_colored(out, CF_TEXT, text);
             }
         }
         rest = &rest[next_lt..];
@@ -601,6 +690,69 @@ fn write_colored_xml_tag(out: &mut String, tag: &str) {
     }
 }
 
+fn extract_tag_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag_inner.as_bytes();
+    let mut i = 0usize;
+    // Skip tag name
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let found_name = &tag_inner[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            let slice = &tag_inner[v_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            slice
+        } else {
+            let v_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                i += 1;
+            }
+            &tag_inner[v_start..i]
+        };
+        if found_name.eq_ignore_ascii_case(attr_name) {
+            return Some(decode_html_entities(val));
+        }
+    }
+    None
+}
+
+enum HtmlListKind {
+    Unordered,
+    Ordered(usize),
+}
+
 fn render_html_body(out: &mut String, raw: &str, base_pt: i32) {
     let mut rest = raw;
     let mut skip_until: Option<&'static str> = None;
@@ -609,6 +761,8 @@ fn render_html_body(out: &mut String, raw: &str, base_pt: i32) {
     let mut code = 0u32;
     let mut last_was_space = true;
     let mut has_output = false;
+    let mut list_stack: Vec<HtmlListKind> = Vec::new();
+    let mut row_cell_count = 0usize;
 
     while !rest.is_empty() {
         if let Some(close_tag) = skip_until {
@@ -699,21 +853,89 @@ fn render_html_body(out: &mut String, raw: &str, base_pt: i32) {
                         last_was_space = true;
                         has_output = true;
                     }
-                    "p" | "div" | "section" | "article" | "tr" | "blockquote" => {
+                    "p" | "div" | "section" | "article" | "blockquote" => {
                         if has_output && (!last_was_space || closing) {
                             out.push_str(r"\par ");
                         }
                         last_was_space = true;
+                    }
+                    "tr" => {
+                        if !closing {
+                            row_cell_count = 0;
+                        }
+                        if has_output && (!last_was_space || closing) {
+                            out.push_str(r"\par ");
+                        }
+                        last_was_space = true;
+                    }
+                    "td" | "th" => {
+                        if !closing {
+                            if row_cell_count > 0 {
+                                push_colored(out, CF_MUTED, "  |  ");
+                                push_colored(out, CF_TEXT, "");
+                                has_output = true;
+                            }
+                            row_cell_count += 1;
+                            if name == "th" {
+                                bold += 1;
+                                if bold == 1 {
+                                    out.push_str(r"\b ");
+                                }
+                            }
+                            last_was_space = true;
+                        } else if name == "th" && bold > 0 {
+                            bold -= 1;
+                            if bold == 0 {
+                                out.push_str(r"\b0 ");
+                            }
+                        }
+                    }
+                    "ol" => {
+                        if !closing {
+                            list_stack.push(HtmlListKind::Ordered(0));
+                        } else {
+                            list_stack.pop();
+                        }
+                    }
+                    "ul" => {
+                        if !closing {
+                            list_stack.push(HtmlListKind::Unordered);
+                        } else {
+                            list_stack.pop();
+                        }
                     }
                     "li" => {
                         if !closing {
                             if has_output {
                                 out.push_str(r"\par ");
                             }
-                            push_colored(out, CF_KEY, "  • ");
+                            let depth = list_stack.len().max(1);
+                            let indent = "  ".repeat(depth);
+                            let marker = match list_stack.last_mut() {
+                                Some(HtmlListKind::Ordered(n)) => {
+                                    *n += 1;
+                                    format!("{indent}{n}. ")
+                                }
+                                _ => format!("{indent}• "),
+                            };
+                            push_colored(out, CF_KEY, &marker);
                             push_colored(out, CF_TEXT, "");
                             last_was_space = true;
                             has_output = true;
+                        }
+                    }
+                    "img" => {
+                        if !closing && let Some(alt) = extract_tag_attr(tag_inner, "alt") {
+                            let alt_trim = alt.trim();
+                            if !alt_trim.is_empty() {
+                                if !last_was_space && has_output {
+                                    out.push(' ');
+                                }
+                                push_colored(out, CF_MUTED, &format!("[Image: {alt_trim}]"));
+                                push_colored(out, CF_TEXT, "");
+                                last_was_space = false;
+                                has_output = true;
+                            }
                         }
                     }
                     "b" | "strong" => {
@@ -979,5 +1201,86 @@ mod tests {
         let xml_rtf = render_text_to_rtf(TextFormatKind::Xml, &xml_split, &p, 10);
         assert!(xml_rtf.contains("entry"));
         assert!(xml_rtf.ends_with('}'));
+    }
+
+    #[test]
+    fn json_preserves_member_order_duplicate_keys_numeric_literals_and_comments() {
+        let p = Palette::dark();
+        let src = r#"{
+  // keep comment
+  "z": 1.2300,
+  "a": 99999999999999999999999999999,
+  "dup": 1,
+  "dup": 2
+}"#;
+        let rtf = render_text_to_rtf(TextFormatKind::Json, src, &p, 10);
+        let z_pos = rtf.find("\"z\"").expect("z key");
+        let a_pos = rtf.find("\"a\"").expect("a key");
+        assert!(z_pos < a_pos, "member order z before a must be preserved");
+        assert!(rtf.contains("1.2300"), "trailing decimal zeros preserved");
+        assert!(
+            rtf.contains("99999999999999999999999999999"),
+            "large integer beyond u64 preserved verbatim"
+        );
+        assert_eq!(
+            rtf.matches("\"dup\"").count(),
+            2,
+            "duplicate keys preserved"
+        );
+        assert!(rtf.contains("// keep comment"), "JSONC comments preserved");
+    }
+
+    #[test]
+    fn html_renders_table_cell_separators_ordered_nested_lists_and_img_alt() {
+        let p = Palette::light();
+        let html = r#"
+            <table>
+                <tr><th>Item</th><th>Qty</th></tr>
+                <tr><td>100</td><td>200</td></tr>
+            </table>
+            <ol>
+                <li>First<ol><li>Sub A</li><li>Sub B</li></ol></li>
+                <li>Second</li>
+            </ol>
+            <img src="https://example.invalid/x.png" alt="Quarterly chart" />
+        "#;
+        let rtf = render_text_to_rtf(TextFormatKind::Html, html, &p, 10);
+        assert!(rtf.contains("100") && rtf.contains("200"));
+        assert!(
+            !rtf.contains("100200"),
+            "adjacent numeric cells must be separated"
+        );
+        assert!(rtf.contains("  |  "), "table cell separator present");
+        assert!(rtf.contains("1. "), "ordered list numbering");
+        assert!(rtf.contains("2. "), "ordered list second item");
+        assert!(
+            rtf.contains("[Image: Quarterly chart]"),
+            "img alt text rendered"
+        );
+    }
+
+    #[test]
+    fn xml_preserves_mixed_content_xml_space_preserve_and_cdata() {
+        let p = Palette::light();
+        let mixed = "<p>Hello <b>world</b>!</p>";
+        let mixed_rtf = render_text_to_rtf(TextFormatKind::Xml, mixed, &p, 10);
+        assert!(
+            mixed_rtf.contains("Hello "),
+            "space before inline tag preserved"
+        );
+        assert!(mixed_rtf.contains("world"));
+        assert!(mixed_rtf.contains('!'));
+        assert!(
+            !mixed_rtf.contains(r"\par "),
+            "inline mixed content should not insert paragraph breaks around <b>"
+        );
+
+        let preserved = "<code xml:space=\"preserve\">  keep  spaces  </code>";
+        let pres_rtf = render_text_to_rtf(TextFormatKind::Xml, preserved, &p, 10);
+        assert!(pres_rtf.contains("  keep  spaces  "));
+
+        let cdata = "<doc><![CDATA[  raw <text>  ]]></doc>";
+        let cdata_rtf = render_text_to_rtf(TextFormatKind::Xml, cdata, &p, 10);
+        assert!(cdata_rtf.contains("<![CDATA[  raw <text>  ]]>"));
     }
 }
