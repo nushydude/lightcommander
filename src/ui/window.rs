@@ -2731,9 +2731,9 @@ impl WindowInner {
             JobEvent::Read(rev) => self.handle_read_event(rev),
             JobEvent::Projection(pres) => self.handle_projection_result(pres),
             JobEvent::Search(sev) => self.handle_search_event(sev),
-            JobEvent::IconResolved(info) => {
+            JobEvent::IconResolved(mut info) => {
                 self.jobs.clear_pending_icon(&info.ext_key, info.dpi);
-                let hicon = windows::Win32::UI::WindowsAndMessaging::HICON(info.icon as *mut _);
+                let hicon = info.take_hicon();
                 let is_drive_xl = info.ext_key.starts_with("drive_xl:");
                 let is_tree_icon =
                     info.ext_key.starts_with("tree:") || info.ext_key.starts_with("tree_special:");
@@ -2742,8 +2742,12 @@ impl WindowInner {
                 } else if !is_drive_xl {
                     let _ = self.listview.register_resolved_icon(&info.ext_key, hicon);
                 }
-                self.icon_cache
-                    .insert(info.ext_key, info.dpi, info.type_name, hicon);
+                self.icon_cache.insert(
+                    std::mem::take(&mut info.ext_key),
+                    info.dpi,
+                    std::mem::take(&mut info.type_name),
+                    hicon,
+                );
                 if is_drive_xl {
                     self.sync_this_pc_view();
                 } else if !is_tree_icon {

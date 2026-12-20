@@ -72,12 +72,31 @@ pub struct ProjectionResult {
     pub stats: ProjectionStats,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct IconTypeInfo {
     pub ext_key: String,
     pub type_name: String,
-    pub icon: isize, // HICON stored as isize for Send across threads; owned by IconCache
+    pub icon: isize, // HICON stored as isize for Send across threads; owned until take_hicon()
     pub dpi: u32,
+}
+
+impl IconTypeInfo {
+    /// Transfers ownership of the `HICON` to the caller so `Drop` will not destroy it.
+    pub fn take_hicon(&mut self) -> HICON {
+        let raw = std::mem::replace(&mut self.icon, 0);
+        HICON(raw as *mut _)
+    }
+}
+
+impl Drop for IconTypeInfo {
+    fn drop(&mut self) {
+        if self.icon != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(self.icon as *mut _));
+            }
+            self.icon = 0;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,7 +176,7 @@ pub enum SearchEvent {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum JobEvent {
     Read(ReadEvent),
     Projection(ProjectionResult),
@@ -290,14 +309,23 @@ impl<T> BlockingQueue<T> {
             cap,
         }
     }
-    fn push_collapse(&self, item: T, pred: impl Fn(&T) -> bool) {
+    fn push_collapse(&self, item: T, pred: impl Fn(&T) -> bool) -> Vec<T> {
+        let mut evicted = Vec::new();
         if let Ok(mut g) = self.queue.lock() {
             g.retain(|existing| !pred(existing));
             while g.len() >= self.cap {
-                g.pop_front();
+                if let Some(old) = g.pop_front() {
+                    evicted.push(old);
+                }
             }
             g.push_back(item);
             self.cv.notify_one();
+        }
+        evicted
+    }
+    fn remove_where(&self, pred: impl Fn(&T) -> bool) {
+        if let Ok(mut g) = self.queue.lock() {
+            g.retain(|existing| !pred(existing));
         }
     }
     fn wake_all(&self) {
@@ -580,10 +608,10 @@ pub struct JobRuntime {
     wake_pending: Arc<AtomicBool>,
     ui_rx: Receiver<JobEvent>,
     ui_tx: SyncSender<JobEvent>,
-    local_slot: Arc<LatestSlot<ReadTask>>,
+    local_slot: Arc<BlockingQueue<ReadTask>>,
     remote_queue: Arc<BlockingQueue<ReadTask>>,
-    proj_slot: Arc<LatestSlot<ProjectionTask>>,
-    search_slot: Arc<LatestSlot<QueuedSearchTask>>,
+    proj_slot: Arc<BlockingQueue<ProjectionTask>>,
+    search_slot: Arc<BlockingQueue<QueuedSearchTask>>,
     icon_queue: Arc<BlockingQueue<IconRequest>>,
     thumb_slot: Arc<LatestSlot<ThumbBatch>>,
     thumb_cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
@@ -610,10 +638,10 @@ impl JobRuntime {
         let wake_pending = Arc::new(AtomicBool::new(false));
         let (ui_tx, ui_rx) = mpsc::sync_channel::<JobEvent>(256);
 
-        let local_slot = Arc::new(LatestSlot::<ReadTask>::new());
+        let local_slot = Arc::new(BlockingQueue::<ReadTask>::new(64));
         let remote_queue = Arc::new(BlockingQueue::<ReadTask>::new(16));
-        let proj_slot = Arc::new(LatestSlot::<ProjectionTask>::new());
-        let search_slot = Arc::new(LatestSlot::<QueuedSearchTask>::new());
+        let proj_slot = Arc::new(BlockingQueue::<ProjectionTask>::new(64));
+        let search_slot = Arc::new(BlockingQueue::<QueuedSearchTask>::new(64));
         let icon_queue = Arc::new(BlockingQueue::<IconRequest>::new(256));
         let thumb_slot = Arc::new(LatestSlot::<ThumbBatch>::new());
         let shell_prop_slot = Arc::new(LatestSlot::<ShellPropBatch>::new());
@@ -637,14 +665,14 @@ impl JobRuntime {
                         let _wg = wg;
                         loop {
                             let task = {
-                                let mut g = slot.state.lock().unwrap();
-                                while g.is_none() && !sd.load(Ordering::Acquire) {
+                                let mut g = slot.queue.lock().unwrap();
+                                while g.is_empty() && !sd.load(Ordering::Acquire) {
                                     g = slot.cv.wait(g).unwrap();
                                 }
                                 if sd.load(Ordering::Acquire) {
                                     return;
                                 }
-                                g.take()
+                                g.pop_front()
                             };
                             if let Some(t) = task {
                                 execute_read_task(&t, &tx, &hw, &wp, &sd, met.as_deref());
@@ -704,14 +732,14 @@ impl JobRuntime {
                         let _wg = wg;
                         loop {
                             let task = {
-                                let mut g = slot.state.lock().unwrap();
-                                while g.is_none() && !sd.load(Ordering::Acquire) {
+                                let mut g = slot.queue.lock().unwrap();
+                                while g.is_empty() && !sd.load(Ordering::Acquire) {
                                     g = slot.cv.wait(g).unwrap();
                                 }
                                 if sd.load(Ordering::Acquire) {
                                     return;
                                 }
-                                g.take()
+                                g.pop_front()
                             };
                             if let Some(t) = task {
                                 if t.cancel.load(Ordering::Acquire) {
@@ -784,14 +812,14 @@ impl JobRuntime {
                         let mut ev_client = EverythingIpcClient::new();
                         loop {
                             let task = {
-                                let mut g = slot.state.lock().unwrap();
-                                while g.is_none() && !sd.load(Ordering::Acquire) {
+                                let mut g = slot.queue.lock().unwrap();
+                                while g.is_empty() && !sd.load(Ordering::Acquire) {
                                     g = slot.cv.wait(g).unwrap();
                                 }
                                 if sd.load(Ordering::Acquire) {
                                     return;
                                 }
-                                g.take()
+                                g.pop_front()
                             };
                             if let Some(t) = task {
                                 execute_search_task(&t, &mut ev_client, &tx, &hw, &wp, &sd);
@@ -1104,6 +1132,11 @@ impl JobRuntime {
     }
 
     pub fn cancel_shell_props(&self) {
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && let Some((_, f)) = guard.take()
+        {
+            f.store(true, Ordering::Release);
+        }
         if let Ok(mut guard) = self.shell_prop_cancel.lock()
             && let Some((_, prev)) = guard.take()
         {
@@ -1125,6 +1158,11 @@ impl JobRuntime {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && let Some((_, f)) = guard.take()
+        {
+            f.store(true, Ordering::Release);
+        }
         if let Ok(mut guard) = self.shell_prop_cancel.lock() {
             if let Some((_, prev)) = guard.take() {
                 prev.store(true, Ordering::Release);
@@ -1587,22 +1625,19 @@ impl JobRuntime {
         {
             flag.store(true, Ordering::Release);
         }
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && let Some((_, f)) = guard.take()
+        {
+            f.store(true, Ordering::Release);
+        }
         if let Ok(mut guard) = self.shell_prop_cancel.lock()
             && guard.as_ref().is_some_and(|(id, _)| *id == tab_id)
             && let Some((_, flag)) = guard.take()
         {
             flag.store(true, Ordering::Release);
         }
-        if let Ok(mut g) = self.local_slot.state.lock()
-            && g.as_ref().is_some_and(|t| t.tab_id == tab_id)
-        {
-            *g = None;
-        }
-        if let Ok(mut g) = self.proj_slot.state.lock()
-            && g.as_ref().is_some_and(|t| t.tab_id == tab_id)
-        {
-            *g = None;
-        }
+        self.local_slot.remove_where(|t| t.tab_id == tab_id);
+        self.proj_slot.remove_where(|t| t.tab_id == tab_id);
     }
 
     pub fn request_read(
@@ -1632,21 +1667,29 @@ impl JobRuntime {
             fake_mode,
         };
         if is_local {
-            self.local_slot.replace(task);
+            let _ = self
+                .local_slot
+                .push_collapse(task, |existing| existing.tab_id == tab_id);
         } else {
-            self.remote_queue
+            let _ = self
+                .remote_queue
                 .push_collapse(task, |existing| existing.tab_id == tab_id);
         }
     }
 
     pub fn request_search(&self, task: SearchTask) {
         let cancel = Arc::new(AtomicBool::new(false));
+        let tab_id = task.tab_id;
         if let Ok(mut map) = self.active_search_cancels.lock()
-            && let Some(prev) = map.insert(task.tab_id, Arc::clone(&cancel))
+            && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
         {
             prev.store(true, Ordering::Release);
         }
-        self.search_slot.replace(QueuedSearchTask { task, cancel });
+        let _ = self
+            .search_slot
+            .push_collapse(QueuedSearchTask { task, cancel }, |existing| {
+                existing.task.tab_id == tab_id
+            });
     }
 
     pub fn cancel_search(&self, tab_id: u64) {
@@ -1655,11 +1698,7 @@ impl JobRuntime {
         {
             flag.store(true, Ordering::Release);
         }
-        if let Ok(mut g) = self.search_slot.state.lock()
-            && g.as_ref().is_some_and(|t| t.task.tab_id == tab_id)
-        {
-            *g = None;
-        }
+        self.search_slot.remove_where(|t| t.task.tab_id == tab_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1708,20 +1747,23 @@ impl JobRuntime {
         {
             prev.store(true, Ordering::Release);
         }
-        self.proj_slot.replace(ProjectionTask {
-            tab_id,
-            nav_gen,
-            view_rev,
-            snapshot,
-            query,
-            show_hidden,
-            show_protected_system,
-            sort,
-            folder_sizes,
-            type_names,
-            cached_base_sorted: None,
-            cancel,
-        });
+        let _ = self.proj_slot.push_collapse(
+            ProjectionTask {
+                tab_id,
+                nav_gen,
+                view_rev,
+                snapshot,
+                query,
+                show_hidden,
+                show_protected_system,
+                sort,
+                folder_sizes,
+                type_names,
+                cached_base_sorted: None,
+                cancel,
+            },
+            |existing| existing.tab_id == tab_id,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1744,20 +1786,23 @@ impl JobRuntime {
         {
             prev.store(true, Ordering::Release);
         }
-        self.proj_slot.replace(ProjectionTask {
-            tab_id,
-            nav_gen,
-            view_rev,
-            snapshot,
-            query,
-            show_hidden,
-            show_protected_system,
-            sort,
-            folder_sizes: None,
-            type_names: None,
-            cached_base_sorted: Some((base_sorted, base_stats)),
-            cancel,
-        });
+        let _ = self.proj_slot.push_collapse(
+            ProjectionTask {
+                tab_id,
+                nav_gen,
+                view_rev,
+                snapshot,
+                query,
+                show_hidden,
+                show_protected_system,
+                sort,
+                folder_sizes: None,
+                type_names: None,
+                cached_base_sorted: Some((base_sorted, base_stats)),
+                cancel,
+            },
+            |existing| existing.tab_id == tab_id,
+        );
     }
 
     pub fn request_icon_type(&self, ext_key: &str, is_dir: bool, dpi: u32) {
@@ -1827,9 +1872,16 @@ impl JobRuntime {
         }
         let match_key = req.cache_key.clone();
         let match_dpi = req.dpi;
-        self.icon_queue.push_collapse(req, |existing| {
+        let evicted = self.icon_queue.push_collapse(req, |existing| {
             existing.cache_key == match_key && existing.dpi == match_dpi
         });
+        if !evicted.is_empty()
+            && let Ok(mut pending) = self.pending_icon_keys.lock()
+        {
+            for old in evicted {
+                pending.remove(&(old.cache_key, old.dpi));
+            }
+        }
     }
 
     pub fn clear_pending_icon(&self, ext_key: &str, dpi: u32) {
@@ -1877,6 +1929,11 @@ impl JobRuntime {
             for (_, f) in map.drain() {
                 f.store(true, Ordering::Release);
             }
+        }
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && let Some((_, f)) = guard.take()
+        {
+            f.store(true, Ordering::Release);
         }
         if let Ok(mut guard) = self.shell_prop_cancel.lock()
             && let Some((_, f)) = guard.take()

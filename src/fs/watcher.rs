@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -320,6 +320,12 @@ fn watch_loop(
                 break true;
             } else if wait.0 == WAIT_OBJECT_0.0 + 1 {
                 cancel_and_drain(dir_handle.0, &mut overlapped);
+                return;
+            } else if wait == WAIT_FAILED {
+                cancel_and_drain(dir_handle.0, &mut overlapped);
+                if !stop_flag.load(Ordering::Acquire) {
+                    sink.on_unavailable(dir);
+                }
                 return;
             } else {
                 // Coalesce timer expired
