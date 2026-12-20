@@ -78,7 +78,7 @@ pub struct CommittedView {
     pub location: Location,
     pub snapshot: Arc<DirSnapshot>,
     pub ordered_indices: Vec<u32>,
-    pub base_sorted: Option<(SortSpec, bool, Vec<u32>)>,
+    pub base_sorted: Option<(SortSpec, bool, Arc<Vec<u32>>)>,
     pub stats: ProjectionStats,
     pub sort: SortSpec,
     pub filter_text: String,
@@ -562,7 +562,7 @@ mod tests {
         let mut weak_snaps = Vec::new();
         for tab_id in 1..=20u64 {
             let mut view = make_large_committed_view(&format!(r"C:\Big_{tab_id}"), 25_000);
-            view.base_sorted = Some((SortSpec::default(), true, vec![0; 1024]));
+            view.base_sorted = Some((SortSpec::default(), true, Arc::new(vec![0; 1024])));
             let expected_bytes = view.memory_bytes();
             assert!(expected_bytes > view.snapshot.memory_bytes());
             weak_snaps.push((tab_id, Arc::downgrade(&view.snapshot)));

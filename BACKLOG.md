@@ -41,7 +41,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-009 | P2 | perf | ui | S | open | Profile expensive cached filters before changing scheduling | AUD-007 · src/ui/window.rs 11494–11557. Stress regex, large selections and near-cap folders. Measure WM_NULL and actual paint. Preserve fast simple filters and offload expensive work only if warranted. |
 | BL-011 | P3 | feature | ui | M | open | Explore a searchable command and shortcut reference | src/ui/window.rs and src/model/picker.rs. Surface Quick Look, filters and selection commands on demand with current shortcuts and eligibility. |
 | BL-012 | P3 | feature | ui | M | open | Explore bounded session history for recent operation results | src/ui/window.rs 7154–7238. Reopen outcomes and reveal successful targets after queued batches. Keep paths in memory only and cap retained detail. |
 | BL-013 | P3 | ux | ui | S | open | Check keyboard and screen-reader access to custom controls | src/ui/chrome.rs and src/ui/this_pc_view.rs. Inspect names, roles, selected state and actions on tabs, breadcrumbs and drive tiles at narrow widths and high DPI. |
@@ -51,6 +50,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-009 | P2 | perf | ui | S | done | Profile expensive cached filters before changing scheduling | 2026-12-20: Added should_filter_cached_inline thresholds to keep fast simple filters synchronous while offloading expensive regex/large-folder/large-selection cached filters to the cancellable latest-slot projection worker via Arc<Vec<u32>> without re-sorting, plus O(1) unfiltered selection pruning. |
 | BL-036 | P2 | feature | ui | M | done | Support drag-and-drop reordering and folder pinning in the sidebar Pinned section | 2026-12-20: Implemented sidebar pin TVN_BEGINDRAGW reorder with TVM_SETINSERTMARK and Escape/right-click cancel, TreeDropTarget pin-slot vs row-body drop handling with zero-I/O DragOver and folder-only Drop validation, and unit tests. |
 | BL-006 | P2 | perf | ui | M | done | Move slow breadcrumb and folder recovery probes off the UI thread | 2026-12-20: Made DirWatcher Drop retire asynchronously without stalling the UI thread, offloaded folder-unavailable ancestor recovery probes and cancellable breadcrumb sibling enumeration (up to 200 siblings + Open folder to view all), and added regression tests. |
 | BL-005 | P2 | bug | fs | L | done | Keep archive Copy, Open and Quick Look distinct through password retries | 2026-12-20: Offloaded archive Copy, Open, and Quick Look extraction off the UI thread with ArchiveTempIntent preserved through password retries, retained full multi-selection on Copy, and isolated clipboard/same-stem temp files. |

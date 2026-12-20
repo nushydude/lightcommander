@@ -32,7 +32,7 @@ use crate::model::entry::{
 };
 use crate::model::filter::{
     CompiledQuery, build_projection, build_projection_query, build_projection_range_query,
-    filter_sorted_indices_query,
+    filter_sorted_indices_query, prune_selected_keys_to_visible, should_filter_cached_inline,
 };
 use crate::model::location::{Location, WidePath, eq_ignore_ascii_case_u16, parse_address_input};
 use crate::model::picker::{PickerCandidate, PickerSourceKind, build_candidates, filter_and_rank};
@@ -3906,21 +3906,18 @@ impl WindowInner {
             view.ordered_indices = pres.ordered_indices;
             view.stats = pres.stats;
             if view.filter_text.is_empty() && view.snapshot.is_complete {
-                view.base_sorted =
-                    Some((view.sort, view.show_hidden, view.ordered_indices.clone()));
+                view.base_sorted = Some((
+                    view.sort,
+                    view.show_hidden,
+                    Arc::new(view.ordered_indices.clone()),
+                ));
             }
-            if !view.selected_keys.is_empty() {
-                let mut visible_sel = HashSet::with_capacity(
-                    view.selected_keys.len().min(view.ordered_indices.len()),
-                );
-                for &ei in &view.ordered_indices {
-                    let k = view.snapshot.entry_key(ei as usize);
-                    if view.selected_keys.contains(&k) {
-                        visible_sel.insert(k);
-                    }
-                }
-                view.selected_keys = visible_sel;
-            }
+            prune_selected_keys_to_visible(
+                &view.snapshot,
+                &view.ordered_indices,
+                view.stats.total_visible,
+                &mut view.selected_keys,
+            );
             if view.focused_key.is_none() && !view.ordered_indices.is_empty() {
                 let ei = view.ordered_indices[0] as usize;
                 view.focused_key = Some(view.snapshot.entry_key(ei));
@@ -12013,26 +12010,44 @@ impl WindowInner {
                     && cached_sort == view.sort
                     && cached_hidden == view.show_hidden
                 {
-                    let new_indices = filter_sorted_indices_query(&view.snapshot, base_idx, &query);
-                    view.ordered_indices = new_indices;
-                    view.stats.matched_count = view.ordered_indices.len();
-                    if !view.selected_keys.is_empty() {
-                        let mut visible_sel = HashSet::with_capacity(
-                            view.selected_keys.len().min(view.ordered_indices.len()),
+                    if should_filter_cached_inline(base_idx.len(), &query, view.selected_keys.len())
+                    {
+                        let new_indices =
+                            filter_sorted_indices_query(&view.snapshot, base_idx, &query);
+                        view.ordered_indices = new_indices;
+                        view.stats.matched_count = view.ordered_indices.len();
+                        prune_selected_keys_to_visible(
+                            &view.snapshot,
+                            &view.ordered_indices,
+                            view.stats.total_visible,
+                            &mut view.selected_keys,
                         );
-                        for &ei in &view.ordered_indices {
-                            let k = view.snapshot.entry_key(ei as usize);
-                            if view.selected_keys.contains(&k) {
-                                visible_sel.insert(k);
-                            }
+                        if view.focused_key.is_none() && !view.ordered_indices.is_empty() {
+                            let ei = view.ordered_indices[0] as usize;
+                            view.focused_key = Some(view.snapshot.entry_key(ei));
                         }
-                        view.selected_keys = visible_sel;
+                        fast_painted = Some((tid, nav_gen, view.ordered_indices.len()));
+                    } else {
+                        let snap = Arc::clone(&view.snapshot);
+                        let base_arc = Arc::clone(base_idx);
+                        let base_stats = view.stats.clone();
+                        let sh = view.show_hidden;
+                        let sort = view.sort;
+                        *proj_pending = true;
+                        let show_protected = self.settings.show_protected_system;
+                        jobs.request_cached_filter_projection(
+                            tid,
+                            nav_gen,
+                            rev,
+                            snap,
+                            query,
+                            base_arc,
+                            base_stats,
+                            sh,
+                            show_protected,
+                            sort,
+                        );
                     }
-                    if view.focused_key.is_none() && !view.ordered_indices.is_empty() {
-                        let ei = view.ordered_indices[0] as usize;
-                        view.focused_key = Some(view.snapshot.entry_key(ei));
-                    }
-                    fast_painted = Some((tid, nav_gen, view.ordered_indices.len()));
                 } else {
                     let snap = Arc::clone(&view.snapshot);
                     let sh = view.show_hidden;

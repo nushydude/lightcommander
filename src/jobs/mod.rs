@@ -18,6 +18,7 @@ use crate::model::entry::{
 };
 use crate::model::filter::{
     CompiledQuery, ProjectionStats, SearchMatchMode, build_projection_query_with_context,
+    filter_sorted_indices_query_cancellable,
 };
 use crate::model::location::{
     Location, WidePath, enumerate_unc_server_shares, eq_ignore_ascii_case_u16,
@@ -243,6 +244,7 @@ struct ProjectionTask {
     sort: SortSpec,
     folder_sizes: Option<Arc<HashMap<EntryKey, u64>>>,
     type_names: Option<Arc<HashMap<String, String>>>,
+    cached_base_sorted: Option<(Arc<Vec<u32>>, ProjectionStats)>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -715,18 +717,33 @@ impl JobRuntime {
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
                                 }
-                                let sort_ctx = SortContext {
-                                    folder_sizes: t.folder_sizes.as_deref(),
-                                    type_names: t.type_names.as_deref(),
+                                let (ordered_indices, stats) = if let Some((base_idx, mut stats)) =
+                                    t.cached_base_sorted
+                                {
+                                    let Some(filtered) = filter_sorted_indices_query_cancellable(
+                                        &t.snapshot,
+                                        &base_idx,
+                                        &t.query,
+                                        &t.cancel,
+                                    ) else {
+                                        continue;
+                                    };
+                                    stats.matched_count = filtered.len();
+                                    (filtered, stats)
+                                } else {
+                                    let sort_ctx = SortContext {
+                                        folder_sizes: t.folder_sizes.as_deref(),
+                                        type_names: t.type_names.as_deref(),
+                                    };
+                                    build_projection_query_with_context(
+                                        &t.snapshot,
+                                        &t.query,
+                                        t.show_hidden,
+                                        t.show_protected_system,
+                                        t.sort,
+                                        sort_ctx,
+                                    )
                                 };
-                                let (ordered_indices, stats) = build_projection_query_with_context(
-                                    &t.snapshot,
-                                    &t.query,
-                                    t.show_hidden,
-                                    t.show_protected_system,
-                                    t.sort,
-                                    sort_ctx,
-                                );
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
                                 }
@@ -1702,6 +1719,43 @@ impl JobRuntime {
             sort,
             folder_sizes,
             type_names,
+            cached_base_sorted: None,
+            cancel,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_cached_filter_projection(
+        &self,
+        tab_id: u64,
+        nav_gen: u64,
+        view_rev: u64,
+        snapshot: Arc<DirSnapshot>,
+        query: CompiledQuery,
+        base_sorted: Arc<Vec<u32>>,
+        base_stats: ProjectionStats,
+        show_hidden: bool,
+        show_protected_system: bool,
+        sort: SortSpec,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active_proj_cancels.lock()
+            && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
+        {
+            prev.store(true, Ordering::Release);
+        }
+        self.proj_slot.replace(ProjectionTask {
+            tab_id,
+            nav_gen,
+            view_rev,
+            snapshot,
+            query,
+            show_hidden,
+            show_protected_system,
+            sort,
+            folder_sizes: None,
+            type_names: None,
+            cached_base_sorted: Some((base_sorted, base_stats)),
             cancel,
         });
     }
