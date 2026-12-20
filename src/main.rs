@@ -126,7 +126,7 @@ fn main() {
                 let focus = GetFocus();
                 let root = GetAncestor(msg.hwnd, GA_ROOT);
                 let vk = (msg.wParam.0 & 0xFFFF) as u16;
-                if root == window.hwnd() && window.handle_global_keydown(vk, focus) {
+                if root == window.hwnd() && window.handle_global_keydown(vk, msg.lParam, focus) {
                     continue;
                 }
                 if window.handle_quicklook_keydown(root, msg.hwnd, vk) {

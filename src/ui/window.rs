@@ -168,7 +168,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_NUMLOCK, VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
@@ -1225,7 +1225,7 @@ impl AppWindow {
         self.hwnd
     }
 
-    pub fn handle_global_keydown(&self, vk: u16, focus: HWND) -> bool {
+    pub fn handle_global_keydown(&self, vk: u16, lparam: LPARAM, focus: HWND) -> bool {
         self.state.borrow_mut().cancel_pending_click_rename();
         let ctrl = is_key_down(VK_CONTROL.0 as i32);
         let alt = is_key_down(VK_MENU.0 as i32);
@@ -1532,7 +1532,7 @@ impl AppWindow {
                 return true;
             }
             if vk == VK_DELETE.0 {
-                if shift {
+                if is_permanent_delete_key(vk, lparam, shift, is_key_toggled(VK_NUMLOCK.0 as i32)) {
                     self.dispatch_command(Command::DeletePermanent);
                 } else {
                     self.dispatch_command(Command::DeleteRecycle);
@@ -7264,10 +7264,23 @@ impl WindowInner {
                     Some(format!("Permanently deleted {ok} {noun} from Recycle Bin."));
                 self.last_transfer_reveal = None;
                 self.status_action_label = None;
-            } else if res.verb == WriteVerb::EmptyRecycleBin && ok > 0 {
-                self.status_banner_notice = Some("Emptied Recycle Bin.".to_string());
-                self.last_transfer_reveal = None;
-                self.status_action_label = None;
+            } else if res.verb == WriteVerb::EmptyRecycleBin {
+                if res.aborted && ok > 0 {
+                    let noun = if ok == 1 { "item" } else { "items" };
+                    self.status_banner_notice = Some(format!(
+                        "Emptied {ok} {noun} from Recycle Bin before cancelling."
+                    ));
+                    self.last_transfer_reveal = None;
+                    self.status_action_label = None;
+                } else if !res.aborted && fail == 0 && skip == 0 {
+                    self.status_banner_notice = Some(if ok > 0 {
+                        "Emptied Recycle Bin.".to_string()
+                    } else {
+                        "Recycle Bin is already empty.".to_string()
+                    });
+                    self.last_transfer_reveal = None;
+                    self.status_action_label = None;
+                }
             }
 
             if ok > 0
@@ -9003,6 +9016,14 @@ impl WindowInner {
                 self.address_editing = false;
                 self.layout_children();
                 self.pending_sync.focus_target = Some(self.edit_filter);
+            }
+            ChromeTarget::CmdDelete => {
+                let cmd = if is_key_down(VK_SHIFT.0 as i32) {
+                    Command::DeletePermanent
+                } else {
+                    Command::DeleteRecycle
+                };
+                self.execute_command(cmd);
             }
             other => {
                 if let Some(cmd) = ChromeLayout::target_command(other) {
@@ -11283,7 +11304,14 @@ impl WindowInner {
             IDM_CMD_CREATE_SHORTCUT => self.execute_command(Command::CreateShortcut),
             IDM_CMD_RENAME => self.execute_command(Command::Rename),
             IDM_CMD_MULTI_RENAME => self.execute_command(Command::MultiRename),
-            IDM_CMD_DELETE => self.execute_command(Command::DeleteRecycle),
+            IDM_CMD_DELETE => {
+                let cmd = if is_key_down(VK_SHIFT.0 as i32) {
+                    Command::DeletePermanent
+                } else {
+                    Command::DeleteRecycle
+                };
+                self.execute_command(cmd);
+            }
             IDM_CMD_REFRESH => self.execute_command(Command::Refresh),
             IDM_CMD_FORWARD => self.execute_command(Command::Forward),
             IDM_CMD_OPEN => self.execute_command(Command::OpenFocused),
@@ -12483,6 +12511,22 @@ fn is_hwnd_visible(hwnd: HWND) -> bool {
 
 fn is_key_down(vk: i32) -> bool {
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+fn is_key_toggled(vk: i32) -> bool {
+    unsafe { (GetKeyState(vk) as u16 & 0x0001) != 0 }
+}
+
+fn is_permanent_delete_key(vk: u16, lparam: LPARAM, shift_down: bool, numlock_on: bool) -> bool {
+    if vk != VK_DELETE.0 {
+        return false;
+    }
+    if shift_down {
+        return true;
+    }
+    let scan = ((lparam.0 >> 16) & 0xFF) as u8;
+    let extended = ((lparam.0 >> 24) & 1) != 0;
+    numlock_on && !extended && scan == 0x53
 }
 
 fn set_window_text_str(hwnd: HWND, s: &str) {
@@ -17924,5 +17968,74 @@ mod window_helper_tests {
         unsafe {
             let _ = DestroyWindow(parent);
         }
+    }
+
+    #[test]
+    fn permanent_delete_key_handles_shift_and_numpad_del_under_numlock() {
+        let make_lp = |scan: u8, extended: bool| {
+            LPARAM(((scan as isize) << 16) | if extended { 1 << 24 } else { 0 })
+        };
+
+        let dedicated_del = make_lp(0x53, true);
+        assert!(!is_permanent_delete_key(
+            VK_DELETE.0,
+            dedicated_del,
+            false,
+            false
+        ));
+        assert!(!is_permanent_delete_key(
+            VK_DELETE.0,
+            dedicated_del,
+            false,
+            true
+        ));
+        assert!(is_permanent_delete_key(
+            VK_DELETE.0,
+            dedicated_del,
+            true,
+            false
+        ));
+        assert!(is_permanent_delete_key(
+            VK_DELETE.0,
+            dedicated_del,
+            true,
+            true
+        ));
+
+        let numpad_del = make_lp(0x53, false);
+        assert!(!is_permanent_delete_key(
+            VK_DELETE.0,
+            numpad_del,
+            false,
+            false
+        ));
+        assert!(is_permanent_delete_key(
+            VK_DELETE.0,
+            numpad_del,
+            true,
+            false
+        ));
+        assert!(is_permanent_delete_key(VK_DELETE.0, numpad_del, true, true));
+        // Windows sends a synthetic Shift-up before non-extended Numpad Del when NumLock is ON.
+        assert!(is_permanent_delete_key(
+            VK_DELETE.0,
+            numpad_del,
+            false,
+            true
+        ));
+
+        assert!(!is_permanent_delete_key(
+            VK_DELETE.0,
+            LPARAM(0),
+            false,
+            true
+        ));
+        assert!(is_permanent_delete_key(VK_DELETE.0, LPARAM(0), true, true));
+        assert!(!is_permanent_delete_key(
+            VK_RETURN.0,
+            numpad_del,
+            true,
+            true
+        ));
     }
 }
