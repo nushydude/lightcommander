@@ -1770,11 +1770,24 @@ pub fn format_status_bar_with_context(
     if sel_count > 0 {
         let mut size_sum: u64 = 0;
         let mut any_file = false;
-        for &ei in &c.ordered_indices {
-            let rec = &c.snapshot.entries[ei as usize];
-            if !rec.is_dir() && c.selected_keys.contains(&c.snapshot.entry_key(ei as usize)) {
-                size_sum = size_sum.saturating_add(rec.size);
-                any_file = true;
+        if sel_count.saturating_mul(4) < c.ordered_indices.len() {
+            for k in &c.selected_keys {
+                if let Some(ei) = c.snapshot.find_by_key(k) {
+                    let rec = &c.snapshot.entries[ei];
+                    if !rec.is_dir() {
+                        size_sum = size_sum.saturating_add(rec.size);
+                        any_file = true;
+                    }
+                }
+            }
+        } else {
+            for &ei in &c.ordered_indices {
+                let idx = ei as usize;
+                let rec = &c.snapshot.entries[idx];
+                if !rec.is_dir() && c.snapshot.is_idx_in_key_set(idx, &c.selected_keys) {
+                    size_sum = size_sum.saturating_add(rec.size);
+                    any_file = true;
+                }
             }
         }
         if any_file {

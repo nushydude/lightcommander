@@ -7920,16 +7920,19 @@ impl WindowInner {
     fn focused_row_target(&self) -> Option<(bool, WidePath)> {
         let tab = self.active_tab();
         let view = tab.committed.as_ref()?;
-        let row = view
-            .focused_key
-            .as_ref()
-            .and_then(|fk| {
-                view.ordered_indices
-                    .iter()
-                    .position(|&ei| view.snapshot.entry_key(ei as usize) == *fk)
-            })
-            .or_else(|| self.listview.focused_row())?;
-        let ei = view.entry_index_at_row(row)?;
+        let ei = if let Some(ref fk) = view.focused_key {
+            if let Some(r) = self.listview.focused_row()
+                && let Some(idx) = view.entry_index_at_row(r)
+                && view.snapshot.entry_key_matches(idx, fk)
+            {
+                idx
+            } else {
+                view.snapshot.find_by_key(fk)?
+            }
+        } else {
+            let row = self.listview.focused_row()?;
+            view.entry_index_at_row(row)?
+        };
         let rec = &view.snapshot.entries[ei];
         let name_u16 = view.snapshot.name_slice(ei);
         match &view.location {
@@ -8315,19 +8318,8 @@ impl WindowInner {
                 return false;
             }
             let key = crate::model::entry::EntryKey::from_slice(src.file_name_u16());
-            if let Some((_, entry)) =
-                committed
-                    .snapshot
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .find(|(idx, _)| {
-                        crate::model::entry::EntryKey::from_slice(
-                            committed.snapshot.name_slice(*idx),
-                        ) == key
-                    })
-            {
-                if entry.is_dir() {
+            if let Some(idx) = committed.snapshot.find_by_key(&key) {
+                if committed.snapshot.entries[idx].is_dir() {
                     return false;
                 }
             } else {

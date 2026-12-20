@@ -1,6 +1,8 @@
 use crate::model::location::WidePath;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 pub const FILE_ATTR_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTR_HIDDEN: u32 = 0x02;
@@ -61,6 +63,13 @@ impl EntryKey {
     }
 
     pub fn as_slice(&self) -> &[u16] {
+        &self.0
+    }
+}
+
+impl Borrow<[u16]> for EntryKey {
+    #[inline]
+    fn borrow(&self) -> &[u16] {
         &self.0
     }
 }
@@ -267,6 +276,28 @@ fn trim_backslashes_u16(mut s: &[u16]) -> &[u16] {
     s
 }
 
+/// Lazily-populated O(1) key -> entry index map for large completed snapshots.
+/// Cloning resets the cache to empty so streaming/copy-on-write snapshots stay cheap.
+struct SnapshotKeyIndex(OnceLock<HashMap<EntryKey, u32>>);
+
+impl SnapshotKeyIndex {
+    fn new() -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl Clone for SnapshotKeyIndex {
+    fn clone(&self) -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl fmt::Debug for SnapshotKeyIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SnapshotKeyIndex")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DirSnapshot {
     pub parent: Arc<WidePath>,
@@ -278,6 +309,7 @@ pub struct DirSnapshot {
     pub recycle_meta: Option<Vec<RecycleItemMeta>>,
     pub is_complete: bool,
     pub truncated_reason: Option<String>,
+    key_index: SnapshotKeyIndex,
 }
 
 impl DirSnapshot {
@@ -292,6 +324,7 @@ impl DirSnapshot {
             recycle_meta: None,
             is_complete: false,
             truncated_reason: None,
+            key_index: SnapshotKeyIndex::new(),
         }
     }
 
@@ -306,6 +339,7 @@ impl DirSnapshot {
             recycle_meta: None,
             is_complete: false,
             truncated_reason: None,
+            key_index: SnapshotKeyIndex::new(),
         }
     }
 
@@ -320,6 +354,7 @@ impl DirSnapshot {
             recycle_meta: Some(Vec::new()),
             is_complete: false,
             truncated_reason: None,
+            key_index: SnapshotKeyIndex::new(),
         }
     }
 
@@ -460,7 +495,62 @@ impl DirSnapshot {
         }
     }
 
+    /// Zero-allocation membership check against `selected` for non-recursive and Recycle Bin
+    /// snapshots, falling back to `entry_key(idx)` only for nested recursive-search rows.
+    #[inline]
+    pub fn is_idx_in_key_set(&self, idx: usize, selected: &HashSet<EntryKey>) -> bool {
+        if selected.is_empty() {
+            return false;
+        }
+        if let Some(ref meta) = self.recycle_meta {
+            return meta
+                .get(idx)
+                .is_some_and(|m| selected.contains(m.recycle_path.as_slice()));
+        }
+        if self.rel_dirs.is_none() {
+            return selected.contains(self.name_slice(idx));
+        }
+        let rel = self.entry_rel_dir(idx);
+        if rel.is_empty() {
+            selected.contains(self.name_slice(idx))
+        } else {
+            selected.contains(&self.entry_key(idx))
+        }
+    }
+
+    /// Zero-allocation equality check between `entry_key(idx)` and `key`.
+    #[inline]
+    pub fn entry_key_matches(&self, idx: usize, key: &EntryKey) -> bool {
+        let target = key.as_slice();
+        if let Some(ref meta) = self.recycle_meta {
+            return meta
+                .get(idx)
+                .is_some_and(|m| m.recycle_path.as_slice() == target);
+        }
+        let rel = self.entry_rel_dir(idx);
+        let name = self.name_slice(idx);
+        if rel.is_empty() {
+            name == target
+        } else {
+            let slash = b'\\' as u16;
+            target.len() == rel.len() + 1 + name.len()
+                && target[rel.len()] == slash
+                && &target[..rel.len()] == rel
+                && &target[rel.len() + 1..] == name
+        }
+    }
+
     pub fn find_by_key(&self, key: &EntryKey) -> Option<usize> {
+        if self.is_complete && self.entries.len() >= 128 {
+            let map = self.key_index.0.get_or_init(|| {
+                let mut m = HashMap::with_capacity(self.entries.len());
+                for i in 0..self.entries.len() {
+                    m.entry(self.entry_key(i)).or_insert(i as u32);
+                }
+                m
+            });
+            return map.get(key.as_slice()).map(|&i| i as usize);
+        }
         let target = key.as_slice();
         if let Some(ref meta) = self.recycle_meta {
             return meta

@@ -299,11 +299,12 @@ pub fn capture_selection(tab: &TabState) -> Option<CapturedSelection> {
         return None;
     };
     let mut sources = Vec::new();
-    for &entry_idx in &c.ordered_indices {
-        let idx = entry_idx as usize;
-        let key = c.snapshot.entry_key(idx);
-        if c.selected_keys.contains(&key) {
-            sources.push(c.snapshot.entry_full_path(idx));
+    if !c.selected_keys.is_empty() {
+        for &entry_idx in &c.ordered_indices {
+            let idx = entry_idx as usize;
+            if c.snapshot.is_idx_in_key_set(idx, &c.selected_keys) {
+                sources.push(c.snapshot.entry_full_path(idx));
+            }
         }
     }
     Some(CapturedSelection {
@@ -353,11 +354,12 @@ pub fn capture_recycle_selection(tab: &TabState) -> Vec<WidePath> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for &entry_idx in &c.ordered_indices {
-        let idx = entry_idx as usize;
-        let key = c.snapshot.entry_key(idx);
-        if c.selected_keys.contains(&key) {
-            out.push(c.snapshot.entry_full_path(idx));
+    if !c.selected_keys.is_empty() {
+        for &entry_idx in &c.ordered_indices {
+            let idx = entry_idx as usize;
+            if c.snapshot.is_idx_in_key_set(idx, &c.selected_keys) {
+                out.push(c.snapshot.entry_full_path(idx));
+            }
         }
     }
     if out.is_empty()
@@ -380,11 +382,12 @@ pub fn capture_this_pc_selection(tab: &TabState) -> Vec<WidePath> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for &entry_idx in &c.ordered_indices {
-        let idx = entry_idx as usize;
-        let key = c.snapshot.entry_key(idx);
-        if c.selected_keys.contains(&key) {
-            out.push(WidePath::from_slice(c.snapshot.name_slice(idx)));
+    if !c.selected_keys.is_empty() {
+        for &entry_idx in &c.ordered_indices {
+            let idx = entry_idx as usize;
+            if c.snapshot.is_idx_in_key_set(idx, &c.selected_keys) {
+                out.push(WidePath::from_slice(c.snapshot.name_slice(idx)));
+            }
         }
     }
     if out.is_empty()

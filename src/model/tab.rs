@@ -99,8 +99,10 @@ impl CommittedView {
         }
         let mut rows = Vec::with_capacity(self.selected_keys.len().min(self.ordered_indices.len()));
         for (row_idx, &entry_idx) in self.ordered_indices.iter().enumerate() {
-            let key = self.snapshot.entry_key(entry_idx as usize);
-            if self.selected_keys.contains(&key) {
+            if self
+                .snapshot
+                .is_idx_in_key_set(entry_idx as usize, &self.selected_keys)
+            {
                 rows.push(row_idx);
             }
         }

@@ -612,9 +612,9 @@ pub(crate) fn prune_selected_keys_to_visible(
     }
     let mut visible_sel = HashSet::with_capacity(selected_keys.len().min(ordered_indices.len()));
     for &ei in ordered_indices {
-        let k = snap.entry_key(ei as usize);
-        if selected_keys.contains(&k) {
-            visible_sel.insert(k);
+        let idx = ei as usize;
+        if snap.is_idx_in_key_set(idx, selected_keys) {
+            visible_sel.insert(snap.entry_key(idx));
         }
     }
     *selected_keys = visible_sel;
