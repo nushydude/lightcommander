@@ -216,9 +216,19 @@ fn validate_download_url(url: &str) -> Result<(), String> {
     let (host, path) = rest
         .split_once('/')
         .ok_or_else(|| "Update URL is missing path".to_owned())?;
+    let path_only = path.split(&['?', '#'][..]).next().unwrap_or(path);
+    let path_lower = path_only.to_ascii_lowercase();
+    if path_only.contains('\\')
+        || path_lower.contains("%2e")
+        || path_lower.contains("%2f")
+        || path_lower.contains("%5c")
+        || path_only.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err("Untrusted update download path".to_owned());
+    }
     let host_lower = host.to_ascii_lowercase();
     let allowed = if host_lower == "github.com" {
-        path.starts_with("nushydude/lightcommander/releases/")
+        path_only.starts_with("nushydude/lightcommander/releases/")
     } else {
         host_lower == "objects.githubusercontent.com"
             || host_lower == "release-assets.githubusercontent.com"

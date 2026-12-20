@@ -1,6 +1,5 @@
 use crate::model::location::WidePath;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::Com::{IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -65,21 +64,28 @@ pub fn write_clipboard_files(owner: HWND, paths: &[WidePath], is_cut: bool) -> R
             format!("GlobalAlloc HDROP: {}", e.message())
         })?;
         let ptr = GlobalLock(h_drop) as *mut u8;
-        if !ptr.is_null() {
-            let df = DROPFILES {
-                pFiles: drop_size as u32,
-                pt: Default::default(),
-                fNC: false.into(),
-                fWide: true.into(),
-            };
-            std::ptr::copy_nonoverlapping(&df as *const _ as *const u8, ptr, drop_size);
-            std::ptr::copy_nonoverlapping(
-                wide_list.as_ptr() as *const u8,
-                ptr.add(drop_size),
-                wide_list.len() * 2,
-            );
-            let _ = GlobalUnlock(h_drop);
-            let _ = SetClipboardData(CF_HDROP_ID, Some(HANDLE(h_drop.0)));
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(h_drop));
+            let _ = CloseClipboard();
+            return Err("GlobalLock HDROP failed".to_string());
+        }
+        let df = DROPFILES {
+            pFiles: drop_size as u32,
+            pt: Default::default(),
+            fNC: false.into(),
+            fWide: true.into(),
+        };
+        std::ptr::copy_nonoverlapping(&df as *const _ as *const u8, ptr, drop_size);
+        std::ptr::copy_nonoverlapping(
+            wide_list.as_ptr() as *const u8,
+            ptr.add(drop_size),
+            wide_list.len() * 2,
+        );
+        let _ = GlobalUnlock(h_drop);
+        if let Err(e) = SetClipboardData(CF_HDROP_ID, Some(HANDLE(h_drop.0))) {
+            let _ = GlobalFree(Some(h_drop));
+            let _ = CloseClipboard();
+            return Err(format!("SetClipboardData CF_HDROP: {}", e.message()));
         }
 
         let fmt_pref = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
@@ -87,14 +93,18 @@ pub fn write_clipboard_files(owner: HWND, paths: &[WidePath], is_cut: bool) -> R
             && let Ok(h_eff) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4)
         {
             let eptr = GlobalLock(h_eff) as *mut u32;
-            if !eptr.is_null() {
+            if eptr.is_null() {
+                let _ = GlobalFree(Some(h_eff));
+            } else {
                 *eptr = if is_cut {
                     DROPEFFECT_MOVE.0
                 } else {
                     DROPEFFECT_COPY.0
                 };
                 let _ = GlobalUnlock(h_eff);
-                let _ = SetClipboardData(fmt_pref, Some(HANDLE(h_eff.0)));
+                if SetClipboardData(fmt_pref, Some(HANDLE(h_eff.0))).is_err() {
+                    let _ = GlobalFree(Some(h_eff));
+                }
             }
         }
         let _ = CloseClipboard();
@@ -116,12 +126,14 @@ pub fn copy_unicode_text_to_clipboard(owner: HWND, text: &str) -> Result<(), Str
         })?;
         let ptr = GlobalLock(h_mem) as *mut u16;
         if ptr.is_null() {
+            let _ = GlobalFree(Some(h_mem));
             let _ = CloseClipboard();
             return Err("GlobalLock CF_UNICODETEXT failed".to_string());
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(h_mem);
         if let Err(e) = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(h_mem.0))) {
+            let _ = GlobalFree(Some(h_mem));
             let _ = CloseClipboard();
             return Err(format!("SetClipboardData CF_UNICODETEXT: {}", e.message()));
         }

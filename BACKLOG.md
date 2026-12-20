@@ -41,7 +41,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-041 | P1 | bug | ui | S | open | Fix TreeView delete_children_of metadata leak, clipboard HGLOBAL leaks, shell context menu PIDL alignment, and update URL traversal |  |
 | BL-042 | P2 | perf | shell | M | open | Eliminate InFlightOpsSnapshot O(N*M) UI freeze, fix active/pending race, cache DnD same_volume, and fix O(N^2) transfer/recycle loops |  |
 | BL-043 | P2 | perf | ui | M | open | Optimize ListView Select All, F2 inline rename allocations, and RefCell-safe ListView sync |  |
 | BL-044 | P2 | perf | fs | M | open | Bound recursive search/folder-size memory with DFS, cap thumbnail pixel dimensions, and optimize Everything and archive clipboard extraction |  |
@@ -53,6 +52,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-041 | P1 | bug | ui | S | done | Fix TreeView delete_children_of metadata leak, clipboard HGLOBAL leaks, shell context menu PIDL alignment, and update URL traversal | 2026-12-20: Removed TreeView subtree metadata before TVE_COLLAPSERESET, freed leaked clipboard HGLOBALs on error, paired PIDLs with WidePaths in open_shell_context_menu, fixed non-ASCII case-only rename and mounted-volume recycle safety, and blocked update URL path traversal. |
 | BL-040 | P1 | bug | fs | M | done | Fix pending_icon_keys eviction deadlock, HICON leaks, per-tab LatestSlot drops, and watcher WAIT_FAILED spin | 2026-12-20: Cleared evicted keys from pending_icon_keys on BlockingQueue overflow, added Drop+take_hicon on IconTypeInfo to prevent HICON leaks, switched local/proj/search slots to per-tab coalescing BlockingQueue, cancelled thumb_cancel on shutdown, and handled WAIT_FAILED in watcher. |
 | BL-045 | P1 | bug | model | S | done | Fix natural_cmp_u16 transitivity, GetMessageW loop, clamp_rect_to_monitor panic, CLI args, and WidePath/RecycleBin bugs | 2026-12-20: Fixed natural_cmp_u16 transitivity across ASCII punctuation/Unicode, GetMessageW error loop (.0 > 0), non-UTF-8 args_os(), clamp_rect_to_monitor small work area panic, WidePath <128 guard before u8 cast, and Recycle Bin entry_parent_dir. |
 | BL-039 | P1 | bug | fs | S | done | Block NTFS junctions in archive compression and harden TAR/PAX parser and ZIP64 | 2026-12-20: Converted collect_compress_entries to iterative DFS skipping NTFS reparse points/junctions, enabled ZIP64 large_file for >=4 GiB entries, and hardened TAR/PAX parsing (bounds/UTF-8 boundary checks, PAX size= support, checked padding arithmetic). |

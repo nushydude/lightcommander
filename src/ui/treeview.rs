@@ -1206,6 +1206,12 @@ impl TreeViewController {
     }
 
     fn delete_children_of(&mut self, parent: isize) {
+        // Collect and remove metadata records BEFORE TVE_COLLAPSERESET deletes the Win32 child
+        // HTREEITEMs; otherwise collect_child_hitems would return empty and leak every subtree.
+        let child_hitems = self.collect_child_hitems(parent);
+        for c in child_hitems {
+            self.remove_subtree_records(c);
+        }
         unsafe {
             SendMessageW(
                 self.hwnd,
@@ -1213,14 +1219,6 @@ impl TreeViewController {
                 Some(WPARAM((TVE_COLLAPSE.0 | TVE_COLLAPSERESET.0) as usize)),
                 Some(LPARAM(parent)),
             );
-        }
-        // Clean metadata entries whose hitems are no longer in tree
-        let child_hitems = self.collect_child_hitems(parent);
-        for c in child_hitems {
-            self.remove_subtree_records(c);
-            unsafe {
-                SendMessageW(self.hwnd, TVM_DELETEITEM, None, Some(LPARAM(c)));
-            }
         }
     }
 

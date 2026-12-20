@@ -207,7 +207,7 @@ pub fn rename_item_safe(
     }
 
     let old_str = String::from_utf16_lossy(old_name_u16);
-    let is_case_only = old_str.eq_ignore_ascii_case(new_name) && old_str != new_name;
+    let is_case_only = old_str != new_name && old_str.to_lowercase() == new_name.to_lowercase();
 
     if path_exists_no_follow(&new_path) {
         if is_case_only {
@@ -250,17 +250,29 @@ pub fn check_recycle_safety(paths: &[WidePath]) -> Result<(), String> {
         if !is_likely_local_fixed(p) {
             return Err("Safe recycling is restricted to local fixed drives.".to_string());
         }
-        let s = p.as_slice();
-        if s.len() >= 2 && s[1] == b':' as u16 {
-            let root = [s[0], b':' as u16, b'\\' as u16, 0];
-            if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_FIXED {
-                return Err("Safe recycling is not available on this drive type.".to_string());
-            }
+        let ext = p.to_extended_wide_z();
+        let mut mount_buf = vec![0u16; ext.len().max(260) + 16];
+        let drive_type =
+            if unsafe { GetVolumePathNameW(PCWSTR(ext.as_ptr()), &mut mount_buf) }.is_ok() {
+                unsafe { GetDriveTypeW(PCWSTR(mount_buf.as_ptr())) }
+            } else {
+                let s = p.as_slice();
+                if s.len() >= 2 && s[0] < 128 && s[1] == b':' as u16 {
+                    let root = [s[0], b':' as u16, b'\\' as u16, 0];
+                    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }
+                } else {
+                    0
+                }
+            };
+        if drive_type != DRIVE_FIXED {
+            return Err("Safe recycling is not available on this drive type.".to_string());
         }
-        if let Some(vol_guid) = volume_guid_for_path(p)
-            && !checked_volumes
-                .iter()
-                .any(|v| v.eq_ignore_ascii_case(&vol_guid))
+        let Some(vol_guid) = volume_guid_for_path(p) else {
+            return Err("Could not verify Recycle Bin policy for this volume.".to_string());
+        };
+        if !checked_volumes
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(&vol_guid))
         {
             if is_volume_nuke_on_delete(&vol_guid) {
                 return Err("Recycle Bin is disabled on this drive.".to_string());
@@ -1007,20 +1019,20 @@ pub fn open_shell_context_menu(
     }
     let _com = ComStaGuard::enter();
 
-    let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
+    let mut full_pidls: Vec<(&WidePath, *mut ITEMIDLIST)> = Vec::with_capacity(paths.len());
     for p in paths {
         if let Some(pidl) = parse_path_to_pidl(p) {
-            full_pidls.push(pidl);
+            full_pidls.push((p, pidl));
         }
     }
     if full_pidls.is_empty() {
         return Err("Could not resolve items for Shell context menu.".to_string());
     }
 
-    struct PidlListGuard(Vec<*mut ITEMIDLIST>);
-    impl Drop for PidlListGuard {
+    struct PidlListGuard<'a>(Vec<(&'a WidePath, *mut ITEMIDLIST)>);
+    impl Drop for PidlListGuard<'_> {
         fn drop(&mut self) {
-            for p in self.0.drain(..) {
+            for (_, p) in self.0.drain(..) {
                 unsafe {
                     ILFree(Some(p));
                 }
@@ -1034,16 +1046,16 @@ pub fn open_shell_context_menu(
     // fall back cleanly to the first item so IContextMenu stays valid.
     let mut first_child: *mut ITEMIDLIST = std::ptr::null_mut();
     let parent_folder: IShellFolder =
-        unsafe { SHBindToParent(pidl_guard.0[0] as *const _, Some(&mut first_child)) }
+        unsafe { SHBindToParent(pidl_guard.0[0].1 as *const _, Some(&mut first_child)) }
             .map_err(|e| format!("SHBindToParent: {}", e.message()))?;
 
     let mut rel_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(pidl_guard.0.len());
     if !first_child.is_null() {
         rel_pidls.push(first_child as *const _);
     }
-    let first_parent = paths[0].parent();
-    for (idx, &full_p) in pidl_guard.0.iter().enumerate().skip(1) {
-        if paths[idx].parent() == first_parent {
+    let first_parent = pidl_guard.0[0].0.parent();
+    for &(item_path, full_p) in pidl_guard.0.iter().skip(1) {
+        if item_path.parent() == first_parent {
             let mut child_ptr: *mut ITEMIDLIST = std::ptr::null_mut();
             if unsafe { SHBindToParent::<IShellFolder>(full_p as *const _, Some(&mut child_ptr)) }
                 .is_ok()
