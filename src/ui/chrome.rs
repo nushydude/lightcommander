@@ -60,6 +60,61 @@ pub struct ChromeButton {
     pub active_badge: bool,
 }
 
+/// Formats an accessible name and state summary for a custom-drawn chrome button.
+pub fn format_chrome_button_accessible_name(btn: &ChromeButton) -> String {
+    let base = if !btn.label.is_empty() {
+        btn.label
+    } else if !btn.tooltip.is_empty() {
+        btn.tooltip
+    } else {
+        "Toolbar button"
+    };
+    let mut parts = vec![base.to_string()];
+    if btn.active_badge {
+        parts.push("active".to_string());
+    }
+    if btn.has_dropdown {
+        parts.push("menu".to_string());
+    }
+    if !btn.enabled {
+        parts.push("disabled".to_string());
+    }
+    parts.join(", ")
+}
+
+/// Steps keyboard focus across chrome buttons, preferring enabled buttons while wrapping cleanly.
+pub fn next_enabled_chrome_index(
+    buttons: &[ChromeButton],
+    current: Option<usize>,
+    step: isize,
+) -> Option<usize> {
+    let len = buttons.len();
+    if len == 0 {
+        return None;
+    }
+    if step == 0 {
+        return buttons.iter().position(|b| b.enabled).or(Some(0));
+    }
+    let start = current.unwrap_or(0).min(len - 1);
+    for offset in 1..=len {
+        let idx = if step > 0 {
+            (start + offset) % len
+        } else {
+            (start + len - (offset % len)) % len
+        };
+        if buttons[idx].enabled {
+            return Some(idx);
+        }
+    }
+    Some(if step > 0 {
+        (start + 1) % len
+    } else if start == 0 {
+        len - 1
+    } else {
+        start - 1
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct TabSlot {
     pub index: usize,
@@ -2167,5 +2222,42 @@ mod tests {
                 "+ button must stay inside client width={width}"
             );
         }
+    }
+
+    #[test]
+    fn chrome_keyboard_focus_skips_disabled_buttons_and_formats_accessible_names() {
+        let mk = |target: ChromeTarget, label: &'static str, enabled: bool, dropdown: bool| {
+            ChromeButton {
+                target,
+                rect: RECT::default(),
+                glyph: 0,
+                label,
+                tooltip: label,
+                enabled,
+                accent_glyph: false,
+                has_dropdown: dropdown,
+                active_badge: false,
+            }
+        };
+        let buttons = vec![
+            mk(ChromeTarget::NavBack, "Back", false, false),
+            mk(ChromeTarget::CmdNewFolder, "New", true, true),
+            mk(ChromeTarget::CmdCut, "Cut", false, false),
+            mk(ChromeTarget::CmdMore, "More", true, true),
+        ];
+
+        assert_eq!(next_enabled_chrome_index(&buttons, None, 0), Some(1));
+        assert_eq!(next_enabled_chrome_index(&buttons, Some(1), 1), Some(3));
+        assert_eq!(next_enabled_chrome_index(&buttons, Some(3), 1), Some(1));
+        assert_eq!(next_enabled_chrome_index(&buttons, Some(1), -1), Some(3));
+
+        assert_eq!(
+            format_chrome_button_accessible_name(&buttons[0]),
+            "Back, disabled"
+        );
+        assert_eq!(
+            format_chrome_button_accessible_name(&buttons[1]),
+            "New, menu"
+        );
     }
 }

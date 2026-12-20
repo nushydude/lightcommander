@@ -43,12 +43,12 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 |---|---|---|---|---|---|---|---|
 | BL-011 | P3 | feature | ui | M | open | Explore a searchable command and shortcut reference | src/ui/window.rs and src/model/picker.rs. Surface Quick Look, filters and selection commands on demand with current shortcuts and eligibility. |
 | BL-012 | P3 | feature | ui | M | open | Explore bounded session history for recent operation results | src/ui/window.rs 7154–7238. Reopen outcomes and reveal successful targets after queued batches. Keep paths in memory only and cap retained detail. |
-| BL-013 | P3 | ux | ui | S | open | Check keyboard and screen-reader access to custom controls | src/ui/chrome.rs and src/ui/this_pc_view.rs. Inspect names, roles, selected state and actions on tabs, breadcrumbs and drive tiles at narrow widths and high DPI. |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-013 | P3 | ux | ui | S | done | Check keyboard and screen-reader access to custom controls | 2026-12-20: Improved custom control keyboard and screen-reader accessibility: This PC drive tiles now clamp narrow high-DPI layouts inside client width, render high-contrast focus rings, and sync accessible window text + NotifyWinEvent; chrome keyboard focus now skips disabled buttons, supports Space/Home/End, and notifies screen readers. |
 | BL-014 | P3 | perf | fs | S | done | Measure peak memory before archive listing limits apply | 2026-12-20: Bounded intermediate HashMap and RawBatch allocations during archive directory listing against StorageLimits (entry count and byte budget) via enumerate_archive_dir_with_limits, verified with a 1,200-entry wide synthetic ZIP test. |
 | BL-009 | P2 | perf | ui | S | done | Profile expensive cached filters before changing scheduling | 2026-12-20: Added should_filter_cached_inline thresholds to keep fast simple filters synchronous while offloading expensive regex/large-folder/large-selection cached filters to the cancellable latest-slot projection worker via Arc<Vec<u32>> without re-sorting, plus O(1) unfiltered selection pruning. |
 | BL-036 | P2 | feature | ui | M | done | Support drag-and-drop reordering and folder pinning in the sidebar Pinned section | 2026-12-20: Implemented sidebar pin TVN_BEGINDRAGW reorder with TVM_SETINSERTMARK and Escape/right-click cancel, TreeDropTarget pin-slot vs row-body drop handling with zero-I/O DragOver and folder-only Drop validation, and unit tests. |

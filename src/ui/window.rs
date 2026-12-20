@@ -91,7 +91,7 @@ use crate::shell::ops_sta::{
 };
 use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, StatusBarContext, filter_cue_for_location,
-    middle_click_folder_location,
+    format_chrome_button_accessible_name, middle_click_folder_location, next_enabled_chrome_index,
 };
 use crate::ui::columns_dialog::show_choose_details_dialog;
 use crate::ui::default_explorer_dialog::show_default_explorer_dialog;
@@ -175,8 +175,9 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F6, VK_F10, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_NUMLOCK, VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F6, VK_F10, VK_HOME, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_NUMLOCK, VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
@@ -1629,28 +1630,36 @@ impl AppWindow {
         if len == 0 {
             return false;
         }
-        let cur = inner.focused_chrome_idx.unwrap_or(0).min(len - 1);
-        if vk == VK_RIGHT.0 || vk == VK_DOWN.0 {
-            let next = (cur + 1) % len;
-            inner.focused_chrome_idx = Some(next);
-            inner.hover_target = Some(inner.chrome.buttons[next].target.clone());
+        let next_idx = if vk == VK_RIGHT.0 || vk == VK_DOWN.0 {
+            next_enabled_chrome_index(&inner.chrome.buttons, inner.focused_chrome_idx, 1)
+        } else if vk == VK_LEFT.0 || vk == VK_UP.0 {
+            next_enabled_chrome_index(&inner.chrome.buttons, inner.focused_chrome_idx, -1)
+        } else if vk == VK_HOME.0 {
+            next_enabled_chrome_index(&inner.chrome.buttons, None, 0)
+        } else if vk == VK_END.0 {
+            inner
+                .chrome
+                .buttons
+                .iter()
+                .rposition(|b| b.enabled)
+                .or(Some(len - 1))
+        } else {
+            None
+        };
+        if let Some(idx) = next_idx {
+            inner.focused_chrome_idx = Some(idx);
+            inner.hover_target = Some(inner.chrome.buttons[idx].target.clone());
+            let _a11y_label = format_chrome_button_accessible_name(&inner.chrome.buttons[idx]);
             unsafe {
                 let _ = InvalidateRect(Some(inner.hwnd), None, false);
+                NotifyWinEvent(EVENT_OBJECT_NAMECHANGE_ID, inner.hwnd, OBJID_CLIENT_ID, 0);
             }
             return true;
         }
-        if vk == VK_LEFT.0 || vk == VK_UP.0 {
-            let prev = if cur == 0 { len - 1 } else { cur - 1 };
-            inner.focused_chrome_idx = Some(prev);
-            inner.hover_target = Some(inner.chrome.buttons[prev].target.clone());
-            unsafe {
-                let _ = InvalidateRect(Some(inner.hwnd), None, false);
-            }
-            return true;
-        }
-        if vk == VK_RETURN.0
+        if (vk == VK_RETURN.0 || vk == VK_SPACE.0)
             && let Some(idx) = inner.focused_chrome_idx
             && let Some(btn) = inner.chrome.buttons.get(idx).cloned()
+            && btn.enabled
         {
             inner.activate_chrome_target(&btn.target);
             drop(inner);

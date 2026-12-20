@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
     SetTextColor, TRANSPARENT,
 };
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_DOWN,
@@ -22,10 +23,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, GWLP_USERDATA, GetClientRect, GetScrollInfo, GetWindowLongPtrW, HICON, IDC_ARROW,
     LoadCursorW, RegisterClassExW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
     SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE,
-    SendMessageW, SetCursor, SetWindowLongPtrW, WM_APP, WM_CHAR, WM_ERASEBKGND, WM_GETDLGCODE,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VSCROLL,
+    SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowTextW, WM_APP, WM_CHAR, WM_ERASEBKGND,
+    WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
+    WS_VSCROLL,
 };
 use windows::core::PCWSTR;
 
@@ -59,6 +61,29 @@ const ROW_GAP_DIP: i32 = 4;
 
 const DLGC_WANTARROWS_VAL: isize = 0x0001;
 const DLGC_WANTCHARS_VAL: isize = 0x0080;
+const EVENT_OBJECT_NAMECHANGE_ID: u32 = 0x800C;
+const OBJID_CLIENT_ID: i32 = -4;
+
+/// Formats a concise screen-reader accessible label for a This PC drive tile,
+/// including capacity/subtitle, selection state, ejectable hint, and 1-based position.
+pub fn format_drive_accessible_name(item: &ThisPcDriveItem, idx: usize, total: usize) -> String {
+    let mut parts = Vec::with_capacity(4);
+    parts.push(item.title.clone());
+    if !item.subtitle.is_empty() {
+        parts.push(item.subtitle.clone());
+    }
+    if item.selected {
+        parts.push("selected".to_string());
+    }
+    if item.ejectable {
+        parts.push("ejectable".to_string());
+    }
+    if total > 0 {
+        format!("{} ({} of {})", parts.join(", "), idx + 1, total)
+    } else {
+        parts.join(", ")
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ThisPcDriveItem {
@@ -107,14 +132,14 @@ pub fn compute_grid_layout(
     let header_rect = RECT {
         left: header_left,
         top: header_top,
-        right: (client_w - s(GRID_RIGHT_DIP)).max(header_left + s(120)),
+        right: (client_w - s(GRID_RIGHT_DIP)).max(header_left + 1),
         bottom: header_top + header_h,
     };
 
     let grid_left = s(GRID_LEFT_DIP);
     let grid_right = s(GRID_RIGHT_DIP);
     let grid_top = header_rect.bottom + s(HEADER_TO_GRID_GAP_DIP);
-    let avail_w = (client_w - grid_left - grid_right).max(s(140));
+    let avail_w = (client_w - grid_left - grid_right).max(1);
     let tile_w = s(TILE_W_DIP).min(avail_w);
     let tile_h = s(TILE_H_DIP);
     let col_gap = s(COL_GAP_DIP);
@@ -401,6 +426,22 @@ impl ThisPcInner {
         }
     }
 
+    fn sync_accessible_name(&self) {
+        let name =
+            if let Some((idx, item)) = self.items.iter().enumerate().find(|(_, it)| it.focused) {
+                format_drive_accessible_name(item, idx, self.items.len())
+            } else {
+                format!("This PC, Devices and drives ({})", self.items.len())
+            };
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
+            if self.has_focus {
+                NotifyWinEvent(EVENT_OBJECT_NAMECHANGE_ID, self.hwnd, OBJID_CLIENT_ID, 0);
+            }
+        }
+    }
+
     fn notify_parent(&self, action: usize, idx: isize) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -543,7 +584,13 @@ impl ThisPcInner {
                         SelectObject(draw_dc, old_pen);
                         SelectObject(draw_dc, old_br);
                     } else if item.focused && active_focus {
-                        let _ = FrameRect(draw_dc, &rc, self.res.brush_bar_border);
+                        let old_pen = SelectObject(draw_dc, HGDIOBJ(self.res.pen_sel_focus.0));
+                        let old_br = SelectObject(draw_dc, HGDIOBJ(self.res.brush_page.0));
+                        let _ = RoundRect(
+                            draw_dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius,
+                        );
+                        SelectObject(draw_dc, old_pen);
+                        SelectObject(draw_dc, old_br);
                     }
 
                     // Icon
@@ -746,6 +793,7 @@ impl ThisPcView {
         let mut inner = self.inner.borrow_mut();
         inner.items = items;
         inner.update_scrollbar();
+        inner.sync_accessible_name();
         inner.repaint();
     }
 
@@ -894,6 +942,7 @@ unsafe extern "system" fn this_pc_wnd_proc(
         WM_SETFOCUS => {
             if let Ok(mut inner) = inner_cell.try_borrow_mut() {
                 inner.has_focus = true;
+                inner.sync_accessible_name();
                 inner.repaint();
             }
             LRESULT(0)
@@ -1313,5 +1362,24 @@ mod tests {
             hit_test_grid(&lay, &items, true, 0, t0.left + 10, t0.top + 10, 96, None),
             ThisPcHit::Empty
         );
+    }
+
+    #[test]
+    fn narrow_high_dpi_grid_stays_within_client_bounds_and_formats_accessible_names() {
+        let lay_narrow = compute_grid_layout(200, 3, false, 192);
+        assert_eq!(lay_narrow.cols, 1);
+        let r0 = tile_rect(&lay_narrow, 0, 0);
+        assert!(
+            r0.right <= 200,
+            "narrow 200% DPI tile must not overflow client width"
+        );
+        assert!(lay_narrow.header_rect.right <= 200);
+
+        let item = dummy_item('E', true, true);
+        let label = format_drive_accessible_name(&item, 1, 3);
+        assert!(label.contains("Drive (E:)"));
+        assert!(label.contains("selected"));
+        assert!(label.contains("ejectable"));
+        assert!(label.ends_with("(2 of 3)"));
     }
 }
