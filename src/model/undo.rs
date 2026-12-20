@@ -232,16 +232,31 @@ pub fn verify_undo_identity(path: &WidePath, expected: Option<FileIdentity>) -> 
     Ok(())
 }
 
+fn wide_to_extended_pathbuf(path: &WidePath) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    let mut ext = path.to_extended_wide_z();
+    if ext.last() == Some(&0) {
+        ext.pop();
+    }
+    PathBuf::from(OsString::from_wide(&ext))
+}
+
 /// Read up to `max_bytes` from `path`, returning `None` if unreadable or larger than `max_bytes`.
 pub fn read_bounded_file_bytes(path: &WidePath, max_bytes: usize) -> Option<Vec<u8>> {
-    let pb = PathBuf::from(path.to_string_lossy());
-    let mut f = File::open(&pb).ok()?;
+    let pb = wide_to_extended_pathbuf(path);
+    let f = File::open(&pb).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes as u64 {
         return None;
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.read_to_end(&mut buf).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    f.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
     Some(buf)
 }
 
@@ -251,7 +266,7 @@ pub fn write_new_file_exclusive(
     path: &WidePath,
     contents: Option<&[u8]>,
 ) -> Result<Option<FileIdentity>, String> {
-    let pb = PathBuf::from(path.to_string_lossy());
+    let pb = wide_to_extended_pathbuf(path);
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)

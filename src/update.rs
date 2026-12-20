@@ -706,13 +706,18 @@ pub fn relaunch(exe: &Path) -> Result<(), String> {
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let backup = backup_path(&exe);
-        if backup.exists() {
-            for _ in 0..5 {
-                if fs::remove_file(&backup).is_ok() {
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(80));
-            }
+        if backup.exists() && fs::remove_file(&backup).is_err() {
+            // Avoid blocking startup for up to 400 ms if the previous instance is still exiting.
+            let _ = thread::Builder::new()
+                .name("lc-old-bin-cleanup".into())
+                .spawn(move || {
+                    for _ in 0..5 {
+                        thread::sleep(std::time::Duration::from_millis(80));
+                        if fs::remove_file(&backup).is_ok() {
+                            break;
+                        }
+                    }
+                });
         }
     }
 }

@@ -41,12 +41,12 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-048 | P3 | perf | app | S | open | Avoid startup sleep in cleanup_old_binary and harden long-path/bounded reads in undo, recycle_bin, and archive |  |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-048 | P3 | perf | app | S | done | Avoid startup sleep in cleanup_old_binary and harden long-path/bounded reads in undo, recycle_bin, and archive | 2026-12-20: Moved retry loop in cleanup_old_binary to a background thread to avoid 400ms startup sleep, hardened undo read_bounded_file_bytes with .take() + extended wide paths, switched read_companion_i_meta to bounded extended-path read_small_file_wide, and used extended paths in unique_archive_destination. |
 | BL-044 | P2 | perf | fs | M | done | Bound recursive search/folder-size memory with DFS, cap thumbnail pixel dimensions, and optimize Everything and archive clipboard extraction | 2026-12-20: Switched recursive search and folder-size walks to O(depth) iterative DFS with 0-match progress heartbeats, capped WIC/shell thumbnail decoded pixel dimensions against decompression bombs, skipped redundant GetFileAttributesW in Everything when all visibility flags are enabled, added single-pass ZIP/TAR/TAR.GZ clipboard extraction, and added cancellation checks in ZIP central-directory scan. |
 | BL-047 | P2 | perf | model | M | done | Precompute sort keys to eliminate O(N log N) heap allocations and tighten MultiMask/MultiRename/UNC-root gating | 2026-12-20: Precomputed dense Type ranks and recursive folder-size tables once in O(N) before sort_unstable_by, switched Attributes sorting to zero-alloc stack buffer, factored MultiMask count into should_filter_cached_inline, gated MultiRename on mutating eligibility, and excluded UNC server roots from writable FS eligibility. |
 | BL-043 | P2 | perf | ui | M | done | Optimize ListView Select All, F2 inline rename allocations, and RefCell-safe ListView sync | 2026-12-20: Added select_all fast path using single LVM_SETITEMSTATE WPARAM(-1) in apply_selection_sync_plan, zero-alloc selection plan builders, O(1) F2 inline rename & Tab-advance without allocating O(N) EntryKey Vec, and deferred ListView sync in step_quicklook out of RefCell borrows. |

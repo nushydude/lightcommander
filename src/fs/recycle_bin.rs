@@ -182,10 +182,7 @@ fn decode_utf16_until_nul(raw: &[u8]) -> Vec<u16> {
 
 fn read_companion_i_meta(recycle_path: &WidePath) -> Option<ParsedRecycleI> {
     let i_path = companion_i_path(recycle_path)?;
-    let bytes = std::fs::read(i_path.to_os_string()).ok()?;
-    if bytes.len() > 64 * 1024 {
-        return None;
-    }
+    let bytes = read_small_file_wide(&i_path)?;
     parse_recycle_i_file(&bytes)
 }
 

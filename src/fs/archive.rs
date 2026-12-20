@@ -260,13 +260,13 @@ pub fn unique_archive_destination(
     format: ArchiveFormat,
 ) -> WidePath {
     let base_stem = if sources.len() == 1 {
-        let p = sources[0].to_os_string();
-        let pb = PathBuf::from(&p);
-        let is_dir = fs::symlink_metadata(&pb).is_ok_and(|m| m.is_dir());
+        let ext_src = wide_to_extended_path_buf(&sources[0]);
+        let is_dir = fs::symlink_metadata(&ext_src).is_ok_and(|m| m.is_dir());
         let raw_name = if is_dir {
             sources[0].display_name()
         } else {
-            pb.file_stem()
+            ext_src
+                .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| sources[0].display_name())
@@ -280,12 +280,12 @@ pub fn unique_archive_destination(
     let ext = format.extension();
     let parent_pb = PathBuf::from(parent_dir.to_os_string());
     let first = parent_pb.join(format!("{base_stem}{ext}"));
-    if !first.exists() {
+    if fs::symlink_metadata(path_to_extended(&first)).is_err() {
         return WidePath::from_os_str(first.as_os_str());
     }
     for n in 2u32..10_000 {
         let cand = parent_pb.join(format!("{base_stem} ({n}){ext}"));
-        if !cand.exists() {
+        if fs::symlink_metadata(path_to_extended(&cand)).is_err() {
             return WidePath::from_os_str(cand.as_os_str());
         }
     }
