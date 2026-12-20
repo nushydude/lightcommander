@@ -1,6 +1,6 @@
 use crate::fs::drives::{DriveInfo, KnownFolderSeed};
 use crate::settings::PinEntry;
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY};
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemAlloc};
 use windows::Win32::System::Variant::VT_LPWSTR;
@@ -45,6 +45,20 @@ impl JumpListPlan {
     #[cfg(test)]
     pub fn slot_count(&self) -> usize {
         self.pinned.len() + self.drives.len() + self.folders.len() + self.tasks.len()
+    }
+
+    /// Flatten planned categories into user tasks when Windows disables custom
+    /// Jump List categories (`Start_TrackDocs = 0` -> `AppendCategory` returns
+    /// `E_ACCESSDENIED`). Preserves pinned -> drives -> folders -> tasks order.
+    pub fn fallback_user_tasks(&self) -> Vec<JumpItem> {
+        let mut out = Vec::with_capacity(
+            self.pinned.len() + self.drives.len() + self.folders.len() + self.tasks.len(),
+        );
+        out.extend(self.pinned.iter().cloned());
+        out.extend(self.drives.iter().cloned());
+        out.extend(self.folders.iter().cloned());
+        out.extend(self.tasks.iter().cloned());
+        out
     }
 }
 
@@ -348,10 +362,27 @@ fn commit_jump_list_for_app(
         kept.max_slots = slots;
         plan = plan_jump_list(&kept);
     }
-    append_category(&list, "Pinned folders", &plan.pinned, exe, app_id)?;
-    append_category(&list, "Drives", &plan.drives, exe, app_id)?;
-    append_category(&list, "Folders", &plan.folders, exe, app_id)?;
-    if !plan.tasks.is_empty() {
+    let mut categories_denied = false;
+    for (name, items) in [
+        ("Pinned folders", &plan.pinned),
+        ("Drives", &plan.drives),
+        ("Folders", &plan.folders),
+    ] {
+        if append_category(&list, name, items, exe, app_id)? == CategoryAppend::AccessDenied {
+            categories_denied = true;
+            break;
+        }
+    }
+    if categories_denied {
+        let fallback_tasks = plan.fallback_user_tasks();
+        if !fallback_tasks.is_empty() {
+            let tasks = object_collection(&fallback_tasks, exe, app_id)?;
+            unsafe {
+                list.AddUserTasks(&tasks)
+                    .map_err(|e| format!("Jump list fallback tasks: {e}"))?;
+            }
+        }
+    } else if !plan.tasks.is_empty() {
         let tasks = object_collection(&plan.tasks, exe, app_id)?;
         unsafe {
             list.AddUserTasks(&tasks)
@@ -366,21 +397,28 @@ fn commit_jump_list_for_app(
     Ok(dropped)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CategoryAppend {
+    Appended,
+    AccessDenied,
+}
+
 fn append_category(
     list: &ICustomDestinationList,
     name: &str,
     items: &[JumpItem],
     exe: &[u16],
     app_id: &str,
-) -> Result<(), String> {
+) -> Result<CategoryAppend, String> {
     if items.is_empty() {
-        return Ok(());
+        return Ok(CategoryAppend::Appended);
     }
     let collection = object_collection(items, exe, app_id)?;
     let name_z = wide_z(name);
-    unsafe {
-        list.AppendCategory(PCWSTR(name_z.as_ptr()), &collection)
-            .map_err(|e| format!("Jump list category {name}: {e}"))
+    match unsafe { list.AppendCategory(PCWSTR(name_z.as_ptr()), &collection) } {
+        Ok(()) => Ok(CategoryAppend::Appended),
+        Err(err) if err.code() == E_ACCESSDENIED => Ok(CategoryAppend::AccessDenied),
+        Err(err) => Err(format!("Jump list category {name}: {err}")),
     }
 }
 
@@ -431,7 +469,8 @@ fn shell_link(exe: &[u16], item: &JumpItem, app_id: &str) -> Result<IShellLinkW,
 fn set_link_title(link: &IShellLinkW, title: &str, app_id: &str) -> windows::core::Result<()> {
     let store: IPropertyStore = link.cast()?;
     set_lpwstr(&store, &PKEY_TITLE, title)?;
-    set_lpwstr(&store, &PKEY_APP_ID, app_id)
+    set_lpwstr(&store, &PKEY_APP_ID, app_id)?;
+    unsafe { store.Commit() }
 }
 
 fn set_lpwstr(store: &IPropertyStore, key: &PROPERTYKEY, value: &str) -> windows::core::Result<()> {
@@ -735,14 +774,49 @@ mod tests {
         assert_eq!(plan.slot_count(), 3);
         let committed = commit_jump_list_for_app(TEST_APP_USER_MODEL_ID, &wide, &input);
         let clear = clear_test_list();
-        match committed {
-            Ok(_) => {}
-            // An unpackaged test binary has no Start-menu identity, so Explorer
-            // can refuse the category even though the list object was created.
-            Err(err) if err.contains("0x80070005") => {}
-            Err(err) => panic!("jump list commit: {err}"),
-        }
+        committed.expect("jump list commit should succeed via categories or AddUserTasks fallback");
         clear.expect("jump list delete");
+    }
+
+    #[test]
+    fn fallback_user_tasks_preserves_order_and_titles_when_categories_are_denied() {
+        let plan = plan_jump_list(&JumpListInput {
+            pins: vec![("Docs".into(), "C:\\Docs".into())],
+            drives: vec![("Local Disk (C:)".into(), "C:\\".into())],
+            folders: vec![("Downloads".into(), "C:\\Downloads".into())],
+            max_slots: 10,
+        });
+        let tasks = plan.fallback_user_tasks();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].title, "Docs");
+        assert_eq!(tasks[0].arguments, "--jump-pin C:\\Docs");
+        assert_eq!(tasks[1].title, "Local Disk (C:)");
+        assert_eq!(tasks[1].arguments, "--jump C:\\");
+        assert_eq!(tasks[2].title, "Downloads");
+        assert_eq!(tasks[2].arguments, "--jump C:\\Downloads");
+    }
+
+    #[test]
+    fn shell_link_commits_title_and_app_id_properties() {
+        let _com = ComGuard::enter();
+        let exe = std::env::current_exe().expect("exe");
+        let wide = crate::model::location::WidePath::from_os_str(exe.as_os_str()).to_wide_z();
+        let item = JumpItem {
+            kind: JumpKind::PinOpen,
+            title: "Project Docs".to_string(),
+            path: "C:\\Docs".to_string(),
+            arguments: "--jump-pin C:\\Docs".to_string(),
+        };
+        let link = shell_link(&wide, &item, TEST_APP_USER_MODEL_ID).expect("shell link");
+        let store: IPropertyStore = link.cast().expect("property store");
+        unsafe {
+            let mut pv = store.GetValue(&PKEY_TITLE).expect("read PKEY_TITLE");
+            let inner = &*pv.Anonymous.Anonymous;
+            assert_eq!(inner.vt, VT_LPWSTR);
+            let title_read = inner.Anonymous.pwszVal.to_string().expect("title string");
+            let _ = PropVariantClear(&mut pv);
+            assert_eq!(title_read, "Project Docs");
+        }
     }
 
     fn clear_test_list() -> Result<(), String> {
