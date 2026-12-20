@@ -1792,15 +1792,16 @@ impl<'a> TransferCtx<'a> {
 
 pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl>) -> WriteResult {
     let mut affected = Vec::new();
+    let mut affected_seen = std::collections::HashSet::new();
     for s in &req.sources {
         if let Some(p) = s.parent()
-            && !affected.contains(&p)
+            && affected_seen.insert(p.clone())
         {
             affected.push(p);
         }
     }
     if let Some(ref d) = req.destination
-        && !affected.contains(d)
+        && affected_seen.insert(d.clone())
     {
         affected.push(d.clone());
     }
@@ -2557,9 +2558,10 @@ fn remove_leaf_no_follow_inner(
 
 pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferControl>) -> WriteResult {
     let mut affected = Vec::new();
+    let mut affected_seen = std::collections::HashSet::new();
     for s in &req.sources {
         if let Some(p) = s.parent()
-            && !affected.contains(&p)
+            && affected_seen.insert(p.clone())
         {
             affected.push(p);
         }

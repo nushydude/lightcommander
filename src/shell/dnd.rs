@@ -765,15 +765,17 @@ fn extract_hdrop_paths(data_obj: &IDataObject) -> Vec<WidePath> {
     };
     let mut paths = Vec::new();
     unsafe {
-        let hdrop = HDROP(med.u.hGlobal.0);
-        let count = DragQueryFileW(hdrop, u32::MAX, None);
-        for i in 0..count {
-            let len = DragQueryFileW(hdrop, i, None);
-            if len > 0 {
-                let mut buf = vec![0u16; len as usize + 1];
-                let got = DragQueryFileW(hdrop, i, Some(&mut buf));
-                if got > 0 {
-                    paths.push(WidePath::from_slice(&buf[..got as usize]));
+        if med.tymed == TYMED_HGLOBAL.0 as u32 && !med.u.hGlobal.0.is_null() {
+            let hdrop = HDROP(med.u.hGlobal.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        paths.push(WidePath::from_slice(&buf[..got as usize]));
+                    }
                 }
             }
         }
@@ -805,26 +807,44 @@ pub fn same_volume(a: &WidePath, b: &WidePath) -> bool {
 }
 
 fn volume_root_for(path: &WidePath) -> String {
-    let ext = path.to_extended_wide_z();
-    let mut buf = vec![0u16; ext.len().max(260) + 16];
-    let ok = unsafe { GetVolumePathNameW(PCWSTR(ext.as_ptr()), &mut buf) };
-    if ok.is_ok() {
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let raw = String::from_utf16_lossy(&buf[..len]);
-        let clean = raw
-            .strip_prefix(r"\\?\UNC\")
-            .map(|r| format!(r"\\{r}"))
-            .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
-            .unwrap_or(raw);
-        return clean.to_ascii_lowercase();
+    thread_local! {
+        static VOL_CACHE: RefCell<std::collections::HashMap<WidePath, String>> =
+            RefCell::new(std::collections::HashMap::with_capacity(32));
     }
-    let clean = strip_extended_prefix_string(path);
-    let bytes = clean.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        format!("{}:\\", (bytes[0] as char).to_ascii_lowercase())
-    } else {
-        String::new()
+    if let Some(cached) = VOL_CACHE.with(|c| c.borrow().get(path).cloned()) {
+        return cached;
     }
+    let resolved = {
+        let ext = path.to_extended_wide_z();
+        let mut buf = vec![0u16; ext.len().max(260) + 16];
+        let ok = unsafe { GetVolumePathNameW(PCWSTR(ext.as_ptr()), &mut buf) };
+        if ok.is_ok() {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let raw = String::from_utf16_lossy(&buf[..len]);
+            let clean = raw
+                .strip_prefix(r"\\?\UNC\")
+                .map(|r| format!(r"\\{r}"))
+                .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+                .unwrap_or(raw);
+            clean.to_ascii_lowercase()
+        } else {
+            let clean = strip_extended_prefix_string(path);
+            let bytes = clean.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                format!("{}:\\", (bytes[0] as char).to_ascii_lowercase())
+            } else {
+                String::new()
+            }
+        }
+    };
+    VOL_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(path.clone(), resolved.clone());
+    });
+    resolved
 }
 
 fn parse_drag_pidl(path: &WidePath) -> Option<*mut ITEMIDLIST> {

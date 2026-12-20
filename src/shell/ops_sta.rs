@@ -407,7 +407,64 @@ fn normalize_conflict_path(path: &WidePath) -> String {
     if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
         format!("{trimmed}\\").to_ascii_lowercase()
     } else {
-        trimmed.to_ascii_lowercase()
+        trimmed.to_lowercase()
+    }
+}
+
+/// O(depth) ancestor-indexed path set so `blocks_selection` runs in O((M + N) * depth) instead
+/// of O(M * N) when checking large selections against large in-flight batches.
+struct ConflictPathSet {
+    exact: std::collections::HashSet<String>,
+    ancestors: std::collections::HashSet<String>,
+}
+
+impl ConflictPathSet {
+    fn new() -> Self {
+        Self {
+            exact: std::collections::HashSet::new(),
+            ancestors: std::collections::HashSet::new(),
+        }
+    }
+
+    fn insert_path(&mut self, norm: String) {
+        if norm.is_empty() {
+            return;
+        }
+        Self::for_each_proper_ancestor(&norm, |anc| {
+            self.ancestors.insert(anc.to_string());
+        });
+        self.exact.insert(norm);
+    }
+
+    fn overlaps(&self, norm: &str) -> bool {
+        if norm.is_empty() {
+            return false;
+        }
+        if self.exact.contains(norm) || self.ancestors.contains(norm) {
+            return true;
+        }
+        let mut hit = false;
+        Self::for_each_proper_ancestor(norm, |anc| {
+            if !hit && self.exact.contains(anc) {
+                hit = true;
+            }
+        });
+        hit
+    }
+
+    fn for_each_proper_ancestor(norm: &str, mut f: impl FnMut(&str)) {
+        for (pos, _) in norm.rmatch_indices('\\') {
+            if pos == 0 {
+                continue;
+            }
+            let prefix = &norm[..pos];
+            // Keep trailing slash for drive roots (`c:\`) so `c:\` matches `normalize_conflict_path`.
+            if prefix.len() == 2 && prefix.as_bytes()[1] == b':' {
+                f(&norm[..=pos]);
+            } else if !prefix.is_empty() && prefix != r"\" {
+                f(prefix);
+            }
+        }
     }
 }
 
@@ -558,46 +615,49 @@ impl InFlightOpsSnapshot {
         if self.ops.is_empty() || sources.is_empty() {
             return false;
         }
-        for sel in sources {
-            let sel_n = normalize_conflict_path(sel);
-            for op in &self.ops {
-                if is_mutating_source {
-                    for src in &op.sources {
-                        if paths_overlap_norm(&sel_n, &normalize_conflict_path(src)) {
-                            return true;
-                        }
+        let mut overlap_set = ConflictPathSet::new();
+        let mut dest_ancestors = std::collections::HashSet::new();
+        for op in &self.ops {
+            if is_mutating_source {
+                for src in &op.sources {
+                    overlap_set.insert_path(normalize_conflict_path(src));
+                }
+                if let Some(ref dest) = op.destination {
+                    let dest_n = normalize_conflict_path(dest);
+                    if !dest_n.is_empty() {
+                        dest_ancestors.insert(dest_n.clone());
+                        ConflictPathSet::for_each_proper_ancestor(&dest_n, |anc| {
+                            dest_ancestors.insert(anc.to_string());
+                        });
                     }
-                    if let Some(ref dest) = op.destination {
-                        let dest_n = normalize_conflict_path(dest);
-                        if is_same_or_ancestor_norm(&sel_n, &dest_n) {
-                            return true;
-                        }
-                        if matches!(op.verb, WriteVerb::Copy | WriteVerb::Move) {
-                            for src in &op.sources {
-                                let planned = dest.join_child(src.file_name_u16());
-                                if paths_overlap_norm(&sel_n, &normalize_conflict_path(&planned)) {
-                                    return true;
-                                }
-                            }
-                        } else if paths_overlap_norm(&sel_n, &dest_n) {
-                            return true;
-                        }
-                    }
-                } else {
-                    if is_source_mutating_verb(op.verb) {
+                    if matches!(op.verb, WriteVerb::Copy | WriteVerb::Move) {
                         for src in &op.sources {
-                            if paths_overlap_norm(&sel_n, &normalize_conflict_path(src)) {
-                                return true;
-                            }
+                            let planned = dest.join_child(src.file_name_u16());
+                            overlap_set.insert_path(normalize_conflict_path(&planned));
                         }
-                    }
-                    if matches!(op.verb, WriteVerb::CompressZip | WriteVerb::Compress7z)
-                        && let Some(ref dest) = op.destination
-                        && paths_overlap_norm(&sel_n, &normalize_conflict_path(dest))
-                    {
-                        return true;
+                    } else {
+                        overlap_set.insert_path(dest_n);
                     }
                 }
+            } else {
+                if is_source_mutating_verb(op.verb) {
+                    for src in &op.sources {
+                        overlap_set.insert_path(normalize_conflict_path(src));
+                    }
+                }
+                if matches!(op.verb, WriteVerb::CompressZip | WriteVerb::Compress7z)
+                    && let Some(ref dest) = op.destination
+                {
+                    overlap_set.insert_path(normalize_conflict_path(dest));
+                }
+            }
+        }
+        for sel in sources {
+            let sel_n = normalize_conflict_path(sel);
+            if overlap_set.overlaps(&sel_n)
+                || (is_mutating_source && dest_ancestors.contains(&sel_n))
+            {
+                return true;
             }
         }
         false
@@ -881,21 +941,23 @@ impl OpsStaHost {
     }
 
     /// Snapshot currently running and queued operations for conflict-aware command gating.
+    /// Locks `pending_queue` before `active_request` (matching the STA handoff lock order) so an
+    /// operation transitioning from queued -> active is never missed.
     pub fn in_flight_snapshot(&self) -> InFlightOpsSnapshot {
         if !self.is_busy() {
             return InFlightOpsSnapshot::default();
         }
         let mut ops = Vec::new();
-        if let Ok(g) = self.active_request.lock()
-            && let Some(ref req) = *g
-        {
-            ops.push(InFlightOp {
-                verb: req.verb,
-                sources: req.sources.clone(),
-                destination: req.destination.clone(),
-            });
-        }
         if let Ok(q) = self.pending_queue.lock() {
+            if let Ok(g) = self.active_request.lock()
+                && let Some(ref req) = *g
+            {
+                ops.push(InFlightOp {
+                    verb: req.verb,
+                    sources: req.sources.clone(),
+                    destination: req.destination.clone(),
+                });
+            }
             for (req, _) in q.iter() {
                 ops.push(InFlightOp {
                     verb: req.verb,
@@ -1241,15 +1303,16 @@ fn execute_on_sta_with_control(
     }
 
     let mut affected = Vec::new();
+    let mut affected_seen = std::collections::HashSet::new();
     for s in &req.sources {
         if let Some(p) = s.parent()
-            && !affected.contains(&p)
+            && affected_seen.insert(p.clone())
         {
             affected.push(p);
         }
     }
     if let Some(ref d) = req.destination
-        && !affected.contains(d)
+        && affected_seen.insert(d.clone())
     {
         affected.push(d.clone());
     }
