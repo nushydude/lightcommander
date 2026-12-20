@@ -191,6 +191,19 @@ pub enum JobEvent {
         intent: ArchiveTempIntent,
         result: Result<Vec<WidePath>, ArchiveError>,
     },
+    FolderRecoveryProbed {
+        tab_id: u64,
+        nav_gen: u64,
+        original_path: WidePath,
+        target: Option<Location>,
+    },
+    BreadcrumbChildrenLoaded {
+        req_gen: u64,
+        parent_dir: WidePath,
+        sep_rect: windows::Win32::Foundation::RECT,
+        children: Vec<(String, Location)>,
+        has_more: bool,
+    },
     FolderSizeComputed {
         tab_id: u64,
         nav_gen: u64,
@@ -1242,6 +1255,113 @@ impl JobRuntime {
                         result,
                     },
                     &never_cancel,
+                    &sd,
+                ) {
+                    wake_ui(&hw, &wp);
+                }
+            });
+    }
+
+    fn probe_folder_recovery_target(path: &WidePath) -> Option<Location> {
+        let ext = path.to_extended_wide_z();
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            return None;
+        }
+        let mut ancestor = path.parent();
+        while let Some(cand) = ancestor {
+            let cext = cand.to_extended_wide_z();
+            let cattrs = unsafe { GetFileAttributesW(PCWSTR(cext.as_ptr())) };
+            if cattrs != INVALID_FILE_ATTRIBUTES && (cattrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                return Some(Location::FsPath(cand));
+            }
+            ancestor = cand.parent();
+        }
+        Some(Location::ThisPc)
+    }
+
+    /// Probe whether `path` disappeared and walk ancestors off the UI thread (BL-006).
+    pub fn spawn_folder_recovery_probe(&self, tab_id: u64, nav_gen: u64, path: WidePath) {
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        let wg = WorkerGuard::enter(&self.active_workers);
+        let _ = thread::Builder::new()
+            .name("lc-dir-recover".into())
+            .spawn(move || {
+                let _wg = wg;
+                if sd.load(Ordering::Acquire) {
+                    return;
+                }
+                let target = Self::probe_folder_recovery_target(&path);
+                let never_cancel = AtomicBool::new(false);
+                if send_cancellable(
+                    &tx,
+                    JobEvent::FolderRecoveryProbed {
+                        tab_id,
+                        nav_gen,
+                        original_path: path,
+                        target,
+                    },
+                    &never_cancel,
+                    &sd,
+                ) {
+                    wake_ui(&hw, &wp);
+                }
+            });
+    }
+
+    /// Enumerate breadcrumb sibling folders off the UI thread with cancellation support (BL-006).
+    pub fn spawn_breadcrumb_children(
+        &self,
+        req_gen: u64,
+        dir: WidePath,
+        sep_rect: windows::Win32::Foundation::RECT,
+        show_hidden: bool,
+        show_protected: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        let wg = WorkerGuard::enter(&self.active_workers);
+        let _ = thread::Builder::new()
+            .name("lc-bread-enum".into())
+            .spawn(move || {
+                let _wg = wg;
+                if sd.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut children = Vec::new();
+                let mut has_more = false;
+                if let Ok((entries, more)) = crate::fs::tree_loader::enumerate_tree_children(
+                    &dir,
+                    0,
+                    200,
+                    show_hidden,
+                    show_protected,
+                    &cancel,
+                ) {
+                    has_more = more;
+                    for e in entries {
+                        children.push((e.name, Location::FsPath(e.path)));
+                    }
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                if send_cancellable(
+                    &tx,
+                    JobEvent::BreadcrumbChildrenLoaded {
+                        req_gen,
+                        parent_dir: dir,
+                        sep_rect,
+                        children,
+                        has_more,
+                    },
+                    &cancel,
                     &sd,
                 ) {
                     wake_ui(&hw, &wp);
@@ -3094,5 +3214,61 @@ mod tests {
         assert_eq!(batch.entries.len(), 2);
         assert!(batch.entries[0].is_dir());
         assert!(batch.entries[1].is_dir());
+    }
+
+    #[test]
+    fn folder_recovery_and_breadcrumb_children_support_more_than_40_siblings() {
+        let base = std::env::temp_dir().join(format!(
+            "lc-bl006-test-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..55 {
+            std::fs::create_dir(base.join(format!("sub_{i:02}"))).unwrap();
+        }
+        let base_wp = WidePath::from_os_str(base.as_os_str());
+
+        // Existing folder needs no recovery; missing nested folder recovers to nearest existing ancestor.
+        assert!(JobRuntime::probe_folder_recovery_target(&base_wp).is_none());
+        let missing = WidePath::from_os_str(base.join("gone").join("deep").as_os_str());
+        assert_eq!(
+            JobRuntime::probe_folder_recovery_target(&missing),
+            Some(Location::FsPath(base_wp.clone()))
+        );
+
+        // Off-thread breadcrumb enumeration exposes >40 siblings.
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        rt.spawn_breadcrumb_children(
+            7,
+            base_wp,
+            windows::Win32::Foundation::RECT::default(),
+            false,
+            false,
+            cancel,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_count = 0usize;
+        while Instant::now() < deadline && got_count == 0 {
+            while let Some(ev) = rt.try_recv() {
+                if let JobEvent::BreadcrumbChildrenLoaded {
+                    req_gen: 7,
+                    children,
+                    ..
+                } = ev
+                {
+                    got_count = children.len();
+                }
+            }
+            if got_count == 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        rt.shutdown();
+        assert_eq!(got_count, 55, "all 55 siblings (>40) must be returned");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -134,6 +134,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -797,6 +798,8 @@ struct WindowInner {
     pending_op_meta: HashMap<u64, PendingOpMeta>,
     watcher: Option<DirWatcher>,
     watched_dir: Option<WidePath>,
+    breadcrumb_req_gen: u64,
+    breadcrumb_cancel: Option<Arc<AtomicBool>>,
     limits: StorageLimits,
     fake_mode: Option<FakeMode>,
     fake_target: Option<Location>,
@@ -1119,6 +1122,8 @@ impl AppWindow {
             pending_op_meta: HashMap::new(),
             watcher: None,
             watched_dir: None,
+            breadcrumb_req_gen: 0,
+            breadcrumb_cancel: None,
             limits: opts.limits,
             fake_mode: opts.fake_mode,
             fake_target,
@@ -2748,6 +2753,45 @@ impl WindowInner {
                     });
                 }
             },
+            JobEvent::FolderRecoveryProbed {
+                tab_id,
+                nav_gen,
+                original_path,
+                target,
+            } => {
+                if self.active_tab().matches_generation(tab_id, nav_gen) {
+                    if let Some(target_loc) = target {
+                        self.status_banner_notice = Some(format!(
+                            "\"{}\" is no longer available.",
+                            original_path.display_name()
+                        ));
+                        let active = self.active_tab;
+                        self.start_navigation(active, target_loc, None, None);
+                    } else {
+                        if let Some(ref mut c) = self.active_tab_mut().committed {
+                            c.is_dirty = true;
+                        }
+                        self.pending_sync.repaint_main = true;
+                    }
+                }
+            }
+            JobEvent::BreadcrumbChildrenLoaded {
+                req_gen,
+                parent_dir,
+                sep_rect,
+                children,
+                has_more,
+            } => {
+                if req_gen == self.breadcrumb_req_gen {
+                    self.breadcrumb_cancel = None;
+                    self.show_breadcrumb_children_popup(
+                        children,
+                        Some(parent_dir),
+                        has_more,
+                        sep_rect,
+                    );
+                }
+            }
             JobEvent::FolderSizeComputed {
                 tab_id,
                 nav_gen,
@@ -3342,35 +3386,10 @@ impl WindowInner {
         {
             self.watcher.take();
             self.watched_dir = None;
-            let ext = path.to_extended_wide_z();
-            let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
-            if attrs == INVALID_FILE_ATTRIBUTES {
-                // Current folder was deleted/removed: walk up to nearest existing ancestor or This PC.
-                let mut ancestor = path.parent();
-                let mut target = Location::ThisPc;
-                while let Some(cand) = ancestor {
-                    let cext = cand.to_extended_wide_z();
-                    let cattrs = unsafe { GetFileAttributesW(PCWSTR(cext.as_ptr())) };
-                    if cattrs != INVALID_FILE_ATTRIBUTES
-                        && (cattrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
-                    {
-                        target = Location::FsPath(cand);
-                        break;
-                    }
-                    ancestor = cand.parent();
-                }
-                self.status_banner_notice = Some(format!(
-                    "\"{}\" is no longer available.",
-                    path.display_name()
-                ));
-                let active = self.active_tab;
-                self.start_navigation(active, target, None, None);
-                return;
-            }
-            if let Some(ref mut c) = self.active_tab_mut().committed {
-                c.is_dirty = true;
-            }
-            self.pending_sync.repaint_main = true;
+            let tab_id = self.active_tab().tab_id;
+            let nav_gen = self.active_tab().nav_gen;
+            self.jobs
+                .spawn_folder_recovery_probe(tab_id, nav_gen, path.clone());
         }
     }
 
@@ -11132,35 +11151,47 @@ impl WindowInner {
     }
 
     fn prepare_breadcrumb_children_menu(&mut self, loc: Location, sep_rect: RECT) {
-        let mut children_locs: Vec<(String, Location)> = Vec::new();
-        match &loc {
+        if let Some(prev) = self.breadcrumb_cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        self.breadcrumb_req_gen = self.breadcrumb_req_gen.wrapping_add(1);
+        match loc {
             Location::ThisPc => {
-                for dr in &self.drives {
-                    children_locs.push((dr.list_name(), Location::FsPath(dr.root.clone())));
-                }
+                let children: Vec<(String, Location)> = self
+                    .drives
+                    .iter()
+                    .map(|dr| (dr.list_name(), Location::FsPath(dr.root.clone())))
+                    .collect();
+                self.show_breadcrumb_children_popup(children, None, false, sep_rect);
             }
             Location::FsPath(dir) => {
-                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                if let Ok((entries, _)) = crate::fs::tree_loader::enumerate_tree_children(
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.breadcrumb_cancel = Some(Arc::clone(&cancel));
+                self.jobs.spawn_breadcrumb_children(
+                    self.breadcrumb_req_gen,
                     dir,
-                    0,
-                    40,
+                    sep_rect,
                     self.settings.show_hidden,
                     self.settings.show_protected_system,
-                    &cancel,
-                ) {
-                    for e in entries {
-                        children_locs.push((e.name, Location::FsPath(e.path)));
-                    }
-                }
+                    cancel,
+                );
             }
-            _ => return,
+            _ => {}
         }
+    }
+
+    fn show_breadcrumb_children_popup(
+        &mut self,
+        children_locs: Vec<(String, Location)>,
+        parent_dir: Option<WidePath>,
+        has_more: bool,
+        sep_rect: RECT,
+    ) {
         if children_locs.is_empty() {
             return;
         }
-        let mut items = Vec::with_capacity(children_locs.len());
-        let mut locs = Vec::with_capacity(children_locs.len());
+        let mut items = Vec::with_capacity(children_locs.len() + usize::from(has_more) * 2);
+        let mut locs = Vec::with_capacity(children_locs.len() + usize::from(has_more));
         for (idx, (label, child_loc)) in children_locs.into_iter().enumerate() {
             items.push(
                 PopupMenuItem::new(IDM_BASE_BREAD_CHILD + idx as u32, label)
@@ -11168,6 +11199,19 @@ impl WindowInner {
                     .into(),
             );
             locs.push(child_loc);
+        }
+        if has_more && let Some(dir) = parent_dir {
+            let idx = locs.len();
+            items.push(PopupMenuEntry::separator());
+            items.push(
+                PopupMenuItem::new(
+                    IDM_BASE_BREAD_CHILD + idx as u32,
+                    format!("Open \"{}\" to view all…", dir.display_name()),
+                )
+                .glyph(0xE8B7)
+                .into(),
+            );
+            locs.push(Location::FsPath(dir));
         }
         let pt = client_pt_to_screen(self.hwnd, sep_rect.left, sep_rect.bottom);
         self.deferred_ui = Some(DeferredUiAction::PopupMenu {
