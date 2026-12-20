@@ -338,11 +338,37 @@ impl TabState {
     }
 }
 
-/// Shared 16 MiB LRU cache owning inactive `CommittedView` instances directly (AUD-005).
+/// Parked inactive tab state stored in `InactiveViewCache`, budgeting both the
+/// displayed view (`committed`) and any recursive-search base folder view (`base_view`).
+#[derive(Clone)]
+pub struct ParkedTabViews {
+    pub committed: Option<CommittedView>,
+    pub base_view: Option<CommittedView>,
+}
+
+impl ParkedTabViews {
+    pub fn memory_bytes(&self) -> usize {
+        self.committed
+            .as_ref()
+            .map_or(0, CommittedView::memory_bytes)
+            .saturating_add(
+                self.base_view
+                    .as_ref()
+                    .map_or(0, CommittedView::memory_bytes),
+            )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.committed.is_none() && self.base_view.is_none()
+    }
+}
+
+/// Shared 16 MiB LRU cache owning inactive `CommittedView` instances (including
+/// recursive-search base views) directly (AUD-005 / AUD-006).
 pub struct InactiveViewCache {
     max_bytes: usize,
     total_bytes: usize,
-    entries: VecDeque<(u64, CommittedView, usize)>,
+    entries: VecDeque<(u64, ParkedTabViews, usize)>,
 }
 
 impl InactiveViewCache {
@@ -358,9 +384,32 @@ impl InactiveViewCache {
         }
     }
 
+    #[cfg(test)]
     pub fn put_view(&mut self, tab_id: u64, view: CommittedView) {
+        self.put_views(tab_id, Some(view), None);
+    }
+
+    pub fn put_views(
+        &mut self,
+        tab_id: u64,
+        committed: Option<CommittedView>,
+        mut base_view: Option<CommittedView>,
+    ) {
         self.remove(tab_id);
-        let bytes = view.memory_bytes();
+        let mut parked = ParkedTabViews {
+            committed,
+            base_view: base_view.take(),
+        };
+        if parked.is_empty() {
+            return;
+        }
+        let mut bytes = parked.memory_bytes();
+        // If combined committed + base_view exceeds the entire cache cap, drop the
+        // recoverable base_view first and try keeping committed alone.
+        if bytes > self.max_bytes && parked.base_view.is_some() && parked.committed.is_some() {
+            parked.base_view = None;
+            bytes = parked.memory_bytes();
+        }
         if bytes > self.max_bytes {
             return;
         }
@@ -372,14 +421,19 @@ impl InactiveViewCache {
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.push_back((tab_id, view, bytes));
+        self.entries.push_back((tab_id, parked, bytes));
     }
 
+    #[cfg(test)]
     pub fn take_view(&mut self, tab_id: u64) -> Option<CommittedView> {
+        self.take_views(tab_id).and_then(|p| p.committed)
+    }
+
+    pub fn take_views(&mut self, tab_id: u64) -> Option<ParkedTabViews> {
         if let Some(pos) = self.entries.iter().position(|(id, _, _)| *id == tab_id) {
-            let (_, view, bytes) = self.entries.remove(pos)?;
+            let (_, parked, bytes) = self.entries.remove(pos)?;
             self.total_bytes = self.total_bytes.saturating_sub(bytes);
-            Some(view)
+            Some(parked)
         } else {
             None
         }
@@ -404,11 +458,18 @@ impl InactiveViewCache {
     }
 
     pub fn mark_dirty_for_path(&mut self, path: &WidePath) {
-        for (_, view, _) in &mut self.entries {
-            if let Location::FsPath(ref wp) = view.location
+        for (_, parked, _) in &mut self.entries {
+            if let Some(ref mut view) = parked.committed
+                && let Location::FsPath(ref wp) = view.location
                 && eq_ignore_ascii_case_u16(wp.as_slice(), path.as_slice())
             {
                 view.is_dirty = true;
+            }
+            if let Some(ref mut base) = parked.base_view
+                && let Location::FsPath(ref wp) = base.location
+                && eq_ignore_ascii_case_u16(wp.as_slice(), path.as_slice())
+            {
+                base.is_dirty = true;
             }
         }
     }
@@ -636,5 +697,34 @@ mod tests {
         let he = tab.snapshot_for_history().expect("history from base view");
         assert_eq!(he.filter_text, "");
         assert_eq!(he.sort.column, crate::model::sort::SortColumn::Name);
+    }
+
+    #[test]
+    fn inactive_cache_budgets_both_committed_and_base_views_and_handles_eviction() {
+        let v1 = make_large_committed_view(r"C:\Dir1", 200);
+        let b1 = make_large_committed_view(r"C:\Dir1", 200);
+        let single_bytes = v1.memory_bytes();
+        assert!(single_bytes > 0);
+
+        // Cap fits 3 single views: storing committed+base (2 views) fits cleanly and tracks both.
+        let mut cache = InactiveViewCache::with_max_bytes(single_bytes * 3);
+        cache.put_views(1, Some(v1.clone()), Some(b1.clone()));
+        assert_eq!(cache.total_bytes(), single_bytes * 2);
+        assert!(cache.contains(1));
+
+        // Marking path dirty invalidates both committed and base_view.
+        cache.mark_dirty_for_path(&WidePath::from_str_lossless(r"C:\Dir1"));
+        let taken = cache.take_views(1).expect("tab 1 cached");
+        assert!(taken.committed.as_ref().unwrap().is_dirty);
+        assert!(taken.base_view.as_ref().unwrap().is_dirty);
+        assert_eq!(cache.total_bytes(), 0);
+
+        // If combined committed+base exceeds max_bytes, base_view is dropped first while committed stays.
+        let mut tight = InactiveViewCache::with_max_bytes(single_bytes + single_bytes / 2);
+        tight.put_views(2, Some(v1.clone()), Some(b1.clone()));
+        assert_eq!(tight.total_bytes(), single_bytes);
+        let taken2 = tight.take_views(2).expect("committed alone should fit");
+        assert!(taken2.committed.is_some());
+        assert!(taken2.base_view.is_none());
     }
 }

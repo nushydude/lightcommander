@@ -4069,6 +4069,15 @@ impl WindowInner {
                     self.sync_active_view_to_listview(true, false);
                     self.refresh_chrome_and_overlays();
                     announce_accessibility(self.hwnd);
+                } else {
+                    let tid = self.tabs[tab_idx].tab_id;
+                    let existing_base = self
+                        .inactive_cache
+                        .take_views(tid)
+                        .and_then(|p| p.base_view);
+                    let base = self.tabs[tab_idx].saved_base_view.take().or(existing_base);
+                    let committed = self.tabs[tab_idx].committed.take();
+                    self.inactive_cache.put_views(tid, committed, base);
                 }
             }
             SearchEvent::Error { message, .. } => {
@@ -4081,6 +4090,15 @@ impl WindowInner {
                 }
                 if tab_idx == self.active_tab {
                     self.refresh_chrome_and_overlays();
+                } else {
+                    let tid = self.tabs[tab_idx].tab_id;
+                    let existing_base = self
+                        .inactive_cache
+                        .take_views(tid)
+                        .and_then(|p| p.base_view);
+                    let base = self.tabs[tab_idx].saved_base_view.take().or(existing_base);
+                    let committed = self.tabs[tab_idx].committed.take();
+                    self.inactive_cache.put_views(tid, committed, base);
                 }
             }
         }
@@ -4616,11 +4634,13 @@ impl WindowInner {
                 .collect();
         }
         tab.update_current_history_snapshot();
-        if !tab.search_in_progress
-            && let Some(view) = tab.committed.take()
-        {
-            let tid = tab.tab_id;
-            self.inactive_cache.put_view(tid, view);
+        let tid = tab.tab_id;
+        let base_view = tab.saved_base_view.take();
+        if !tab.search_in_progress {
+            let committed = tab.committed.take();
+            self.inactive_cache.put_views(tid, committed, base_view);
+        } else if base_view.is_some() {
+            self.inactive_cache.put_views(tid, None, base_view);
         }
     }
 
@@ -4638,17 +4658,24 @@ impl WindowInner {
             self.listview.clear_folder_sizes();
         }
         let mut hidden_diverged = false;
-        if self.tabs[new_idx].committed.is_none()
-            && let Some(mut view) = self.inactive_cache.take_view(tab_id)
-        {
-            if view.is_dirty {
-                self.tabs[new_idx].last_dirty = true;
+        if let Some(mut parked) = self.inactive_cache.take_views(tab_id) {
+            if self.tabs[new_idx].committed.is_none()
+                && let Some(mut view) = parked.committed.take()
+            {
+                if view.is_dirty {
+                    self.tabs[new_idx].last_dirty = true;
+                }
+                if view.show_hidden != self.settings.show_hidden {
+                    view.show_hidden = self.settings.show_hidden;
+                    hidden_diverged = true;
+                }
+                self.tabs[new_idx].committed = Some(view);
             }
-            if view.show_hidden != self.settings.show_hidden {
-                view.show_hidden = self.settings.show_hidden;
-                hidden_diverged = true;
+            if self.tabs[new_idx].saved_base_view.is_none()
+                && let Some(base) = parked.base_view.take()
+            {
+                self.tabs[new_idx].saved_base_view = Some(base);
             }
-            self.tabs[new_idx].committed = Some(view);
         }
         self.tabs[new_idx].saved_show_hidden = self.settings.show_hidden;
         if let Some(ref mut view) = self.tabs[new_idx].committed
@@ -11772,6 +11799,14 @@ impl WindowInner {
                     tab.saved_sort
                 };
                 tab.committed = Some(base);
+            } else if tab.is_showing_search_results() {
+                // Base view was evicted from InactiveViewCache under memory pressure: reload base folder.
+                let loc = tab.logical_location.clone();
+                let cur_h = tab.history_cursor;
+                let active = self.active_tab;
+                self.tabs[active].saved_filter = text;
+                self.start_navigation(active, loc, None, cur_h);
+                return;
             }
         } else {
             // Current-folder mode: cancel any running subfolder search and restore base folder snapshot if active.
@@ -11793,6 +11828,13 @@ impl WindowInner {
                     tab.saved_sort
                 };
                 tab.committed = Some(base);
+            } else if tab.is_showing_search_results() {
+                let loc = tab.logical_location.clone();
+                let cur_h = tab.history_cursor;
+                let active = self.active_tab;
+                self.tabs[active].saved_filter = text;
+                self.start_navigation(active, loc, None, cur_h);
+                return;
             }
         }
 
