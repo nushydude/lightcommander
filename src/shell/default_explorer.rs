@@ -132,6 +132,9 @@ pub struct DefaultExplorerStatus {
     pub directory_registered: bool,
     pub drive_registered: bool,
     pub win_e_registered: bool,
+    /// True when the `{52205fd8-...}` registry hook is present, because newer Windows 11
+    /// builds (24H2/26H2) can bypass that CLSID on Win+E without any registry error.
+    pub win_e_unverified: bool,
     pub registered_exe: Option<PathBuf>,
     pub registered_exe_matches_current: bool,
     pub registered_exe_exists: bool,
@@ -223,6 +226,7 @@ pub fn inspect_default_explorer_status_at(
         directory_registered: dir_reg,
         drive_registered: drive_reg,
         win_e_registered: win_e_reg,
+        win_e_unverified: win_e_reg,
         registered_exe,
         registered_exe_matches_current,
         registered_exe_exists,

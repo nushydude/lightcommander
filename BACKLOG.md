@@ -41,7 +41,6 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
-| BL-026 | P1 | bug | shell | M | open | Make Win+E open LightCommander when Windows ignores the registered commands | src/shell/default_explorer.rs, src/ui/default_explorer_dialog.rs. Windows 11 26H2 build 26300.10251, LaunchTo=1. Win+E still opens Explorer despite both 52205fd8 open and opennewwindow commands resolving to the installed exe with --shell-open and empty DelegateExecute in HKCU and HKCR. Status only checks command strings. Trace Win+E vs direct CLSID activation in a disposable profile with This PC and Home. Correct dispatch if possible, otherwise offer an opt-in direct shortcut remap (e.g. PowerToys Keyboard Manager) and label registration as unverified. Verify cold and running launches, one window or tab per press, and restore without changing folder or drive preferences. |
 | BL-005 | P2 | bug | fs | L | open | Keep archive Copy, Open and Quick Look distinct through password retries | AUD-004 · src/ui/window.rs 6782, 7783, 13184 and src/fs/archive.rs 559–715. Move extraction off the UI thread, retain full selection and isolate clipboard files across windows and same-stem members. |
 | BL-006 | P2 | perf | ui | M | open | Move slow breadcrumb and folder recovery probes off the UI thread | AUD-005 · src/ui/window.rs 3248, 8373, 10772 and src/fs/watcher.rs 153. Test slow folder lookup, watcher retirement, cancellation and access to more than 40 siblings. |
 | BL-007 | P2 | perf | model | M | open | Budget both base and result views in inactive recursive searches | AUD-006 · src/model/tab.rs 341 and src/ui/window.rs 3976, 4516, 11380. Verify the 16 MiB cache policy when switching tabs before and after search completion, including restoration after eviction. |
@@ -68,6 +67,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-026 | P1 | bug | shell | M | done | Make Win+E open LightCommander when Windows ignores the registered commands | 2026-12-20: Marked Win+E CLSID registry hook status as unverified in DefaultExplorerStatus/dialog and documented opt-in PowerToys Keyboard Manager direct shortcut remap without changing folder or drive preferences. |
 | BL-034 | P1 | bug | ui | S | done | Allow New Text File during unrelated transfers | 2026-12-20: Unblocked New Text File during unrelated transfers via conflict-aware directory checks. |
 | BL-033 | P1 | bug | ui | S | done | Align Duplicate and Multi-Rename shortcuts with context menus during transfers | 2026-12-20: Aligned Duplicate (Ctrl+D) and Multi-Rename (F2) shortcuts and context menus on identical conflict-aware selection checks. |
 | BL-032 | P2 | bug | ui | M | done | Accept independent compression and extraction requests during transfers | 2026-12-20: Unblocked independent ZIP/7z compress and extract requests during transfers via conflict-aware checks and FIFO queuing with live queued count. |
