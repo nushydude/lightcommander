@@ -42,12 +42,12 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 | ID | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 |---|---|---|---|---|---|---|---|
 | BL-011 | P3 | feature | ui | M | open | Explore a searchable command and shortcut reference | src/ui/window.rs and src/model/picker.rs. Surface Quick Look, filters and selection commands on demand with current shortcuts and eligibility. |
-| BL-012 | P3 | feature | ui | M | open | Explore bounded session history for recent operation results | src/ui/window.rs 7154–7238. Reopen outcomes and reveal successful targets after queued batches. Keep paths in memory only and cap retained detail. |
 
 ## Completed
 
 | ID | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 |---|---|---|---|---|---|---|---|
+| BL-012 | P3 | feature | ui | M | done | Explore bounded session history for recent operation results | 2026-12-20: Added bounded in-memory-only RecentOpHistory (max 20 entries, max 64 reveal keys, max 2048-char detail) surfaced via More -> Recent operations submenu to reopen outcome details and reveal completed targets without persisting paths to settings.json. |
 | BL-013 | P3 | ux | ui | S | done | Check keyboard and screen-reader access to custom controls | 2026-12-20: Improved custom control keyboard and screen-reader accessibility: This PC drive tiles now clamp narrow high-DPI layouts inside client width, render high-contrast focus rings, and sync accessible window text + NotifyWinEvent; chrome keyboard focus now skips disabled buttons, supports Space/Home/End, and notifies screen readers. |
 | BL-014 | P3 | perf | fs | S | done | Measure peak memory before archive listing limits apply | 2026-12-20: Bounded intermediate HashMap and RawBatch allocations during archive directory listing against StorageLimits (entry count and byte budget) via enumerate_archive_dir_with_limits, verified with a 1,200-entry wide synthetic ZIP test. |
 | BL-009 | P2 | perf | ui | S | done | Profile expensive cached filters before changing scheduling | 2026-12-20: Added should_filter_cached_inline thresholds to keep fast simple filters synchronous while offloading expensive regex/large-folder/large-selection cached filters to the cancellable latest-slot projection worker via Arc<Vec<u32>> without re-sorting, plus O(1) unfiltered selection pruning. |

@@ -401,6 +401,11 @@ const IDM_BREAD_OPEN_TERMINAL: u32 = 12_412;
 const IDM_DRAG_COPY: u32 = 12_420;
 const IDM_DRAG_MOVE: u32 = 12_421;
 const IDM_DRAG_LINK: u32 = 12_422;
+const IDM_RECENT_OP_BASE: u32 = 12_450;
+const IDM_RECENT_OP_CLEAR: u32 = 12_479;
+const MAX_RECENT_OP_HISTORY: usize = 20;
+const MAX_RECENT_OP_REVEAL_KEYS: usize = 64;
+const MAX_RECENT_OP_DETAIL_CHARS: usize = 2048;
 const IDM_BASE_BREAD_CHILD: u32 = 13_000;
 
 const EVENT_OBJECT_NAMECHANGE_ID: u32 = 0x800C;
@@ -458,6 +463,64 @@ struct TabDragState {
 struct PinDragState {
     source_idx: usize,
     drop_slot: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RecentOpRecord {
+    summary: String,
+    detail: String,
+    reveal_target: Option<(WidePath, Vec<EntryKey>)>,
+    has_issues: bool,
+}
+
+#[derive(Default, Debug)]
+struct RecentOpHistory {
+    entries: VecDeque<RecentOpRecord>,
+}
+
+impl RecentOpHistory {
+    fn push(
+        &mut self,
+        summary: String,
+        detail: String,
+        reveal_target: Option<(WidePath, Vec<EntryKey>)>,
+        has_issues: bool,
+    ) {
+        let bounded_detail = if detail.chars().count() > MAX_RECENT_OP_DETAIL_CHARS {
+            let mut s: String = detail.chars().take(MAX_RECENT_OP_DETAIL_CHARS).collect();
+            s.push('…');
+            s
+        } else {
+            detail
+        };
+        let bounded_reveal = reveal_target.map(|(dir, mut keys)| {
+            if keys.len() > MAX_RECENT_OP_REVEAL_KEYS {
+                keys.truncate(MAX_RECENT_OP_REVEAL_KEYS);
+            }
+            (dir, keys)
+        });
+        self.entries.push_front(RecentOpRecord {
+            summary,
+            detail: bounded_detail,
+            reveal_target: bounded_reveal,
+            has_issues,
+        });
+        while self.entries.len() > MAX_RECENT_OP_HISTORY {
+            self.entries.pop_back();
+        }
+    }
+
+    fn entries(&self) -> &VecDeque<RecentOpRecord> {
+        &self.entries
+    }
+
+    fn get(&self, idx: usize) -> Option<&RecentOpRecord> {
+        self.entries.get(idx)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -740,6 +803,11 @@ enum DeferredUiAction {
         archive: WidePath,
         inner_filter: Vec<String>,
     },
+    ShowRecentOpDetail {
+        summary: String,
+        detail: String,
+        reveal_target: Option<(WidePath, Vec<EntryKey>)>,
+    },
 }
 
 struct WindowInner {
@@ -781,6 +849,7 @@ struct WindowInner {
     inactive_cache: InactiveViewCache,
     closed_tabs: VecDeque<ClosedTabRecord>,
     recent_destinations: VecDeque<WidePath>,
+    recent_ops: RecentOpHistory,
     last_transfer_reveal: Option<(WidePath, Vec<EntryKey>)>,
     pending_transfer_dest: Option<(u64, WidePath)>,
     status_action_label: Option<String>,
@@ -1106,6 +1175,7 @@ impl AppWindow {
             inactive_cache: InactiveViewCache::new(),
             closed_tabs: VecDeque::new(),
             recent_destinations: VecDeque::new(),
+            recent_ops: RecentOpHistory::default(),
             last_transfer_reveal: None,
             pending_transfer_dest: None,
             status_action_label: None,
@@ -7603,6 +7673,74 @@ impl WindowInner {
                 }
             }
 
+            // Record bounded in-memory session history for reopening outcomes and revealing targets.
+            {
+                let summary = self.status_banner_notice.clone().unwrap_or_else(|| {
+                    let verb_label = match res.verb {
+                        WriteVerb::Copy => "Copy",
+                        WriteVerb::Move => "Move",
+                        WriteVerb::Recycle => "Recycle",
+                        WriteVerb::PermanentDelete => "Delete",
+                        WriteVerb::RestoreRecycle => "Restore",
+                        WriteVerb::DeleteFromRecycle => "Delete from Recycle Bin",
+                        WriteVerb::EmptyRecycleBin => "Empty Recycle Bin",
+                        WriteVerb::CompressZip => "Compress to ZIP",
+                        WriteVerb::Compress7z => "Compress to 7z",
+                        WriteVerb::ExtractArchive => "Extract archive",
+                    };
+                    if res.aborted {
+                        format!("{verb_label} cancelled ({ok} completed)")
+                    } else if fail > 0 {
+                        format!("{verb_label}: {ok} completed, {fail} failed")
+                    } else if skip > 0 {
+                        format!("{verb_label}: {ok} completed, {skip} skipped")
+                    } else {
+                        format!("{verb_label}: {ok} completed")
+                    }
+                });
+                let mut detail_lines = Vec::new();
+                detail_lines.push(format!(
+                    "Completed: {ok}  •  Skipped: {skip}  •  Failed: {fail}{}",
+                    if res.aborted { "  •  Cancelled" } else { "" }
+                ));
+                let mut issue_lines = 0usize;
+                for outcome in &res.outcomes {
+                    if outcome.status != ItemStatus::Completed {
+                        if issue_lines < 8 {
+                            match outcome.status {
+                                ItemStatus::Failed(hr) => {
+                                    detail_lines.push(format!(
+                                        "• [Failed 0x{:08X}] {}",
+                                        hr as u32, outcome.source
+                                    ));
+                                }
+                                ItemStatus::Skipped => {
+                                    detail_lines.push(format!("• [Skipped] {}", outcome.source));
+                                }
+                                ItemStatus::Cancelled => {
+                                    detail_lines.push(format!("• [Cancelled] {}", outcome.source));
+                                }
+                                ItemStatus::Unknown => {
+                                    detail_lines.push(format!("• [Unknown] {}", outcome.source));
+                                }
+                                ItemStatus::Completed => {}
+                            }
+                        }
+                        issue_lines += 1;
+                    }
+                }
+                if issue_lines > 8 {
+                    detail_lines.push(format!("… and {} more item(s).", issue_lines - 8));
+                }
+                let has_issues = fail > 0 || skip > 0 || res.aborted;
+                self.recent_ops.push(
+                    summary,
+                    detail_lines.join("\n"),
+                    self.last_transfer_reveal.clone(),
+                    has_issues,
+                );
+            }
+
             if ok > 0
                 && matches!(
                     res.verb,
@@ -9229,6 +9367,10 @@ impl WindowInner {
         };
         self.status_action_label = None;
         self.refresh_chrome_only();
+        self.reveal_transfer_targets(dest_dir, keys);
+    }
+
+    fn reveal_transfer_targets(&mut self, dest_dir: WidePath, keys: Vec<EntryKey>) {
         let target_loc = Location::FsPath(dest_dir.clone());
         let key_set: HashSet<EntryKey> = keys.iter().cloned().collect();
         let focus_key = keys.first().cloned();
@@ -10125,6 +10267,37 @@ impl WindowInner {
                 .checked(self.settings.update_channel == UpdateChannel::Preview)
                 .into(),
         );
+        items.push(PopupMenuEntry::separator());
+        {
+            let mut recent_items: Vec<PopupMenuEntry> = Vec::new();
+            if self.recent_ops.entries().is_empty() {
+                recent_items.push(
+                    PopupMenuItem::new(0, "No recent operations this session")
+                        .enabled(false)
+                        .into(),
+                );
+            } else {
+                for (idx, rec) in self.recent_ops.entries().iter().take(10).enumerate() {
+                    let glyph = if rec.has_issues { 0xE7BA } else { 0xE73E };
+                    recent_items.push(
+                        PopupMenuItem::new(IDM_RECENT_OP_BASE + idx as u32, rec.summary.clone())
+                            .glyph(glyph)
+                            .into(),
+                    );
+                }
+                recent_items.push(PopupMenuEntry::separator());
+                recent_items.push(
+                    PopupMenuItem::new(IDM_RECENT_OP_CLEAR, "Clear session history")
+                        .glyph(0xE74D)
+                        .into(),
+                );
+            }
+            items.push(
+                PopupSubmenu::new("Recent operations", recent_items)
+                    .glyph(0xE81C)
+                    .into(),
+            );
+        }
         items.push(PopupMenuEntry::separator());
         items.push(
             PopupMenuItem::new(IDM_CMD_ABOUT, "About LightCommander")
@@ -11852,6 +12025,27 @@ impl WindowInner {
             IDM_CMD_EJECT => {
                 if let Some((_, path)) = self.focused_row_target() {
                     self.queue_eject(path);
+                }
+            }
+            IDM_RECENT_OP_CLEAR => {
+                self.recent_ops.clear();
+            }
+            id if (IDM_RECENT_OP_BASE..IDM_RECENT_OP_BASE + MAX_RECENT_OP_HISTORY as u32)
+                .contains(&id) =>
+            {
+                let idx = (id - IDM_RECENT_OP_BASE) as usize;
+                if let Some(rec) = self.recent_ops.get(idx).cloned() {
+                    if !rec.has_issues
+                        && let Some((dest_dir, keys)) = rec.reveal_target
+                    {
+                        self.reveal_transfer_targets(dest_dir, keys);
+                    } else {
+                        self.deferred_ui = Some(DeferredUiAction::ShowRecentOpDetail {
+                            summary: rec.summary,
+                            detail: rec.detail,
+                            reveal_target: rec.reveal_target,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -14215,6 +14409,48 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         dest_dir.clone(),
                         dest_dir,
                     );
+                }
+            }
+            DeferredUiAction::ShowRecentOpDetail {
+                summary,
+                detail,
+                reveal_target,
+            } => {
+                let pal = state.borrow().theme.palette;
+                let has_reveal = reveal_target.is_some();
+                let body = if has_reveal {
+                    format!("{detail}\n\nReveal completed items in the destination folder?")
+                } else {
+                    detail.clone()
+                };
+                let _guard = ModalPromptGuard::enter(state);
+                let res = show_message_dialog_palette(
+                    hwnd,
+                    &pal,
+                    &MessageDialogOptions {
+                        title: "Recent Operation",
+                        heading: Some(&summary),
+                        body: &body,
+                        details: None,
+                        icon: MessageIcon::Info,
+                        buttons: if has_reveal {
+                            MessageButtons::YesNo
+                        } else {
+                            MessageButtons::Ok
+                        },
+                        default_button: if has_reveal {
+                            MessageResult::Yes
+                        } else {
+                            MessageResult::Ok
+                        },
+                        copy_text: Some(&detail),
+                    },
+                );
+                drop(_guard);
+                if res == MessageResult::Yes
+                    && let Some((dest_dir, keys)) = reveal_target
+                {
+                    state.borrow_mut().reveal_transfer_targets(dest_dir, keys);
                 }
             }
         }
@@ -18675,5 +18911,39 @@ mod window_helper_tests {
         assert!(!should_route_empty_folder_paste(false, false, false, false));
         assert!(!should_route_empty_folder_paste(true, false, true, false));
         assert!(!should_route_empty_folder_paste(true, false, false, true));
+    }
+
+    #[test]
+    fn recent_op_history_enforces_entry_detail_and_reveal_bounds() {
+        let mut hist = RecentOpHistory::default();
+        let big_detail = "é".repeat(MAX_RECENT_OP_DETAIL_CHARS + 500);
+        let many_keys: Vec<EntryKey> = (0..(MAX_RECENT_OP_REVEAL_KEYS + 30))
+            .map(|i| EntryKey::from_slice(&format!("f{i}.txt").encode_utf16().collect::<Vec<_>>()))
+            .collect();
+
+        for i in 0..(MAX_RECENT_OP_HISTORY + 5) {
+            hist.push(
+                format!("Op {i}"),
+                big_detail.clone(),
+                Some((WidePath::from_str_lossless(r"C:\Dest"), many_keys.clone())),
+                i % 2 == 0,
+            );
+        }
+
+        assert_eq!(hist.entries().len(), MAX_RECENT_OP_HISTORY);
+        let newest = hist.get(0).unwrap();
+        assert_eq!(newest.summary, format!("Op {}", MAX_RECENT_OP_HISTORY + 4));
+        assert!(newest.detail.ends_with('…'));
+        assert_eq!(
+            newest.detail.chars().count(),
+            MAX_RECENT_OP_DETAIL_CHARS + 1
+        );
+        assert_eq!(
+            newest.reveal_target.as_ref().unwrap().1.len(),
+            MAX_RECENT_OP_REVEAL_KEYS
+        );
+
+        hist.clear();
+        assert!(hist.entries().is_empty());
     }
 }
