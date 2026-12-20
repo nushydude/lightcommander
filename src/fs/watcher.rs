@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -20,6 +20,7 @@ const COALESCE_BASE_MS: u64 = 150;
 const COALESCE_MID_MS: u64 = 350;
 const COALESCE_MAX_MS: u64 = 750;
 const QUIET_RESET_MS: u64 = 2_000;
+#[cfg(test)]
 const DEFAULT_STOP_TIMEOUT_MS: u64 = 50;
 
 #[inline]
@@ -74,6 +75,7 @@ fn signal_flag(flag: &(Mutex<bool>, Condvar)) {
     }
 }
 
+#[cfg(test)]
 fn wait_flag(flag: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     if let Ok(mut g) = flag.0.lock() {
@@ -109,6 +111,7 @@ pub struct DirWatcher {
     stop_event: Option<Arc<StopEventHandle>>,
     #[cfg_attr(not(test), allow(dead_code))]
     armed: Arc<(Mutex<bool>, Condvar)>,
+    #[allow(dead_code)]
     completed: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -150,6 +153,7 @@ impl DirWatcher {
         wait_flag(&self.armed, timeout)
     }
 
+    #[cfg(test)]
     pub fn stop_with_timeout(&mut self, timeout: Duration) -> bool {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(ref ev) = self.stop_event
@@ -172,6 +176,22 @@ impl DirWatcher {
         finished
     }
 
+    /// Non-blocking watcher retirement for UI-thread drops (BL-006): signals the watcher
+    /// thread to stop and detaches without waiting synchronously on slow/disconnected storage.
+    pub fn retire_async(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(ref ev) = self.stop_event
+            && !ev.raw().is_invalid()
+        {
+            unsafe {
+                let _ = SetEvent(ev.raw());
+            }
+        }
+        self.stop_event = None;
+        let _ = self.thread.take();
+    }
+
+    #[cfg(test)]
     pub fn stop(&mut self) {
         let _ = self.stop_with_timeout(Duration::from_millis(DEFAULT_STOP_TIMEOUT_MS));
     }
@@ -179,7 +199,7 @@ impl DirWatcher {
 
 impl Drop for DirWatcher {
     fn drop(&mut self) {
-        self.stop();
+        self.retire_async();
     }
 }
 
@@ -300,6 +320,12 @@ fn watch_loop(
                 break true;
             } else if wait.0 == WAIT_OBJECT_0.0 + 1 {
                 cancel_and_drain(dir_handle.0, &mut overlapped);
+                return;
+            } else if wait == WAIT_FAILED {
+                cancel_and_drain(dir_handle.0, &mut overlapped);
+                if !stop_flag.load(Ordering::Acquire) {
+                    sink.on_unavailable(dir);
+                }
                 return;
             } else {
                 // Coalesce timer expired

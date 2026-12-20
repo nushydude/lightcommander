@@ -7,7 +7,7 @@ use crate::shell::file_ops::strip_extended_prefix_string;
 use crate::ui::listview::{add_centered_icon, add_generic_icon};
 use crate::ui::theme::{ThemeKind, ThemeResources, apply_control_theme};
 use std::collections::{HashMap, HashSet};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateBitmap, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
@@ -19,14 +19,15 @@ use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NEWFONT,
     CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HIMAGELIST, HTREEITEM, ILC_COLOR32, ILC_MASK,
     ImageList_Add, ImageList_Create, ImageList_Destroy, NMTREEVIEWW, NMTVCUSTOMDRAW, TV_FIRST,
-    TVE_COLLAPSE, TVE_COLLAPSERESET, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVHITTESTINFO,
-    TVHT_ONITEMBUTTON, TVI_LAST, TVI_ROOT, TVIF_CHILDREN, TVIF_IMAGE, TVIF_PARAM,
-    TVIF_SELECTEDIMAGE, TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW, TVIS_BOLD, TVIS_CUT, TVIS_EXPANDED,
-    TVITEMEXW, TVITEMW, TVM_DELETEITEM, TVM_ENSUREVISIBLE, TVM_EXPAND, TVM_GETITEMRECT,
-    TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETBKCOLOR,
-    TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVM_SETINDENT, TVM_SETITEMHEIGHT, TVM_SETITEMW,
-    TVM_SETTEXTCOLOR, TVS_EX_DOUBLEBUFFER, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_LINESATROOT,
-    TVS_NOHSCROLL, TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
+    TVE_COLLAPSE, TVE_COLLAPSERESET, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_DROPHILITE,
+    TVGN_NEXT, TVHITTESTINFO, TVHT_ONITEMBUTTON, TVI_LAST, TVI_ROOT, TVIF_CHILDREN, TVIF_IMAGE,
+    TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW, TVIS_BOLD, TVIS_CUT,
+    TVIS_EXPANDED, TVITEMEXW, TVITEMW, TVM_DELETEITEM, TVM_ENSUREVISIBLE, TVM_EXPAND,
+    TVM_GETITEMRECT, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETBKCOLOR,
+    TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVM_SETINDENT, TVM_SETINSERTMARK,
+    TVM_SETINSERTMARKCOLOR, TVM_SETITEMHEIGHT, TVM_SETITEMW, TVM_SETTEXTCOLOR, TVS_EX_DOUBLEBUFFER,
+    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_NOHSCROLL, TVS_SHOWSELALWAYS,
+    TVSIL_NORMAL, WC_TREEVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HICON, HMENU, SendMessageW, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
@@ -44,6 +45,86 @@ pub fn tree_path_icon_key(path: &WidePath) -> String {
         "tree:{}",
         strip_extended_prefix_string(path).to_ascii_lowercase()
     )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeDropZone {
+    PinSlot {
+        slot: usize,
+        anchor_hitem: isize,
+        after: bool,
+    },
+    FolderRow {
+        path: WidePath,
+        hitem: isize,
+    },
+}
+
+/// Computes the target insertion index after removing `source_idx` when reordering a pin to
+/// `drop_slot` (`0..=len`). Returns `None` when the move is a no-op or out of range.
+pub fn compute_pin_reorder(len: usize, source_idx: usize, drop_slot: usize) -> Option<usize> {
+    if len <= 1 || source_idx >= len || drop_slot > len {
+        return None;
+    }
+    if drop_slot == source_idx || drop_slot == source_idx + 1 {
+        return None;
+    }
+    Some(if drop_slot > source_idx {
+        drop_slot - 1
+    } else {
+        drop_slot
+    })
+}
+
+/// Inserts or repositions `folder_paths` into `pins` at `drop_slot` (or at the end when `None`).
+/// Duplicate folders (case-insensitive) move their existing entry to the target slot rather than
+/// creating duplicates. Returns `true` if `pins` changed.
+pub fn apply_pin_folder_drop(
+    pins: &mut Vec<PinEntry>,
+    folder_paths: &[WidePath],
+    drop_slot: Option<usize>,
+) -> bool {
+    if folder_paths.is_empty() {
+        return false;
+    }
+    let before = pins.clone();
+    let mut insert_at = drop_slot.unwrap_or(pins.len()).min(pins.len());
+    let mut seen_in_batch = HashSet::new();
+
+    for wp in folder_paths {
+        let path_str = wp.to_string_lossy();
+        if path_str.is_empty() {
+            continue;
+        }
+        let key = path_str.to_ascii_lowercase();
+        if !seen_in_batch.insert(key) {
+            continue;
+        }
+        if let Some(existing_idx) = pins
+            .iter()
+            .position(|pin| pin.path.eq_ignore_ascii_case(&path_str))
+        {
+            let entry = pins.remove(existing_idx);
+            if existing_idx < insert_at {
+                insert_at = insert_at.saturating_sub(1);
+            }
+            let clamped = insert_at.min(pins.len());
+            pins.insert(clamped, entry);
+            insert_at = clamped + 1;
+        } else {
+            let clamped = insert_at.min(pins.len());
+            pins.insert(
+                clamped,
+                PinEntry {
+                    label: wp.display_name(),
+                    path: path_str,
+                },
+            );
+            insert_at = clamped + 1;
+        }
+    }
+
+    *pins != before
 }
 
 #[derive(Clone, Debug)]
@@ -679,6 +760,158 @@ impl TreeViewController {
         }
     }
 
+    fn item_rect(&self, hitem: isize) -> Option<RECT> {
+        if hitem == 0 {
+            return None;
+        }
+        let mut rc = RECT::default();
+        let ok = unsafe {
+            std::ptr::write_unaligned(&mut rc as *mut RECT as *mut isize, hitem);
+            SendMessageW(
+                self.hwnd,
+                TVM_GETITEMRECT,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut rc as *mut _ as isize)),
+            )
+            .0 != 0
+        };
+        ok.then_some(rc)
+    }
+
+    pub fn set_insert_mark(&self, hitem: isize, after: bool, color: COLORREF) {
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_SETINSERTMARKCOLOR,
+                None,
+                Some(LPARAM(color.0 as isize)),
+            );
+            SendMessageW(
+                self.hwnd,
+                TVM_SETINSERTMARK,
+                Some(WPARAM(usize::from(after))),
+                Some(LPARAM(hitem)),
+            );
+        }
+    }
+
+    pub fn clear_insert_mark(&self) {
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_SETINSERTMARK,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
+    pub fn set_drop_highlight(&self, hitem: isize) {
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_SELECTITEM,
+                Some(WPARAM(TVGN_DROPHILITE as usize)),
+                Some(LPARAM(hitem)),
+            );
+        }
+    }
+
+    pub fn clear_drop_highlight(&self) {
+        self.set_drop_highlight(0);
+    }
+
+    /// Resolves the pin insertion slot `(slot, anchor_hitem, after)` for dragging an existing
+    /// pin vertically inside the TreeView.
+    pub fn pin_reorder_slot_at_client_y(&self, client_y: i32) -> Option<(usize, isize, bool)> {
+        if self.pin_hitems.is_empty() {
+            return None;
+        }
+        for (idx, &hitem) in self.pin_hitems.iter().enumerate() {
+            let Some(rc) = self.item_rect(hitem) else {
+                continue;
+            };
+            let mid = (rc.top + rc.bottom) / 2;
+            if client_y < mid {
+                return Some((idx, hitem, false));
+            }
+        }
+        let last = *self.pin_hitems.last()?;
+        Some((self.pin_hitems.len(), last, true))
+    }
+
+    /// Distinguishes dropping onto the Pinned header / pin gaps (pinning or reordering a folder)
+    /// from dropping onto a pin, drive, or folder row body (copy/move/link into that folder).
+    pub fn hit_test_drop_zone(&self, client_x: i32, client_y: i32) -> Option<TreeDropZone> {
+        let mut ht = TVHITTESTINFO {
+            pt: POINT {
+                x: client_x,
+                y: client_y,
+            },
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_HITTEST,
+                None,
+                Some(LPARAM(&mut ht as *mut _ as isize)),
+            );
+        }
+        if ht.hItem.0 == 0 || (ht.flags & TVHT_ONITEMBUTTON) != Default::default() {
+            return None;
+        }
+        let meta = self.node_by_hitem(ht.hItem.0)?;
+        match &meta.kind {
+            TreeNodeKind::PinnedHeader => {
+                if let Some(&first_pin) = self.pin_hitems.first() {
+                    Some(TreeDropZone::PinSlot {
+                        slot: 0,
+                        anchor_hitem: first_pin,
+                        after: false,
+                    })
+                } else {
+                    Some(TreeDropZone::PinSlot {
+                        slot: 0,
+                        anchor_hitem: self.pinned_header_hitem,
+                        after: true,
+                    })
+                }
+            }
+            TreeNodeKind::Pin { index, path } => {
+                if let Some(rc) = self.item_rect(ht.hItem.0) {
+                    let row_h = (rc.bottom - rc.top).max(1);
+                    let edge_band = (row_h / 4).clamp(4, 8);
+                    if client_y < rc.top + edge_band {
+                        return Some(TreeDropZone::PinSlot {
+                            slot: *index,
+                            anchor_hitem: ht.hItem.0,
+                            after: false,
+                        });
+                    }
+                    if client_y >= rc.bottom - edge_band {
+                        return Some(TreeDropZone::PinSlot {
+                            slot: *index + 1,
+                            anchor_hitem: ht.hItem.0,
+                            after: true,
+                        });
+                    }
+                }
+                Some(TreeDropZone::FolderRow {
+                    path: path.clone(),
+                    hitem: ht.hItem.0,
+                })
+            }
+            TreeNodeKind::Drive { path } | TreeNodeKind::Folder { path } => {
+                Some(TreeDropZone::FolderRow {
+                    path: path.clone(),
+                    hitem: ht.hItem.0,
+                })
+            }
+            TreeNodeKind::ThisPc | TreeNodeKind::RecycleBin | TreeNodeKind::More { .. } => None,
+        }
+    }
+
     pub fn find_node_hitem_for_path(&self, target: &WidePath) -> Option<isize> {
         // Prefer an expanded Drive/Folder node over a Pin shortcut when syncing.
         for meta in self.nodes.values() {
@@ -973,6 +1206,12 @@ impl TreeViewController {
     }
 
     fn delete_children_of(&mut self, parent: isize) {
+        // Collect and remove metadata records BEFORE TVE_COLLAPSERESET deletes the Win32 child
+        // HTREEITEMs; otherwise collect_child_hitems would return empty and leak every subtree.
+        let child_hitems = self.collect_child_hitems(parent);
+        for c in child_hitems {
+            self.remove_subtree_records(c);
+        }
         unsafe {
             SendMessageW(
                 self.hwnd,
@@ -980,14 +1219,6 @@ impl TreeViewController {
                 Some(WPARAM((TVE_COLLAPSE.0 | TVE_COLLAPSERESET.0) as usize)),
                 Some(LPARAM(parent)),
             );
-        }
-        // Clean metadata entries whose hitems are no longer in tree
-        let child_hitems = self.collect_child_hitems(parent);
-        for c in child_hitems {
-            self.remove_subtree_records(c);
-            unsafe {
-                SendMessageW(self.hwnd, TVM_DELETEITEM, None, Some(LPARAM(c)));
-            }
         }
     }
 
@@ -1208,5 +1439,69 @@ mod tests {
         assert_eq!(a2.right, 4);
         assert_eq!(a2.top, 110);
         assert_eq!(a2.bottom, 150);
+    }
+
+    #[test]
+    fn compute_pin_reorder_handles_moves_and_noops() {
+        assert_eq!(compute_pin_reorder(0, 0, 0), None);
+        assert_eq!(compute_pin_reorder(1, 0, 0), None);
+        assert_eq!(compute_pin_reorder(3, 1, 1), None);
+        assert_eq!(compute_pin_reorder(3, 1, 2), None);
+        assert_eq!(compute_pin_reorder(3, 3, 0), None);
+        assert_eq!(compute_pin_reorder(3, 0, 4), None);
+
+        // Move first pin to end (slot 3 -> insert index 2 after removing 0)
+        assert_eq!(compute_pin_reorder(3, 0, 3), Some(2));
+        // Move last pin to top (slot 0 -> insert index 0)
+        assert_eq!(compute_pin_reorder(3, 2, 0), Some(0));
+        // Move middle pin to top
+        assert_eq!(compute_pin_reorder(3, 1, 0), Some(0));
+        // Move top pin between index 1 and 2
+        assert_eq!(compute_pin_reorder(3, 0, 2), Some(1));
+    }
+
+    #[test]
+    fn apply_pin_folder_drop_inserts_deduplicates_and_moves_existing_pins() {
+        let mut pins = vec![
+            PinEntry {
+                label: "My Docs".to_string(),
+                path: r"C:\Users\Test\Documents".to_string(),
+            },
+            PinEntry {
+                label: "Downloads".to_string(),
+                path: r"C:\Users\Test\Downloads".to_string(),
+            },
+        ];
+
+        // Drop a new folder at slot 1
+        let changed = apply_pin_folder_drop(
+            &mut pins,
+            &[WidePath::from_str_lossless(r"C:\Projects")],
+            Some(1),
+        );
+        assert!(changed);
+        assert_eq!(pins.len(), 3);
+        assert_eq!(pins[1].path, r"C:\Projects");
+        assert_eq!(pins[1].label, "Projects");
+
+        // Drop an existing folder (different case) at end -> moves and preserves custom label
+        let moved = apply_pin_folder_drop(
+            &mut pins,
+            &[WidePath::from_str_lossless(r"c:\users\test\documents")],
+            Some(3),
+        );
+        assert!(moved);
+        assert_eq!(pins.len(), 3);
+        assert_eq!(pins[2].path, r"C:\Users\Test\Documents");
+        assert_eq!(pins[2].label, "My Docs");
+
+        // Dropping the same folder in its current slot is a no-op
+        let noop = apply_pin_folder_drop(
+            &mut pins,
+            &[WidePath::from_str_lossless(r"C:\Users\Test\Documents")],
+            Some(2),
+        );
+        assert!(!noop);
+        assert_eq!(pins.len(), 3);
     }
 }

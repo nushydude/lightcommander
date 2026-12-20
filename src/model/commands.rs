@@ -2,6 +2,7 @@ use crate::model::location::{Location, WidePath};
 use crate::model::sort::SortColumn;
 use crate::model::tab::TabState;
 use crate::settings::FolderViewMode;
+use crate::shell::ops_sta::InFlightOpsSnapshot;
 use crate::update::UpdateChannel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,7 @@ pub enum Command {
     TabCloseRight,
     OpenRecycleBinProperties,
     MultiRename,
+    OpenCommandPalette,
 }
 
 /// Immutable captured target resolved before any dialog or worker dispatch (SPEC §4).
@@ -159,7 +161,7 @@ impl CommandEligibility {
             has_focus,
             has_valid_list_context,
         ) = if let Some(ref c) = tab.committed {
-            let is_fs = matches!(c.location, Location::FsPath(_));
+            let is_fs = matches!(&c.location, Location::FsPath(p) if !p.is_unc_server_root());
             let is_this_pc = matches!(c.location, Location::ThisPc);
             let is_rb = matches!(c.location, Location::RecycleBin);
             let is_arc = matches!(c.location, Location::Archive { .. });
@@ -224,6 +226,68 @@ impl CommandEligibility {
             can_open_in_everything: is_fs_committed && !pending,
         }
     }
+
+    /// Conflict-aware eligibility that keeps independent commands available while
+    /// background transfers are running, blocking only overlapping sources/destinations.
+    pub fn compute_with_in_flight(
+        tab: &TabState,
+        has_clipboard_files: bool,
+        in_flight: &InFlightOpsSnapshot,
+    ) -> Self {
+        let mut elig = Self::compute(tab, has_clipboard_files, false);
+        if in_flight.is_empty() {
+            return elig;
+        }
+        let Some(ref c) = tab.committed else {
+            return elig;
+        };
+        match &c.location {
+            Location::FsPath(dir) => {
+                if in_flight.blocks_new_item_in_dir(dir) {
+                    elig.can_new_folder = false;
+                    elig.can_paste = false;
+                    elig.can_drop = false;
+                }
+                let selected = capture_selection(tab)
+                    .map(|cap| cap.sources)
+                    .unwrap_or_default();
+                if !selected.is_empty() {
+                    if in_flight.blocks_selection(&selected, true) {
+                        elig.can_cut = false;
+                        elig.can_move_to = false;
+                        elig.can_delete = false;
+                    }
+                    if in_flight.blocks_selection(&selected, false) {
+                        elig.can_copy_to = false;
+                        elig.can_drag = false;
+                    }
+                }
+                if elig.can_rename {
+                    let rename_target = if selected.len() == 1 {
+                        selected.first().cloned()
+                    } else {
+                        c.focused_key
+                            .as_ref()
+                            .and_then(|k| c.snapshot.find_by_key(k))
+                            .map(|idx| c.snapshot.entry_full_path(idx))
+                    };
+                    if let Some(ref target) = rename_target
+                        && in_flight.blocks_rename(target, None)
+                    {
+                        elig.can_rename = false;
+                    }
+                }
+            }
+            Location::RecycleBin => {
+                let selected_rb = capture_recycle_selection(tab);
+                if !selected_rb.is_empty() && in_flight.blocks_recycle_items(&selected_rb) {
+                    elig.can_delete = false;
+                }
+            }
+            _ => {}
+        }
+        elig
+    }
 }
 
 pub fn capture_selection(tab: &TabState) -> Option<CapturedSelection> {
@@ -235,11 +299,12 @@ pub fn capture_selection(tab: &TabState) -> Option<CapturedSelection> {
         return None;
     };
     let mut sources = Vec::new();
-    for &entry_idx in &c.ordered_indices {
-        let idx = entry_idx as usize;
-        let key = c.snapshot.entry_key(idx);
-        if c.selected_keys.contains(&key) {
-            sources.push(c.snapshot.entry_full_path(idx));
+    if !c.selected_keys.is_empty() {
+        for &entry_idx in &c.ordered_indices {
+            let idx = entry_idx as usize;
+            if c.snapshot.is_idx_in_key_set(idx, &c.selected_keys) {
+                sources.push(c.snapshot.entry_full_path(idx));
+            }
         }
     }
     Some(CapturedSelection {
@@ -266,6 +331,18 @@ pub fn capture_eligible_selection(
     Some(cap)
 }
 
+pub fn capture_conflict_free_selection(
+    tab: &TabState,
+    in_flight: &InFlightOpsSnapshot,
+    is_mutating_source: bool,
+) -> Option<CapturedSelection> {
+    let cap = capture_eligible_selection(tab, false)?;
+    if in_flight.blocks_selection(&cap.sources, is_mutating_source) {
+        return None;
+    }
+    Some(cap)
+}
+
 pub fn capture_recycle_selection(tab: &TabState) -> Vec<WidePath> {
     if tab.pending.is_some() || tab.error.is_some() {
         return Vec::new();
@@ -277,11 +354,12 @@ pub fn capture_recycle_selection(tab: &TabState) -> Vec<WidePath> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for &entry_idx in &c.ordered_indices {
-        let idx = entry_idx as usize;
-        let key = c.snapshot.entry_key(idx);
-        if c.selected_keys.contains(&key) {
-            out.push(c.snapshot.entry_full_path(idx));
+    if !c.selected_keys.is_empty() {
+        for &entry_idx in &c.ordered_indices {
+            let idx = entry_idx as usize;
+            if c.snapshot.is_idx_in_key_set(idx, &c.selected_keys) {
+                out.push(c.snapshot.entry_full_path(idx));
+            }
         }
     }
     if out.is_empty()
@@ -304,11 +382,12 @@ pub fn capture_this_pc_selection(tab: &TabState) -> Vec<WidePath> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for &entry_idx in &c.ordered_indices {
-        let idx = entry_idx as usize;
-        let key = c.snapshot.entry_key(idx);
-        if c.selected_keys.contains(&key) {
-            out.push(WidePath::from_slice(c.snapshot.name_slice(idx)));
+    if !c.selected_keys.is_empty() {
+        for &entry_idx in &c.ordered_indices {
+            let idx = entry_idx as usize;
+            if c.snapshot.is_idx_in_key_set(idx, &c.selected_keys) {
+                out.push(WidePath::from_slice(c.snapshot.name_slice(idx)));
+            }
         }
     }
     if out.is_empty()
@@ -413,6 +492,81 @@ mod tests {
         assert!(!errored.can_drop);
         assert!(!errored.can_move_to);
         assert!(!errored.can_copy_to);
+    }
+
+    #[test]
+    fn compute_with_in_flight_unblocks_unrelated_commands_and_blocks_conflicts() {
+        use crate::shell::ops_sta::{InFlightOp, WriteVerb};
+        let wp = Arc::new(WidePath::from_str_lossless(r"C:\Temp"));
+        let loc = Location::FsPath(WidePath::from_str_lossless(r"C:\Temp"));
+        let mut snap = DirSnapshot::new(wp);
+        snap.entries.push(EntryRecord {
+            name_offset: 0,
+            name_len: 5,
+            ext_offset: 1,
+            attrs: 0x20,
+            reparse_tag: 0,
+            size: 10,
+            modified_ft: 0,
+        });
+        snap.name_arena.extend("a.txt".encode_utf16());
+        snap.is_complete = true;
+        let snap = Arc::new(snap);
+        let (ordered_indices, stats) = build_projection(&snap, "", true, SortSpec::default());
+        let key = EntryKey::from_slice(&"a.txt".encode_utf16().collect::<Vec<u16>>());
+        let mut tab = TabState::new(1, loc.clone(), SortSpec::default(), true);
+        tab.committed = Some(CommittedView {
+            location: loc,
+            snapshot: Arc::clone(&snap),
+            ordered_indices,
+            base_sorted: None,
+            stats,
+            sort: SortSpec::default(),
+            filter_text: String::new(),
+            show_hidden: true,
+            selected_keys: HashSet::from([key.clone()]),
+            focused_key: Some(key),
+            top_anchor_key: None,
+            keep_focused_visible: true,
+            is_streaming: false,
+            is_dirty: false,
+        });
+
+        // Unrelated background Move in C:\Other -> D:\Dest must NOT block C:\Temp\a.txt.
+        let unrelated = InFlightOpsSnapshot::from_ops(vec![InFlightOp {
+            verb: WriteVerb::Move,
+            sources: vec![WidePath::from_str_lossless(r"C:\Other\big.iso")],
+            destination: Some(WidePath::from_str_lossless(r"D:\Dest")),
+        }]);
+        let ok = CommandEligibility::compute_with_in_flight(&tab, true, &unrelated);
+        assert!(ok.can_new_folder);
+        assert!(ok.can_rename);
+        assert!(ok.can_cut);
+        assert!(ok.can_copy);
+        assert!(ok.can_paste);
+        assert!(ok.can_delete);
+        assert!(ok.can_move_to);
+        assert!(ok.can_copy_to);
+        assert!(ok.can_drag);
+        assert!(ok.can_drop);
+
+        // Background Move involving C:\Temp\a.txt itself blocks Rename/Cut/Move/Delete,
+        // while keeping New Folder and Paste in C:\Temp available!
+        let conflicting = InFlightOpsSnapshot::from_ops(vec![InFlightOp {
+            verb: WriteVerb::Move,
+            sources: vec![WidePath::from_str_lossless(r"C:\Temp\a.txt")],
+            destination: Some(WidePath::from_str_lossless(r"D:\Dest")),
+        }]);
+        let gated = CommandEligibility::compute_with_in_flight(&tab, true, &conflicting);
+        assert!(gated.can_new_folder);
+        assert!(gated.can_paste);
+        assert!(!gated.can_rename);
+        assert!(!gated.can_cut);
+        assert!(!gated.can_delete);
+        assert!(!gated.can_move_to);
+        assert!(!gated.can_copy_to);
+        assert!(!gated.can_drag);
+        assert!(gated.can_copy);
     }
 
     #[test]

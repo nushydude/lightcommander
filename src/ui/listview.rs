@@ -2227,6 +2227,7 @@ fn format_filetime_local_z(ft_u64: u64) -> Vec<u16> {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectionSyncPlan {
+    pub select_all: bool,
     pub selected_rows: Vec<usize>,
     pub focused_row: Option<usize>,
     pub top_anchor_row: Option<usize>,
@@ -2234,22 +2235,47 @@ pub struct SelectionSyncPlan {
 }
 
 pub fn build_selection_sync_plan(view: &CommittedView) -> SelectionSyncPlan {
+    let total = view.ordered_indices.len();
     let mut selected_rows = Vec::new();
+    let mut selected_count = 0usize;
     let mut focused_row: Option<usize> = None;
     let mut anchor_row: Option<usize> = None;
+    let maybe_all = total > 0 && view.selected_keys.len() >= total;
     for (row_idx, &entry_idx) in view.ordered_indices.iter().enumerate() {
-        let key = view.snapshot.entry_key(entry_idx as usize);
-        if view.selected_keys.contains(&key) {
-            selected_rows.push(row_idx);
+        let idx = entry_idx as usize;
+        if view.snapshot.is_idx_in_key_set(idx, &view.selected_keys) {
+            selected_count += 1;
+            if !maybe_all {
+                selected_rows.push(row_idx);
+            }
         }
-        if view.focused_key.as_ref() == Some(&key) {
+        if focused_row.is_none()
+            && let Some(ref fk) = view.focused_key
+            && view.snapshot.entry_key_matches(idx, fk)
+        {
             focused_row = Some(row_idx);
         }
-        if view.top_anchor_key.as_ref() == Some(&key) {
+        if anchor_row.is_none()
+            && let Some(ref ak) = view.top_anchor_key
+            && view.snapshot.entry_key_matches(idx, ak)
+        {
             anchor_row = Some(row_idx);
         }
     }
+    let select_all = maybe_all && selected_count == total;
+    if maybe_all && !select_all {
+        selected_rows.reserve(selected_count);
+        for (row_idx, &entry_idx) in view.ordered_indices.iter().enumerate() {
+            if view
+                .snapshot
+                .is_idx_in_key_set(entry_idx as usize, &view.selected_keys)
+            {
+                selected_rows.push(row_idx);
+            }
+        }
+    }
     SelectionSyncPlan {
+        select_all,
         selected_rows,
         focused_row,
         top_anchor_row: anchor_row,
@@ -2262,18 +2288,40 @@ pub fn build_selection_sync_plan(view: &CommittedView) -> SelectionSyncPlan {
 }
 
 pub fn build_selection_only_plan(view: &CommittedView) -> SelectionSyncPlan {
+    let total = view.ordered_indices.len();
     let mut selected_rows = Vec::new();
+    let mut selected_count = 0usize;
     let mut focused_row: Option<usize> = None;
+    let maybe_all = total > 0 && view.selected_keys.len() >= total;
     for (row_idx, &entry_idx) in view.ordered_indices.iter().enumerate() {
-        let key = view.snapshot.entry_key(entry_idx as usize);
-        if view.selected_keys.contains(&key) {
-            selected_rows.push(row_idx);
+        let idx = entry_idx as usize;
+        if view.snapshot.is_idx_in_key_set(idx, &view.selected_keys) {
+            selected_count += 1;
+            if !maybe_all {
+                selected_rows.push(row_idx);
+            }
         }
-        if view.focused_key.as_ref() == Some(&key) {
+        if focused_row.is_none()
+            && let Some(ref fk) = view.focused_key
+            && view.snapshot.entry_key_matches(idx, fk)
+        {
             focused_row = Some(row_idx);
         }
     }
+    let select_all = maybe_all && selected_count == total;
+    if maybe_all && !select_all {
+        selected_rows.reserve(selected_count);
+        for (row_idx, &entry_idx) in view.ordered_indices.iter().enumerate() {
+            if view
+                .snapshot
+                .is_idx_in_key_set(entry_idx as usize, &view.selected_keys)
+            {
+                selected_rows.push(row_idx);
+            }
+        }
+    }
     SelectionSyncPlan {
+        select_all,
         selected_rows,
         focused_row,
         top_anchor_row: None,
@@ -2543,13 +2591,22 @@ pub fn apply_selection_sync_plan(hwnd: HWND, plan: &SelectionSyncPlan) {
             state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0),
             ..Default::default()
         };
-        for &row_idx in &plan.selected_rows {
+        if plan.select_all {
             SendMessageW(
                 hwnd,
                 LVM_SETITEMSTATE,
-                Some(WPARAM(row_idx)),
+                Some(WPARAM(usize::MAX)),
                 Some(LPARAM(&sel_item as *const _ as isize)),
             );
+        } else {
+            for &row_idx in &plan.selected_rows {
+                SendMessageW(
+                    hwnd,
+                    LVM_SETITEMSTATE,
+                    Some(WPARAM(row_idx)),
+                    Some(LPARAM(&sel_item as *const _ as isize)),
+                );
+            }
         }
 
         if let Some(foc_row) = plan.focused_row {
@@ -2950,6 +3007,7 @@ mod tests {
         // Scroll row 75 to top and select/focus row 80 (inside ~10-row viewport)
         let k80 = view.snapshot.entry_key(80);
         let initial_plan = SelectionSyncPlan {
+            select_all: false,
             selected_rows: vec![80],
             focused_row: Some(80),
             top_anchor_row: Some(75),
@@ -2975,6 +3033,7 @@ mod tests {
 
         // Simulate navigating Back: first streaming batch (64 items, rows 75/80 not present yet)
         let first_batch_plan = SelectionSyncPlan {
+            select_all: false,
             selected_rows: Vec::new(),
             focused_row: None,
             top_anchor_row: None,
@@ -3001,6 +3060,7 @@ mod tests {
         // With ~4 rows visible, row 75 at top would put row 85 below the viewport,
         // so keep_focused_visible safety net ensures row 85 is visible.
         let shrunk_plan = SelectionSyncPlan {
+            select_all: false,
             selected_rows: vec![85],
             focused_row: Some(85),
             top_anchor_row: Some(75),
@@ -3015,6 +3075,7 @@ mod tests {
         }
         apply_virtual_count_and_selection(host.ctrl.hwnd, 1, true, true, None);
         let away_plan = SelectionSyncPlan {
+            select_all: false,
             selected_rows: vec![1],
             focused_row: Some(1),
             top_anchor_row: Some(75),
@@ -3039,6 +3100,7 @@ mod tests {
 
             // Scroll to reveal row 85 and focus/select it
             let seed_plan = SelectionSyncPlan {
+                select_all: false,
                 selected_rows: vec![85],
                 focused_row: Some(85),
                 top_anchor_row: None,

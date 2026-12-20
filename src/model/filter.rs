@@ -1,6 +1,8 @@
-use crate::model::entry::DirSnapshot;
+use crate::model::entry::{DirSnapshot, EntryKey};
 use crate::model::sort::{SortContext, SortSpec, sort_indices_with_context};
 use regex_lite::{Regex, RegexBuilder};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchMatchMode {
@@ -317,6 +319,14 @@ impl CompiledQuery {
     }
 
     #[inline]
+    pub fn matcher_cost_multiplier(&self) -> usize {
+        match &self.matcher {
+            QueryMatcher::MultiMask(parts) => parts.len().max(1),
+            _ => 1,
+        }
+    }
+
+    #[inline]
     pub fn raw_pattern(&self) -> &str {
         &self.raw
     }
@@ -513,6 +523,42 @@ fn parse_size_predicate(tok: &str) -> Option<SizePredicate> {
     Some(SizePredicate { op, bytes })
 }
 
+/// Maximum cached-snapshot entries to filter synchronously on the UI thread for each query class.
+/// Beyond these thresholds (or when pruning a very large selection), cached filtering offloads to
+/// the latest-slot projection worker without re-sorting so `WM_NULL` stays well below 50 ms.
+pub const INLINE_FILTER_LITERAL_MAX_ENTRIES: usize = 24_000;
+pub const INLINE_FILTER_WILDCARD_MAX_ENTRIES: usize = 16_000;
+pub const INLINE_FILTER_REGEX_MAX_ENTRIES: usize = 4_000;
+pub const INLINE_FILTER_MAX_SELECTED: usize = 8_000;
+pub const INLINE_FILTER_REGEX_MAX_SELECTED: usize = 4_000;
+
+/// Returns `true` when filtering a cached `base_sorted` snapshot can safely run synchronously on
+/// the UI thread without risking a >50 ms frame stall.
+pub fn should_filter_cached_inline(
+    entry_count: usize,
+    query: &CompiledQuery,
+    selected_count: usize,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let effective_entries = entry_count.saturating_mul(query.matcher_cost_multiplier());
+    match query.mode() {
+        SearchMatchMode::Regex => {
+            effective_entries <= INLINE_FILTER_REGEX_MAX_ENTRIES
+                && selected_count <= INLINE_FILTER_REGEX_MAX_SELECTED
+        }
+        SearchMatchMode::Wildcard => {
+            effective_entries <= INLINE_FILTER_WILDCARD_MAX_ENTRIES
+                && selected_count <= INLINE_FILTER_MAX_SELECTED
+        }
+        SearchMatchMode::Literal => {
+            effective_entries <= INLINE_FILTER_LITERAL_MAX_ENTRIES
+                && selected_count <= INLINE_FILTER_MAX_SELECTED
+        }
+    }
+}
+
 /// Filter an already-sorted index slice without re-sorting using a compiled query.
 pub(crate) fn filter_sorted_indices_query(
     snap: &DirSnapshot,
@@ -531,6 +577,56 @@ pub(crate) fn filter_sorted_indices_query(
         }
     }
     out
+}
+
+/// Cancellable variant of `filter_sorted_indices_query` for background projection workers.
+/// Checks `cancel` periodically so stale regex/large-folder scans abort promptly on the next keystroke.
+pub(crate) fn filter_sorted_indices_query_cancellable(
+    snap: &DirSnapshot,
+    base_sorted: &[u32],
+    query: &CompiledQuery,
+    cancel: &AtomicBool,
+) -> Option<Vec<u32>> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    if query.is_empty() {
+        return Some(base_sorted.to_vec());
+    }
+    let mut out = Vec::with_capacity((base_sorted.len() / 8).max(64));
+    for (step, &idx) in base_sorted.iter().enumerate() {
+        if (step & 2047) == 0 && cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let i = idx as usize;
+        let rec = &snap.entries[i];
+        if query.matches_entry(snap.name_slice(i), rec.is_dir(), rec.size) {
+            out.push(idx);
+        }
+    }
+    Some(out)
+}
+
+/// Prunes `selected_keys` to entries present in `ordered_indices`.
+/// When no visible entries were filtered out (`ordered_indices.len() == total_visible`), skips
+/// the O(N) `EntryKey` allocation pass completely.
+pub(crate) fn prune_selected_keys_to_visible(
+    snap: &DirSnapshot,
+    ordered_indices: &[u32],
+    total_visible: usize,
+    selected_keys: &mut HashSet<EntryKey>,
+) {
+    if selected_keys.is_empty() || ordered_indices.len() == total_visible {
+        return;
+    }
+    let mut visible_sel = HashSet::with_capacity(selected_keys.len().min(ordered_indices.len()));
+    for &ei in ordered_indices {
+        let idx = ei as usize;
+        if snap.is_idx_in_key_set(idx, selected_keys) {
+            visible_sel.insert(snap.entry_key(idx));
+        }
+    }
+    *selected_keys = visible_sel;
 }
 
 /// Filter an already-sorted index slice without re-sorting (literal/wildcard mode).
@@ -970,5 +1066,80 @@ mod tests {
         assert_eq!(rows_no_sys.len(), 4);
         let (rows_with_sys, _) = build_projection_query(&snap, &empty, true, true, sort);
         assert_eq!(rows_with_sys.len(), 5);
+    }
+
+    #[test]
+    fn inline_filter_threshold_keeps_simple_filters_inline_and_offloads_expensive_cases() {
+        let empty = CompiledQuery::empty();
+        let literal = CompiledQuery::compile("report", false).unwrap();
+        let wildcard = CompiledQuery::compile("*.pdf", false).unwrap();
+        let regex = CompiledQuery::compile(r"(?:report|invoice)[_-]?\d{4}\.pdf$", true).unwrap();
+
+        // Empty query always stays inline regardless of folder/selection size
+        assert!(should_filter_cached_inline(100_000, &empty, 50_000));
+
+        // Moderate folders stay inline for literal & wildcard
+        assert!(should_filter_cached_inline(5_000, &literal, 100));
+        assert!(should_filter_cached_inline(5_000, &wildcard, 100));
+        assert!(should_filter_cached_inline(2_000, &regex, 100));
+
+        // Near-cap folders and regex/large-selection stress cases offload
+        assert!(!should_filter_cached_inline(50_000, &literal, 0));
+        assert!(!should_filter_cached_inline(20_000, &wildcard, 0));
+        assert!(!should_filter_cached_inline(10_000, &regex, 0));
+        assert!(!should_filter_cached_inline(1_000, &literal, 10_000));
+        assert!(!should_filter_cached_inline(1_000, &regex, 5_000));
+    }
+
+    #[test]
+    fn cancellable_cached_filter_matches_sync_and_prunes_selection_cleanly() {
+        let mut snap = DirSnapshot::new(Arc::new(WidePath::from_str_lossless(r"C:\Stress")));
+        let count = 8_192usize;
+        for i in 0..count {
+            let name = if i % 16 == 0 {
+                format!("report_{i:05}.pdf")
+            } else {
+                format!("document_{i:05}.txt")
+            };
+            let u = u16s(&name);
+            let off = snap.name_arena.len() as u32;
+            snap.name_arena.extend_from_slice(&u);
+            snap.entries.push(EntryRecord {
+                name_offset: off,
+                name_len: u.len() as u16,
+                ext_offset: compute_ext_offset(&u, false),
+                attrs: 0x20,
+                reparse_tag: 0,
+                size: (i as u64) * 128,
+                modified_ft: 1,
+            });
+        }
+        let base_sorted: Vec<u32> = (0..count as u32).collect();
+        let regex = CompiledQuery::compile(r"^report_\d{5}\.pdf$", true).unwrap();
+
+        let sync_res = filter_sorted_indices_query(&snap, &base_sorted, &regex);
+        let cancel = AtomicBool::new(false);
+        let async_res =
+            filter_sorted_indices_query_cancellable(&snap, &base_sorted, &regex, &cancel)
+                .expect("uncancelled scan should complete");
+        assert_eq!(sync_res, async_res);
+        assert_eq!(sync_res.len(), count / 16);
+
+        // Pre-cancelled scan aborts immediately
+        cancel.store(true, Ordering::Release);
+        assert!(
+            filter_sorted_indices_query_cancellable(&snap, &base_sorted, &regex, &cancel).is_none()
+        );
+
+        // Selection pruning skips work when unfiltered and prunes accurately when filtered
+        let mut sel: HashSet<EntryKey> =
+            [snap.entry_key(0), snap.entry_key(1)].into_iter().collect();
+        prune_selected_keys_to_visible(&snap, &base_sorted, count, &mut sel);
+        assert_eq!(sel.len(), 2);
+
+        prune_selected_keys_to_visible(&snap, &sync_res, count, &mut sel);
+        assert_eq!(sel.len(), 1);
+        assert!(sel.contains(&snap.entry_key(0)));
+        assert!(!sel.contains(&snap.entry_key(1)));
     }
 }

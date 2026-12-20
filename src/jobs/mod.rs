@@ -18,6 +18,7 @@ use crate::model::entry::{
 };
 use crate::model::filter::{
     CompiledQuery, ProjectionStats, SearchMatchMode, build_projection_query_with_context,
+    filter_sorted_indices_query_cancellable,
 };
 use crate::model::location::{
     Location, WidePath, enumerate_unc_server_shares, eq_ignore_ascii_case_u16,
@@ -71,12 +72,31 @@ pub struct ProjectionResult {
     pub stats: ProjectionStats,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct IconTypeInfo {
     pub ext_key: String,
     pub type_name: String,
-    pub icon: isize, // HICON stored as isize for Send across threads; owned by IconCache
+    pub icon: isize, // HICON stored as isize for Send across threads; owned until take_hicon()
     pub dpi: u32,
+}
+
+impl IconTypeInfo {
+    /// Transfers ownership of the `HICON` to the caller so `Drop` will not destroy it.
+    pub fn take_hicon(&mut self) -> HICON {
+        let raw = std::mem::replace(&mut self.icon, 0);
+        HICON(raw as *mut _)
+    }
+}
+
+impl Drop for IconTypeInfo {
+    fn drop(&mut self) {
+        if self.icon != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(self.icon as *mut _));
+            }
+            self.icon = 0;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +134,13 @@ pub struct SearchResultEntry {
     pub accessed_ft: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveTempIntent {
+    Open,
+    Copy,
+    QuickLook,
+}
+
 #[derive(Clone, Debug)]
 pub enum SearchEvent {
     Started {
@@ -149,7 +176,7 @@ pub enum SearchEvent {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum JobEvent {
     Read(ReadEvent),
     Projection(ProjectionResult),
@@ -180,8 +207,22 @@ pub enum JobEvent {
         #[allow(dead_code)]
         tab_id: u64,
         archive: WidePath,
-        inner_path: String,
-        result: Result<WidePath, ArchiveError>,
+        inner_paths: Vec<String>,
+        intent: ArchiveTempIntent,
+        result: Result<Vec<WidePath>, ArchiveError>,
+    },
+    FolderRecoveryProbed {
+        tab_id: u64,
+        nav_gen: u64,
+        original_path: WidePath,
+        target: Option<Location>,
+    },
+    BreadcrumbChildrenLoaded {
+        req_gen: u64,
+        parent_dir: WidePath,
+        sep_rect: windows::Win32::Foundation::RECT,
+        children: Vec<(String, Location)>,
+        has_more: bool,
     },
     FolderSizeComputed {
         tab_id: u64,
@@ -222,6 +263,7 @@ struct ProjectionTask {
     sort: SortSpec,
     folder_sizes: Option<Arc<HashMap<EntryKey, u64>>>,
     type_names: Option<Arc<HashMap<String, String>>>,
+    cached_base_sorted: Option<(Arc<Vec<u32>>, ProjectionStats)>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -267,14 +309,23 @@ impl<T> BlockingQueue<T> {
             cap,
         }
     }
-    fn push_collapse(&self, item: T, pred: impl Fn(&T) -> bool) {
+    fn push_collapse(&self, item: T, pred: impl Fn(&T) -> bool) -> Vec<T> {
+        let mut evicted = Vec::new();
         if let Ok(mut g) = self.queue.lock() {
             g.retain(|existing| !pred(existing));
             while g.len() >= self.cap {
-                g.pop_front();
+                if let Some(old) = g.pop_front() {
+                    evicted.push(old);
+                }
             }
             g.push_back(item);
             self.cv.notify_one();
+        }
+        evicted
+    }
+    fn remove_where(&self, pred: impl Fn(&T) -> bool) {
+        if let Ok(mut g) = self.queue.lock() {
+            g.retain(|existing| !pred(existing));
         }
     }
     fn wake_all(&self) {
@@ -557,10 +608,10 @@ pub struct JobRuntime {
     wake_pending: Arc<AtomicBool>,
     ui_rx: Receiver<JobEvent>,
     ui_tx: SyncSender<JobEvent>,
-    local_slot: Arc<LatestSlot<ReadTask>>,
+    local_slot: Arc<BlockingQueue<ReadTask>>,
     remote_queue: Arc<BlockingQueue<ReadTask>>,
-    proj_slot: Arc<LatestSlot<ProjectionTask>>,
-    search_slot: Arc<LatestSlot<QueuedSearchTask>>,
+    proj_slot: Arc<BlockingQueue<ProjectionTask>>,
+    search_slot: Arc<BlockingQueue<QueuedSearchTask>>,
     icon_queue: Arc<BlockingQueue<IconRequest>>,
     thumb_slot: Arc<LatestSlot<ThumbBatch>>,
     thumb_cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
@@ -587,10 +638,10 @@ impl JobRuntime {
         let wake_pending = Arc::new(AtomicBool::new(false));
         let (ui_tx, ui_rx) = mpsc::sync_channel::<JobEvent>(256);
 
-        let local_slot = Arc::new(LatestSlot::<ReadTask>::new());
+        let local_slot = Arc::new(BlockingQueue::<ReadTask>::new(64));
         let remote_queue = Arc::new(BlockingQueue::<ReadTask>::new(16));
-        let proj_slot = Arc::new(LatestSlot::<ProjectionTask>::new());
-        let search_slot = Arc::new(LatestSlot::<QueuedSearchTask>::new());
+        let proj_slot = Arc::new(BlockingQueue::<ProjectionTask>::new(64));
+        let search_slot = Arc::new(BlockingQueue::<QueuedSearchTask>::new(64));
         let icon_queue = Arc::new(BlockingQueue::<IconRequest>::new(256));
         let thumb_slot = Arc::new(LatestSlot::<ThumbBatch>::new());
         let shell_prop_slot = Arc::new(LatestSlot::<ShellPropBatch>::new());
@@ -614,14 +665,14 @@ impl JobRuntime {
                         let _wg = wg;
                         loop {
                             let task = {
-                                let mut g = slot.state.lock().unwrap();
-                                while g.is_none() && !sd.load(Ordering::Acquire) {
+                                let mut g = slot.queue.lock().unwrap();
+                                while g.is_empty() && !sd.load(Ordering::Acquire) {
                                     g = slot.cv.wait(g).unwrap();
                                 }
                                 if sd.load(Ordering::Acquire) {
                                     return;
                                 }
-                                g.take()
+                                g.pop_front()
                             };
                             if let Some(t) = task {
                                 execute_read_task(&t, &tx, &hw, &wp, &sd, met.as_deref());
@@ -681,31 +732,46 @@ impl JobRuntime {
                         let _wg = wg;
                         loop {
                             let task = {
-                                let mut g = slot.state.lock().unwrap();
-                                while g.is_none() && !sd.load(Ordering::Acquire) {
+                                let mut g = slot.queue.lock().unwrap();
+                                while g.is_empty() && !sd.load(Ordering::Acquire) {
                                     g = slot.cv.wait(g).unwrap();
                                 }
                                 if sd.load(Ordering::Acquire) {
                                     return;
                                 }
-                                g.take()
+                                g.pop_front()
                             };
                             if let Some(t) = task {
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
                                 }
-                                let sort_ctx = SortContext {
-                                    folder_sizes: t.folder_sizes.as_deref(),
-                                    type_names: t.type_names.as_deref(),
+                                let (ordered_indices, stats) = if let Some((base_idx, mut stats)) =
+                                    t.cached_base_sorted
+                                {
+                                    let Some(filtered) = filter_sorted_indices_query_cancellable(
+                                        &t.snapshot,
+                                        &base_idx,
+                                        &t.query,
+                                        &t.cancel,
+                                    ) else {
+                                        continue;
+                                    };
+                                    stats.matched_count = filtered.len();
+                                    (filtered, stats)
+                                } else {
+                                    let sort_ctx = SortContext {
+                                        folder_sizes: t.folder_sizes.as_deref(),
+                                        type_names: t.type_names.as_deref(),
+                                    };
+                                    build_projection_query_with_context(
+                                        &t.snapshot,
+                                        &t.query,
+                                        t.show_hidden,
+                                        t.show_protected_system,
+                                        t.sort,
+                                        sort_ctx,
+                                    )
                                 };
-                                let (ordered_indices, stats) = build_projection_query_with_context(
-                                    &t.snapshot,
-                                    &t.query,
-                                    t.show_hidden,
-                                    t.show_protected_system,
-                                    t.sort,
-                                    sort_ctx,
-                                );
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
                                 }
@@ -746,14 +812,14 @@ impl JobRuntime {
                         let mut ev_client = EverythingIpcClient::new();
                         loop {
                             let task = {
-                                let mut g = slot.state.lock().unwrap();
-                                while g.is_none() && !sd.load(Ordering::Acquire) {
+                                let mut g = slot.queue.lock().unwrap();
+                                while g.is_empty() && !sd.load(Ordering::Acquire) {
                                     g = slot.cv.wait(g).unwrap();
                                 }
                                 if sd.load(Ordering::Acquire) {
                                     return;
                                 }
-                                g.take()
+                                g.pop_front()
                             };
                             if let Some(t) = task {
                                 execute_search_task(&t, &mut ev_client, &tx, &hw, &wp, &sd);
@@ -1066,6 +1132,11 @@ impl JobRuntime {
     }
 
     pub fn cancel_shell_props(&self) {
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && let Some((_, f)) = guard.take()
+        {
+            f.store(true, Ordering::Release);
+        }
         if let Ok(mut guard) = self.shell_prop_cancel.lock()
             && let Some((_, prev)) = guard.take()
         {
@@ -1087,6 +1158,11 @@ impl JobRuntime {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && let Some((_, f)) = guard.take()
+        {
+            f.store(true, Ordering::Release);
+        }
         if let Ok(mut guard) = self.shell_prop_cancel.lock() {
             if let Some((_, prev)) = guard.take() {
                 prev.store(true, Ordering::Release);
@@ -1178,14 +1254,16 @@ impl JobRuntime {
             });
     }
 
-    /// Extract a single archive entry into a temp file off the UI thread so opening items inside
-    /// `.zip`/`.7z`/`.tar` archives never stalls the UI message pump.
+    /// Extract archive entry/entries into temp files off the UI thread so Open, Copy,
+    /// and Quick Look inside `.zip`/`.7z`/`.tar` archives never stall the UI message pump
+    /// and remain distinct across password retries (BL-005).
     pub fn spawn_extract_archive_temp(
         &self,
         tab_id: u64,
         archive: WidePath,
-        inner_path: String,
+        inner_paths: Vec<String>,
         password: Option<String>,
+        intent: ArchiveTempIntent,
     ) {
         let tx = self.ui_tx.clone();
         let hw = Arc::clone(&self.ui_hwnd);
@@ -1199,21 +1277,146 @@ impl JobRuntime {
                 if sd.load(Ordering::Acquire) {
                     return;
                 }
-                let result = extract_archive_entry_to_temp_with_password(
-                    &archive,
-                    &inner_path,
-                    password.as_deref(),
-                );
+                let result = match intent {
+                    ArchiveTempIntent::Copy => {
+                        crate::fs::archive::extract_archive_entries_for_clipboard(
+                            &archive,
+                            &inner_paths,
+                            password.as_deref(),
+                        )
+                    }
+                    ArchiveTempIntent::Open | ArchiveTempIntent::QuickLook => {
+                        match inner_paths.first() {
+                            Some(first) => extract_archive_entry_to_temp_with_password(
+                                &archive,
+                                first,
+                                password.as_deref(),
+                            )
+                            .map(|p| vec![p]),
+                            None => {
+                                Err(ArchiveError::Other("No archive item selected.".to_string()))
+                            }
+                        }
+                    }
+                };
                 let never_cancel = AtomicBool::new(false);
                 if send_cancellable(
                     &tx,
                     JobEvent::ArchiveTempExtracted {
                         tab_id,
                         archive,
-                        inner_path,
+                        inner_paths,
+                        intent,
                         result,
                     },
                     &never_cancel,
+                    &sd,
+                ) {
+                    wake_ui(&hw, &wp);
+                }
+            });
+    }
+
+    fn probe_folder_recovery_target(path: &WidePath) -> Option<Location> {
+        let ext = path.to_extended_wide_z();
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            return None;
+        }
+        let mut ancestor = path.parent();
+        while let Some(cand) = ancestor {
+            let cext = cand.to_extended_wide_z();
+            let cattrs = unsafe { GetFileAttributesW(PCWSTR(cext.as_ptr())) };
+            if cattrs != INVALID_FILE_ATTRIBUTES && (cattrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                return Some(Location::FsPath(cand));
+            }
+            ancestor = cand.parent();
+        }
+        Some(Location::ThisPc)
+    }
+
+    /// Probe whether `path` disappeared and walk ancestors off the UI thread (BL-006).
+    pub fn spawn_folder_recovery_probe(&self, tab_id: u64, nav_gen: u64, path: WidePath) {
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        let wg = WorkerGuard::enter(&self.active_workers);
+        let _ = thread::Builder::new()
+            .name("lc-dir-recover".into())
+            .spawn(move || {
+                let _wg = wg;
+                if sd.load(Ordering::Acquire) {
+                    return;
+                }
+                let target = Self::probe_folder_recovery_target(&path);
+                let never_cancel = AtomicBool::new(false);
+                if send_cancellable(
+                    &tx,
+                    JobEvent::FolderRecoveryProbed {
+                        tab_id,
+                        nav_gen,
+                        original_path: path,
+                        target,
+                    },
+                    &never_cancel,
+                    &sd,
+                ) {
+                    wake_ui(&hw, &wp);
+                }
+            });
+    }
+
+    /// Enumerate breadcrumb sibling folders off the UI thread with cancellation support (BL-006).
+    pub fn spawn_breadcrumb_children(
+        &self,
+        req_gen: u64,
+        dir: WidePath,
+        sep_rect: windows::Win32::Foundation::RECT,
+        show_hidden: bool,
+        show_protected: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        let wg = WorkerGuard::enter(&self.active_workers);
+        let _ = thread::Builder::new()
+            .name("lc-bread-enum".into())
+            .spawn(move || {
+                let _wg = wg;
+                if sd.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut children = Vec::new();
+                let mut has_more = false;
+                if let Ok((entries, more)) = crate::fs::tree_loader::enumerate_tree_children(
+                    &dir,
+                    0,
+                    200,
+                    show_hidden,
+                    show_protected,
+                    &cancel,
+                ) {
+                    has_more = more;
+                    for e in entries {
+                        children.push((e.name, Location::FsPath(e.path)));
+                    }
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                if send_cancellable(
+                    &tx,
+                    JobEvent::BreadcrumbChildrenLoaded {
+                        req_gen,
+                        parent_dir: dir,
+                        sep_rect,
+                        children,
+                        has_more,
+                    },
+                    &cancel,
                     &sd,
                 ) {
                     wake_ui(&hw, &wp);
@@ -1422,22 +1625,19 @@ impl JobRuntime {
         {
             flag.store(true, Ordering::Release);
         }
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && let Some((_, f)) = guard.take()
+        {
+            f.store(true, Ordering::Release);
+        }
         if let Ok(mut guard) = self.shell_prop_cancel.lock()
             && guard.as_ref().is_some_and(|(id, _)| *id == tab_id)
             && let Some((_, flag)) = guard.take()
         {
             flag.store(true, Ordering::Release);
         }
-        if let Ok(mut g) = self.local_slot.state.lock()
-            && g.as_ref().is_some_and(|t| t.tab_id == tab_id)
-        {
-            *g = None;
-        }
-        if let Ok(mut g) = self.proj_slot.state.lock()
-            && g.as_ref().is_some_and(|t| t.tab_id == tab_id)
-        {
-            *g = None;
-        }
+        self.local_slot.remove_where(|t| t.tab_id == tab_id);
+        self.proj_slot.remove_where(|t| t.tab_id == tab_id);
     }
 
     pub fn request_read(
@@ -1467,21 +1667,29 @@ impl JobRuntime {
             fake_mode,
         };
         if is_local {
-            self.local_slot.replace(task);
+            let _ = self
+                .local_slot
+                .push_collapse(task, |existing| existing.tab_id == tab_id);
         } else {
-            self.remote_queue
+            let _ = self
+                .remote_queue
                 .push_collapse(task, |existing| existing.tab_id == tab_id);
         }
     }
 
     pub fn request_search(&self, task: SearchTask) {
         let cancel = Arc::new(AtomicBool::new(false));
+        let tab_id = task.tab_id;
         if let Ok(mut map) = self.active_search_cancels.lock()
-            && let Some(prev) = map.insert(task.tab_id, Arc::clone(&cancel))
+            && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
         {
             prev.store(true, Ordering::Release);
         }
-        self.search_slot.replace(QueuedSearchTask { task, cancel });
+        let _ = self
+            .search_slot
+            .push_collapse(QueuedSearchTask { task, cancel }, |existing| {
+                existing.task.tab_id == tab_id
+            });
     }
 
     pub fn cancel_search(&self, tab_id: u64) {
@@ -1490,11 +1698,7 @@ impl JobRuntime {
         {
             flag.store(true, Ordering::Release);
         }
-        if let Ok(mut g) = self.search_slot.state.lock()
-            && g.as_ref().is_some_and(|t| t.task.tab_id == tab_id)
-        {
-            *g = None;
-        }
+        self.search_slot.remove_where(|t| t.task.tab_id == tab_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1543,19 +1747,62 @@ impl JobRuntime {
         {
             prev.store(true, Ordering::Release);
         }
-        self.proj_slot.replace(ProjectionTask {
-            tab_id,
-            nav_gen,
-            view_rev,
-            snapshot,
-            query,
-            show_hidden,
-            show_protected_system,
-            sort,
-            folder_sizes,
-            type_names,
-            cancel,
-        });
+        let _ = self.proj_slot.push_collapse(
+            ProjectionTask {
+                tab_id,
+                nav_gen,
+                view_rev,
+                snapshot,
+                query,
+                show_hidden,
+                show_protected_system,
+                sort,
+                folder_sizes,
+                type_names,
+                cached_base_sorted: None,
+                cancel,
+            },
+            |existing| existing.tab_id == tab_id,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_cached_filter_projection(
+        &self,
+        tab_id: u64,
+        nav_gen: u64,
+        view_rev: u64,
+        snapshot: Arc<DirSnapshot>,
+        query: CompiledQuery,
+        base_sorted: Arc<Vec<u32>>,
+        base_stats: ProjectionStats,
+        show_hidden: bool,
+        show_protected_system: bool,
+        sort: SortSpec,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active_proj_cancels.lock()
+            && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
+        {
+            prev.store(true, Ordering::Release);
+        }
+        let _ = self.proj_slot.push_collapse(
+            ProjectionTask {
+                tab_id,
+                nav_gen,
+                view_rev,
+                snapshot,
+                query,
+                show_hidden,
+                show_protected_system,
+                sort,
+                folder_sizes: None,
+                type_names: None,
+                cached_base_sorted: Some((base_sorted, base_stats)),
+                cancel,
+            },
+            |existing| existing.tab_id == tab_id,
+        );
     }
 
     pub fn request_icon_type(&self, ext_key: &str, is_dir: bool, dpi: u32) {
@@ -1625,9 +1872,16 @@ impl JobRuntime {
         }
         let match_key = req.cache_key.clone();
         let match_dpi = req.dpi;
-        self.icon_queue.push_collapse(req, |existing| {
+        let evicted = self.icon_queue.push_collapse(req, |existing| {
             existing.cache_key == match_key && existing.dpi == match_dpi
         });
+        if !evicted.is_empty()
+            && let Ok(mut pending) = self.pending_icon_keys.lock()
+        {
+            for old in evicted {
+                pending.remove(&(old.cache_key, old.dpi));
+            }
+        }
     }
 
     pub fn clear_pending_icon(&self, ext_key: &str, dpi: u32) {
@@ -1675,6 +1929,11 @@ impl JobRuntime {
             for (_, f) in map.drain() {
                 f.store(true, Ordering::Release);
             }
+        }
+        if let Ok(mut guard) = self.thumb_cancel.lock()
+            && let Some((_, f)) = guard.take()
+        {
+            f.store(true, Ordering::Release);
         }
         if let Ok(mut guard) = self.shell_prop_cancel.lock()
             && let Some((_, f)) = guard.take()
@@ -2403,7 +2662,7 @@ fn measure_dir_bytes_no_surrogate(
     shutdown: &AtomicBool,
 ) -> Option<u64> {
     let mut total: u64 = 0;
-    let mut queue = VecDeque::new();
+    let mut stack: Vec<WidePath> = Vec::with_capacity(64);
     // Skip root itself if it is a name-surrogate reparse point (junction/symlink)
     {
         let ext = root.to_extended_wide_z();
@@ -2427,12 +2686,12 @@ fn measure_dir_bytes_no_surrogate(
             }
         }
     }
-    queue.push_back(root.clone());
+    stack.push(root.clone());
     let star = [b'*' as u16];
     let mut dirs_visited = 0usize;
     const MAX_DIRS: usize = 250_000;
 
-    while let Some(dir) = queue.pop_front() {
+    while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             return None;
         }
@@ -2475,8 +2734,8 @@ fn measure_dir_bytes_no_surrogate(
                 let is_surrogate = (find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
                     && is_name_surrogate_reparse(find.dwReserved0);
                 if is_dir {
-                    if !is_surrogate {
-                        queue.push_back(dir.join_child(name));
+                    if !is_surrogate && dirs_visited.saturating_add(stack.len()) < MAX_DIRS {
+                        stack.push(dir.join_child(name));
                     }
                 } else {
                     let sz = ((find.nFileSizeHigh as u64) << 32) | (find.nFileSizeLow as u64);
@@ -3066,5 +3325,61 @@ mod tests {
         assert_eq!(batch.entries.len(), 2);
         assert!(batch.entries[0].is_dir());
         assert!(batch.entries[1].is_dir());
+    }
+
+    #[test]
+    fn folder_recovery_and_breadcrumb_children_support_more_than_40_siblings() {
+        let base = std::env::temp_dir().join(format!(
+            "lc-bl006-test-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..55 {
+            std::fs::create_dir(base.join(format!("sub_{i:02}"))).unwrap();
+        }
+        let base_wp = WidePath::from_os_str(base.as_os_str());
+
+        // Existing folder needs no recovery; missing nested folder recovers to nearest existing ancestor.
+        assert!(JobRuntime::probe_folder_recovery_target(&base_wp).is_none());
+        let missing = WidePath::from_os_str(base.join("gone").join("deep").as_os_str());
+        assert_eq!(
+            JobRuntime::probe_folder_recovery_target(&missing),
+            Some(Location::FsPath(base_wp.clone()))
+        );
+
+        // Off-thread breadcrumb enumeration exposes >40 siblings.
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        rt.spawn_breadcrumb_children(
+            7,
+            base_wp,
+            windows::Win32::Foundation::RECT::default(),
+            false,
+            false,
+            cancel,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_count = 0usize;
+        while Instant::now() < deadline && got_count == 0 {
+            while let Some(ev) = rt.try_recv() {
+                if let JobEvent::BreadcrumbChildrenLoaded {
+                    req_gen: 7,
+                    children,
+                    ..
+                } = ev
+                {
+                    got_count = children.len();
+                }
+            }
+            if got_count == 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        rt.shutdown();
+        assert_eq!(got_count, 55, "all 55 siblings (>40) must be returned");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

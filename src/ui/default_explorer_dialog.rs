@@ -96,7 +96,11 @@ fn format_status_lines(status: &DefaultExplorerStatus) -> (String, String) {
         parts.push("Drives");
     }
     if status.win_e_registered {
-        parts.push("Win+E");
+        if status.win_e_unverified {
+            parts.push("Win+E (unverified)");
+        } else {
+            parts.push("Win+E");
+        }
     }
 
     let summary = if status.is_fully_registered() {
@@ -397,7 +401,7 @@ pub fn show_default_explorer_dialog(
     let subtitle_text =
         wide_z("Use LightCommander when opening folders, drives, and the Win+E shortcut.");
     let note_text = wide_z(
-        "Applies per-user (HKCU) without admin rights. Control Panel, Recycle Bin, and Open/Save dialogs remain in Windows. Roll back anytime here or via scripts\\restore-default-explorer.ps1.",
+        "Applies per-user (HKCU) without admin rights. If Windows 11 ignores the Win+E registry hook, map Win+E directly to LightCommander.exe --shell-open in PowerToys Keyboard Manager. Roll back anytime here or via scripts\\restore-default-explorer.ps1.",
     );
 
     let title_lbl = unsafe {
@@ -775,4 +779,28 @@ pub fn show_default_explorer_dialog(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_status_lines_labels_win_e_registry_hook_as_unverified() {
+        let status = DefaultExplorerStatus {
+            directory_registered: true,
+            drive_registered: true,
+            win_e_registered: true,
+            win_e_unverified: true,
+            registered_exe: Some(PathBuf::from(r"C:\Apps\LightCommander.exe")),
+            registered_exe_matches_current: true,
+            registered_exe_exists: true,
+            backup_present: true,
+        };
+        let (summary, path) = format_status_lines(&status);
+        assert!(summary.contains("Folders"));
+        assert!(summary.contains("Drives"));
+        assert!(summary.contains("Win+E (unverified)"));
+        assert_eq!(path, r"C:\Apps\LightCommander.exe");
+    }
 }

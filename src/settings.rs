@@ -695,12 +695,14 @@ pub fn clamp_rect_to_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, 
         };
         if GetMonitorInfoW(mon, &mut mi).as_bool() {
             let work = mi.rcWork;
-            let work_w = (work.right - work.left).max(min_w);
-            let work_h = (work.bottom - work.top).max(min_h);
-            let clamped_w = w.min(work_w);
-            let clamped_h = h.min(work_h);
-            let clamped_x = x.clamp(work.left, work.right - clamped_w);
-            let clamped_y = y.clamp(work.top, work.bottom - clamped_h);
+            let actual_work_w = (work.right - work.left).max(1);
+            let actual_work_h = (work.bottom - work.top).max(1);
+            let clamped_w = w.min(actual_work_w.max(min_w)).min(actual_work_w);
+            let clamped_h = h.min(actual_work_h.max(min_h)).min(actual_work_h);
+            let max_x = (work.right - clamped_w).max(work.left);
+            let max_y = (work.bottom - clamped_h).max(work.top);
+            let clamped_x = x.clamp(work.left, max_x);
+            let clamped_y = y.clamp(work.top, max_y);
             return (clamped_x, clamped_y, clamped_w, clamped_h);
         }
     }

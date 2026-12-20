@@ -380,6 +380,335 @@ fn shell_item_path_or_name(item: &Ref<'_, IShellItem>) -> String {
     String::new()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InFlightOp {
+    pub verb: WriteVerb,
+    pub sources: Vec<WidePath>,
+    pub destination: Option<WidePath>,
+}
+
+/// Immutable snapshot of currently executing and queued `OpsStaHost` operations,
+/// used by the UI thread for zero-I/O conflict gating without blocking unrelated commands.
+#[derive(Clone, Debug, Default)]
+pub struct InFlightOpsSnapshot {
+    ops: Vec<InFlightOp>,
+}
+
+fn normalize_conflict_path(path: &WidePath) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    let trimmed = stripped.trim_end_matches(['\\', '/']);
+    if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+        format!("{trimmed}\\").to_ascii_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
+/// O(depth) ancestor-indexed path set so `blocks_selection` runs in O((M + N) * depth) instead
+/// of O(M * N) when checking large selections against large in-flight batches.
+struct ConflictPathSet {
+    exact: std::collections::HashSet<String>,
+    ancestors: std::collections::HashSet<String>,
+}
+
+impl ConflictPathSet {
+    fn new() -> Self {
+        Self {
+            exact: std::collections::HashSet::new(),
+            ancestors: std::collections::HashSet::new(),
+        }
+    }
+
+    fn insert_path(&mut self, norm: String) {
+        if norm.is_empty() {
+            return;
+        }
+        Self::for_each_proper_ancestor(&norm, |anc| {
+            self.ancestors.insert(anc.to_string());
+        });
+        self.exact.insert(norm);
+    }
+
+    fn overlaps(&self, norm: &str) -> bool {
+        if norm.is_empty() {
+            return false;
+        }
+        if self.exact.contains(norm) || self.ancestors.contains(norm) {
+            return true;
+        }
+        let mut hit = false;
+        Self::for_each_proper_ancestor(norm, |anc| {
+            if !hit && self.exact.contains(anc) {
+                hit = true;
+            }
+        });
+        hit
+    }
+
+    fn for_each_proper_ancestor(norm: &str, mut f: impl FnMut(&str)) {
+        for (pos, _) in norm.rmatch_indices('\\') {
+            if pos == 0 {
+                continue;
+            }
+            let prefix = &norm[..pos];
+            // Keep trailing slash for drive roots (`c:\`) so `c:\` matches `normalize_conflict_path`.
+            if prefix.len() == 2 && prefix.as_bytes()[1] == b':' {
+                f(&norm[..=pos]);
+            } else if !prefix.is_empty() && prefix != r"\" {
+                f(prefix);
+            }
+        }
+    }
+}
+
+fn is_same_or_ancestor_norm(ancestor: &str, candidate: &str) -> bool {
+    if ancestor.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    if ancestor == candidate {
+        return true;
+    }
+    if ancestor.ends_with('\\') {
+        candidate.starts_with(ancestor)
+    } else {
+        candidate.starts_with(ancestor) && candidate.as_bytes().get(ancestor.len()) == Some(&b'\\')
+    }
+}
+
+fn paths_overlap_norm(a: &str, b: &str) -> bool {
+    is_same_or_ancestor_norm(a, b) || is_same_or_ancestor_norm(b, a)
+}
+
+fn is_source_mutating_verb(verb: WriteVerb) -> bool {
+    matches!(
+        verb,
+        WriteVerb::Move
+            | WriteVerb::Recycle
+            | WriteVerb::PermanentDelete
+            | WriteVerb::DeleteFromRecycle
+            | WriteVerb::RestoreRecycle
+            | WriteVerb::EmptyRecycleBin
+    )
+}
+
+impl InFlightOpsSnapshot {
+    #[cfg(test)]
+    pub fn from_ops(ops: Vec<InFlightOp>) -> Self {
+        Self { ops }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Creating a new folder or file inside `dir` is safe unless `dir` (or an ancestor)
+    /// is being moved or deleted by an in-flight operation.
+    pub fn blocks_new_item_in_dir(&self, dir: &WidePath) -> bool {
+        if self.ops.is_empty() {
+            return false;
+        }
+        let dir_n = normalize_conflict_path(dir);
+        for op in &self.ops {
+            if !is_source_mutating_verb(op.verb) {
+                continue;
+            }
+            for src in &op.sources {
+                let src_n = normalize_conflict_path(src);
+                if is_same_or_ancestor_norm(&src_n, &dir_n) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Protects pending transfer targets and active sources when committing a specific child path
+    /// (e.g. a newly created folder/file name or rename destination).
+    pub fn conflicts_with_proposed_child(&self, proposed_path: &WidePath) -> bool {
+        if self.ops.is_empty() {
+            return false;
+        }
+        let prop_n = normalize_conflict_path(proposed_path);
+        for op in &self.ops {
+            for src in &op.sources {
+                let src_n = normalize_conflict_path(src);
+                if paths_overlap_norm(&prop_n, &src_n) {
+                    return true;
+                }
+            }
+            if let Some(ref dest) = op.destination {
+                match op.verb {
+                    WriteVerb::Copy | WriteVerb::Move => {
+                        for src in &op.sources {
+                            let planned = dest.join_child(src.file_name_u16());
+                            let planned_n = normalize_conflict_path(&planned);
+                            if paths_overlap_norm(&prop_n, &planned_n) {
+                                return true;
+                            }
+                        }
+                    }
+                    WriteVerb::CompressZip | WriteVerb::Compress7z | WriteVerb::ExtractArchive => {
+                        let dest_n = normalize_conflict_path(dest);
+                        if paths_overlap_norm(&prop_n, &dest_n) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Renaming `target_path` (optionally to `new_path`) is blocked if it overlaps any
+    /// in-flight source, destination folder/file, or their ancestors.
+    pub fn blocks_rename(&self, target_path: &WidePath, new_path: Option<&WidePath>) -> bool {
+        if self.ops.is_empty() {
+            return false;
+        }
+        let tgt_n = normalize_conflict_path(target_path);
+        for op in &self.ops {
+            for src in &op.sources {
+                let src_n = normalize_conflict_path(src);
+                if paths_overlap_norm(&tgt_n, &src_n) {
+                    return true;
+                }
+            }
+            if let Some(ref dest) = op.destination {
+                let dest_n = normalize_conflict_path(dest);
+                if is_same_or_ancestor_norm(&tgt_n, &dest_n) {
+                    return true;
+                }
+                if matches!(op.verb, WriteVerb::Copy | WriteVerb::Move) {
+                    for src in &op.sources {
+                        let planned = dest.join_child(src.file_name_u16());
+                        let planned_n = normalize_conflict_path(&planned);
+                        if paths_overlap_norm(&tgt_n, &planned_n) {
+                            return true;
+                        }
+                    }
+                } else if paths_overlap_norm(&tgt_n, &dest_n) {
+                    return true;
+                }
+            }
+        }
+        if let Some(np) = new_path
+            && self.conflicts_with_proposed_child(np)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Check whether operating on `sources` conflicts with in-flight jobs.
+    /// When `is_mutating_source` is true (Move, Cut, Delete, Multi-Rename), any overlap with
+    /// an active source or destination is blocked. When false (Copy, Duplicate, Compress, Extract),
+    /// only overlap with a destructive/moving source or active archive write destination is blocked.
+    pub fn blocks_selection(&self, sources: &[WidePath], is_mutating_source: bool) -> bool {
+        if self.ops.is_empty() || sources.is_empty() {
+            return false;
+        }
+        let mut overlap_set = ConflictPathSet::new();
+        let mut dest_ancestors = std::collections::HashSet::new();
+        for op in &self.ops {
+            if is_mutating_source {
+                for src in &op.sources {
+                    overlap_set.insert_path(normalize_conflict_path(src));
+                }
+                if let Some(ref dest) = op.destination {
+                    let dest_n = normalize_conflict_path(dest);
+                    if !dest_n.is_empty() {
+                        dest_ancestors.insert(dest_n.clone());
+                        ConflictPathSet::for_each_proper_ancestor(&dest_n, |anc| {
+                            dest_ancestors.insert(anc.to_string());
+                        });
+                    }
+                    if matches!(op.verb, WriteVerb::Copy | WriteVerb::Move) {
+                        for src in &op.sources {
+                            let planned = dest.join_child(src.file_name_u16());
+                            overlap_set.insert_path(normalize_conflict_path(&planned));
+                        }
+                    } else {
+                        overlap_set.insert_path(dest_n);
+                    }
+                }
+            } else {
+                if is_source_mutating_verb(op.verb) {
+                    for src in &op.sources {
+                        overlap_set.insert_path(normalize_conflict_path(src));
+                    }
+                }
+                if matches!(op.verb, WriteVerb::CompressZip | WriteVerb::Compress7z)
+                    && let Some(ref dest) = op.destination
+                {
+                    overlap_set.insert_path(normalize_conflict_path(dest));
+                }
+            }
+        }
+        for sel in sources {
+            let sel_n = normalize_conflict_path(sel);
+            if overlap_set.overlaps(&sel_n)
+                || (is_mutating_source && dest_ancestors.contains(&sel_n))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Empty Recycle Bin is blocked while any Recycle Bin operation is in flight so it
+    /// never deletes newly recycled items outside the confirmed scope.
+    pub fn blocks_recycle_bin_empty(&self) -> bool {
+        self.ops.iter().any(|op| {
+            matches!(
+                op.verb,
+                WriteVerb::Recycle
+                    | WriteVerb::RestoreRecycle
+                    | WriteVerb::DeleteFromRecycle
+                    | WriteVerb::EmptyRecycleBin
+            )
+        })
+    }
+
+    /// Restore/Delete specific Recycle Bin items is blocked if EmptyRecycleBin is running
+    /// or if any of those items are already in flight.
+    pub fn blocks_recycle_items(&self, items: &[WidePath]) -> bool {
+        if self.ops.is_empty() {
+            return false;
+        }
+        if self
+            .ops
+            .iter()
+            .any(|op| op.verb == WriteVerb::EmptyRecycleBin)
+        {
+            return true;
+        }
+        for item in items {
+            let item_n = normalize_conflict_path(item);
+            for op in &self.ops {
+                if matches!(
+                    op.verb,
+                    WriteVerb::RestoreRecycle | WriteVerb::DeleteFromRecycle
+                ) && op
+                    .sources
+                    .iter()
+                    .any(|s| normalize_conflict_path(s) == item_n)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 type QueuedWrite = (WriteRequest, Arc<TransferControl>);
 
 pub struct OpsStaHost {
@@ -389,6 +718,7 @@ pub struct OpsStaHost {
     cancel_requested: Arc<AtomicBool>,
     pending_queue: Arc<Mutex<VecDeque<QueuedWrite>>>,
     active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>>,
+    active_request: Arc<Mutex<Option<WriteRequest>>>,
     results_queue: Arc<Mutex<VecDeque<WriteResult>>>,
     exited: Arc<(Mutex<bool>, Condvar)>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -454,6 +784,7 @@ impl OpsStaHost {
         let pending_queue: Arc<Mutex<VecDeque<QueuedWrite>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>> = Arc::new(Mutex::new(None));
+        let active_request: Arc<Mutex<Option<WriteRequest>>> = Arc::new(Mutex::new(None));
         let results_queue = Arc::new(Mutex::new(VecDeque::new()));
         let exited = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -462,6 +793,7 @@ impl OpsStaHost {
         let c_c = Arc::clone(&cancel_requested);
         let p_c = Arc::clone(&pending_queue);
         let t_c = Arc::clone(&active_transfer);
+        let req_c = Arc::clone(&active_request);
         let r_c = Arc::clone(&results_queue);
         let e_c = Arc::clone(&exited);
 
@@ -503,14 +835,20 @@ impl OpsStaHost {
                                     };
                                     let item = q.pop_front();
                                     let rem = q.len();
-                                    if let Some((_, ref ctrl)) = item {
+                                    if let Some((ref req, ref ctrl)) = item {
                                         ctrl.set_queued_count(rem);
                                         if let Ok(mut g) = t_c.lock() {
                                             *g = Some(Arc::clone(ctrl));
                                         }
+                                        if let Ok(mut g) = req_c.lock() {
+                                            *g = Some(req.clone());
+                                        }
                                         c_c.store(false, Ordering::Release);
                                     } else {
                                         if let Ok(mut g) = t_c.lock() {
+                                            *g = None;
+                                        }
+                                        if let Ok(mut g) = req_c.lock() {
                                             *g = None;
                                         }
                                         b_c.store(false, Ordering::Release);
@@ -535,6 +873,9 @@ impl OpsStaHost {
                                             if let Ok(mut g) = t_c.lock() {
                                                 *g = None;
                                             }
+                                            if let Ok(mut g) = req_c.lock() {
+                                                *g = None;
+                                            }
                                             b_c.store(false, Ordering::Release);
                                             c_c.store(false, Ordering::Release);
                                             false
@@ -543,6 +884,9 @@ impl OpsStaHost {
                                         }
                                     }
                                     Err(_) => {
+                                        if let Ok(mut g) = req_c.lock() {
+                                            *g = None;
+                                        }
                                         b_c.store(false, Ordering::Release);
                                         c_c.store(false, Ordering::Release);
                                         false
@@ -577,6 +921,7 @@ impl OpsStaHost {
             cancel_requested,
             pending_queue,
             active_transfer,
+            active_request,
             results_queue,
             exited,
             thread: Mutex::new(Some(handle)),
@@ -593,6 +938,35 @@ impl OpsStaHost {
 
     pub fn active_transfer(&self) -> Option<Arc<TransferControl>> {
         self.active_transfer.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Snapshot currently running and queued operations for conflict-aware command gating.
+    /// Locks `pending_queue` before `active_request` (matching the STA handoff lock order) so an
+    /// operation transitioning from queued -> active is never missed.
+    pub fn in_flight_snapshot(&self) -> InFlightOpsSnapshot {
+        if !self.is_busy() {
+            return InFlightOpsSnapshot::default();
+        }
+        let mut ops = Vec::new();
+        if let Ok(q) = self.pending_queue.lock() {
+            if let Ok(g) = self.active_request.lock()
+                && let Some(ref req) = *g
+            {
+                ops.push(InFlightOp {
+                    verb: req.verb,
+                    sources: req.sources.clone(),
+                    destination: req.destination.clone(),
+                });
+            }
+            for (req, _) in q.iter() {
+                ops.push(InFlightOp {
+                    verb: req.verb,
+                    sources: req.sources.clone(),
+                    destination: req.destination.clone(),
+                });
+            }
+        }
+        InFlightOpsSnapshot { ops }
     }
 
     /// Cancel the active operation and clear any queued pending operations (used on close/shutdown).
@@ -929,15 +1303,16 @@ fn execute_on_sta_with_control(
     }
 
     let mut affected = Vec::new();
+    let mut affected_seen = std::collections::HashSet::new();
     for s in &req.sources {
         if let Some(p) = s.parent()
-            && !affected.contains(&p)
+            && affected_seen.insert(p.clone())
         {
             affected.push(p);
         }
     }
     if let Some(ref d) = req.destination
-        && !affected.contains(d)
+        && affected_seen.insert(d.clone())
     {
         affected.push(d.clone());
     }
@@ -1636,5 +2011,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn in_flight_conflict_checks_allow_unrelated_ops_and_protect_conflicts() {
+        let wp = |s: &str| WidePath::from_str_lossless(s);
+        let snap = InFlightOpsSnapshot::from_ops(vec![InFlightOp {
+            verb: WriteVerb::Move,
+            sources: vec![wp(r"C:\Src\folder\big.iso")],
+            destination: Some(wp(r"D:\Dest")),
+        }]);
+
+        // New folder / text file allowed in another tab AND beside unrelated items in destination dir.
+        assert!(!snap.blocks_new_item_in_dir(&wp(r"C:\Other")));
+        assert!(!snap.blocks_new_item_in_dir(&wp(r"D:\Dest")));
+        assert!(!snap.conflicts_with_proposed_child(&wp(r"D:\Dest\New folder")));
+        // Protected: proposed child matching planned transfer target or moving source.
+        assert!(snap.conflicts_with_proposed_child(&wp(r"D:\Dest\big.iso")));
+        assert!(snap.conflicts_with_proposed_child(&wp(r"C:\Src\folder\big.iso")));
+        // Blocked: creating inside a folder being moved.
+        assert!(snap.blocks_new_item_in_dir(&wp(r"C:\Src\folder\big.iso")));
+
+        // Rename allowed for unrelated items in same dir or another tab.
+        assert!(!snap.blocks_rename(
+            &wp(r"C:\Src\folder\unrelated.txt"),
+            Some(&wp(r"C:\Src\folder\renamed.txt"))
+        ));
+        assert!(!snap.blocks_rename(
+            &wp(r"D:\Dest\existing.txt"),
+            Some(&wp(r"D:\Dest\other.txt"))
+        ));
+        // Rename rejected for source, ancestor of source, destination dir, or ancestor of destination.
+        assert!(snap.blocks_rename(&wp(r"C:\Src\folder\big.iso"), None));
+        assert!(snap.blocks_rename(&wp(r"C:\Src\folder"), None));
+        assert!(snap.blocks_rename(&wp(r"D:\Dest"), None));
+        assert!(snap.blocks_rename(&wp(r"D:\Dest\existing.txt"), Some(&wp(r"D:\Dest\big.iso"))));
+
+        // Selection checks: unrelated delete/cut/multi-rename allowed; overlapping blocked.
+        assert!(!snap.blocks_selection(&[wp(r"C:\Other\a.txt")], true));
+        assert!(snap.blocks_selection(&[wp(r"C:\Src\folder\big.iso")], true));
+        assert!(snap.blocks_selection(&[wp(r"C:\Src\folder")], true));
+        assert!(snap.blocks_selection(&[wp(r"D:\Dest")], true));
+
+        // Recycle Bin Empty blocked while Recycle is in flight; unrelated Copy does not block Empty.
+        let copy_snap = InFlightOpsSnapshot::from_ops(vec![InFlightOp {
+            verb: WriteVerb::Copy,
+            sources: vec![wp(r"C:\A\x.bin")],
+            destination: Some(wp(r"D:\B")),
+        }]);
+        assert!(!copy_snap.blocks_recycle_bin_empty());
+        let rec_snap = InFlightOpsSnapshot::from_ops(vec![InFlightOp {
+            verb: WriteVerb::Recycle,
+            sources: vec![wp(r"C:\A\old.txt")],
+            destination: None,
+        }]);
+        assert!(rec_snap.blocks_recycle_bin_empty());
     }
 }

@@ -60,6 +60,61 @@ pub struct ChromeButton {
     pub active_badge: bool,
 }
 
+/// Formats an accessible name and state summary for a custom-drawn chrome button.
+pub fn format_chrome_button_accessible_name(btn: &ChromeButton) -> String {
+    let base = if !btn.label.is_empty() {
+        btn.label
+    } else if !btn.tooltip.is_empty() {
+        btn.tooltip
+    } else {
+        "Toolbar button"
+    };
+    let mut parts = vec![base.to_string()];
+    if btn.active_badge {
+        parts.push("active".to_string());
+    }
+    if btn.has_dropdown {
+        parts.push("menu".to_string());
+    }
+    if !btn.enabled {
+        parts.push("disabled".to_string());
+    }
+    parts.join(", ")
+}
+
+/// Steps keyboard focus across chrome buttons, preferring enabled buttons while wrapping cleanly.
+pub fn next_enabled_chrome_index(
+    buttons: &[ChromeButton],
+    current: Option<usize>,
+    step: isize,
+) -> Option<usize> {
+    let len = buttons.len();
+    if len == 0 {
+        return None;
+    }
+    if step == 0 {
+        return buttons.iter().position(|b| b.enabled).or(Some(0));
+    }
+    let start = current.unwrap_or(0).min(len - 1);
+    for offset in 1..=len {
+        let idx = if step > 0 {
+            (start + offset) % len
+        } else {
+            (start + len - (offset % len)) % len
+        };
+        if buttons[idx].enabled {
+            return Some(idx);
+        }
+    }
+    Some(if step > 0 {
+        (start + 1) % len
+    } else if start == 0 {
+        len - 1
+    } else {
+        start - 1
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct TabSlot {
     pub index: usize,
@@ -166,21 +221,28 @@ impl ChromeLayout {
         let tab_bot = d.tab_bar_h;
         let plus_w = d.scale(34);
         let overflow_w = d.scale(28);
+        let tab_gap = d.scale(4);
         let avail_tab_w = (client_w - d.scale(16) - plus_w - overflow_w).max(d.scale(120));
         let max_tab_w = d.scale(200);
         let min_tab_w = d.scale(108);
-        let raw_w = if tabs.is_empty() {
+        let max_visible = ((avail_tab_w + tab_gap) / (min_tab_w + tab_gap)).max(1) as usize;
+        let visible_count = tabs.len().min(max_visible);
+        let gaps_total = (visible_count.saturating_sub(1) as i32) * tab_gap;
+        let raw_w = if visible_count == 0 {
             max_tab_w
         } else {
-            (avail_tab_w / tabs.len() as i32).clamp(min_tab_w, max_tab_w)
+            ((avail_tab_w - gaps_total) / visible_count as i32).clamp(min_tab_w, max_tab_w)
+        };
+        let has_overflow_tabs = visible_count < tabs.len();
+        let start_idx = if !has_overflow_tabs || active_tab < visible_count {
+            0
+        } else {
+            (active_tab + 1)
+                .saturating_sub(visible_count)
+                .min(tabs.len().saturating_sub(visible_count))
         };
         let mut tx = d.scale(8);
-        let mut has_overflow_tabs = false;
-        for (i, t) in tabs.iter().enumerate() {
-            if tx + raw_w > avail_tab_w + d.scale(8) && i > 0 {
-                has_overflow_tabs = true;
-                break;
-            }
+        for (i, t) in tabs.iter().enumerate().skip(start_idx).take(visible_count) {
             let r = RECT {
                 left: tx,
                 top: tab_top,
@@ -201,7 +263,7 @@ impl ChromeLayout {
                 title: t.visible_location().title_name(),
                 active: i == active_tab,
             });
-            tx += raw_w + d.scale(4);
+            tx += raw_w + tab_gap;
         }
         lay.new_tab_rect = Some(RECT {
             left: tx,
@@ -1708,11 +1770,24 @@ pub fn format_status_bar_with_context(
     if sel_count > 0 {
         let mut size_sum: u64 = 0;
         let mut any_file = false;
-        for &ei in &c.ordered_indices {
-            let rec = &c.snapshot.entries[ei as usize];
-            if !rec.is_dir() && c.selected_keys.contains(&c.snapshot.entry_key(ei as usize)) {
-                size_sum = size_sum.saturating_add(rec.size);
-                any_file = true;
+        if sel_count.saturating_mul(4) < c.ordered_indices.len() {
+            for k in &c.selected_keys {
+                if let Some(ei) = c.snapshot.find_by_key(k) {
+                    let rec = &c.snapshot.entries[ei];
+                    if !rec.is_dir() {
+                        size_sum = size_sum.saturating_add(rec.size);
+                        any_file = true;
+                    }
+                }
+            }
+        } else {
+            for &ei in &c.ordered_indices {
+                let idx = ei as usize;
+                let rec = &c.snapshot.entries[idx];
+                if !rec.is_dir() && c.snapshot.is_idx_in_key_set(idx, &c.selected_keys) {
+                    size_sum = size_sum.saturating_add(rec.size);
+                    any_file = true;
+                }
             }
         }
         if any_file {
@@ -2096,6 +2171,106 @@ mod tests {
                 (sep_rc.top + sep_rc.bottom) / 2
             ),
             Some((*sep_rc, sep_loc.clone()))
+        );
+    }
+
+    #[test]
+    fn tab_strip_includes_gaps_and_keeps_active_tab_visible_on_overflow() {
+        let d = DpiMetrics::from_dpi(96, false, false);
+        let mk_tabs = |n: usize| -> Vec<TabState> {
+            (0..n)
+                .map(|i| {
+                    TabState::new(
+                        (i + 1) as u64,
+                        Location::FsPath(WidePath::from_str_lossless(&format!(r"C:\Tab{i}"))),
+                        SortSpec::default(),
+                        false,
+                    )
+                })
+                .collect()
+        };
+
+        for (width, count) in [(540, 3usize), (1080, 6usize), (1080, 12usize)] {
+            let tabs = mk_tabs(count);
+            let active = count - 1;
+            let elig = CommandEligibility::compute(&tabs[active], false, false);
+            let lay = ChromeLayout::compute(
+                width,
+                700,
+                &d,
+                &tabs,
+                active,
+                &elig,
+                false,
+                false,
+                "",
+                false,
+                false,
+                false,
+                false,
+                None,
+                FolderViewMode::Detailed,
+            );
+            assert!(
+                lay.tab_slots.iter().any(|s| s.index == active && s.active),
+                "last tab ({active}) must be visible at width={width} count={count}"
+            );
+            if count <= 6 {
+                assert_eq!(
+                    lay.tab_slots.len(),
+                    count,
+                    "all {count} tabs should fit cleanly at width={width} when gaps are accounted for"
+                );
+            } else {
+                assert!(lay.tab_overflow_rect.is_some());
+            }
+            let last_slot = lay.tab_slots.last().unwrap();
+            let new_tab = lay.new_tab_rect.unwrap();
+            assert!(
+                last_slot.rect.right < new_tab.left,
+                "tabs must not overlap + button"
+            );
+            assert!(
+                new_tab.right <= width,
+                "+ button must stay inside client width={width}"
+            );
+        }
+    }
+
+    #[test]
+    fn chrome_keyboard_focus_skips_disabled_buttons_and_formats_accessible_names() {
+        let mk = |target: ChromeTarget, label: &'static str, enabled: bool, dropdown: bool| {
+            ChromeButton {
+                target,
+                rect: RECT::default(),
+                glyph: 0,
+                label,
+                tooltip: label,
+                enabled,
+                accent_glyph: false,
+                has_dropdown: dropdown,
+                active_badge: false,
+            }
+        };
+        let buttons = vec![
+            mk(ChromeTarget::NavBack, "Back", false, false),
+            mk(ChromeTarget::CmdNewFolder, "New", true, true),
+            mk(ChromeTarget::CmdCut, "Cut", false, false),
+            mk(ChromeTarget::CmdMore, "More", true, true),
+        ];
+
+        assert_eq!(next_enabled_chrome_index(&buttons, None, 0), Some(1));
+        assert_eq!(next_enabled_chrome_index(&buttons, Some(1), 1), Some(3));
+        assert_eq!(next_enabled_chrome_index(&buttons, Some(3), 1), Some(1));
+        assert_eq!(next_enabled_chrome_index(&buttons, Some(1), -1), Some(3));
+
+        assert_eq!(
+            format_chrome_button_accessible_name(&buttons[0]),
+            "Back, disabled"
+        );
+        assert_eq!(
+            format_chrome_button_accessible_name(&buttons[1]),
+            "New, menu"
         );
     }
 }

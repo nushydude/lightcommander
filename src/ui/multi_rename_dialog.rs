@@ -1,5 +1,8 @@
+use crate::model::location::WidePath;
 use crate::settings::center_and_clamp_dialog;
-use crate::shell::file_ops::validate_entry_name;
+use crate::shell::file_ops::{
+    FileIdentity, capture_file_identity, rename_item_safe, validate_entry_name,
+};
 use crate::ui::theme::{
     Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
     read_text_scale_factor,
@@ -335,7 +338,16 @@ pub fn compute_multi_rename_plan(
 /// Convert validated `(old_name, new_name)` batch pairs into safe sequential rename steps.
 /// When any target overlaps another source in the batch (e.g. swap `a->b, b->a` or shift `1->2, 2->3`),
 /// routes colliding sources through unique temporary names first so no step fails mid-batch.
+#[cfg(test)]
 pub fn plan_safe_rename_steps(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    plan_safe_rename_steps_indexed(pairs)
+        .into_iter()
+        .map(|(_, from, to)| (from, to))
+        .collect()
+}
+
+/// Same as `plan_safe_rename_steps`, tagging each step with its source item index in `pairs`.
+pub fn plan_safe_rename_steps_indexed(pairs: &[(String, String)]) -> Vec<(usize, String, String)> {
     let old_set: HashSet<String> = pairs.iter().map(|(o, _)| o.to_lowercase()).collect();
     let needs_hop = pairs.iter().any(|(o, n)| {
         let lo = o.to_lowercase();
@@ -343,7 +355,11 @@ pub fn plan_safe_rename_steps(pairs: &[(String, String)]) -> Vec<(String, String
         lo != ln && old_set.contains(&ln)
     });
     if !needs_hop {
-        return pairs.to_vec();
+        return pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (o, n))| (i, o.clone(), n.clone()))
+            .collect();
     }
 
     let mut used: HashSet<String> = old_set;
@@ -368,11 +384,132 @@ pub fn plan_safe_rename_steps(pairs: &[(String, String)]) -> Vec<(String, String
             }
             salt += 1;
         };
-        phase1.push((old_name.clone(), tmp.clone()));
-        phase2.push((tmp, new_name.clone()));
+        phase1.push((idx, old_name.clone(), tmp.clone()));
+        phase2.push((idx, tmp, new_name.clone()));
     }
     phase1.extend(phase2);
     phase1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchRenameOutcome {
+    Completed {
+        count: usize,
+        identities: Vec<Option<FileIdentity>>,
+    },
+    Failed {
+        error: String,
+        rolled_back: usize,
+        /// `(current_name_on_disk, intended_original_name, rollback_error)`
+        unresolved: Vec<(String, String, String)>,
+    },
+}
+
+impl BatchRenameOutcome {
+    pub fn format_error(&self) -> Option<String> {
+        let BatchRenameOutcome::Failed {
+            error,
+            rolled_back,
+            unresolved,
+        } = self
+        else {
+            return None;
+        };
+        if unresolved.is_empty() {
+            if *rolled_back > 0 {
+                Some(format!(
+                    "{error}\n\nRolled back {rolled_back} completed rename step(s) to restore original names."
+                ))
+            } else {
+                Some(error.clone())
+            }
+        } else {
+            let mut msg = format!(
+                "{error}\n\nSome items could not be automatically restored ({} unresolved):",
+                unresolved.len()
+            );
+            for (cur, orig, rb_err) in unresolved.iter().take(8) {
+                msg.push_str(&format!("\n• '{cur}' → '{orig}': {rb_err}"));
+            }
+            if unresolved.len() > 8 {
+                msg.push_str(&format!("\n… and {} more.", unresolved.len() - 8));
+            }
+            Some(msg)
+        }
+    }
+}
+
+/// Execute a batch rename with `FileIdentity` tracking and automatic reverse-order rollback
+/// if any step (including temporary hop steps) fails mid-batch.
+pub fn execute_batch_rename(
+    dir: &WidePath,
+    pairs: &[(String, String)],
+    expected_ids: Option<&[Option<FileIdentity>]>,
+) -> BatchRenameOutcome {
+    let mut identities: Vec<Option<FileIdentity>> = Vec::with_capacity(pairs.len());
+    for (idx, (old_name, _)) in pairs.iter().enumerate() {
+        let old_u16: Vec<u16> = old_name.encode_utf16().collect();
+        let path = dir.join_child(&old_u16);
+        let current_id = capture_file_identity(&path);
+        if let Some(exp_slice) = expected_ids
+            && let Some(Some(exp)) = exp_slice.get(idx)
+            && current_id != Some(*exp)
+        {
+            return BatchRenameOutcome::Failed {
+                error: format!(
+                    "Item '{old_name}' changed or was replaced since the original rename."
+                ),
+                rolled_back: 0,
+                unresolved: Vec::new(),
+            };
+        }
+        identities.push(current_id);
+    }
+
+    execute_batch_rename_with(pairs, &identities, |from_n, to_n, expected_id| {
+        let from_u16: Vec<u16> = from_n.encode_utf16().collect();
+        rename_item_safe(dir, &from_u16, to_n, expected_id).map(|_| ())
+    })
+}
+
+fn execute_batch_rename_with<F>(
+    pairs: &[(String, String)],
+    identities: &[Option<FileIdentity>],
+    mut rename_fn: F,
+) -> BatchRenameOutcome
+where
+    F: FnMut(&str, &str, Option<FileIdentity>) -> Result<(), String>,
+{
+    let steps = plan_safe_rename_steps_indexed(pairs);
+    let mut completed: Vec<(usize, String, String)> = Vec::with_capacity(steps.len());
+
+    for (item_idx, from_n, to_n) in steps {
+        let item_id = identities.get(item_idx).copied().flatten();
+        match rename_fn(&from_n, &to_n, item_id) {
+            Ok(()) => completed.push((item_idx, from_n, to_n)),
+            Err(err) => {
+                let mut rolled_back = 0usize;
+                let mut unresolved = Vec::new();
+                for (rb_idx, orig_from, moved_to) in completed.into_iter().rev() {
+                    let rb_id = identities.get(rb_idx).copied().flatten();
+                    match rename_fn(&moved_to, &orig_from, rb_id) {
+                        Ok(()) => rolled_back += 1,
+                        Err(rb_err) => unresolved.push((moved_to, orig_from, rb_err)),
+                    }
+                }
+                return BatchRenameOutcome::Failed {
+                    error: err,
+                    rolled_back,
+                    unresolved,
+                };
+            }
+        }
+    }
+
+    BatchRenameOutcome::Completed {
+        count: pairs.len(),
+        identities: identities.to_vec(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1468,5 +1605,80 @@ mod tests {
         assert_eq!(steps[0].0, "1.txt");
         assert_eq!(steps[2].1, "2.txt");
         assert_eq!(steps[3].1, "3.txt");
+    }
+
+    #[test]
+    fn batch_rename_rolls_back_temporary_hops_on_failure_and_reports_unresolved() {
+        // 1. Real filesystem test: swap a.txt <-> b.txt, where b.txt is missing so step 2 fails
+        //    after step 1 moved a.txt -> .__lc_mr_0_a.txt. Rollback must restore a.txt.
+        let root = std::env::temp_dir().join(format!(
+            "lc-mr-rollback-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        let dir_wp = WidePath::from_os_str(root.as_os_str());
+        let pairs = vec![
+            ("a.txt".to_string(), "b.txt".to_string()),
+            ("b.txt".to_string(), "a.txt".to_string()),
+        ];
+        let outcome = execute_batch_rename(&dir_wp, &pairs, None);
+        match &outcome {
+            BatchRenameOutcome::Failed {
+                rolled_back,
+                unresolved,
+                ..
+            } => {
+                assert_eq!(*rolled_back, 1);
+                assert!(unresolved.is_empty());
+            }
+            BatchRenameOutcome::Completed { .. } => panic!("expected failure"),
+        }
+        assert!(
+            root.join("a.txt").exists(),
+            "a.txt must be restored from temp hop"
+        );
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"alpha");
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".__lc_mr_"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp hop files should remain");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2. Simulated rollback failure reports unresolved current -> original names.
+        let sim_pairs = vec![
+            ("1.txt".to_string(), "2.txt".to_string()),
+            ("2.txt".to_string(), "3.txt".to_string()),
+        ];
+        let mut calls = 0usize;
+        let sim_outcome = execute_batch_rename_with(&sim_pairs, &[None, None], |from, to, _| {
+            calls += 1;
+            match calls {
+                1 => Ok(()),                                 // 1.txt -> .__lc_mr_0_1.txt succeeds
+                2 => Err(format!("locked: {from} -> {to}")), // 2.txt hop fails
+                3 => Err("rollback denied".to_string()),     // rollback of step 1 fails
+                _ => unreachable!(),
+            }
+        });
+        match &sim_outcome {
+            BatchRenameOutcome::Failed {
+                rolled_back,
+                unresolved,
+                ..
+            } => {
+                assert_eq!(*rolled_back, 0);
+                assert_eq!(unresolved.len(), 1);
+                assert_eq!(unresolved[0].0, ".__lc_mr_0_1.txt");
+                assert_eq!(unresolved[0].1, "1.txt");
+                let msg = sim_outcome.format_error().unwrap();
+                assert!(msg.contains(".__lc_mr_0_1.txt"));
+                assert!(msg.contains("1.txt"));
+            }
+            BatchRenameOutcome::Completed { .. } => panic!("expected failure"),
+        }
     }
 }

@@ -70,6 +70,29 @@ pub type SimpleHoverFn = Box<dyn Fn(Option<POINT>)>;
 pub type DropEligibilityFn = Box<dyn Fn() -> bool>;
 pub type GatedDropDispatchFn = Box<dyn Fn(DropPayload) -> bool>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeDropTargetKind {
+    PinSlot {
+        slot: usize,
+        anchor_hitem: isize,
+        after: bool,
+    },
+    FolderRow {
+        path: WidePath,
+        hitem: isize,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum TreeDropOutcome {
+    PinFolders { sources: Vec<WidePath>, slot: usize },
+    Transfer(DropPayload),
+}
+
+pub type TreeResolveTargetFn = Box<dyn Fn(POINT, &[WidePath]) -> Option<TreeDropTargetKind>>;
+pub type TreeHoverFn = Box<dyn Fn(Option<TreeDropTargetKind>)>;
+pub type TreeDropDispatchFn = Box<dyn Fn(TreeDropOutcome) -> bool>;
+
 /// Create `.lnk` shortcuts for dropped items inside `dest_dir`.
 pub fn execute_link_drop(
     sources: &[WidePath],
@@ -382,8 +405,7 @@ impl IDropTarget_Impl for LcDropTarget_Impl {
     }
 }
 
-/// Reusable `IDropTarget` for TreeView (sidebar pins/drives/folders), tab/breadcrumb chrome,
-/// and This PC drive tiles.
+/// Reusable `IDropTarget` for tab/breadcrumb chrome and This PC drive tiles.
 #[implement(IDropTarget)]
 pub struct SimpleDropTarget {
     eligibility_fn: DropEligibilityFn,
@@ -532,6 +554,203 @@ impl IDropTarget_Impl for SimpleDropTarget_Impl {
     }
 }
 
+/// TreeView-specific `IDropTarget` that supports both pinning/reordering folders in the Pinned
+/// section (`DROPEFFECT_LINK` + insert mark) and transferring files into pinned/drive/folder rows
+/// (`Copy`/`Move`/`Link` + `TVGN_DROPHILITE`).
+#[implement(IDropTarget)]
+pub struct TreeDropTarget {
+    eligibility_fn: DropEligibilityFn,
+    resolve_target: TreeResolveTargetFn,
+    on_hover: TreeHoverFn,
+    on_drop: TreeDropDispatchFn,
+    drag_sources: RefCell<Vec<WidePath>>,
+    is_right_drag: Cell<bool>,
+}
+
+impl TreeDropTarget {
+    pub fn new(
+        eligibility_fn: DropEligibilityFn,
+        resolve_target: TreeResolveTargetFn,
+        on_hover: TreeHoverFn,
+        on_drop: TreeDropDispatchFn,
+    ) -> Self {
+        Self {
+            eligibility_fn,
+            resolve_target,
+            on_hover,
+            on_drop,
+            drag_sources: RefCell::new(Vec::new()),
+            is_right_drag: Cell::new(false),
+        }
+    }
+
+    fn compute_target(
+        &self,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        allowed: DROPEFFECT,
+        notify_hover: bool,
+    ) -> (DROPEFFECT, Option<(TreeDropTargetKind, Option<DropAction>)>) {
+        if !(self.eligibility_fn)() {
+            if notify_hover {
+                (self.on_hover)(None);
+            }
+            return (DROPEFFECT_NONE, None);
+        }
+        let sources = self.drag_sources.borrow();
+        if sources.is_empty() {
+            if notify_hover {
+                (self.on_hover)(None);
+            }
+            return (DROPEFFECT_NONE, None);
+        }
+        let screen_pt = POINT { x: pt.x, y: pt.y };
+        let Some(target) = (self.resolve_target)(screen_pt, &sources) else {
+            if notify_hover {
+                (self.on_hover)(None);
+            }
+            return (DROPEFFECT_NONE, None);
+        };
+        match &target {
+            TreeDropTargetKind::PinSlot { .. } => {
+                let eff = if (allowed & DROPEFFECT_LINK) != DROPEFFECT_NONE {
+                    DROPEFFECT_LINK
+                } else if (allowed & DROPEFFECT_COPY) != DROPEFFECT_NONE {
+                    DROPEFFECT_COPY
+                } else if (allowed & DROPEFFECT_MOVE) != DROPEFFECT_NONE {
+                    DROPEFFECT_MOVE
+                } else {
+                    DROPEFFECT_NONE
+                };
+                if eff == DROPEFFECT_NONE {
+                    if notify_hover {
+                        (self.on_hover)(None);
+                    }
+                    return (DROPEFFECT_NONE, None);
+                }
+                if notify_hover {
+                    (self.on_hover)(Some(target.clone()));
+                }
+                (eff, Some((target, None)))
+            }
+            TreeDropTargetKind::FolderRow { path, .. } => {
+                let Some(action) = resolve_drop_action(&sources, path, grfkeystate, allowed) else {
+                    if notify_hover {
+                        (self.on_hover)(None);
+                    }
+                    return (DROPEFFECT_NONE, None);
+                };
+                if notify_hover {
+                    (self.on_hover)(Some(target.clone()));
+                }
+                (action.to_dropeffect(), Some((target, Some(action))))
+            }
+        }
+    }
+}
+
+impl IDropTarget_Impl for TreeDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        pdataobj: windows::core::Ref<'_, IDataObject>,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        self.is_right_drag.set((grfkeystate.0 & MK_RBUTTON.0) != 0);
+        let paths = pdataobj
+            .as_ref()
+            .map(extract_hdrop_paths)
+            .unwrap_or_default();
+        *self.drag_sources.borrow_mut() = paths;
+        let allowed = unsafe { *pdweffect };
+        let (eff, _) = self.compute_target(grfkeystate, pt, allowed, true);
+        unsafe {
+            *pdweffect = eff;
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        if (grfkeystate.0 & MK_RBUTTON.0) != 0 {
+            self.is_right_drag.set(true);
+        }
+        let allowed = unsafe { *pdweffect };
+        let (eff, _) = self.compute_target(grfkeystate, pt, allowed, true);
+        unsafe {
+            *pdweffect = eff;
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> Result<()> {
+        (self.on_hover)(None);
+        self.is_right_drag.set(false);
+        self.drag_sources.borrow_mut().clear();
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        pdataobj: windows::core::Ref<'_, IDataObject>,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        (self.on_hover)(None);
+        let right_drag = self.is_right_drag.replace(false);
+        let paths = pdataobj
+            .as_ref()
+            .map(extract_hdrop_paths)
+            .unwrap_or_default();
+        *self.drag_sources.borrow_mut() = paths;
+        let allowed = unsafe { *pdweffect };
+        let (mut final_eff, resolved) = self.compute_target(grfkeystate, pt, allowed, false);
+        let sources = std::mem::take(&mut *self.drag_sources.borrow_mut());
+        if let Some((target, action_opt)) = resolved {
+            match target {
+                TreeDropTargetKind::PinSlot { slot, .. } => {
+                    let dispatched = (self.on_drop)(TreeDropOutcome::PinFolders { sources, slot });
+                    // Always report DROPEFFECT_NONE/LINK without Move so the drag source never
+                    // deletes the pinned folder.
+                    final_eff = if dispatched && (allowed & DROPEFFECT_LINK) != DROPEFFECT_NONE {
+                        DROPEFFECT_LINK
+                    } else {
+                        DROPEFFECT_NONE
+                    };
+                }
+                TreeDropTargetKind::FolderRow { path, .. } => {
+                    if let Some(action) = action_opt {
+                        let data_obj = pdataobj.as_ref().cloned();
+                        let dispatched = (self.on_drop)(TreeDropOutcome::Transfer(DropPayload {
+                            sources,
+                            dest: path,
+                            action,
+                            is_right_drag: right_drag,
+                            screen_pt: POINT { x: pt.x, y: pt.y },
+                            data_object: data_obj,
+                        }));
+                        if !dispatched || right_drag || action == DropAction::Move {
+                            final_eff = DROPEFFECT_NONE;
+                        }
+                    } else {
+                        final_eff = DROPEFFECT_NONE;
+                    }
+                }
+            }
+        }
+        unsafe {
+            *pdweffect = final_eff;
+        }
+        Ok(())
+    }
+}
+
 fn extract_hdrop_paths(data_obj: &IDataObject) -> Vec<WidePath> {
     let fe = FORMATETC {
         cfFormat: CF_HDROP_U16,
@@ -546,15 +765,17 @@ fn extract_hdrop_paths(data_obj: &IDataObject) -> Vec<WidePath> {
     };
     let mut paths = Vec::new();
     unsafe {
-        let hdrop = HDROP(med.u.hGlobal.0);
-        let count = DragQueryFileW(hdrop, u32::MAX, None);
-        for i in 0..count {
-            let len = DragQueryFileW(hdrop, i, None);
-            if len > 0 {
-                let mut buf = vec![0u16; len as usize + 1];
-                let got = DragQueryFileW(hdrop, i, Some(&mut buf));
-                if got > 0 {
-                    paths.push(WidePath::from_slice(&buf[..got as usize]));
+        if med.tymed == TYMED_HGLOBAL.0 as u32 && !med.u.hGlobal.0.is_null() {
+            let hdrop = HDROP(med.u.hGlobal.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        paths.push(WidePath::from_slice(&buf[..got as usize]));
+                    }
                 }
             }
         }
@@ -586,26 +807,44 @@ pub fn same_volume(a: &WidePath, b: &WidePath) -> bool {
 }
 
 fn volume_root_for(path: &WidePath) -> String {
-    let ext = path.to_extended_wide_z();
-    let mut buf = vec![0u16; ext.len().max(260) + 16];
-    let ok = unsafe { GetVolumePathNameW(PCWSTR(ext.as_ptr()), &mut buf) };
-    if ok.is_ok() {
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let raw = String::from_utf16_lossy(&buf[..len]);
-        let clean = raw
-            .strip_prefix(r"\\?\UNC\")
-            .map(|r| format!(r"\\{r}"))
-            .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
-            .unwrap_or(raw);
-        return clean.to_ascii_lowercase();
+    thread_local! {
+        static VOL_CACHE: RefCell<std::collections::HashMap<WidePath, String>> =
+            RefCell::new(std::collections::HashMap::with_capacity(32));
     }
-    let clean = strip_extended_prefix_string(path);
-    let bytes = clean.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        format!("{}:\\", (bytes[0] as char).to_ascii_lowercase())
-    } else {
-        String::new()
+    if let Some(cached) = VOL_CACHE.with(|c| c.borrow().get(path).cloned()) {
+        return cached;
     }
+    let resolved = {
+        let ext = path.to_extended_wide_z();
+        let mut buf = vec![0u16; ext.len().max(260) + 16];
+        let ok = unsafe { GetVolumePathNameW(PCWSTR(ext.as_ptr()), &mut buf) };
+        if ok.is_ok() {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let raw = String::from_utf16_lossy(&buf[..len]);
+            let clean = raw
+                .strip_prefix(r"\\?\UNC\")
+                .map(|r| format!(r"\\{r}"))
+                .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+                .unwrap_or(raw);
+            clean.to_ascii_lowercase()
+        } else {
+            let clean = strip_extended_prefix_string(path);
+            let bytes = clean.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                format!("{}:\\", (bytes[0] as char).to_ascii_lowercase())
+            } else {
+                String::new()
+            }
+        }
+    };
+    VOL_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(path.clone(), resolved.clone());
+    });
+    resolved
 }
 
 fn parse_drag_pidl(path: &WidePath) -> Option<*mut ITEMIDLIST> {

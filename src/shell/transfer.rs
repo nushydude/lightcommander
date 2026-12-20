@@ -281,14 +281,14 @@ impl TransferControl {
             };
         }
 
-        let mut g = self.conflict_mu.lock().unwrap();
+        let mut g = self.conflict_mu.lock().unwrap_or_else(|e| e.into_inner());
         g.pending = Some(prompt);
         g.decision = None;
         unsafe {
             let _ = PostMessageW(Some(owner_hwnd), WM_APP_OPS_CONFLICT, WPARAM(0), LPARAM(0));
         }
         while g.decision.is_none() && !self.cancel.load(Ordering::Acquire) {
-            g = self.conflict_cv.wait(g).unwrap();
+            g = self.conflict_cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         g.pending = None;
         g.decision.take().unwrap_or(ConflictDecision {
@@ -324,14 +324,14 @@ impl TransferControl {
             return LockedFileResolution::Cancel;
         }
 
-        let mut g = self.locked_mu.lock().unwrap();
+        let mut g = self.locked_mu.lock().unwrap_or_else(|e| e.into_inner());
         g.pending = Some(prompt);
         g.decision = None;
         unsafe {
             let _ = PostMessageW(Some(owner_hwnd), WM_APP_OPS_LOCKED, WPARAM(0), LPARAM(0));
         }
         while g.decision.is_none() && !self.cancel.load(Ordering::Acquire) {
-            g = self.locked_cv.wait(g).unwrap();
+            g = self.locked_cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         g.pending = None;
         g.decision.take().unwrap_or(LockedFileResolution::Cancel)
@@ -1040,7 +1040,7 @@ impl<'a> TransferCtx<'a> {
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAG_SEQUENTIAL_SCAN,
+                    FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
                     None,
                 )
             };
@@ -1250,6 +1250,19 @@ impl<'a> TransferCtx<'a> {
                     if aborted_or_err.is_some() {
                         break;
                     }
+                }
+            }
+
+            // If the source shrank while copying, truncate the pre-allocated staging file so we
+            // never commit trailing zero-filled garbage.
+            if aborted_or_err.is_none() && cur_written < file_size {
+                let trunc_ok = unsafe {
+                    SetFilePointerEx(dst_guard.0, cur_written as i64, None, FILE_BEGIN).is_ok()
+                        && SetEndOfFile(dst_guard.0).is_ok()
+                };
+                if !trunc_ok {
+                    let code = unsafe { GetLastError() }.0.max(29) as i32;
+                    aborted_or_err = Some(ItemStatus::Failed(code));
                 }
             }
 
@@ -1779,15 +1792,16 @@ impl<'a> TransferCtx<'a> {
 
 pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl>) -> WriteResult {
     let mut affected = Vec::new();
+    let mut affected_seen = std::collections::HashSet::new();
     for s in &req.sources {
         if let Some(p) = s.parent()
-            && !affected.contains(&p)
+            && affected_seen.insert(p.clone())
         {
             affected.push(p);
         }
     }
     if let Some(ref d) = req.destination
-        && !affected.contains(d)
+        && affected_seen.insert(d.clone())
     {
         affected.push(d.clone());
     }
@@ -2354,6 +2368,24 @@ fn delete_entry_no_follow_inner(
         (attrs, is_dir, is_surrogate)
     };
 
+    // Re-verify live directory attributes right before descending so a TOCTOU swap to a
+    // junction or symlink (especially across pause/yield) can never be traversed.
+    let (attrs, is_dir, is_surrogate) = if is_dir && !is_surrogate && known_meta.is_some() {
+        let fresh_attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+        if fresh_attrs == INVALID_FILE_ATTRIBUTES {
+            let code = unsafe { GetLastError() }.0.max(2) as i32;
+            return (
+                ItemStatus::Failed(code),
+                Some(format!("Item not found: {}", path.display_name())),
+            );
+        }
+        let fresh_is_dir = (fresh_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        let fresh_is_surrogate = is_name_surrogate_path(path, fresh_attrs);
+        (fresh_attrs, fresh_is_dir, fresh_is_surrogate)
+    } else {
+        (attrs, is_dir, is_surrogate)
+    };
+
     if is_dir && !is_surrogate {
         let star = [b'*' as u16];
         let pat = path.join_child(&star).to_extended_wide_z();
@@ -2526,9 +2558,10 @@ fn remove_leaf_no_follow_inner(
 
 pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferControl>) -> WriteResult {
     let mut affected = Vec::new();
+    let mut affected_seen = std::collections::HashSet::new();
     for s in &req.sources {
         if let Some(p) = s.parent()
-            && !affected.contains(&p)
+            && affected_seen.insert(p.clone())
         {
             affected.push(p);
         }
@@ -2956,6 +2989,24 @@ fn delete_recycle_entry_fast(
         }
         let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
         let is_surrogate = is_name_surrogate_path(path, attrs);
+        (attrs, is_dir, is_surrogate)
+    };
+
+    // Re-verify live directory attributes right before descending into recycled subdirectories
+    // so a TOCTOU swap to a junction or symlink cannot be traversed.
+    let (attrs, is_dir, is_surrogate) = if is_dir && !is_surrogate && known_meta.is_some() {
+        let fresh_attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+        if fresh_attrs == INVALID_FILE_ATTRIBUTES {
+            let code = unsafe { GetLastError() }.0.max(2) as i32;
+            return (
+                ItemStatus::Failed(code),
+                Some(format!("Item not found: {}", path.display_name())),
+            );
+        }
+        let fresh_is_dir = (fresh_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        let fresh_is_surrogate = is_name_surrogate_path(path, fresh_attrs);
+        (fresh_attrs, fresh_is_dir, fresh_is_surrogate)
+    } else {
         (attrs, is_dir, is_surrogate)
     };
 

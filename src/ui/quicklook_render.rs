@@ -61,6 +61,9 @@ const CF_KEY: usize = 3;
 const CF_STRING: usize = 4;
 const CF_NUMBER: usize = 5;
 const CF_KEYWORD: usize = 6;
+const CF_CODE_BG: usize = 7;
+const CF_QUOTE_BG: usize = 8;
+const CF_BORDER: usize = 9;
 
 fn rtf_color_entry(c: COLORREF) -> String {
     let r = c.0 & 0xFF;
@@ -101,6 +104,12 @@ fn rtf_header(palette: &Palette, default_font: usize, base_half_pt: i32) -> Stri
         ),
     };
 
+    let (c_code_bg, c_quote_bg) = match palette.kind {
+        ThemeKind::Dark => (COLORREF(0x2B2825), COLORREF(0x262421)),
+        ThemeKind::HighContrast => (palette.input_bg, palette.input_bg),
+        ThemeKind::Light => (COLORREF(0xF6F3F0), COLORREF(0xFBF8F5)),
+    };
+
     let mut hdr = String::with_capacity(512);
     hdr.push_str(r"{\rtf1\ansi\ansicpg65001\deff");
     hdr.push_str(&default_font.to_string());
@@ -112,6 +121,9 @@ fn rtf_header(palette: &Palette, default_font: usize, base_half_pt: i32) -> Stri
     hdr.push_str(&rtf_color_entry(c_str));
     hdr.push_str(&rtf_color_entry(c_num));
     hdr.push_str(&rtf_color_entry(c_kw));
+    hdr.push_str(&rtf_color_entry(c_code_bg));
+    hdr.push_str(&rtf_color_entry(c_quote_bg));
+    hdr.push_str(&rtf_color_entry(palette.divider));
     hdr.push('}');
     hdr.push_str(&format!(
         r"\viewkind4\uc1\pard\cf1\f{default_font}\fs{base_half_pt} "
@@ -169,83 +181,362 @@ pub fn render_text_to_rtf(
     out
 }
 
-fn render_markdown_body(out: &mut String, raw: &str, base_pt: i32) {
-    let mut in_code_block = false;
-    let normalized = raw.replace("\r\n", "\n");
-    for (idx, line) in normalized.split('\n').enumerate() {
-        if idx > 0 {
-            out.push_str(r"\par ");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MdAlign {
+    Left,
+    Center,
+    Right,
+}
+
+fn is_md_hr(trimmed: &str) -> bool {
+    let chars: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    chars.len() >= 3
+        && (chars.iter().all(|&c| c == '-')
+            || chars.iter().all(|&c| c == '*')
+            || chars.iter().all(|&c| c == '_'))
+}
+
+fn split_md_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
         }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_code_block = !in_code_block;
-            let lang = trimmed.trim_start_matches('`').trim();
-            if in_code_block && !lang.is_empty() {
-                out.push_str(&format!(r"\cf{CF_MUTED}\fs{} ", (base_pt - 1).max(7) * 2));
-                push_rtf_escaped(out, &format!("[{lang}]"));
+    }
+    cells.push(cur.trim().to_string());
+    if cells.len() >= 2 { Some(cells) } else { None }
+}
+
+fn parse_md_table_sep(line: &str) -> Option<Vec<MdAlign>> {
+    let cells = split_md_table_row(line)?;
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let s = cell.trim();
+        let left = s.starts_with(':');
+        let right = s.ends_with(':');
+        let core = s.trim_matches(':');
+        if core.len() < 3 || !core.chars().all(|c| c == '-') {
+            return None;
+        }
+        aligns.push(match (left, right) {
+            (true, true) => MdAlign::Center,
+            (false, true) => MdAlign::Right,
+            _ => MdAlign::Left,
+        });
+    }
+    Some(aligns)
+}
+
+fn render_markdown_table(
+    out: &mut String,
+    headers: &[String],
+    aligns: &[MdAlign],
+    rows: &[Vec<String>],
+    base_pt: i32,
+) {
+    let col_count = headers.len().max(aligns.len()).max(1);
+    let total_twips: i32 = 9000;
+    let col_w = (total_twips / col_count as i32).max(900);
+    let cell_borders = format!(
+        r"\clbrdrt\brdrs\brdrw10\brdrcf{CF_BORDER}\clbrdrb\brdrs\brdrw10\brdrcf{CF_BORDER}\clbrdrl\brdrs\brdrw10\brdrcf{CF_BORDER}\clbrdrr\brdrs\brdrw10\brdrcf{CF_BORDER}"
+    );
+
+    let emit_row = |o: &mut String, cells: &[String], is_header: bool| {
+        o.push_str(r"\trowd\trgaph108\trleft0");
+        for c in 0..col_count {
+            o.push_str(&cell_borders);
+            if is_header {
+                o.push_str(&format!(r"\clcbpat{CF_CODE_BG}"));
             }
-            continue;
+            o.push_str(&format!(r"\cellx{}", col_w * (c as i32 + 1)));
         }
-        if in_code_block {
-            out.push_str(&format!(
-                r"\f1\li240\cf{CF_NUMBER}\fs{} ",
-                (base_pt * 2 - 1).max(14)
+        for c in 0..col_count {
+            let align_ctrl = match aligns.get(c).copied().unwrap_or(MdAlign::Left) {
+                MdAlign::Left => r"\ql",
+                MdAlign::Center => r"\qc",
+                MdAlign::Right => r"\qr",
+            };
+            o.push_str(&format!(
+                r"\pard\intbl{align_ctrl}\cf{CF_TEXT}\fs{} ",
+                base_pt * 2
             ));
-            push_rtf_escaped(out, line);
-            out.push_str(&format!(r"\f0\li0\fs{} ", base_pt * 2));
+            if is_header {
+                o.push_str(&format!(r"\b\cf{CF_KEY} "));
+            }
+            if let Some(cell) = cells.get(c) {
+                render_markdown_inline(o, cell);
+            }
+            if is_header {
+                o.push_str(r"\b0 ");
+            }
+            o.push_str(r"\cell ");
+        }
+        o.push_str(r"\row ");
+    };
+
+    emit_row(out, headers, true);
+    for row in rows {
+        emit_row(out, row, false);
+    }
+    out.push_str(&format!(r"\pard\cf{CF_TEXT}\fs{}\sa60 ", base_pt * 2));
+}
+
+fn render_markdown_body(out: &mut String, raw: &str, base_pt: i32) {
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut i = 0usize;
+    let mut first_block = true;
+
+    let start_block = |o: &mut String, first: &mut bool| {
+        if !*first {
+            o.push_str(r"\par ");
+        }
+        *first = false;
+    };
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+
+        if trimmed.is_empty() {
+            i += 1;
             continue;
         }
 
+        // Fenced code block (``` or ~~~)
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fence_char = trimmed.as_bytes()[0] as char;
+            let fence_len = trimmed.chars().take_while(|&c| c == fence_char).count();
+            let lang = trimmed[fence_len..].trim();
+            i += 1;
+            if !lang.is_empty() {
+                start_block(out, &mut first_block);
+                out.push_str(&format!(
+                    r"\pard\li200\sb60\sa20\cf{CF_MUTED}\fs{} ",
+                    (base_pt - 1).max(7) * 2
+                ));
+                push_rtf_escaped(out, &format!("[{lang}]"));
+            }
+            let code_fs = (base_pt * 2 - 1).max(14);
+            let mut code_lines = Vec::new();
+            while i < lines.len() {
+                let ct = lines[i].trim_start();
+                if ct.chars().take_while(|&c| c == fence_char).count() >= fence_len
+                    && ct.trim_start_matches(fence_char).trim().is_empty()
+                {
+                    i += 1;
+                    break;
+                }
+                code_lines.push(lines[i]);
+                i += 1;
+            }
+            start_block(out, &mut first_block);
+            out.push_str(&format!(
+                r"\pard\li200\ri200\sb20\sa80\cbpat{CF_CODE_BG}\f1\cf{CF_NUMBER}\fs{code_fs} "
+            ));
+            for (ci, cl) in code_lines.iter().enumerate() {
+                if ci > 0 {
+                    out.push_str(r"\line ");
+                }
+                push_rtf_escaped(out, cl);
+            }
+            out.push_str(&format!(r"\pard\f0\li0\ri0\cf{CF_TEXT}\fs{} ", base_pt * 2));
+            continue;
+        }
+
+        // Heading (# .. ######)
         if let Some(level) = count_md_heading(trimmed) {
-            let title = trimmed[level..].trim_start();
+            let title = trimmed[level..]
+                .trim_start()
+                .trim_end_matches('#')
+                .trim_end();
             let scale = match level {
                 1 => base_pt + 6,
                 2 => base_pt + 4,
                 3 => base_pt + 2,
                 _ => base_pt + 1,
             };
-            out.push_str(&format!(r"\sb100\sa40\b\cf{CF_KEY}\fs{} ", scale * 2));
-            render_markdown_inline(out, title, base_pt);
+            start_block(out, &mut first_block);
+            out.push_str(&format!(r"\pard\sb120\sa60\b\cf{CF_KEY}\fs{} ", scale * 2));
+            render_markdown_inline(out, title);
             out.push_str(&format!(r"\b0\cf{CF_TEXT}\fs{}\sb0\sa0 ", base_pt * 2));
+            i += 1;
             continue;
         }
 
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            out.push_str(&format!(r"\cf{CF_MUTED} "));
-            push_rtf_escaped(out, "────────────────────────────────────────");
+        // Width-aware horizontal rule
+        if is_md_hr(trimmed) {
+            start_block(out, &mut first_block);
+            out.push_str(&format!(
+                r"\pard\brdrb\brdrs\brdrw15\brdrcf{CF_BORDER}\sb60\sa100\fs4  \fs{} ",
+                base_pt * 2
+            ));
+            i += 1;
             continue;
         }
 
-        if let Some(quote) = trimmed.strip_prefix("> ") {
-            out.push_str(&format!(r"\li240\cf{CF_MUTED}\i "));
-            push_rtf_escaped(out, "│ ");
-            render_markdown_inline(out, quote, base_pt);
-            out.push_str(r"\i0\li0 ");
+        // GFM Table (header row + separator row + 0..N body rows)
+        if i + 1 < lines.len()
+            && let Some(headers) = split_md_table_row(line)
+            && let Some(aligns) = parse_md_table_sep(lines[i + 1])
+        {
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() {
+                if lines[i].trim().is_empty() {
+                    break;
+                }
+                if let Some(cells) = split_md_table_row(lines[i]) {
+                    rows.push(cells);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            start_block(out, &mut first_block);
+            render_markdown_table(out, &headers, &aligns, &rows, base_pt);
             continue;
         }
 
+        // Blockquote (> ...)
+        if trimmed.starts_with('>') {
+            let mut depth = 0usize;
+            let mut qrest = trimmed;
+            while let Some(after) = qrest.strip_prefix('>') {
+                depth += 1;
+                qrest = after.strip_prefix(' ').unwrap_or(after);
+            }
+            let indent_twips = (depth.min(6) as i32) * 240;
+            start_block(out, &mut first_block);
+            out.push_str(&format!(
+                r"\pard\li{indent_twips}\sb40\sa40\cbpat{CF_QUOTE_BG}\brdrl\brdrs\brdrw30\brdrcf{CF_KEY}\brsp120\cf{CF_MUTED}\i "
+            ));
+            render_markdown_inline(out, qrest);
+            out.push_str(&format!(r"\i0\pard\li0\cf{CF_TEXT}\fs{} ", base_pt * 2));
+            i += 1;
+            continue;
+        }
+
+        // Unordered list & task boxes (- / * / +) with nesting depth
+        let leading_spaces = line.len() - trimmed.len();
+        let depth = (leading_spaces / 2).min(6);
         if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("+ "))
         {
-            out.push_str(&format!(r"\li240\cf{CF_KEY} • \cf{CF_TEXT} "));
-            render_markdown_inline(out, rest, base_pt);
-            out.push_str(r"\li0 ");
+            let indent_twips = 240 + (depth as i32) * 240;
+            start_block(out, &mut first_block);
+            if let Some(task_body) = rest
+                .strip_prefix("[x] ")
+                .or_else(|| rest.strip_prefix("[X] "))
+            {
+                out.push_str(&format!(
+                    r"\pard\li{indent_twips}\fi-180\sa40\cf{CF_STRING} "
+                ));
+                push_rtf_escaped(out, "☑ ");
+                out.push_str(&format!(r"\cf{CF_TEXT} "));
+                render_markdown_inline(out, task_body);
+            } else if let Some(task_body) = rest.strip_prefix("[ ] ") {
+                out.push_str(&format!(
+                    r"\pard\li{indent_twips}\fi-180\sa40\cf{CF_MUTED} "
+                ));
+                push_rtf_escaped(out, "☐ ");
+                out.push_str(&format!(r"\cf{CF_TEXT} "));
+                render_markdown_inline(out, task_body);
+            } else {
+                let bullet = match depth % 3 {
+                    0 => "• ",
+                    1 => "◦ ",
+                    _ => "▪ ",
+                };
+                out.push_str(&format!(r"\pard\li{indent_twips}\fi-180\sa40\cf{CF_KEY} "));
+                push_rtf_escaped(out, bullet);
+                out.push_str(&format!(r"\cf{CF_TEXT} "));
+                render_markdown_inline(out, rest);
+            }
+            out.push_str(r"\pard\li0 ");
+            i += 1;
             continue;
         }
 
+        // Ordered list (1. ...) with nesting depth
         if let Some((num_prefix, rest)) = split_ordered_list(trimmed) {
-            out.push_str(&format!(r"\li240\cf{CF_KEY} "));
+            let indent_twips = 240 + (depth as i32) * 240;
+            start_block(out, &mut first_block);
+            out.push_str(&format!(r"\pard\li{indent_twips}\fi-180\sa40\cf{CF_KEY} "));
             push_rtf_escaped(out, num_prefix);
             out.push_str(&format!(r"\cf{CF_TEXT} "));
-            render_markdown_inline(out, rest, base_pt);
-            out.push_str(r"\li0 ");
+            render_markdown_inline(out, rest);
+            out.push_str(r"\pard\li0 ");
+            i += 1;
             continue;
         }
 
-        out.push_str(&format!(r"\cf{CF_TEXT}\fs{} ", base_pt * 2));
-        render_markdown_inline(out, line, base_pt);
+        // Paragraph: coalesce consecutive soft-wrapped prose lines
+        start_block(out, &mut first_block);
+        out.push_str(&format!(r"\pard\sa80\cf{CF_TEXT}\fs{} ", base_pt * 2));
+        let mut first_in_para = true;
+        while i < lines.len() {
+            let pl = lines[i];
+            let pt = pl.trim_start();
+            if pt.is_empty()
+                || pt.starts_with("```")
+                || pt.starts_with("~~~")
+                || count_md_heading(pt).is_some()
+                || is_md_hr(pt)
+                || pt.starts_with('>')
+                || pt.starts_with("- ")
+                || pt.starts_with("* ")
+                || pt.starts_with("+ ")
+                || split_ordered_list(pt).is_some()
+                || (i + 1 < lines.len()
+                    && split_md_table_row(pl).is_some()
+                    && parse_md_table_sep(lines[i + 1]).is_some())
+            {
+                if first_in_para {
+                    render_markdown_inline(out, pl);
+                    i += 1;
+                }
+                break;
+            }
+            if !first_in_para {
+                out.push(' ');
+            }
+            let hard_break = pl.ends_with("  ") || pl.ends_with('\\');
+            let body = if let Some(s) = pl.strip_suffix('\\') {
+                s
+            } else {
+                pl.trim_end()
+            };
+            render_markdown_inline(out, body);
+            if hard_break {
+                out.push_str(r"\line ");
+                first_in_para = true;
+            } else {
+                first_in_para = false;
+            }
+            i += 1;
+        }
     }
 }
 
@@ -267,8 +558,9 @@ fn split_ordered_list(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn render_markdown_inline(out: &mut String, mut s: &str, _base_pt: i32) {
+fn render_markdown_inline(out: &mut String, mut s: &str) {
     while !s.is_empty() {
+        // Inline code: `code`
         if let Some(rest) = s.strip_prefix('`')
             && let Some(end) = rest.find('`')
         {
@@ -279,48 +571,86 @@ fn render_markdown_inline(out: &mut String, mut s: &str, _base_pt: i32) {
             s = &rest[end + 1..];
             continue;
         }
-        if let Some(rest) = s.strip_prefix("**")
-            && let Some(end) = rest.find("**")
+        // Image: ![alt](url)
+        if let Some(rest) = s.strip_prefix("![")
+            && let Some(mid) = rest.find("](")
+            && let Some(end) = rest[mid + 2..].find(')')
         {
-            let bold = &rest[..end];
-            out.push_str(r"{\b ");
-            push_rtf_escaped(out, bold);
-            out.push('}');
-            s = &rest[end + 2..];
+            let alt = rest[..mid].trim();
+            if !alt.is_empty() {
+                out.push_str(&format!(r"{{\cf{CF_MUTED} [Image: "));
+                push_rtf_escaped(out, alt);
+                out.push_str("]}");
+            }
+            s = &rest[mid + 2 + end + 1..];
             continue;
         }
-        if let Some(rest) = s.strip_prefix('*')
-            && !rest.starts_with('*')
-            && let Some(end) = rest.find('*')
-        {
-            let ital = &rest[..end];
-            out.push_str(r"{\i ");
-            push_rtf_escaped(out, ital);
-            out.push('}');
-            s = &rest[end + 1..];
-            continue;
-        }
+        // Link: [label](url) — render clean underlined label without appending raw URL
         if let Some(rest) = s.strip_prefix('[')
             && let Some(mid) = rest.find("](")
             && let Some(end) = rest[mid + 2..].find(')')
         {
             let label = &rest[..mid];
-            let url = &rest[mid + 2..mid + 2 + end];
             out.push_str(&format!(r"{{\ul\cf{CF_KEYWORD} "));
-            push_rtf_escaped(out, label);
+            render_markdown_inline(out, label);
             out.push('}');
-            if !url.is_empty() {
-                out.push_str(&format!(r"{{\cf{CF_MUTED} ("));
-                push_rtf_escaped(out, url);
-                out.push_str(")}");
-            }
             s = &rest[mid + 2 + end + 1..];
+            continue;
+        }
+        // Strikethrough: ~~text~~
+        if let Some(rest) = s.strip_prefix("~~")
+            && let Some(end) = rest.find("~~")
+            && end > 0
+        {
+            let inner = &rest[..end];
+            out.push_str(r"{\strike ");
+            render_markdown_inline(out, inner);
+            out.push('}');
+            s = &rest[end + 2..];
+            continue;
+        }
+        // Bold + Italic: ***text***
+        if let Some(rest) = s.strip_prefix("***")
+            && let Some(end) = rest.find("***")
+            && end > 0
+        {
+            let inner = &rest[..end];
+            out.push_str(r"{\b\i ");
+            render_markdown_inline(out, inner);
+            out.push('}');
+            s = &rest[end + 3..];
+            continue;
+        }
+        // Bold: **text** or __text__
+        if let Some(rest) = s.strip_prefix("**")
+            && let Some(end) = rest.find("**")
+            && end > 0
+        {
+            let inner = &rest[..end];
+            out.push_str(r"{\b ");
+            render_markdown_inline(out, inner);
+            out.push('}');
+            s = &rest[end + 2..];
+            continue;
+        }
+        // Italic: *text*
+        if let Some(rest) = s.strip_prefix('*')
+            && !rest.starts_with('*')
+            && !rest.starts_with(' ')
+            && let Some(end) = rest.find('*')
+            && end > 0
+        {
+            let inner = &rest[..end];
+            out.push_str(r"{\i ");
+            render_markdown_inline(out, inner);
+            out.push('}');
+            s = &rest[end + 1..];
             continue;
         }
         let next_special = s
             .char_indices()
             .skip(1)
-            .find(|&(_, ch)| matches!(ch, '`' | '*' | '['))
+            .find(|&(_, ch)| matches!(ch, '`' | '*' | '[' | '!' | '~'))
             .map(|(idx, _)| idx)
             .unwrap_or(s.len());
         push_rtf_escaped(out, &s[..next_special]);
@@ -329,15 +659,59 @@ fn render_markdown_inline(out: &mut String, mut s: &str, _base_pt: i32) {
 }
 
 fn render_json_body(out: &mut String, raw: &str) {
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-        write_json_value(out, &val, 0);
-        return;
-    }
-    // Fallback token colorizer for JSONC / truncated JSON previews.
+    let raw = raw.trim_start_matches('\u{FEFF}');
     let bytes = raw.as_bytes();
     let mut i = 0usize;
+    let mut indent = 0usize;
+
+    let skip_ws = |idx: usize| -> usize {
+        let mut j = idx;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j
+    };
+
     while i < bytes.len() {
         let ch = bytes[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // JSONC single-line comment
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            push_colored(out, CF_MUTED, &raw[start..i]);
+            if skip_ws(i) < bytes.len() {
+                out.push_str(r"\par ");
+                push_spaces(out, indent * 2);
+            }
+            continue;
+        }
+        // JSONC block comment
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < bytes.len() {
+                i + 2
+            } else {
+                bytes.len()
+            };
+            push_colored(out, CF_MUTED, &raw[start..i]);
+            let next = skip_ws(i);
+            if next < bytes.len() && !matches!(bytes[next], b',' | b'}' | b']') {
+                out.push_str(r"\par ");
+                push_spaces(out, indent * 2);
+            }
+            continue;
+        }
         if ch == b'"' {
             let start = i;
             i += 1;
@@ -352,11 +726,8 @@ fn render_json_body(out: &mut String, raw: &str) {
                 }
             }
             let slice = &raw[start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let color = if j < bytes.len() && bytes[j] == b':' {
+            let next = skip_ws(i);
+            let color = if bytes.get(next) == Some(&b':') {
                 CF_KEY
             } else {
                 CF_STRING
@@ -364,8 +735,49 @@ fn render_json_body(out: &mut String, raw: &str) {
             push_colored(out, color, slice);
             continue;
         }
+        if ch == b'{' || ch == b'[' {
+            let closing = if ch == b'{' { b'}' } else { b']' };
+            let next = skip_ws(i + 1);
+            if bytes.get(next) == Some(&closing) {
+                push_colored(out, CF_MUTED, if ch == b'{' { "{}" } else { "[]" });
+                i = next + 1;
+            } else {
+                push_colored(out, CF_MUTED, &raw[i..i + 1]);
+                indent = (indent + 1).min(24);
+                i += 1;
+                if skip_ws(i) < bytes.len() {
+                    out.push_str(r"\par ");
+                    push_spaces(out, indent * 2);
+                }
+            }
+            continue;
+        }
+        if ch == b'}' || ch == b']' {
+            indent = indent.saturating_sub(1);
+            out.push_str(r"\par ");
+            push_spaces(out, indent * 2);
+            push_colored(out, CF_MUTED, &raw[i..i + 1]);
+            i += 1;
+            continue;
+        }
+        if ch == b',' {
+            push_colored(out, CF_MUTED, ",");
+            i += 1;
+            let next = skip_ws(i);
+            if next < bytes.len() && !matches!(bytes[next], b'}' | b']') {
+                out.push_str(r"\par ");
+                push_spaces(out, indent * 2);
+            }
+            continue;
+        }
+        if ch == b':' {
+            push_colored(out, CF_MUTED, ": ");
+            i += 1;
+            continue;
+        }
         if ch == b'-' || ch.is_ascii_digit() {
             let start = i;
+            i += 1;
             while i < bytes.len()
                 && (bytes[i].is_ascii_digit()
                     || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
@@ -389,68 +801,9 @@ fn render_json_body(out: &mut String, raw: &str) {
             push_colored(out, color, word);
             continue;
         }
-        if matches!(ch, b'{' | b'}' | b'[' | b']' | b':' | b',') {
-            push_colored(out, CF_MUTED, &raw[i..i + 1]);
-            i += 1;
-            continue;
-        }
         let next = raw[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
         push_colored(out, CF_TEXT, &raw[i..i + next]);
         i += next;
-    }
-}
-
-fn write_json_value(out: &mut String, val: &serde_json::Value, indent: usize) {
-    match val {
-        serde_json::Value::Null => push_colored(out, CF_KEYWORD, "null"),
-        serde_json::Value::Bool(b) => {
-            push_colored(out, CF_KEYWORD, if *b { "true" } else { "false" })
-        }
-        serde_json::Value::Number(n) => push_colored(out, CF_NUMBER, &n.to_string()),
-        serde_json::Value::String(s) => {
-            let escaped = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
-            push_colored(out, CF_STRING, &escaped);
-        }
-        serde_json::Value::Array(arr) => {
-            if arr.is_empty() {
-                push_colored(out, CF_MUTED, "[]");
-                return;
-            }
-            push_colored(out, CF_MUTED, "[");
-            for (idx, item) in arr.iter().enumerate() {
-                out.push_str(r"\par ");
-                push_spaces(out, (indent + 1) * 2);
-                write_json_value(out, item, indent + 1);
-                if idx + 1 < arr.len() {
-                    push_colored(out, CF_MUTED, ",");
-                }
-            }
-            out.push_str(r"\par ");
-            push_spaces(out, indent * 2);
-            push_colored(out, CF_MUTED, "]");
-        }
-        serde_json::Value::Object(map) => {
-            if map.is_empty() {
-                push_colored(out, CF_MUTED, "{}");
-                return;
-            }
-            push_colored(out, CF_MUTED, "{");
-            let len = map.len();
-            for (idx, (k, v)) in map.iter().enumerate() {
-                out.push_str(r"\par ");
-                push_spaces(out, (indent + 1) * 2);
-                let key_json = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
-                push_colored(out, CF_KEY, &key_json);
-                push_colored(out, CF_MUTED, ": ");
-                write_json_value(out, v, indent + 1);
-                if idx + 1 < len {
-                    push_colored(out, CF_MUTED, ",");
-                }
-            }
-            out.push_str(r"\par ");
-            push_spaces(out, indent * 2);
-            push_colored(out, CF_MUTED, "}");
-        }
     }
 }
 
@@ -460,10 +813,24 @@ fn push_spaces(out: &mut String, count: usize) {
     }
 }
 
+fn xml_space_override(tag_inner: &str) -> Option<bool> {
+    if let Some(val) = extract_tag_attr(tag_inner, "xml:space") {
+        if val.eq_ignore_ascii_case("preserve") {
+            return Some(true);
+        }
+        if val.eq_ignore_ascii_case("default") {
+            return Some(false);
+        }
+    }
+    None
+}
+
 fn render_xml_body(out: &mut String, raw: &str) {
     let mut rest = raw.trim_start_matches('\u{FEFF}');
     let mut indent = 0usize;
     let mut first_line = true;
+    let mut preserve_stack: Vec<bool> = Vec::new();
+    let mut mixed_depth: Option<usize> = None;
 
     let emit_newline = |o: &mut String, ind: usize, first: &mut bool| {
         if !*first {
@@ -474,48 +841,106 @@ fn render_xml_body(out: &mut String, raw: &str) {
     };
 
     while !rest.is_empty() {
+        let preserve_space = preserve_stack.last().copied().unwrap_or(false);
+        let in_mixed = mixed_depth.is_some();
+
         if rest.starts_with("<!--") {
             let end = rest.find("-->").map(|i| i + 3).unwrap_or(rest.len());
-            emit_newline(out, indent, &mut first_line);
+            if !in_mixed && !preserve_space {
+                emit_newline(out, indent, &mut first_line);
+            } else {
+                first_line = false;
+            }
             push_colored(out, CF_MUTED, &rest[..end]);
             rest = &rest[end..];
             continue;
         }
         if rest.starts_with("<![CDATA[") {
             let end = rest.find("]]>").map(|i| i + 3).unwrap_or(rest.len());
-            emit_newline(out, indent, &mut first_line);
+            if !in_mixed && !preserve_space && !rest[end..].starts_with("</") {
+                emit_newline(out, indent, &mut first_line);
+            } else {
+                first_line = false;
+            }
             push_colored(out, CF_STRING, &rest[..end]);
             rest = &rest[end..];
             continue;
         }
-        if rest.starts_with('<')
-            && let Some(gt) = find_tag_end(rest)
-        {
-            let tag = &rest[..=gt];
-            let inner = tag[1..tag.len() - 1].trim();
-            let is_closing = inner.starts_with('/');
-            let is_pi_or_decl = inner.starts_with('?') || inner.starts_with('!');
-            let is_self_closing = inner.ends_with('/');
-            if is_closing {
-                indent = indent.saturating_sub(1);
+        if rest.starts_with('<') {
+            if let Some(gt) = find_tag_end(rest) {
+                let tag = &rest[..=gt];
+                let inner = tag[1..tag.len() - 1].trim();
+                let is_closing = inner.starts_with('/');
+                let is_pi_or_decl = inner.starts_with('?') || inner.starts_with('!');
+                let is_self_closing = inner.ends_with('/');
+                if is_closing {
+                    indent = indent.saturating_sub(1);
+                    let stayed_inline = preserve_space || mixed_depth.is_some_and(|d| indent >= d);
+                    if !stayed_inline {
+                        emit_newline(out, indent, &mut first_line);
+                    } else {
+                        first_line = false;
+                    }
+                    write_colored_xml_tag(out, tag);
+                    preserve_stack.pop();
+                    if mixed_depth.is_some_and(|d| indent <= d) {
+                        mixed_depth = None;
+                    }
+                } else {
+                    if !in_mixed && !preserve_space {
+                        emit_newline(out, indent, &mut first_line);
+                    } else {
+                        first_line = false;
+                    }
+                    write_colored_xml_tag(out, tag);
+                    if !is_pi_or_decl && !is_self_closing {
+                        let next_preserve = xml_space_override(inner).unwrap_or(preserve_space);
+                        preserve_stack.push(next_preserve);
+                        indent = (indent + 1).min(24);
+                    }
+                }
+                rest = &rest[gt + 1..];
+                continue;
             }
-            emit_newline(out, indent, &mut first_line);
-            write_colored_xml_tag(out, tag);
-            if !is_closing && !is_pi_or_decl && !is_self_closing {
-                indent = (indent + 1).min(24);
+            let trimmed = if preserve_space { rest } else { rest.trim() };
+            if !trimmed.is_empty() {
+                if !in_mixed && !preserve_space {
+                    emit_newline(out, indent, &mut first_line);
+                }
+                push_colored(out, CF_TEXT, trimmed);
             }
-            rest = &rest[gt + 1..];
-            continue;
+            break;
         }
         let next_lt = rest.find('<').unwrap_or(rest.len());
         let text = &rest[..next_lt];
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            if trimmed.len() <= 80 && !trimmed.contains('\n') && rest[next_lt..].starts_with("</") {
-                push_colored(out, CF_TEXT, trimmed);
-            } else {
-                emit_newline(out, indent, &mut first_line);
-                push_colored(out, CF_TEXT, trimmed);
+        if preserve_space {
+            if !text.is_empty() {
+                first_line = false;
+                push_colored(out, CF_TEXT, text);
+            }
+        } else {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let next_is_close = rest[next_lt..].starts_with("</");
+                let inline_candidate = in_mixed || !text.contains('\n');
+                if inline_candidate {
+                    if mixed_depth.is_none() && indent > 0 {
+                        mixed_depth = Some(indent - 1);
+                    }
+                    first_line = false;
+                    let emit = if next_is_close && !in_mixed {
+                        trimmed
+                    } else {
+                        text
+                    };
+                    push_colored(out, CF_TEXT, emit);
+                } else {
+                    emit_newline(out, indent, &mut first_line);
+                    push_colored(out, CF_TEXT, trimmed);
+                }
+            } else if in_mixed && !text.is_empty() && !text.contains('\n') {
+                // Preserve inter-element whitespace inside mixed content (e.g. `<b>a</b> <i>b</i>`).
+                push_colored(out, CF_TEXT, text);
             }
         }
         rest = &rest[next_lt..];
@@ -595,6 +1020,69 @@ fn write_colored_xml_tag(out: &mut String, tag: &str) {
     }
 }
 
+fn extract_tag_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag_inner.as_bytes();
+    let mut i = 0usize;
+    // Skip tag name
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let found_name = &tag_inner[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            let slice = &tag_inner[v_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            slice
+        } else {
+            let v_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                i += 1;
+            }
+            &tag_inner[v_start..i]
+        };
+        if found_name.eq_ignore_ascii_case(attr_name) {
+            return Some(decode_html_entities(val));
+        }
+    }
+    None
+}
+
+enum HtmlListKind {
+    Unordered,
+    Ordered(usize),
+}
+
 fn render_html_body(out: &mut String, raw: &str, base_pt: i32) {
     let mut rest = raw;
     let mut skip_until: Option<&'static str> = None;
@@ -603,6 +1091,8 @@ fn render_html_body(out: &mut String, raw: &str, base_pt: i32) {
     let mut code = 0u32;
     let mut last_was_space = true;
     let mut has_output = false;
+    let mut list_stack: Vec<HtmlListKind> = Vec::new();
+    let mut row_cell_count = 0usize;
 
     while !rest.is_empty() {
         if let Some(close_tag) = skip_until {
@@ -627,145 +1117,223 @@ fn render_html_body(out: &mut String, raw: &str, base_pt: i32) {
             continue;
         }
 
-        if rest.starts_with('<')
-            && let Some(gt) = find_tag_end(rest)
-        {
-            let tag_inner = rest[1..gt].trim();
-            rest = &rest[gt + 1..];
-            let closing = tag_inner.starts_with('/');
-            let name = tag_inner
-                .trim_start_matches('/')
-                .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !closing {
+        if rest.starts_with('<') {
+            if let Some(gt) = find_tag_end(rest) {
+                let tag_inner = rest[1..gt].trim();
+                rest = &rest[gt + 1..];
+                let closing = tag_inner.starts_with('/');
+                let name = tag_inner
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !closing {
+                    match name.as_str() {
+                        "script" => {
+                            skip_until = Some("</script");
+                            continue;
+                        }
+                        "style" => {
+                            skip_until = Some("</style");
+                            continue;
+                        }
+                        "head" => {
+                            skip_until = Some("</head");
+                            continue;
+                        }
+                        "noscript" => {
+                            skip_until = Some("</noscript");
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 match name.as_str() {
-                    "script" => {
-                        skip_until = Some("</script");
-                        continue;
+                    "h1" | "h2" | "h3" | "h4" => {
+                        if !closing {
+                            if has_output {
+                                out.push_str(r"\par ");
+                            }
+                            let scale = match name.as_str() {
+                                "h1" => base_pt + 6,
+                                "h2" => base_pt + 4,
+                                "h3" => base_pt + 2,
+                                _ => base_pt + 1,
+                            };
+                            out.push_str(&format!(r"\b\cf{CF_KEY}\fs{} ", scale * 2));
+                            last_was_space = true;
+                        } else {
+                            out.push_str(&format!(r"\b0\cf{CF_TEXT}\fs{}\par ", base_pt * 2));
+                            last_was_space = true;
+                            has_output = true;
+                        }
                     }
-                    "style" => {
-                        skip_until = Some("</style");
-                        continue;
+                    "br" => {
+                        out.push_str(r"\line ");
+                        last_was_space = true;
+                        has_output = true;
                     }
-                    "head" => {
-                        skip_until = Some("</head");
-                        continue;
+                    "hr" => {
+                        if has_output {
+                            out.push_str(r"\par ");
+                        }
+                        push_colored(out, CF_MUTED, "────────────────────────────────────────");
+                        out.push_str(r"\par ");
+                        last_was_space = true;
+                        has_output = true;
                     }
-                    "noscript" => {
-                        skip_until = Some("</noscript");
-                        continue;
+                    "p" | "div" | "section" | "article" | "blockquote" => {
+                        if has_output && (!last_was_space || closing) {
+                            out.push_str(r"\par ");
+                        }
+                        last_was_space = true;
+                    }
+                    "tr" => {
+                        if !closing {
+                            row_cell_count = 0;
+                        }
+                        if has_output && (!last_was_space || closing) {
+                            out.push_str(r"\par ");
+                        }
+                        last_was_space = true;
+                    }
+                    "td" | "th" => {
+                        if !closing {
+                            if row_cell_count > 0 {
+                                push_colored(out, CF_MUTED, "  |  ");
+                                push_colored(out, CF_TEXT, "");
+                                has_output = true;
+                            }
+                            row_cell_count += 1;
+                            if name == "th" {
+                                bold += 1;
+                                if bold == 1 {
+                                    out.push_str(r"\b ");
+                                }
+                            }
+                            last_was_space = true;
+                        } else if name == "th" && bold > 0 {
+                            bold -= 1;
+                            if bold == 0 {
+                                out.push_str(r"\b0 ");
+                            }
+                        }
+                    }
+                    "ol" => {
+                        if !closing {
+                            list_stack.push(HtmlListKind::Ordered(0));
+                        } else {
+                            list_stack.pop();
+                        }
+                    }
+                    "ul" => {
+                        if !closing {
+                            list_stack.push(HtmlListKind::Unordered);
+                        } else {
+                            list_stack.pop();
+                        }
+                    }
+                    "li" => {
+                        if !closing {
+                            if has_output {
+                                out.push_str(r"\par ");
+                            }
+                            let depth = list_stack.len().max(1);
+                            let indent = "  ".repeat(depth);
+                            let marker = match list_stack.last_mut() {
+                                Some(HtmlListKind::Ordered(n)) => {
+                                    *n += 1;
+                                    format!("{indent}{n}. ")
+                                }
+                                _ => format!("{indent}• "),
+                            };
+                            push_colored(out, CF_KEY, &marker);
+                            push_colored(out, CF_TEXT, "");
+                            last_was_space = true;
+                            has_output = true;
+                        }
+                    }
+                    "img" => {
+                        if !closing && let Some(alt) = extract_tag_attr(tag_inner, "alt") {
+                            let alt_trim = alt.trim();
+                            if !alt_trim.is_empty() {
+                                if !last_was_space && has_output {
+                                    out.push(' ');
+                                }
+                                push_colored(out, CF_MUTED, &format!("[Image: {alt_trim}]"));
+                                push_colored(out, CF_TEXT, "");
+                                last_was_space = false;
+                                has_output = true;
+                            }
+                        }
+                    }
+                    "b" | "strong" => {
+                        if !closing {
+                            bold += 1;
+                            if bold == 1 {
+                                out.push_str(r"\b ");
+                            }
+                        } else if bold > 0 {
+                            bold -= 1;
+                            if bold == 0 {
+                                out.push_str(r"\b0 ");
+                            }
+                        }
+                    }
+                    "i" | "em" => {
+                        if !closing {
+                            italic += 1;
+                            if italic == 1 {
+                                out.push_str(r"\i ");
+                            }
+                        } else if italic > 0 {
+                            italic -= 1;
+                            if italic == 0 {
+                                out.push_str(r"\i0 ");
+                            }
+                        }
+                    }
+                    "code" | "pre" => {
+                        if !closing {
+                            code += 1;
+                            if code == 1 {
+                                out.push_str(&format!(r"\f1\cf{CF_NUMBER} "));
+                            }
+                            if name == "pre" && has_output {
+                                out.push_str(r"\par ");
+                            }
+                        } else if code > 0 {
+                            code -= 1;
+                            if code == 0 {
+                                out.push_str(&format!(r"\f0\cf{CF_TEXT} "));
+                            }
+                            if name == "pre" {
+                                out.push_str(r"\par ");
+                            }
+                        }
+                    }
+                    "a" => {
+                        if !closing {
+                            out.push_str(&format!(r"\ul\cf{CF_KEYWORD} "));
+                        } else {
+                            out.push_str(&format!(r"\ulnone\cf{CF_TEXT} "));
+                        }
                     }
                     _ => {}
                 }
+                continue;
             }
-            match name.as_str() {
-                "h1" | "h2" | "h3" | "h4" => {
-                    if !closing {
-                        if has_output {
-                            out.push_str(r"\par ");
-                        }
-                        let scale = match name.as_str() {
-                            "h1" => base_pt + 6,
-                            "h2" => base_pt + 4,
-                            "h3" => base_pt + 2,
-                            _ => base_pt + 1,
-                        };
-                        out.push_str(&format!(r"\b\cf{CF_KEY}\fs{} ", scale * 2));
-                        last_was_space = true;
-                    } else {
-                        out.push_str(&format!(r"\b0\cf{CF_TEXT}\fs{}\par ", base_pt * 2));
-                        last_was_space = true;
-                        has_output = true;
-                    }
-                }
-                "br" => {
-                    out.push_str(r"\line ");
-                    last_was_space = true;
-                    has_output = true;
-                }
-                "hr" => {
-                    if has_output {
-                        out.push_str(r"\par ");
-                    }
-                    push_colored(out, CF_MUTED, "────────────────────────────────────────");
-                    out.push_str(r"\par ");
-                    last_was_space = true;
-                    has_output = true;
-                }
-                "p" | "div" | "section" | "article" | "tr" | "blockquote" => {
-                    if has_output && (!last_was_space || closing) {
-                        out.push_str(r"\par ");
-                    }
-                    last_was_space = true;
-                }
-                "li" => {
-                    if !closing {
-                        if has_output {
-                            out.push_str(r"\par ");
-                        }
-                        push_colored(out, CF_KEY, "  • ");
-                        push_colored(out, CF_TEXT, "");
-                        last_was_space = true;
-                        has_output = true;
-                    }
-                }
-                "b" | "strong" => {
-                    if !closing {
-                        bold += 1;
-                        if bold == 1 {
-                            out.push_str(r"\b ");
-                        }
-                    } else if bold > 0 {
-                        bold -= 1;
-                        if bold == 0 {
-                            out.push_str(r"\b0 ");
-                        }
-                    }
-                }
-                "i" | "em" => {
-                    if !closing {
-                        italic += 1;
-                        if italic == 1 {
-                            out.push_str(r"\i ");
-                        }
-                    } else if italic > 0 {
-                        italic -= 1;
-                        if italic == 0 {
-                            out.push_str(r"\i0 ");
-                        }
-                    }
-                }
-                "code" | "pre" => {
-                    if !closing {
-                        code += 1;
-                        if code == 1 {
-                            out.push_str(&format!(r"\f1\cf{CF_NUMBER} "));
-                        }
-                        if name == "pre" && has_output {
-                            out.push_str(r"\par ");
-                        }
-                    } else if code > 0 {
-                        code -= 1;
-                        if code == 0 {
-                            out.push_str(&format!(r"\f0\cf{CF_TEXT} "));
-                        }
-                        if name == "pre" {
-                            out.push_str(r"\par ");
-                        }
-                    }
-                }
-                "a" => {
-                    if !closing {
-                        out.push_str(&format!(r"\ul\cf{CF_KEYWORD} "));
-                    } else {
-                        out.push_str(&format!(r"\ulnone\cf{CF_TEXT} "));
-                    }
-                }
-                _ => {}
+            let chunk = decode_html_entities(rest);
+            let text = if code > 0 {
+                chunk
+            } else {
+                collapse_html_whitespace(&chunk, &mut last_was_space)
+            };
+            if !text.is_empty() {
+                push_rtf_escaped(out, &text);
             }
-            continue;
+            break;
         }
 
         let next_lt = rest.find('<').unwrap_or(rest.len());
@@ -925,5 +1493,170 @@ mod tests {
         assert!(html_rtf.contains(r"\b this\b0"));
         assert!(!html_rtf.contains("evil()"));
         assert!(!html_rtf.contains("color:red"));
+    }
+
+    #[test]
+    fn incomplete_html_and_xml_tags_terminate_without_hanging() {
+        let p = Palette::light();
+        let cases = [
+            // Trailing bare '<'
+            "<p>Hello</p><",
+            "<",
+            // Unclosed quoted attribute
+            r#"<div data-x="unclosed>after</div>"#,
+            r#"<node attr='unclosed><child/>"#,
+        ];
+        for sample in cases {
+            for kind in [TextFormatKind::Html, TextFormatKind::Xml] {
+                let rtf = render_text_to_rtf(kind, sample, &p, 10);
+                assert!(rtf.starts_with(r"{\rtf1"));
+                assert!(rtf.ends_with('}'));
+            }
+        }
+
+        // Valid tag split right at the 256 KiB Quick Look truncation boundary.
+        let cap = 256 * 1024;
+        let prefix = "<p>ok</p>".repeat(cap / 9);
+        let mut html_split = format!("{prefix}<div class=\"tail\" data-id=\"12345\">done</div>");
+        html_split.truncate(cap);
+        assert!(html_split.ends_with(|c: char| c != '>'));
+        let html_rtf = render_text_to_rtf(TextFormatKind::Html, &html_split, &p, 10);
+        assert!(html_rtf.contains("ok"));
+        assert!(html_rtf.ends_with('}'));
+
+        let xml_prefix = "<item>v</item>".repeat(cap / 14);
+        let mut xml_split = format!("{xml_prefix}<entry attr=\"abcdefghijklm\">end</entry>");
+        xml_split.truncate(cap);
+        assert!(xml_split.ends_with(|c: char| c != '>'));
+        let xml_rtf = render_text_to_rtf(TextFormatKind::Xml, &xml_split, &p, 10);
+        assert!(xml_rtf.contains("entry"));
+        assert!(xml_rtf.ends_with('}'));
+    }
+
+    #[test]
+    fn json_preserves_member_order_duplicate_keys_numeric_literals_and_comments() {
+        let p = Palette::dark();
+        let src = r#"{
+  // keep comment
+  "z": 1.2300,
+  "a": 99999999999999999999999999999,
+  "dup": 1,
+  "dup": 2
+}"#;
+        let rtf = render_text_to_rtf(TextFormatKind::Json, src, &p, 10);
+        let z_pos = rtf.find("\"z\"").expect("z key");
+        let a_pos = rtf.find("\"a\"").expect("a key");
+        assert!(z_pos < a_pos, "member order z before a must be preserved");
+        assert!(rtf.contains("1.2300"), "trailing decimal zeros preserved");
+        assert!(
+            rtf.contains("99999999999999999999999999999"),
+            "large integer beyond u64 preserved verbatim"
+        );
+        assert_eq!(
+            rtf.matches("\"dup\"").count(),
+            2,
+            "duplicate keys preserved"
+        );
+        assert!(rtf.contains("// keep comment"), "JSONC comments preserved");
+    }
+
+    #[test]
+    fn html_renders_table_cell_separators_ordered_nested_lists_and_img_alt() {
+        let p = Palette::light();
+        let html = r#"
+            <table>
+                <tr><th>Item</th><th>Qty</th></tr>
+                <tr><td>100</td><td>200</td></tr>
+            </table>
+            <ol>
+                <li>First<ol><li>Sub A</li><li>Sub B</li></ol></li>
+                <li>Second</li>
+            </ol>
+            <img src="https://example.invalid/x.png" alt="Quarterly chart" />
+        "#;
+        let rtf = render_text_to_rtf(TextFormatKind::Html, html, &p, 10);
+        assert!(rtf.contains("100") && rtf.contains("200"));
+        assert!(
+            !rtf.contains("100200"),
+            "adjacent numeric cells must be separated"
+        );
+        assert!(rtf.contains("  |  "), "table cell separator present");
+        assert!(rtf.contains("1. "), "ordered list numbering");
+        assert!(rtf.contains("2. "), "ordered list second item");
+        assert!(
+            rtf.contains("[Image: Quarterly chart]"),
+            "img alt text rendered"
+        );
+    }
+
+    #[test]
+    fn xml_preserves_mixed_content_xml_space_preserve_and_cdata() {
+        let p = Palette::light();
+        let mixed = "<p>Hello <b>world</b>!</p>";
+        let mixed_rtf = render_text_to_rtf(TextFormatKind::Xml, mixed, &p, 10);
+        assert!(
+            mixed_rtf.contains("Hello "),
+            "space before inline tag preserved"
+        );
+        assert!(mixed_rtf.contains("world"));
+        assert!(mixed_rtf.contains('!'));
+        assert!(
+            !mixed_rtf.contains(r"\par "),
+            "inline mixed content should not insert paragraph breaks around <b>"
+        );
+
+        let preserved = "<code xml:space=\"preserve\">  keep  spaces  </code>";
+        let pres_rtf = render_text_to_rtf(TextFormatKind::Xml, preserved, &p, 10);
+        assert!(pres_rtf.contains("  keep  spaces  "));
+
+        let cdata = "<doc><![CDATA[  raw <text>  ]]></doc>";
+        let cdata_rtf = render_text_to_rtf(TextFormatKind::Xml, cdata, &p, 10);
+        assert!(cdata_rtf.contains("<![CDATA[  raw <text>  ]]>"));
+    }
+
+    #[test]
+    fn markdown_renders_tables_task_boxes_strikethrough_nested_lists_soft_wraps_and_clean_links() {
+        let md = "\
+# Overview
+
+Soft wrapped
+paragraph with **bold *nested***, ~~old~~, and [Docs](https://example.com).
+
+- [x] Done task
+  - Nested bullet
+- [ ] Pending task
+
+> Shaded quote line
+
+| Name | Score |
+| :--- | ---: |
+| Alpha | 99 |
+
+---
+
+```rust
+fn hi() {}
+```
+";
+        for palette in [Palette::light(), Palette::dark()] {
+            let rtf = render_text_to_rtf(TextFormatKind::Markdown, md, &palette, 10);
+            assert!(
+                rtf.contains("Soft wrapped paragraph"),
+                "soft wrap coalesced"
+            );
+            assert!(rtf.contains(r"{\strike old}"), "strikethrough rendered");
+            assert!(rtf.contains("Docs"), "link label rendered");
+            assert!(
+                !rtf.contains("https://example.com"),
+                "raw URL must not clutter link label"
+            );
+            assert!(rtf.contains(r"\u9745?"), "checked task box rendered");
+            assert!(rtf.contains(r"\u9744?"), "unchecked task box rendered");
+            assert!(rtf.contains(r"\trowd"), "RTF table emitted");
+            assert!(rtf.contains(r"\qr"), "right-aligned table column emitted");
+            assert!(rtf.contains(r"\cbpat7"), "shaded code/header emitted");
+            assert!(rtf.contains(r"\cbpat8"), "shaded blockquote emitted");
+            assert!(rtf.contains(r"\brdrb\brdrs"), "width-aware rule emitted");
+        }
     }
 }

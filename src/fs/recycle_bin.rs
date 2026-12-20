@@ -182,10 +182,7 @@ fn decode_utf16_until_nul(raw: &[u8]) -> Vec<u16> {
 
 fn read_companion_i_meta(recycle_path: &WidePath) -> Option<ParsedRecycleI> {
     let i_path = companion_i_path(recycle_path)?;
-    let bytes = std::fs::read(i_path.to_os_string()).ok()?;
-    if bytes.len() > 64 * 1024 {
-        return None;
-    }
+    let bytes = read_small_file_wide(&i_path)?;
     parse_recycle_i_file(&bytes)
 }
 
@@ -958,25 +955,29 @@ pub fn restore_recycle_items_sta(
         match enumerate_recycle_bin_batch(cancel) {
             Ok(batch) => {
                 if let Some(ref meta) = batch.recycle_meta {
-                    // For each requested original path, pick the most recently deleted match.
-                    for want_orig in &unresolved_originals {
-                        let mut best: Option<(u64, WidePath)> = None;
-                        for (i, m) in meta.iter().enumerate() {
-                            let e = &batch.entries[i];
-                            let name_slice = &batch.name_arena[e.name_offset as usize
-                                ..(e.name_offset as usize + e.name_len as usize)];
-                            let reconstructed = m.original_dir.join_child(name_slice);
-                            let key =
-                                strip_extended_prefix_string(&reconstructed).to_ascii_lowercase();
-                            if &key == want_orig {
-                                let ts = e.modified_ft;
-                                if best.as_ref().is_none_or(|(b_ts, _)| ts >= *b_ts) {
-                                    best = Some((ts, m.recycle_path.clone()));
+                    // Build a single O(N) map of original path -> most recently deleted recycle path.
+                    let mut latest_by_orig: std::collections::HashMap<String, (u64, WidePath)> =
+                        std::collections::HashMap::with_capacity(meta.len());
+                    for (i, m) in meta.iter().enumerate() {
+                        let e = &batch.entries[i];
+                        let name_slice = &batch.name_arena[e.name_offset as usize
+                            ..(e.name_offset as usize + e.name_len as usize)];
+                        let reconstructed = m.original_dir.join_child(name_slice);
+                        let key = strip_extended_prefix_string(&reconstructed).to_ascii_lowercase();
+                        let ts = e.modified_ft;
+                        latest_by_orig
+                            .entry(key)
+                            .and_modify(|(b_ts, b_rp)| {
+                                if ts >= *b_ts {
+                                    *b_ts = ts;
+                                    *b_rp = m.recycle_path.clone();
                                 }
-                            }
-                        }
-                        if let Some((_, rp)) = best {
-                            recycle_paths.push(rp);
+                            })
+                            .or_insert_with(|| (ts, m.recycle_path.clone()));
+                    }
+                    for want_orig in &unresolved_originals {
+                        if let Some((_, rp)) = latest_by_orig.get(want_orig) {
+                            recycle_paths.push(rp.clone());
                         }
                     }
                 }
