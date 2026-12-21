@@ -437,6 +437,37 @@ pub struct LaunchOptions {
     pub shell_integrations: bool,
 }
 
+impl LaunchOptions {
+    fn is_bench_or_test_session(&self) -> bool {
+        let default_limits = StorageLimits::default();
+        !self.bench_actions.is_empty()
+            || self.bench_exit_after_settled_ms.is_some()
+            || self.metrics.is_some()
+            || self.settings_override.is_some()
+            || self.fake_mode.is_some()
+            || self.theme_override.is_some()
+            || self.size_override.is_some()
+            || self.limits.max_entries != default_limits.max_entries
+            || self.limits.max_bytes != default_limits.max_bytes
+    }
+
+    /// A bench or test session may only use a settings file it was given.
+    fn may_use_settings_file(&self) -> bool {
+        self.settings_override.is_some() || !self.is_bench_or_test_session()
+    }
+
+    /// Settings, the file to save them to, and a notice for the user. Without a
+    /// file the session runs on defaults: the user's real settings are neither
+    /// read, which keeps results reproducible, nor written.
+    fn load_session_settings(&self) -> (Settings, Option<PathBuf>, Option<String>) {
+        if !self.may_use_settings_file() {
+            return (Settings::default(), None, None);
+        }
+        let loaded = load_settings(self.settings_override.clone());
+        (loaded.settings, Some(loaded.path), loaded.notice)
+    }
+}
+
 #[derive(Clone)]
 enum InlineEditMode {
     NewFolder {
@@ -893,7 +924,8 @@ struct WindowInner {
     proj_pending: bool,
     metrics: Option<Arc<MetricsSink>>,
     settings: Settings,
-    settings_path: PathBuf,
+    /// `None` when this session must not save settings.
+    settings_path: Option<PathBuf>,
     dirty_settings: DirtyFields,
     settings_save_posted: bool,
     cut_paths: HashSet<Vec<u16>>,
@@ -955,8 +987,7 @@ impl AppWindow {
             RegisterClassExW(&wc);
         }
 
-        let loaded = load_settings(opts.settings_override.clone());
-        let mut settings = loaded.settings;
+        let (mut settings, settings_path, settings_notice) = opts.load_session_settings();
 
         let title_w: Vec<u16> = format!("LightCommander v{}\0", env!("CARGO_PKG_VERSION"))
             .encode_utf16()
@@ -1033,11 +1064,7 @@ impl AppWindow {
         let theme = ThemeResources::new(palette, dpi.dpi);
 
         let jobs = JobRuntime::start(hwnd, opts.metrics.clone());
-        let is_bench_or_test_session = !opts.bench_actions.is_empty()
-            || opts.bench_exit_after_settled_ms.is_some()
-            || opts.metrics.is_some()
-            || opts.settings_override.is_some()
-            || opts.fake_mode.is_some();
+        let is_bench_or_test_session = opts.is_bench_or_test_session();
         let restored_tabs: Vec<Location> = if opts.initial_location.is_none()
             && !is_bench_or_test_session
             && settings.reopen_previous_tabs
@@ -1219,7 +1246,7 @@ impl AppWindow {
             proj_pending: false,
             metrics: opts.metrics,
             settings,
-            settings_path: loaded.path,
+            settings_path,
             dirty_settings: DirtyFields::default(),
             settings_save_posted: false,
             cut_paths: HashSet::new(),
@@ -1238,12 +1265,12 @@ impl AppWindow {
             available_update: None,
             update_events: Arc::new(Mutex::new(VecDeque::new())),
             install_events: Arc::new(Mutex::new(VecDeque::new())),
-            status_banner_notice: loaded.notice,
+            status_banner_notice: settings_notice,
             deferred_ui: None,
             pending_sync: PendingWinSync::default(),
             drives: Vec::new(),
             drive_space_timer_armed: false,
-            shell_integrations: opts.shell_integrations,
+            shell_integrations: opts.shell_integrations && !is_bench_or_test_session,
             pending_unpin_paths: Vec::new(),
             jump_list_posted: false,
             jump_list_again: false,
@@ -12399,6 +12426,7 @@ impl WindowInner {
 
     fn request_settings_save(&mut self) {
         if self.bench_exit_after_settled_ms.is_some()
+            || self.settings_path.is_none()
             || self.settings_save_posted
             || !self.dirty_settings.any()
         {
@@ -14573,7 +14601,7 @@ fn settings_snapshot(inner: &WindowInner) -> Option<(PathBuf, Settings, DirtyFie
         None
     } else {
         Some((
-            inner.settings_path.clone(),
+            inner.settings_path.clone()?,
             inner.settings.clone(),
             inner.dirty_settings,
         ))
@@ -19208,6 +19236,66 @@ mod window_helper_tests {
         assert!(!should_route_empty_folder_paste(false, false, false, false));
         assert!(!should_route_empty_folder_paste(true, false, true, false));
         assert!(!should_route_empty_folder_paste(true, false, false, true));
+    }
+
+    #[test]
+    fn bench_and_test_sessions_never_use_the_real_settings_file() {
+        let normal = LaunchOptions {
+            initial_location: None,
+            select_entry: None,
+            limits: StorageLimits::default(),
+            fake_mode: None,
+            bench_actions: Vec::new(),
+            bench_exit_after_settled_ms: None,
+            metrics: None,
+            settings_override: None,
+            theme_override: None,
+            size_override: None,
+            relaunch: false,
+            shell_integrations: true,
+        };
+        assert!(!normal.is_bench_or_test_session());
+        assert!(normal.may_use_settings_file());
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "lc-session-settings-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let metrics = Arc::new(MetricsSink::open(dir.join("m.jsonl"), 0).unwrap());
+
+        let mut sessions: Vec<(&str, LaunchOptions)> = Vec::new();
+        let mut add = |name, change: &dyn Fn(&mut LaunchOptions)| {
+            let mut opts = normal.clone();
+            change(&mut opts);
+            sessions.push((name, opts));
+        };
+        add("bench action", &|o| o.bench_actions.push("quit".into()));
+        add("bench exit", &|o| o.bench_exit_after_settled_ms = Some(0));
+        add("metrics", &|o| o.metrics = Some(Arc::clone(&metrics)));
+        add("fake dir", &|o| o.fake_mode = FakeMode::parse("slow:1"));
+        add("theme", &|o| o.theme_override = Some(ThemeKind::Dark));
+        add("size", &|o| o.size_override = Some((800, 600)));
+        add("entry cap", &|o| o.limits.max_entries = 1);
+        add("memory cap", &|o| o.limits.max_bytes = 1);
+
+        for (name, mut opts) in sessions {
+            assert!(opts.is_bench_or_test_session(), "{name}");
+            assert!(!opts.may_use_settings_file(), "{name}");
+            let (_, path, notice) = opts.load_session_settings();
+            assert_eq!((path, notice), (None, None), "{name}");
+
+            let given = dir.join("settings.json");
+            opts.settings_override = Some(given.clone());
+            let (_, path, _) = opts.load_session_settings();
+            assert_eq!(path, Some(given), "{name}");
+        }
+        drop(metrics);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
