@@ -1296,6 +1296,7 @@ impl<'a> TransferCtx<'a> {
         dest_dir: &WidePath,
         dest_file_initial: &WidePath,
         move_cleanup: bool,
+        rename: bool,
     ) -> (ItemStatus, Option<WidePath>, Option<String>) {
         if self.wait_pause_or_cancel() {
             return (ItemStatus::Cancelled, None, None);
@@ -1394,16 +1395,16 @@ impl<'a> TransferCtx<'a> {
         };
 
         let name = src.display_name();
-        let mut target = if self.rename_on_collision {
+        let mut target = if rename {
             suggest_unique_copy_name(dest_dir, &name, false)
         } else {
             dest_file_initial.clone()
         };
-        let mut keep_both_mode = self.rename_on_collision;
+        let mut keep_both_mode = rename;
         let mut replace_mode = false;
         let mut expected_dst_id: Option<FileIdentity> = None;
 
-        if !self.rename_on_collision && path_exists_any(&target) {
+        if !rename && path_exists_any(&target) {
             let tgt_ext = target.to_extended_wide_z();
             let tgt_attrs = unsafe { GetFileAttributesW(PCWSTR(tgt_ext.as_ptr())) };
             let tgt_is_dir = tgt_attrs != INVALID_FILE_ATTRIBUTES
@@ -1806,8 +1807,10 @@ impl<'a> TransferCtx<'a> {
         let default_dst = dest_dir.join_child(leaf_u16);
 
         if !is_dir {
+            // Only the copied item itself gets a new name, never the files inside it.
+            let rename = is_top_level && self.rename_on_collision;
             let (status, dst_opt, detail) =
-                self.copy_single_file(src, dest_dir, &default_dst, move_cleanup);
+                self.copy_single_file(src, dest_dir, &default_dst, move_cleanup, rename);
             if move_cleanup && status == ItemStatus::Completed {
                 loop {
                     if !self.still_copied_file(src) {
@@ -5045,6 +5048,36 @@ mod tests {
         assert_eq!(names_in(&real.join("sub")), ["in.txt"]);
         std::fs::remove_dir(&alias).unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bl094_duplicated_folder_keeps_the_names_inside_it() {
+        let root = fresh_root("dup");
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("sub").join("nested")).unwrap();
+        std::fs::write(real.join("sub").join("in.txt"), b"in").unwrap();
+        std::fs::write(real.join("sub").join("nested").join("n.txt"), b"n").unwrap();
+        let alias = root.join("alias");
+        junction(&alias, &real);
+
+        let mut got = Vec::new();
+        for (dest, rename) in [(&real, true), (&alias, false)] {
+            let res = transfer(WriteVerb::Copy, &real.join("sub"), dest, rename);
+            let copy = real.join("sub - Copy");
+            got.push((
+                res.outcomes[0].status,
+                names_in(&copy),
+                names_in(&copy.join("nested")),
+            ));
+            std::fs::remove_dir_all(&copy).unwrap();
+        }
+        std::fs::remove_dir(&alias).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        for (status, top, nested) in got {
+            assert_eq!(status, ItemStatus::Completed);
+            assert_eq!(top, ["in.txt", "nested"]);
+            assert_eq!(nested, ["n.txt"]);
+        }
     }
 
     #[test]
