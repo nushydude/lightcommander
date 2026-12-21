@@ -7272,8 +7272,19 @@ impl WindowInner {
             }
         }
         let key = EntryKey::from_slice(child_u16);
-        let cur_h = self.tabs[idx].history_cursor;
-        self.start_navigation(idx, Location::FsPath(dir.clone()), Some(key), cur_h);
+        let target = Location::FsPath(dir.clone());
+        let shows_dir = self.tabs[idx]
+            .visible_location()
+            .as_fs_path()
+            .is_some_and(|p| eq_ignore_ascii_case_u16(p.as_slice(), dir.as_slice()));
+        if shows_dir {
+            // Refresh in place. A history move would restore the old selection instead.
+            self.close_quicklook();
+            let refresh = reveal_refresh_state(&self.tabs[idx], key);
+            self.start_navigation_inner(idx, target, None, None, Some(refresh), true);
+        } else {
+            self.start_navigation(idx, target, Some(key), None);
+        }
         self.pending_sync.focus_target = Some(self.listview.hwnd);
     }
 
@@ -17599,6 +17610,19 @@ fn picker_badge_for_candidate(
     }
 }
 
+/// Re-read the tab's folder, keeping its filter and sort, with only `key` selected and in view.
+fn reveal_refresh_state(tab: &TabState, key: EntryKey) -> InPlaceRefreshState {
+    InPlaceRefreshState {
+        history_cursor: tab.history_cursor,
+        filter_text: tab.saved_filter.clone(),
+        sort: tab.committed.as_ref().map_or(tab.saved_sort, |v| v.sort),
+        selected_keys: HashSet::from([key.clone()]),
+        focused_key: Some(key),
+        top_anchor_key: None,
+        keep_focused_visible: true,
+    }
+}
+
 fn should_skip_history_on_refresh(refresh: &InPlaceRefreshState, history_is_empty: bool) -> bool {
     refresh.history_cursor.is_some() || !history_is_empty
 }
@@ -17967,6 +17991,33 @@ mod window_helper_tests {
             resolve_folder_sort_for_target(&settings, &Location::ThisPc),
             settings.default_sort
         );
+    }
+
+    #[test]
+    fn reveal_refresh_selects_only_the_new_item_and_keeps_filter_sort_and_history() {
+        let mut view = make_test_view(r"C:\Work", 5, 3);
+        view.top_anchor_key = Some(view.snapshot.entry_key(4));
+        view.keep_focused_visible = false;
+        view.sort = SortSpec {
+            column: SortColumn::DateModified,
+            direction: SortDirection::Descending,
+        };
+        let sort = view.sort;
+        let mut tab = TabState::new(1, view.location.clone(), SortSpec::default(), false);
+        tab.committed = Some(view);
+        tab.history_cursor = Some(2);
+        tab.saved_filter = "item".to_string();
+
+        let key = EntryKey::from_slice(&"item_new.txt".encode_utf16().collect::<Vec<u16>>());
+        let refresh = reveal_refresh_state(&tab, key.clone());
+        assert_eq!(refresh.selected_keys, HashSet::from([key.clone()]));
+        assert_eq!(refresh.focused_key, Some(key));
+        assert_eq!(refresh.top_anchor_key, None);
+        assert!(refresh.keep_focused_visible);
+        assert_eq!(refresh.sort, sort);
+        assert_eq!(refresh.filter_text, "item");
+        assert_eq!(refresh.history_cursor, Some(2));
+        assert!(should_skip_history_on_refresh(&refresh, false));
     }
 
     #[test]
