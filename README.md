@@ -139,3 +139,4 @@ LightCommander.exe --unpin-folder <folder>
 - **No recursive junction/symlink traversal**: Reparse points and junctions are removed as single links via `RemoveDirectoryW` without descending into targets.
 - **Inline safety**: `New folder` uses `CreateDirectoryW` atomic creation; `Rename` captures `FileIdentity` before opening the inline editor and rejects replaced targets or collisions before moving.
 - **Undo keeps what you added**: Undoing `New folder` removes the folder only while it is empty. Undoing a new file or shortcut works only while it is unchanged and its drive has a Recycle Bin. An undo that can no longer succeed is reported and leaves the history, so older steps stay reachable.
+- **Folder merges cannot be undone**: Merging into a folder that already exists clears the earlier undo and redo steps, because undoing them could move or recycle the files that were there before. A banner says so.

@@ -7601,9 +7601,21 @@ impl WindowInner {
                 self.undo_stack
                     .apply_queued_outcome(transition, succeeded, &res.completed_pairs);
             }
+            // Before this operation's own step is pushed: that one covers unmerged items only.
+            let merge_note = self.undo_stack.clear_after_merge(res.merged_into_existing);
+            if merge_note.is_some() {
+                // A queued Undo or Redo must not put an older step back when it finishes.
+                for meta in self.pending_op_meta.values_mut() {
+                    meta.undo_transition = None;
+                }
+            }
             if res.verb == WriteVerb::Move && ok > 0 {
-                for (src, _) in &res.completed_pairs {
-                    self.cut_paths.remove(&src.to_wide_z());
+                // Not `completed_pairs`: merged folders are moved without an undo pair.
+                for o in &res.outcomes {
+                    if o.status == ItemStatus::Completed {
+                        self.cut_paths
+                            .remove(&WidePath::from_str_lossless(&o.source).to_wide_z());
+                    }
                 }
                 if !suppress_undo && !res.completed_pairs.is_empty() {
                     let identities = res
@@ -7824,6 +7836,13 @@ impl WindowInner {
                     self.last_transfer_reveal.clone(),
                     has_issues,
                 );
+            }
+
+            if let Some(note) = merge_note {
+                self.status_banner_notice = Some(match self.status_banner_notice.take() {
+                    Some(done) if ok > 0 => format!("{done} {note}"),
+                    _ => note.to_string(),
+                });
             }
 
             if ok > 0
@@ -18919,6 +18938,7 @@ mod window_helper_tests {
             error_message: Some("Operation cancelled.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
 
         let (title, heading, body, details, icon, copy_text) = format_operation_summary(&res);

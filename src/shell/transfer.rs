@@ -963,6 +963,8 @@ struct TransferCtx<'a> {
     remembered_file_conflict: Option<ConflictResolution>,
     remembered_folder_conflict: Option<ConflictResolution>,
     skip_all_locked: bool,
+    /// Set when the current top-level folder went into a folder that already existed.
+    merged_into_existing: bool,
     /// Destination folder to look for inside source trees; see `DestinationChain::is_incomplete`.
     dest_to_find: Option<ResolvedEntry>,
     /// Folder levels below the current top-level source, and the most seen while scanning it.
@@ -1007,6 +1009,7 @@ impl<'a> TransferCtx<'a> {
             remembered_file_conflict: None,
             remembered_folder_conflict: None,
             skip_all_locked: false,
+            merged_into_existing: false,
             dest_to_find: None,
             depth: 0,
             max_depth: 0,
@@ -1919,6 +1922,7 @@ impl<'a> TransferCtx<'a> {
                     ConflictResolution::Replace => {
                         // Merge children with per-file conflict handling without deleting existing dir.
                         created_ok = true;
+                        self.merged_into_existing = true;
                     }
                     ConflictResolution::KeepBoth => {
                         for _ in 0..64 {
@@ -1943,6 +1947,7 @@ impl<'a> TransferCtx<'a> {
                 }
             } else if tgt_is_dir {
                 created_ok = true;
+                self.merged_into_existing |= is_top_level;
             }
 
             if !created_ok {
@@ -2162,6 +2167,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             error_message: Some("Cancelled".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     }
 
@@ -2184,6 +2190,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             error_message: Some("Missing destination folder.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     };
 
@@ -2208,6 +2215,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             error_message: Some("Destination folder does not exist.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     }
 
@@ -2215,6 +2223,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
     let mut ctx = TransferCtx::new(control, owner, req.rename_on_collision);
     let mut outcomes: Vec<ItemOutcome> = Vec::with_capacity(req.sources.len());
     let mut completed_pairs: Vec<(WidePath, WidePath)> = Vec::new();
+    let mut merged_into_existing = false;
     // (source, attributes, replace already approved, copy under a new name)
     let mut cross_or_copy_sources: Vec<(WidePath, u32, bool, bool)> = Vec::new();
     // The UI compares path text only; junctions, subst drives and shares need real identities.
@@ -2606,8 +2615,28 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             }
             ctx.rename_on_collision = *auto_rename;
             ctx.depth_limit = depth_limits[i];
+            ctx.merged_into_existing = false;
             let (st, dst_opt, detail) =
                 ctx.copy_entry_recursive(src, dest_dir, true, is_move, *top_level_replace);
+            if ctx.merged_into_existing {
+                // Undo moves a recorded destination back whole, so a folder that also holds other
+                // files must not be recorded, not even for an earlier source of this batch that
+                // created it.
+                merged_into_existing = true;
+                let merged = dest_dir.join_child(src.file_name_u16());
+                // The source may be named like the existing folder's 8.3 short name.
+                let real = ResolvedEntry::open(&merged)
+                    .and_then(|e| e.final_path)
+                    .map_or_else(
+                        || merged.clone(),
+                        |p| dest_dir.join_child(p.file_name_u16()),
+                    );
+                completed_pairs.retain(|(_, dst)| {
+                    ![&merged, &real]
+                        .iter()
+                        .any(|m| eq_ordinal_ignore_case(dst.as_slice(), m.as_slice()))
+                });
+            }
             if let Some(d) = detail {
                 if first_error.is_none() {
                     first_error = Some(d);
@@ -2623,6 +2652,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 ));
             }
             if st == ItemStatus::Completed
+                && !ctx.merged_into_existing
                 && let Some(ref d) = dst_opt
                 && completed_pairs.len() < MAX_UNDO_PAIRS
             {
@@ -2677,6 +2707,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         error_message: first_error,
         completed_pairs,
         archive_password_needed: None,
+        merged_into_existing,
     }
 }
 
@@ -3001,6 +3032,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
             error_message: Some("Cancelled".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     }
 
@@ -3063,6 +3095,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
         error_message: first_error,
         completed_pairs: Vec::new(),
         archive_password_needed: None,
+        merged_into_existing: false,
     }
 }
 
@@ -3660,6 +3693,7 @@ pub fn execute_empty_recycle_bin(
             error_message: Some("Operation cancelled.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     }
 
@@ -3704,6 +3738,7 @@ pub fn execute_empty_recycle_bin(
         error_message,
         completed_pairs: Vec::new(),
         archive_password_needed: None,
+        merged_into_existing: false,
     }
 }
 
@@ -3726,6 +3761,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             error_message: Some("Operation cancelled.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     }
 
@@ -3760,6 +3796,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             error_message: Some("Operation cancelled.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     }
 
@@ -4008,6 +4045,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
         error_message: first_error,
         completed_pairs: Vec::new(),
         archive_password_needed: None,
+        merged_into_existing: false,
     }
 }
 
@@ -4975,6 +5013,162 @@ mod tests {
         assert_eq!(res_m.completed_pairs[0].1.display_name(), "note.txt");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bl053_folder_merge_is_not_recorded_for_undo() {
+        let root = std::env::temp_dir().join(format!("lc-bl053-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dst = root.join("dst");
+        let mk = |p: &Path, name: &str| {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::write(p.join(name), name).unwrap();
+            WidePath::from_os_str(p.as_os_str())
+        };
+        mk(&dst.join("merged"), "already_there.txt");
+        let merged = mk(&root.join("a").join("merged"), "new.txt");
+        let plain = mk(&root.join("a").join("plain"), "p.txt");
+        // The second "twice" merges into the folder the first one just created.
+        let twice_a = mk(&root.join("a").join("twice"), "from_a.txt");
+        let twice_b = mk(&root.join("b").join("twice"), "from_b.txt");
+
+        let ctrl = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+        let res = execute_native_transfer(
+            &make_req(
+                WriteVerb::Move,
+                vec![merged, plain.clone(), twice_a, twice_b],
+                &dst,
+                false,
+            ),
+            &ctrl,
+        );
+        let all_arrived = [
+            "merged/already_there.txt",
+            "merged/new.txt",
+            "plain/p.txt",
+            "twice/from_a.txt",
+            "twice/from_b.txt",
+        ]
+        .iter()
+        .all(|p| dst.join(p).exists());
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(all_arrived);
+        assert_eq!(res.summary_counts().0, 4, "{:?}", res.outcomes);
+        assert_eq!(
+            res.completed_pairs,
+            [(plain, WidePath::from_os_str(dst.join("plain").as_os_str()))]
+        );
+    }
+
+    /// Every way to merge into a folder that older steps refer to must leave nothing to undo.
+    #[test]
+    fn bl053_no_older_step_survives_a_merge() {
+        use crate::model::undo::{UndoOp, UndoStack};
+        let root = std::env::temp_dir().join(format!("lc-bl053-old-{}", std::process::id()));
+        for (verb, older) in [
+            (WriteVerb::Move, "move"),
+            (WriteVerb::Move, "new folder"),
+            (WriteVerb::Move, "renamed parent"),
+            (WriteVerb::Copy, "move"),
+        ] {
+            let _ = std::fs::remove_dir_all(&root);
+            for d in ["a/X", "b/X", "D"] {
+                std::fs::create_dir_all(root.join(d)).unwrap();
+            }
+            std::fs::write(root.join("b/X/b.txt"), b"b").unwrap();
+            let (dest, x) = (root.join("D"), root.join("D").join("X"));
+            let mut stack = UndoStack::new();
+            let new_folder = |p: &Path| UndoOp::NewFolder {
+                path: wp(p),
+                identity: capture_file_identity(&wp(p)),
+            };
+            let merge_into = match older {
+                "move" => {
+                    let res = transfer(WriteVerb::Move, &root.join("a").join("X"), &dest, false);
+                    assert!(!res.merged_into_existing);
+                    assert_eq!(res.completed_pairs.len(), 1);
+                    stack.push(UndoOp::Move {
+                        items: res.completed_pairs,
+                        identities: vec![capture_file_identity(&wp(&x))],
+                    });
+                    dest
+                }
+                "new folder" => {
+                    std::fs::create_dir(&x).unwrap();
+                    stack.push(new_folder(&x));
+                    dest
+                }
+                _ => {
+                    // D\P is created and renamed to D\Q; the merge goes into D\Q\X.
+                    std::fs::create_dir(dest.join("P")).unwrap();
+                    stack.push(new_folder(&dest.join("P")));
+                    std::fs::rename(dest.join("P"), dest.join("Q")).unwrap();
+                    stack.push(UndoOp::Rename {
+                        dir: wp(&dest),
+                        old_name: "P".into(),
+                        new_name: "Q".into(),
+                        identity: capture_file_identity(&wp(&dest.join("Q"))),
+                    });
+                    std::fs::create_dir(dest.join("Q").join("X")).unwrap();
+                    dest.join("Q")
+                }
+            };
+            let res = transfer(verb, &root.join("b").join("X"), &merge_into, false);
+            let arrived = merge_into.join("X").join("b.txt").exists();
+            let _ = std::fs::remove_dir_all(&root);
+
+            assert!(arrived, "{verb:?} {older}");
+            assert!(res.completed_pairs.is_empty(), "{verb:?} {older}");
+            assert!(res.merged_into_existing, "{verb:?} {older}");
+            assert!(stack.clear_after_merge(res.merged_into_existing).is_some());
+            assert!(!stack.can_undo() && !stack.can_redo(), "{verb:?} {older}");
+        }
+    }
+
+    #[test]
+    fn bl053_merge_purges_an_earlier_pair_even_if_cancelled_or_differently_cased() {
+        for (tag, first, second, cancel) in [
+            ("case", "Ärger", "ärger", false),
+            ("cancel", "X", "X", true),
+        ] {
+            let root = std::env::temp_dir().join(format!("lc-bl053-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let (a, b) = (root.join("a").join(first), root.join("b").join(second));
+            for d in [&a, &b, &root.join("D")] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(a.join("a.txt"), b"a").unwrap();
+            std::fs::write(b.join("b.txt"), b"b").unwrap();
+
+            let ctrl = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+            ctrl.pause_before_commit.store(cancel, Ordering::Release);
+            let req = make_req(
+                WriteVerb::Move,
+                vec![wp(&a), wp(&b)],
+                &root.join("D"),
+                false,
+            );
+            let worker = {
+                let ctrl = Arc::clone(&ctrl);
+                std::thread::spawn(move || execute_native_transfer(&req, &ctrl))
+            };
+            if cancel {
+                while !ctrl.is_paused() && !worker.is_finished() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                ctrl.request_cancel();
+            }
+            let res = worker.join().unwrap();
+            let b_kept = b.join("b.txt").exists();
+            let _ = std::fs::remove_dir_all(&root);
+
+            assert_eq!(res.outcomes[0].status, ItemStatus::Completed, "{tag}");
+            assert_eq!(res.aborted, cancel, "{tag}");
+            assert_eq!(b_kept, cancel, "{tag}");
+            assert!(res.completed_pairs.is_empty(), "{tag}");
+            assert!(res.merged_into_existing, "{tag}");
+        }
     }
 
     fn wp(p: &Path) -> WidePath {

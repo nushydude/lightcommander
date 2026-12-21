@@ -87,6 +87,9 @@ pub struct WriteResult {
     pub error_message: Option<String>,
     pub completed_pairs: Vec<(WidePath, WidePath)>,
     pub archive_password_needed: Option<bool>,
+    /// A transfer merged into a folder that already existed, even if it then failed or was
+    /// cancelled. Undo history from before it is no longer safe to replay.
+    pub merged_into_existing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1141,6 +1144,7 @@ fn execute_on_sta_with_control(
                 error_message: Some("Missing destination archive path.".to_string()),
                 completed_pairs: Vec::new(),
                 archive_password_needed: None,
+                merged_into_existing: false,
             };
         };
         let ctrl = transfer_control.unwrap_or_else(|| {
@@ -1166,6 +1170,7 @@ fn execute_on_sta_with_control(
             error_message,
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     }
 
@@ -1181,6 +1186,7 @@ fn execute_on_sta_with_control(
                 error_message: Some("Missing archive or destination folder.".to_string()),
                 completed_pairs: Vec::new(),
                 archive_password_needed: None,
+                merged_into_existing: false,
             };
         };
         let inner_filter: Vec<String> = req
@@ -1223,6 +1229,7 @@ fn execute_on_sta_with_control(
             error_message,
             completed_pairs: Vec::new(),
             archive_password_needed,
+            merged_into_existing: false,
         };
     }
 
@@ -1256,6 +1263,7 @@ fn execute_on_sta_with_control(
             error_message,
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     }
 
@@ -1289,6 +1297,7 @@ fn execute_on_sta_with_control(
             error_message,
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
     }
 
@@ -1393,6 +1402,7 @@ fn execute_on_sta_with_control(
         error_message,
         completed_pairs,
         archive_password_needed: None,
+        merged_into_existing: false,
     }
 }
 
@@ -1852,6 +1862,7 @@ mod tests {
             error_message: None,
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            merged_into_existing: false,
         };
 
         assert!(should_acknowledge_ole_move(&mk(

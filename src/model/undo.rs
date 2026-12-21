@@ -214,7 +214,22 @@ impl UndoStack {
         }
     }
 
-    #[allow(dead_code)]
+    /// Forget all history when an operation `merged` into an existing folder, and return what to
+    /// tell the user. The folder keeps its file ID, so the identity check would let an older step
+    /// on it, or on a parent since renamed, move or recycle the merged files.
+    pub fn clear_after_merge(&mut self, merged: bool) -> Option<&'static str> {
+        if !merged {
+            return None;
+        }
+        let had_history = self.can_undo() || self.can_redo();
+        self.clear();
+        Some(if had_history {
+            "The folder merge cannot be undone. Earlier undo steps were cleared."
+        } else {
+            "The folder merge cannot be undone."
+        })
+    }
+
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
@@ -516,6 +531,31 @@ mod tests {
         assert_eq!(stack.undo_len(), 1);
         assert_eq!(stack.redo_len(), 0);
         assert_eq!(stack.pop_undo(), Some(UndoOp::Recycle { pairs: new_pairs }));
+    }
+
+    #[test]
+    fn merge_clears_all_history_and_says_so_only_if_there_was_any() {
+        let step = |p: &str| UndoOp::NewFolder {
+            path: wp(p),
+            identity: None,
+        };
+        let mut stack = UndoStack::new();
+        stack.push(step(r"D:\A"));
+        stack.push_redo(step(r"D:\B"));
+        assert_eq!(stack.clear_after_merge(false), None);
+        assert!(stack.can_undo() && stack.can_redo());
+
+        let note = stack.clear_after_merge(true).unwrap();
+        assert!(note.contains("cannot be undone") && note.contains("were cleared"));
+        assert!(!stack.can_undo() && !stack.can_redo());
+
+        let note = stack.clear_after_merge(true).unwrap();
+        assert!(note.contains("cannot be undone") && !note.contains("cleared"));
+
+        // Redo alone is history too.
+        stack.push_redo(step(r"D:\B"));
+        assert!(stack.clear_after_merge(true).unwrap().contains("cleared"));
+        assert!(!stack.can_redo());
     }
 
     #[test]
