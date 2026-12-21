@@ -748,7 +748,7 @@ pub struct JobRuntime {
     active_proj_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_search_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_probe_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
-    active_folder_size_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    active_folder_size_cancels: Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>,
     probe_results: Arc<Mutex<VecDeque<AddressProbeResult>>>,
     sticky_dirty_paths: Arc<Mutex<Vec<WidePath>>>,
     sticky_unavailable_paths: Arc<Mutex<Vec<WidePath>>>,
@@ -1560,10 +1560,18 @@ impl JobRuntime {
     /// Cancel any in-flight on-demand folder size computation for `tab_id`.
     pub fn cancel_folder_sizes(&self, tab_id: u64) {
         if let Ok(mut map) = self.active_folder_size_cancels.lock()
-            && let Some(flag) = map.remove(&tab_id)
+            && let Some((_, flag)) = map.remove(&tab_id)
         {
             flag.store(true, Ordering::Release);
         }
+    }
+
+    /// Whether results tagged `nav_gen` come from the tab's current folder size run. A refresh
+    /// raises the tab's own `nav_gen` but keeps the run, so the two must not be compared.
+    pub fn is_current_folder_size_run(&self, tab_id: u64, nav_gen: u64) -> bool {
+        self.active_folder_size_cancels
+            .lock()
+            .is_ok_and(|map| map.get(&tab_id).is_some_and(|(run, _)| *run == nav_gen))
     }
 
     /// Compute on-demand recursive sizes for `folder_names` inside `dir` off the UI thread,
@@ -1578,7 +1586,7 @@ impl JobRuntime {
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut map) = self.active_folder_size_cancels.lock()
-            && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
+            && let Some((_, prev)) = map.insert(tab_id, (nav_gen, Arc::clone(&cancel)))
         {
             prev.store(true, Ordering::Release);
         }
@@ -1746,6 +1754,9 @@ impl JobRuntime {
         }
     }
 
+    /// Cancel the work that belongs to the tab's current listing. Folder sizes are left alone,
+    /// because a refresh of the same folder also comes through here: call `cancel_folder_sizes`
+    /// when the tab leaves the folder or closes.
     pub fn cancel_tab(&self, tab_id: u64) {
         if let Ok(mut map) = self.active_read_cancels.lock()
             && let Some(flag) = map.remove(&tab_id)
@@ -1760,17 +1771,11 @@ impl JobRuntime {
         }
         self.cancel_search(tab_id);
         self.cancel_address_probe(tab_id);
-        self.cancel_folder_sizes(tab_id);
         if let Ok(mut guard) = self.thumb_cancel.lock()
             && guard.as_ref().is_some_and(|(id, _)| *id == tab_id)
             && let Some((_, flag)) = guard.take()
         {
             flag.store(true, Ordering::Release);
-        }
-        if let Ok(mut guard) = self.thumb_cancel.lock()
-            && let Some((_, f)) = guard.take()
-        {
-            f.store(true, Ordering::Release);
         }
         if let Ok(mut guard) = self.shell_prop_cancel.lock()
             && guard.as_ref().is_some_and(|(id, _)| *id == tab_id)
@@ -2064,7 +2069,7 @@ impl JobRuntime {
             }
         }
         if let Ok(mut map) = self.active_folder_size_cancels.lock() {
-            for (_, f) in map.drain() {
+            for (_, (_, f)) in map.drain() {
                 f.store(true, Ordering::Release);
             }
         }
@@ -3544,6 +3549,30 @@ mod tests {
         done
     }
 
+    /// Leave no room for results, so any job that has one to deliver waits.
+    fn fill_ui_channel(rt: &JobRuntime) {
+        while rt
+            .ui_tx
+            .try_send(JobEvent::WatcherDirty {
+                path: WidePath::from_str_lossless(r"C:\Fill"),
+            })
+            .is_ok()
+        {}
+    }
+
+    /// Drain events until one matches `pred`.
+    fn saw_event(rt: &JobRuntime, timeout: Duration, pred: impl Fn(&JobEvent) -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match rt.try_recv() {
+                Some(ev) if pred(&ev) => return true,
+                Some(_) => {}
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        false
+    }
+
     fn wait_until_taken(queue: &BlockingQueue<ReadTask>) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !queue.queue.lock().unwrap().is_empty() {
@@ -3632,6 +3661,60 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    #[test]
+    fn closing_another_tab_keeps_thumbnails_and_closing_their_own_tab_stops_them() {
+        let dir = unique_test_dir("thumbs");
+        let rows = || {
+            let missing = dir.join("missing.png");
+            vec![(
+                "k".to_string(),
+                WidePath::from_os_str(missing.as_os_str()),
+                false,
+            )]
+        };
+        let is_thumb = |ev: &JobEvent| matches!(ev, JobEvent::ThumbnailReady { tab_id: 1, .. });
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+
+        fill_ui_channel(&rt);
+        rt.request_thumbnails(1, 1, rows());
+        rt.cancel_tab(2);
+        let kept = saw_event(&rt, Duration::from_secs(5), is_thumb);
+
+        fill_ui_channel(&rt);
+        rt.request_thumbnails(1, 2, rows());
+        rt.cancel_tab(1);
+        let stopped = !saw_event(&rt, Duration::from_millis(300), is_thumb);
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(kept, "closing tab 2 cancelled tab 1's thumbnails");
+        assert!(stopped, "closing tab 1 left its thumbnails running");
+    }
+
+    #[test]
+    fn refreshing_a_tab_keeps_its_folder_size_run() {
+        let dir = unique_test_dir("sizes");
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        let sub: Vec<u16> = "Sub".encode_utf16().collect();
+        let is_done = |ev: &JobEvent| matches!(ev, JobEvent::FolderSizesDone { tab_id: 1, .. });
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+
+        fill_ui_channel(&rt);
+        rt.request_folder_sizes(1, 7, WidePath::from_os_str(dir.as_os_str()), vec![sub]);
+        // A refresh cancels the tab's read, but the folder being measured is the same.
+        rt.cancel_tab(1);
+        let finished = saw_event(&rt, Duration::from_secs(5), is_done);
+        let accepted = rt.is_current_folder_size_run(1, 7);
+        rt.cancel_folder_sizes(1);
+        let accepted_after_leaving = rt.is_current_folder_size_run(1, 7);
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(finished, "refresh cancelled the folder size run");
+        assert!(accepted);
+        assert!(!accepted_after_leaving);
     }
 
     #[test]
@@ -3753,13 +3836,7 @@ mod tests {
         let loc = Location::FsPath(WidePath::from_os_str(dir.as_os_str()));
         let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
         // Hold the reader on tab 1 by leaving it no room to deliver its result.
-        while rt
-            .ui_tx
-            .try_send(JobEvent::WatcherDirty {
-                path: WidePath::from_str_lossless(r"C:\Fill"),
-            })
-            .is_ok()
-        {}
+        fill_ui_channel(&rt);
         rt.request_read(1, 1, loc.clone(), None);
         wait_until_taken(&rt.local_slot);
         rt.request_read(2, 1, loc.clone(), None);

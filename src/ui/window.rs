@@ -2914,23 +2914,21 @@ impl WindowInner {
                 key,
                 bytes,
             } => {
-                if self
-                    .tabs
-                    .iter()
-                    .any(|t| t.tab_id == tab_id && t.nav_gen == nav_gen)
-                {
+                if self.jobs.is_current_folder_size_run(tab_id, nav_gen) {
                     self.folder_sizes
                         .entry(tab_id)
                         .or_default()
                         .insert(key.clone(), bytes);
-                    if self.active_tab().tab_id == tab_id && self.active_tab().nav_gen == nav_gen {
+                    if self.active_tab().tab_id == tab_id {
                         self.listview.upsert_folder_size(key, bytes);
                         self.pending_sync.repaint_lv = true;
                     }
                 }
             }
             JobEvent::FolderSizesDone { tab_id, nav_gen } => {
-                if self.active_tab().tab_id == tab_id && self.active_tab().nav_gen == nav_gen {
+                if self.active_tab().tab_id == tab_id
+                    && self.jobs.is_current_folder_size_run(tab_id, nav_gen)
+                {
                     self.status_banner_notice = Some("Folder sizes updated.".to_string());
                     // Re-sort if currently sorted by Size so computed folder sizes sort accurately.
                     let should_resort = self
@@ -5039,6 +5037,7 @@ impl WindowInner {
         self.pending_probes.remove(&closed_id);
         self.folder_sizes.remove(&closed_id);
         self.jobs.cancel_tab(closed_id);
+        self.jobs.cancel_folder_sizes(closed_id);
         self.inactive_cache.remove(closed_id);
         self.tabs.remove(idx);
 
