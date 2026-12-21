@@ -3,12 +3,14 @@ use crate::fs::archive::{
 };
 use crate::fs::recycle_bin::{delete_recycle_items_sta, restore_recycle_items_sta};
 use crate::model::location::WidePath;
+use crate::shell::file_ops::{FileIdentity, recycle_bin_capacity};
 pub use crate::shell::transfer::{
     ConflictPrompt, LockedFilePrompt, LockedFileResolution, TransferControl, WM_APP_OPS_CONFLICT,
     WM_APP_OPS_LOCKED,
 };
 use crate::shell::transfer::{
     TransferPhase, execute_empty_recycle_bin, execute_native_transfer, execute_permanent_delete,
+    measure_size_no_follow, usable_identity_no_follow,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,10 +25,12 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
-    FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
-    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG,
+    COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+    FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD,
+    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
+    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PostMessageW, PostThreadMessageW, QS_ALLINPUT,
@@ -75,6 +79,36 @@ pub struct WriteRequest {
     pub rename_on_collision: bool,
     pub owner_hwnd: isize,
     pub password: Option<String>,
+    /// For a permanent delete that was confirmed some time after the items were looked at: what
+    /// each source was then. Anything else found in its place is kept.
+    pub expected_ids: Option<Vec<Option<FileIdentity>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalReason {
+    TooLarge,
+    /// Part of a folder could not be read, so it may be too large.
+    SizeUnknown,
+    /// The bin is off or unknown for this drive, or the shell announced a permanent delete.
+    NoBin,
+}
+
+/// An item that was left in place instead of being recycled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedItem {
+    pub path: WidePath,
+    pub reason: RefusalReason,
+    pub identity: Option<FileIdentity>,
+}
+
+impl RefusedItem {
+    fn new(path: &WidePath, reason: RefusalReason) -> Self {
+        Self {
+            path: path.clone(),
+            reason,
+            identity: usable_identity_no_follow(path),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +121,8 @@ pub struct WriteResult {
     pub error_message: Option<String>,
     pub completed_pairs: Vec<(WidePath, WidePath)>,
     pub archive_password_needed: Option<bool>,
+    /// Sources that were not recycled and were left in place. The UI must ask before deleting them.
+    pub recycle_vetoed: Vec<RefusedItem>,
     /// A transfer merged into a folder that already existed, even if it then failed or was
     /// cancelled. Undo history from before it is no longer safe to replay.
     pub merged_into_existing: bool,
@@ -104,7 +140,95 @@ pub enum ElevatedVerb {
     NewFolder,
 }
 
+/// The permanent-delete confirmation for items that were not recycled. It appears on its own some
+/// time after the user's command, so it must name the items and default to No.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecycleVetoPrompt {
+    pub body: String,
+    /// The affected names when there are several.
+    pub details: Option<String>,
+    /// What the items were when they were refused, for `OpsStaHost::submit_confirmed_delete`.
+    pub identities: Vec<Option<FileIdentity>>,
+}
+
 impl WriteResult {
+    /// The question to ask about `recycle_vetoed`, or `None` when there is nothing to ask.
+    pub fn recycle_veto_prompt(&self) -> Option<RecycleVetoPrompt> {
+        const MAX_NAMES: usize = 50;
+        let items = &self.recycle_vetoed;
+        let first = items.first()?;
+        let folder = first.path.parent();
+        let same_folder = items.iter().all(|i| i.path.parent() == folder);
+        let place = match &folder {
+            Some(f) if same_folder => format!(" in \"{}\"", f.display_name()),
+            _ => String::new(),
+        };
+        let one = items.len() == 1;
+        let what = if one {
+            format!("'{}'", first.path.display_name())
+        } else {
+            format!("{} items", items.len())
+        };
+        let same_reason = items.iter().all(|i| i.reason == first.reason);
+        let mut body = match first.reason {
+            _ if !same_reason => format!("{what}{place} were not moved to the Recycle Bin."),
+            RefusalReason::TooLarge => format!(
+                "{what}{place} {} too large for the Recycle Bin.",
+                if one { "is" } else { "are" }
+            ),
+            RefusalReason::SizeUnknown => format!(
+                "The size of {what}{place} could not be checked, so {} may not fit in the Recycle Bin.",
+                if one { "it" } else { "they" }
+            ),
+            RefusalReason::NoBin => {
+                format!("{what}{place} cannot be moved to the Recycle Bin.")
+            }
+        };
+        let details = (!one).then(|| {
+            let mut lines: Vec<String> = items
+                .iter()
+                .take(MAX_NAMES)
+                .map(|i| {
+                    let name = if same_folder {
+                        i.path.display_name()
+                    } else {
+                        i.path.to_string_lossy()
+                    };
+                    match i.reason {
+                        _ if same_reason => name,
+                        RefusalReason::TooLarge => format!("{name} (too large)"),
+                        RefusalReason::SizeUnknown => {
+                            format!("{name} (size could not be checked)")
+                        }
+                        RefusalReason::NoBin => format!("{name} (cannot be recycled)"),
+                    }
+                })
+                .collect();
+            if items.len() > MAX_NAMES {
+                lines.push(format!("and {} more", items.len() - MAX_NAMES));
+            }
+            lines.join("\n")
+        });
+        let (ok, skip, cancel, fail, unk) = self.summary_counts();
+        if ok > 0 {
+            body.push_str(&format!(" {ok} other item(s) were recycled."));
+        }
+        let other = (skip + cancel + fail + unk).saturating_sub(items.len());
+        if other > 0 {
+            body.push_str(&format!(
+                " {other} other item(s) had problems; see Recent operations."
+            ));
+        }
+        body.push_str(&format!(
+            "\n\nPermanently delete {what} instead? This cannot be undone."
+        ));
+        Some(RecycleVetoPrompt {
+            body,
+            details,
+            identities: items.iter().map(|i| i.identity).collect(),
+        })
+    }
+
     pub fn summary_counts(&self) -> (usize, usize, usize, usize, usize) {
         let (mut ok, mut skip, mut cancel, mut fail, mut unk) = (0, 0, 0, 0, 0);
         for o in &self.outcomes {
@@ -136,6 +260,68 @@ struct OpProgressSink {
     transfer_control: Option<Arc<TransferControl>>,
     outcomes: Mutex<Vec<ItemOutcome>>,
     saw_aborted: AtomicBool,
+    /// Path of the item whose delete `PreDeleteItem` refused in the current pass.
+    vetoed: Mutex<Option<String>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Leaf names for which the shell is simulated to clear `TSF_DELETE_RECYCLE_IF_POSSIBLE`.
+    static TEST_NOT_RECYCLABLE: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Without `TSF_DELETE_RECYCLE_IF_POSSIBLE` the shell deletes the item permanently. The flag does
+/// not prove the opposite: it was also seen set for files larger than the bin, which is what
+/// `refusal` is for.
+fn is_permanent_delete(dwflags: u32) -> bool {
+    dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0
+}
+
+/// Why an item must not be recycled without asking, if anything.
+fn refusal(size: Option<u64>, capacity: Option<u64>) -> Option<RefusalReason> {
+    match (size, capacity) {
+        (_, None) => Some(RefusalReason::NoBin),
+        (None, _) => Some(RefusalReason::SizeUnknown),
+        (Some(size), Some(capacity)) => (size > capacity).then_some(RefusalReason::TooLarge),
+    }
+}
+
+/// Split `sources` into items to recycle and items that need the user's confirmation. If the user
+/// cancels, everything is returned as recyclable; the operation then stops before it starts.
+fn split_by_bin_fit(
+    sources: &[WidePath],
+    capacity_of: &dyn Fn(&WidePath) -> Option<u64>,
+    on_item: &dyn Fn(&WidePath),
+    cancelled: &dyn Fn() -> bool,
+) -> (Vec<WidePath>, Vec<RefusedItem>) {
+    let mut fits = Vec::with_capacity(sources.len());
+    let mut refused = Vec::new();
+    let mut known: Option<(WidePath, Option<u64>)> = None;
+    for src in sources {
+        on_item(src);
+        // An item goes to the bin of the volume its folder is on. A link's own path would lead to
+        // the volume it points at.
+        let folder = src.parent().unwrap_or_else(|| src.clone());
+        let capacity = match &known {
+            Some((dir, capacity)) if *dir == folder => *capacity,
+            _ => capacity_of(&folder),
+        };
+        known = Some((folder, capacity));
+        let size = capacity.and_then(|cap| measure_size_no_follow(src, cap, cancelled));
+        if cancelled() {
+            return (sources.to_vec(), Vec::new());
+        }
+        match refusal(size, capacity) {
+            None => fits.push(src.clone()),
+            Some(reason) => refused.push(RefusedItem::new(src, reason)),
+        }
+    }
+    (fits, refused)
+}
+
+fn is_cancel_hr(hr: HRESULT) -> bool {
+    hr == E_ABORT || hr == COPYENGINE_E_USER_CANCELLED || hr.0 == 0x800704C7u32 as i32
 }
 
 impl OpProgressSink {
@@ -148,6 +334,7 @@ impl OpProgressSink {
             transfer_control,
             outcomes: Mutex::new(Vec::new()),
             saw_aborted: AtomicBool::new(false),
+            vetoed: Mutex::new(None),
         }
     }
 
@@ -181,7 +368,7 @@ impl OpProgressSink {
             } else {
                 ItemStatus::Completed
             }
-        } else if hr == E_ABORT || hr.0 == 0x800704C7u32 as i32 {
+        } else if is_cancel_hr(hr) {
             self.saw_aborted.store(true, Ordering::Release);
             ItemStatus::Cancelled
         } else {
@@ -218,7 +405,7 @@ impl IFileOperationProgressSink_Impl for OpProgressSink_Impl {
     }
 
     fn FinishOperations(&self, hrresult: HRESULT) -> Result<()> {
-        if hrresult == E_ABORT || hrresult.0 == 0x800704C7u32 as i32 {
+        if is_cancel_hr(hrresult) {
             self.saw_aborted.store(true, Ordering::Release);
         }
         Ok(())
@@ -298,10 +485,27 @@ impl IFileOperationProgressSink_Impl for OpProgressSink_Impl {
         Ok(())
     }
 
-    fn PreDeleteItem(&self, _dwflags: u32, _psiitem: Ref<'_, IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, dwflags: u32, psiitem: Ref<'_, IShellItem>) -> Result<()> {
         if self.is_cancelled() {
             self.saw_aborted.store(true, Ordering::Release);
             return Err(windows::core::Error::from(E_ABORT));
+        }
+        #[cfg(test)]
+        let dwflags = {
+            let name = shell_item_path_or_name(&psiitem);
+            let leaf = name.rsplit('\\').next().unwrap_or_default();
+            if TEST_NOT_RECYCLABLE.with(|l| l.borrow().iter().any(|n| n == leaf)) {
+                dwflags & !(TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32)
+            } else {
+                dwflags
+            }
+        };
+        if is_permanent_delete(dwflags) {
+            // An error here also cancels every later item in this IFileOperation; the caller
+            // resubmits those.
+            *self.vetoed.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(shell_item_path_or_name(&psiitem));
+            return Err(windows::core::Error::from(COPYENGINE_E_RECYCLE_FORCE_NUKE));
         }
         Ok(())
     }
@@ -1008,17 +1212,42 @@ impl OpsStaHost {
         owner: HWND,
         password: Option<String>,
     ) -> Result<u64> {
-        let ctrl = build_transfer_control(verb, &sources, destination.as_ref());
-        let op_id = self.next_op_id.fetch_add(1, Ordering::Relaxed);
-        let req = WriteRequest {
-            operation_id: op_id,
+        self.enqueue(WriteRequest {
+            operation_id: 0,
             verb,
             sources,
             destination,
             rename_on_collision,
             owner_hwnd: owner.0 as isize,
             password,
-        };
+            expected_ids: None,
+        })
+    }
+
+    /// Permanently delete refused items after the user agreed, keeping any that were replaced by
+    /// something else while the question was open. `identities` is in the order of `sources`.
+    pub fn submit_confirmed_delete(
+        &self,
+        sources: Vec<WidePath>,
+        identities: Vec<Option<FileIdentity>>,
+        owner: HWND,
+    ) -> Result<u64> {
+        self.enqueue(WriteRequest {
+            operation_id: 0,
+            verb: WriteVerb::PermanentDelete,
+            sources,
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: owner.0 as isize,
+            password: None,
+            expected_ids: Some(identities),
+        })
+    }
+
+    fn enqueue(&self, mut req: WriteRequest) -> Result<u64> {
+        let ctrl = build_transfer_control(req.verb, &req.sources, req.destination.as_ref());
+        let op_id = self.next_op_id.fetch_add(1, Ordering::Relaxed);
+        req.operation_id = op_id;
         let was_idle = {
             let mut q = self.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
             let idle = !self.busy.swap(true, Ordering::AcqRel);
@@ -1144,6 +1373,7 @@ fn execute_on_sta_with_control(
                 error_message: Some("Missing destination archive path.".to_string()),
                 completed_pairs: Vec::new(),
                 archive_password_needed: None,
+                recycle_vetoed: Vec::new(),
                 merged_into_existing: false,
             };
         };
@@ -1170,6 +1400,7 @@ fn execute_on_sta_with_control(
             error_message,
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -1186,6 +1417,7 @@ fn execute_on_sta_with_control(
                 error_message: Some("Missing archive or destination folder.".to_string()),
                 completed_pairs: Vec::new(),
                 archive_password_needed: None,
+                recycle_vetoed: Vec::new(),
                 merged_into_existing: false,
             };
         };
@@ -1229,6 +1461,7 @@ fn execute_on_sta_with_control(
             error_message,
             completed_pairs: Vec::new(),
             archive_password_needed,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -1263,6 +1496,7 @@ fn execute_on_sta_with_control(
             error_message,
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -1297,6 +1531,7 @@ fn execute_on_sta_with_control(
             error_message,
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -1337,43 +1572,123 @@ fn execute_on_sta_with_control(
     let sink_obj = windows::core::ComObject::new(sink_impl);
     let sink_iface: IFileOperationProgressSink = sink_obj.to_interface();
 
-    let run_res = unsafe { run_ifileop(req, &sink_iface) };
+    let mut aborted = false;
+    let mut error_message = None;
+    let set_progress = |phase: TransferPhase, item: String| {
+        if let Some(ref ctrl) = transfer_control {
+            ctrl.update_state(|s| {
+                s.phase = phase;
+                s.current_item = item;
+            });
+        }
+    };
+    let (sources, refused) = split_by_bin_fit(
+        &req.sources,
+        &recycle_bin_capacity,
+        &|src| set_progress(TransferPhase::Scanning, src.display_name()),
+        &|| sink_obj.is_cancelled(),
+    );
+    set_progress(TransferPhase::Transferring, String::new());
+    let mut recycle_vetoed = refused.clone();
+    let reported = || sink_obj.outcomes.lock().map_or(0, |g| g.len());
+    let mut next = 0usize;
+    // One pass normally covers everything. After a veto, restart with small passes that grow
+    // again, so neither a single veto nor a fully vetoed selection becomes quadratic.
+    let mut pass_len = sources.len();
+    while next < sources.len() {
+        let end = next.saturating_add(pass_len).min(sources.len());
+        let reported_before = reported();
+        let run_res = unsafe { run_ifileop(req, &sources[next..end], &sink_iface) };
+        let vetoed = sink_obj
+            .vetoed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(vetoed) = vetoed {
+            let vetoed_n = normalize_conflict_path(&WidePath::from_str_lossless(&vetoed));
+            let Some(off) = sources[next..end]
+                .iter()
+                .position(|s| is_same_or_ancestor_norm(&normalize_conflict_path(s), &vetoed_n))
+            else {
+                // Never offer to destroy an item we cannot match to the user's selection.
+                error_message = Some(format!("'{vetoed}' cannot be moved to the Recycle Bin."));
+                break;
+            };
+            recycle_vetoed.push(RefusedItem::new(&sources[next + off], RefusalReason::NoBin));
+            next += off + 1;
+            pass_len = 1;
+        } else {
+            match run_res {
+                // Also reported when an item was merely skipped or failed. Only items that were
+                // never tried mean that the shell stopped.
+                Ok(true) if reported() - reported_before < end - next => {
+                    aborted = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) if is_cancel_hr(e.code()) => {
+                    aborted = true;
+                    error_message = Some(e.message());
+                    break;
+                }
+                Err(e) => {
+                    error_message.get_or_insert(e.message());
+                }
+            }
+            next = end;
+            pass_len = pass_len.saturating_mul(2);
+        }
+        if sink_obj.saw_aborted.load(Ordering::Acquire) || sink_obj.is_cancelled() {
+            aborted |= next < sources.len();
+            break;
+        }
+    }
+    if sink_obj.saw_aborted.load(Ordering::Acquire) {
+        aborted = true;
+        // The user cancelled, so do not follow up with a permanent-delete question.
+        recycle_vetoed.clear();
+    }
     if let Some(ref ctrl) = transfer_control {
         ctrl.update_state(|s| {
             s.phase = TransferPhase::Done;
         });
     }
-    let aborted_by_sink = sink_obj.saw_aborted.load(Ordering::Acquire);
+    // Reconcile any sources that never received a post-callback when aborted/failed
     let mut outcomes = sink_obj
         .outcomes
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-
-    let (aborted, error_message) = match run_res {
-        Ok(op_aborted) => (op_aborted || aborted_by_sink, None),
-        Err(e) => {
-            let is_abort = e.code() == E_ABORT || e.code().0 == 0x800704C7u32 as i32;
-            (is_abort || aborted_by_sink, Some(e.message()))
-        }
-    };
-
-    // Reconcile any sources that never received a post-callback when aborted/failed
-    if outcomes.len() < req.sources.len() {
-        for s in req.sources.iter().skip(outcomes.len()) {
-            outcomes.push(ItemOutcome {
-                source: s.to_string_lossy(),
-                destination: None,
-                status: if aborted {
-                    ItemStatus::Cancelled
-                } else if error_message.is_some() {
-                    ItemStatus::Unknown
-                } else {
-                    ItemStatus::Skipped
-                },
-            });
-        }
+    let missing = sources.len().saturating_sub(outcomes.len());
+    if missing > 0 {
+        let seen: std::collections::HashSet<String> = outcomes
+            .iter()
+            .map(|o| normalize_conflict_path(&WidePath::from_str_lossless(&o.source)))
+            .collect();
+        let unseen = sources
+            .iter()
+            .filter(|s| !seen.contains(&normalize_conflict_path(s)));
+        // The shell may spell a path differently, so never add more than are missing.
+        outcomes.extend(unseen.take(missing).map(|s| ItemOutcome {
+            source: s.to_string_lossy(),
+            destination: None,
+            status: if aborted {
+                ItemStatus::Cancelled
+            } else if error_message.is_some() {
+                ItemStatus::Unknown
+            } else {
+                ItemStatus::Skipped
+            },
+        }));
     }
+    outcomes.extend(refused.into_iter().map(|item| ItemOutcome {
+        source: item.path.to_string_lossy(),
+        destination: None,
+        status: ItemStatus::Failed(match item.reason {
+            RefusalReason::TooLarge => COPYENGINE_E_RECYCLE_SIZE_TOO_BIG.0,
+            _ => COPYENGINE_E_RECYCLE_FORCE_NUKE.0,
+        }),
+    }));
 
     let completed_pairs: Vec<(WidePath, WidePath)> = outcomes
         .iter()
@@ -1402,11 +1717,16 @@ fn execute_on_sta_with_control(
         error_message,
         completed_pairs,
         archive_password_needed: None,
+        recycle_vetoed,
         merged_into_existing: false,
     }
 }
 
-unsafe fn run_ifileop(req: &WriteRequest, sink: &IFileOperationProgressSink) -> Result<bool> {
+unsafe fn run_ifileop(
+    req: &WriteRequest,
+    sources: &[WidePath],
+    sink: &IFileOperationProgressSink,
+) -> Result<bool> {
     let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
     let owner = HWND(req.owner_hwnd as *mut _);
     if !owner.0.is_null() {
@@ -1421,7 +1741,13 @@ unsafe fn run_ifileop(req: &WriteRequest, sink: &IFileOperationProgressSink) -> 
     }
     match req.verb {
         WriteVerb::Recycle => {
-            flags |= FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_NOCONFIRMATION | FOF_SILENT;
+            // Backstop for cases that neither `refusal` nor PreDeleteItem catches: documented to
+            // make the shell warn before destroying an item, despite FOF_NOCONFIRMATION.
+            flags |= FOFX_RECYCLEONDELETE
+                | FOFX_ADDUNDORECORD
+                | FOF_NOCONFIRMATION
+                | FOF_SILENT
+                | FOF_WANTNUKEWARNING;
         }
         WriteVerb::Copy => {
             if req.rename_on_collision {
@@ -1443,7 +1769,7 @@ unsafe fn run_ifileop(req: &WriteRequest, sink: &IFileOperationProgressSink) -> 
 
     let cookie = unsafe { op.Advise(sink)? };
 
-    let queue_res = unsafe { queue_items(&op, req) };
+    let queue_res = unsafe { queue_items(&op, req, sources) };
     if let Err(e) = queue_res {
         unsafe {
             let _ = op.Unadvise(cookie);
@@ -1480,13 +1806,13 @@ unsafe fn shell_item_from_path(path: &WidePath) -> Result<IShellItem> {
     }
 }
 
-unsafe fn queue_items(op: &IFileOperation, req: &WriteRequest) -> Result<()> {
+unsafe fn queue_items(op: &IFileOperation, req: &WriteRequest, sources: &[WidePath]) -> Result<()> {
     let dest_item: Option<IShellItem> = match &req.destination {
         Some(dest) => Some(unsafe { shell_item_from_path(dest)? }),
         None => None,
     };
 
-    for src in &req.sources {
+    for src in sources {
         let src_item: IShellItem = unsafe { shell_item_from_path(src)? };
         match req.verb {
             WriteVerb::Copy => {
@@ -1575,7 +1901,9 @@ pub fn execute_elevated_file_op(
             let _ = op.SetOwnerWindow(owner);
         }
         let flags = match verb {
-            ElevatedVerb::Recycle => FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD,
+            ElevatedVerb::Recycle => {
+                FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING
+            }
             ElevatedVerb::Delete => FOF_NOCONFIRMATION,
             ElevatedVerb::Copy
             | ElevatedVerb::Move
@@ -1823,6 +2151,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 0,
             password: None,
+            expected_ids: None,
         };
         let res = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1844,6 +2173,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 0,
             password: None,
+            expected_ids: None,
         };
         let res_missing = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1903,6 +2233,7 @@ mod tests {
         )
         .unwrap();
         let res = wait_for_result(&host);
+        let _bin_items = OwnBinItems::new(&res);
         host.shutdown();
 
         assert!(!res.aborted, "err: {:?}", res.error_message);
@@ -1935,6 +2266,7 @@ mod tests {
             error_message: None,
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
 
@@ -2150,5 +2482,360 @@ mod tests {
             destination: None,
         }]);
         assert!(rec_snap.blocks_recycle_bin_empty());
+    }
+
+    fn recycle_on_this_thread(
+        paths: &[std::path::PathBuf],
+        not_recyclable: &[&str],
+    ) -> WriteResult {
+        let req = WriteRequest {
+            operation_id: 1,
+            verb: WriteVerb::Recycle,
+            sources: paths
+                .iter()
+                .map(|p| WidePath::from_os_str(p.as_os_str()))
+                .collect(),
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: 0,
+            password: None,
+            expected_ids: None,
+        };
+        TEST_NOT_RECYCLABLE
+            .with(|l| *l.borrow_mut() = not_recyclable.iter().map(|s| s.to_string()).collect());
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let res = execute_on_sta(&req, &Arc::new(AtomicBool::new(false)));
+        unsafe { CoUninitialize() };
+        TEST_NOT_RECYCLABLE.with(|l| l.borrow_mut().clear());
+        res
+    }
+
+    #[test]
+    fn bl051_only_deletes_without_the_recycle_flag_are_permanent() {
+        let recycle = TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32;
+        assert!(!is_permanent_delete(recycle));
+        assert!(!is_permanent_delete(recycle | 0x202));
+        assert!(is_permanent_delete(0));
+        assert!(is_permanent_delete(0x202));
+    }
+
+    #[test]
+    fn bl051_partial_batch_recycles_the_rest_and_asks_only_for_vetoed_items() {
+        let root = std::env::temp_dir().join(format!("lc-bl051-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("big_dir")).unwrap();
+        std::fs::write(root.join("big_dir").join("inner.txt"), b"keep").unwrap();
+        let names = ["a.txt", "big1.bin", "b.txt", "big_dir", "big2.bin", "c.txt"];
+        for n in names.iter().filter(|n| **n != "big_dir") {
+            std::fs::write(root.join(n), b"x").unwrap();
+        }
+        let paths: Vec<_> = names.iter().map(|n| root.join(n)).collect();
+
+        let res = recycle_on_this_thread(&paths, &["big1.bin", "big_dir", "big2.bin"]);
+        let left: Vec<_> = names.iter().filter(|n| root.join(n).exists()).collect();
+        drop(OwnBinItems::new(&res));
+        let inner_kept = root.join("big_dir").join("inner.txt").exists();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(left, [&"big1.bin", &"big_dir", &"big2.bin"]);
+        assert!(inner_kept);
+        assert!(!res.aborted, "a veto is not a user cancel");
+        assert_eq!(res.outcomes.len(), names.len());
+        assert_eq!(res.completed_pairs.len(), 3);
+        assert_eq!(res.summary_counts(), (3, 0, 0, 3, 0));
+        assert!(res.recycle_vetoed.iter().all(|i| i.identity.is_some()));
+        assert_eq!(
+            res.recycle_vetoed
+                .iter()
+                .map(|i| i.path.clone())
+                .collect::<Vec<_>>(),
+            [&paths[1], &paths[3], &paths[4]].map(|p| WidePath::from_os_str(p.as_os_str()))
+        );
+        let prompt = res.recycle_veto_prompt().expect("must ask");
+        assert!(prompt.body.contains("3 other item(s) were recycled"));
+        assert_eq!(
+            prompt.details.as_deref(),
+            Some("big1.bin\nbig_dir\nbig2.bin")
+        );
+        // `aborted` is also set when another item merely failed; that must not hide the question.
+        let mut with_other_failure = res;
+        with_other_failure.aborted = true;
+        assert_eq!(with_other_failure.recycle_veto_prompt(), Some(prompt));
+    }
+
+    #[test]
+    fn bl051_unknown_size_or_bin_is_refused() {
+        use RefusalReason::*;
+        assert_eq!(refusal(Some(0), Some(0)), None);
+        assert_eq!(refusal(Some(10), Some(10)), None);
+        assert_eq!(refusal(Some(11), Some(10)), Some(TooLarge));
+        assert_eq!(refusal(None, Some(10)), Some(SizeUnknown));
+        assert_eq!(refusal(Some(1), None), Some(NoBin));
+        assert_eq!(refusal(None, None), Some(NoBin));
+    }
+
+    /// The link's own path leads to the volume it points at, which may have a larger bin.
+    #[test]
+    fn bl051_capacity_is_looked_up_for_the_folder_even_if_a_junction_is_first() {
+        let root = std::env::temp_dir().join(format!("lc-bl051-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("large.bin"), [0u8; 200]).unwrap();
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(root.join("link"))
+            .arg(root.join("target"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let wp = |p: std::path::PathBuf| WidePath::from_os_str(p.as_os_str());
+        let (link, large) = (wp(root.join("link")), wp(root.join("large.bin")));
+        let folder = wp(root.clone());
+        let capacity = |p: &WidePath| Some(if *p == folder { 100 } else { 1000 });
+        let (fits, refused) =
+            split_by_bin_fit(&[link.clone(), large.clone()], &capacity, &|_| (), &|| {
+                false
+            });
+        std::fs::remove_dir(root.join("link")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(fits, [link]);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(
+            (&refused[0].path, refused[0].reason),
+            (&large, RefusalReason::TooLarge)
+        );
+    }
+
+    #[test]
+    fn bl051_a_failed_item_does_not_stop_the_items_after_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("lc-bl051-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // After the veto, items go in small passes, so the locked one ends a pass of its own.
+        let paths = ["big.bin", "locked.txt", "b.txt", "c.txt"].map(|n| root.join(n));
+        for p in &paths {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&paths[1])
+            .unwrap();
+        let res = recycle_on_this_thread(&paths, &["big.bin"]);
+        drop(lock);
+        drop(OwnBinItems::new(&res));
+        let left = paths.each_ref().map(|p| p.exists());
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(left, [true, true, false, false], "{res:?}");
+        assert!(!res.aborted);
+        assert_eq!(res.outcomes.len(), 4);
+        assert_eq!(res.summary_counts().0, 2);
+        assert_eq!(res.recycle_vetoed.len(), 1);
+    }
+
+    /// The question can stay open for a long time, so the same path may hold something else.
+    #[test]
+    fn bl051_confirmed_delete_keeps_an_item_that_was_replaced_meanwhile() {
+        let root = std::env::temp_dir().join(format!("lc-bl051-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        let names = ["same.bin", "replaced.bin", "dir", "unknown.bin"];
+        for n in names.iter().filter(|n| **n != "dir") {
+            std::fs::write(root.join(n), b"x").unwrap();
+        }
+        let sources: Vec<_> = names
+            .iter()
+            .map(|n| WidePath::from_os_str(root.join(n).as_os_str()))
+            .collect();
+        let mut expected: Vec<_> = sources
+            .iter()
+            .map(|p| RefusedItem::new(p, RefusalReason::TooLarge).identity)
+            .collect();
+        assert!(expected.iter().all(Option::is_some));
+        expected[3] = None;
+        // Renaming keeps the old files alive, so their file IDs cannot be reused.
+        for n in ["replaced.bin", "dir"] {
+            std::fs::rename(root.join(n), root.join(format!("old-{n}"))).unwrap();
+        }
+        std::fs::write(root.join("replaced.bin"), b"new").unwrap();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir").join("new.txt"), b"new").unwrap();
+
+        let req = WriteRequest {
+            operation_id: 1,
+            verb: WriteVerb::PermanentDelete,
+            sources,
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: 0,
+            password: None,
+            expected_ids: Some(expected),
+        };
+        let res = execute_on_sta(&req, &Arc::new(AtomicBool::new(false)));
+        let left = names.map(|n| root.join(n).exists());
+        let new_kept = root.join("dir").join("new.txt").exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(left, [false, true, true, true]);
+        assert!(new_kept);
+        assert_eq!(res.summary_counts(), (1, 3, 0, 0, 0));
+        assert!(
+            res.error_message
+                .is_some_and(|m| m.contains("'replaced.bin' was not deleted"))
+        );
+    }
+
+    #[test]
+    fn bl051_preflight_refuses_only_items_larger_than_the_bin() {
+        let root = std::env::temp_dir().join(format!("lc-bl051-pre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("small.bin"), [0u8; 10]).unwrap();
+        std::fs::write(root.join("large.bin"), [0u8; 200]).unwrap();
+        std::fs::write(root.join("dir").join("in.bin"), [0u8; 200]).unwrap();
+        let wp = |n: &str| WidePath::from_os_str(root.join(n).as_os_str());
+        let all = [wp("small.bin"), wp("large.bin"), wp("dir"), wp("missing")];
+        let small_bin = split_by_bin_fit(&all, &|_| Some(100), &|_| (), &|| false);
+        let unknown_bin = split_by_bin_fit(&all[..1], &|_| None, &|_| (), &|| false);
+        let cancelled = split_by_bin_fit(&all, &|_| Some(100), &|_| (), &|| true);
+        let real_capacity = recycle_bin_capacity(&all[0]);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(small_bin.0, [all[0].clone(), all[3].clone()]);
+        let reasons = |r: &[RefusedItem]| -> Vec<_> {
+            r.iter().map(|i| (i.path.clone(), i.reason)).collect()
+        };
+        assert_eq!(
+            reasons(&small_bin.1),
+            [
+                (all[1].clone(), RefusalReason::TooLarge),
+                (all[2].clone(), RefusalReason::TooLarge)
+            ]
+        );
+        assert!(unknown_bin.0.is_empty());
+        assert_eq!(
+            reasons(&unknown_bin.1),
+            [(all[0].clone(), RefusalReason::NoBin)]
+        );
+        assert_eq!(cancelled, (all.to_vec(), vec![]));
+        assert!(real_capacity.is_some_and(|c| c > 0), "{real_capacity:?}");
+    }
+
+    #[test]
+    fn bl051_prompt_names_what_will_be_destroyed() {
+        let prompt_for = |paths: &[String], reasons: &[RefusalReason]| {
+            WriteResult {
+                operation_id: 1,
+                verb: WriteVerb::Recycle,
+                outcomes: Vec::new(),
+                aborted: false,
+                affected_locations: Vec::new(),
+                error_message: None,
+                completed_pairs: Vec::new(),
+                archive_password_needed: None,
+                recycle_vetoed: paths
+                    .iter()
+                    .zip(reasons.iter().cycle())
+                    .map(|(p, reason)| RefusedItem {
+                        path: WidePath::from_str_lossless(p),
+                        reason: *reason,
+                        identity: None,
+                    })
+                    .collect(),
+                merged_into_existing: false,
+            }
+            .recycle_veto_prompt()
+        };
+        use RefusalReason::*;
+        let prompt = |paths: &[String]| prompt_for(paths, &[TooLarge]);
+        assert_eq!(prompt(&[]), None);
+        let one = prompt(&[r"C:\A\big.iso".to_string()]).unwrap();
+        assert!(one.body.contains("Permanently delete 'big.iso' instead?"));
+        assert!(one.body.contains("in \"A\"") && one.details.is_none());
+
+        let split = prompt(&[r"C:\A\x".to_string(), r"C:\B\y".to_string()]).unwrap();
+        assert_eq!(split.details.as_deref(), Some("C:\\A\\x\nC:\\B\\y"));
+        assert!(!split.body.contains(" in \"") && !split.body.contains("selected"));
+
+        let pair = [r"C:\A\x".to_string(), r"C:\A\y".to_string()];
+        assert!(
+            prompt(&pair)
+                .unwrap()
+                .body
+                .contains("2 items in \"A\" are too large for")
+        );
+        let unknown = prompt_for(&pair[..1], &[SizeUnknown]).unwrap().body;
+        assert!(unknown.contains("size of 'x' in \"A\" could not be checked"));
+        assert!(!unknown.contains("too large"));
+        let mixed = prompt_for(&pair, &[TooLarge, SizeUnknown]).unwrap();
+        assert_eq!(
+            mixed.details.as_deref(),
+            Some("x (too large)\ny (size could not be checked)")
+        );
+
+        let many: Vec<String> = (0..53).map(|i| format!(r"C:\A\f{i}")).collect();
+        let details = prompt(&many).unwrap().details.unwrap();
+        assert_eq!(details.lines().count(), 51);
+        assert!(details.ends_with("f49\nand 3 more"));
+    }
+
+    #[test]
+    fn bl051_every_shell_cancel_code_counts_as_cancel() {
+        assert!(is_cancel_hr(E_ABORT));
+        assert!(is_cancel_hr(COPYENGINE_E_USER_CANCELLED));
+        assert!(is_cancel_hr(HRESULT(0x800704C7u32 as i32)));
+        assert!(!is_cancel_hr(S_OK));
+        assert!(!is_cancel_hr(COPYENGINE_E_RECYCLE_FORCE_NUKE));
+    }
+
+    #[test]
+    fn bl051_normal_recycle_is_not_vetoed() {
+        let root = std::env::temp_dir().join(format!("lc-bl051-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let f = root.join("normal.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let res = recycle_on_this_thread(std::slice::from_ref(&f), &[]);
+        drop(OwnBinItems::new(&res));
+        let gone = !f.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(gone);
+        assert_eq!(res.summary_counts(), (1, 0, 0, 0, 0));
+        assert!(res.recycle_vetoed.is_empty() && res.recycle_veto_prompt().is_none());
+    }
+
+    /// Uses the shell's own flags for a genuinely permanent delete, not the simulated ones.
+    #[test]
+    fn bl051_sink_stops_a_real_permanent_delete() {
+        let root = std::env::temp_dir().join(format!("lc-bl051-nuke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        let inner = root.join("dir").join("inner.txt");
+        std::fs::write(&inner, b"x").unwrap();
+        let sink = windows::core::ComObject::new(OpProgressSink::new(
+            Arc::new(AtomicBool::new(false)),
+            None,
+        ));
+        let sink_iface: IFileOperationProgressSink = sink.to_interface();
+        let run = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).unwrap();
+            op.SetOperationFlags(FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI)
+                .unwrap();
+            op.Advise(&sink_iface).unwrap();
+            let dir = WidePath::from_os_str(root.join("dir").as_os_str());
+            op.DeleteItem(&shell_item_from_path(&dir).unwrap(), None)
+                .unwrap();
+            op.PerformOperations()
+        };
+        let kept = inner.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            kept,
+            "the veto must leave the folder and its contents alone"
+        );
+        assert_eq!(run.unwrap_err().code(), COPYENGINE_E_RECYCLE_FORCE_NUKE);
+        assert!(sink.vetoed.lock().unwrap().is_some());
+        assert!(!sink.saw_aborted.load(Ordering::Acquire));
     }
 }

@@ -570,8 +570,17 @@ fn usable_identity(info: &BY_HANDLE_FILE_INFORMATION) -> Option<FileIdentity> {
         index_high: info.nFileIndexHigh,
         index_low: info.nFileIndexLow,
     };
+    is_usable(&id).then_some(id)
+}
+
+fn is_usable(id: &FileIdentity) -> bool {
     let index = (id.index_high, id.index_low);
-    (index != (0, 0) && index != (u32::MAX, u32::MAX)).then_some(id)
+    index != (0, 0) && index != (u32::MAX, u32::MAX)
+}
+
+/// Identity of the item itself, not of what a link points at.
+pub fn usable_identity_no_follow(path: &WidePath) -> Option<FileIdentity> {
+    capture_file_identity(path).filter(is_usable)
 }
 
 fn handle_identity(h: HANDLE) -> Option<FileIdentity> {
@@ -940,6 +949,83 @@ fn strip_readonly(path: &WidePath) {
             );
         }
     }
+}
+
+/// Size of a file or of everything below a folder, without following junctions or symlinks.
+/// Stops early once the total exceeds `enough`. `None` when it cannot be determined: something
+/// was unreadable or `cancelled` returned true. A missing item counts as empty so that the
+/// operation itself reports it.
+pub fn measure_size_no_follow(
+    path: &WidePath,
+    enough: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<u64> {
+    let list = |pattern: &[u16], find: &mut WIN32_FIND_DATAW| unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            find as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+        .map(FindGuard)
+    };
+    let mut find = WIN32_FIND_DATAW::default();
+    if let Err(e) = list(&path.to_extended_wide_z(), &mut find) {
+        let code = (e.code().0 as u32) & 0xFFFF;
+        // ERROR_PATH_NOT_FOUND is 3.
+        return (code == ERROR_FILE_NOT_FOUND.0 || code == 3).then_some(0);
+    }
+    let is_link = |f: &WIN32_FIND_DATAW| {
+        f.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            && is_name_surrogate_reparse(f.dwReserved0)
+    };
+    let is_dir = |f: &WIN32_FIND_DATAW| f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let size =
+        |f: &WIN32_FIND_DATAW| (u64::from(f.nFileSizeHigh) << 32) | u64::from(f.nFileSizeLow);
+    if is_link(&find) {
+        return Some(0);
+    }
+    if !is_dir(&find) {
+        return Some(size(&find));
+    }
+    let mut total = 0u64;
+    // One open listing per level, so memory depends on depth and not on the number of folders.
+    let open = |dir: WidePath, find: &mut WIN32_FIND_DATAW| {
+        let pattern = dir.join_child(&[b'*' as u16]).to_extended_wide_z();
+        list(&pattern, find).ok().map(|guard| (dir, guard))
+    };
+    let mut levels = vec![open(path.clone(), &mut find)?];
+    while let Some((dir, guard)) = levels.last() {
+        if cancelled() {
+            return None;
+        }
+        let name = find_entry_name(&find);
+        if !is_dot_or_dotdot(&name) && !is_link(&find) {
+            if is_dir(&find) {
+                let child = open(dir.join_child(&name), &mut find)?;
+                levels.push(child);
+                continue;
+            }
+            total = total.saturating_add(size(&find));
+            if total > enough {
+                return Some(total);
+            }
+        }
+        let mut handle = guard.0;
+        while unsafe { FindNextFileW(handle, &mut find) }.is_err() {
+            if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
+                return None;
+            }
+            levels.pop();
+            let Some((_, parent)) = levels.last() else {
+                return Some(total);
+            };
+            handle = parent.0;
+        }
+    }
+    Some(total)
 }
 
 fn find_entry_name(find: &WIN32_FIND_DATAW) -> Vec<u16> {
@@ -2167,6 +2253,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             error_message: Some("Cancelled".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -2190,6 +2277,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             error_message: Some("Missing destination folder.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     };
@@ -2215,6 +2303,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             error_message: Some("Destination folder does not exist.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -2707,6 +2796,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         error_message: first_error,
         completed_pairs,
         archive_password_needed: None,
+        recycle_vetoed: Vec::new(),
         merged_into_existing,
     }
 }
@@ -3032,6 +3122,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
             error_message: Some("Cancelled".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -3057,7 +3148,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
     ctx.publish_progress(TransferPhase::Transferring, "", 0, 0, true);
 
     let mut outcomes = Vec::with_capacity(req.sources.len());
-    for src in &req.sources {
+    for (i, src) in req.sources.iter().enumerate() {
         if ctx.wait_pause_or_cancel() {
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
@@ -3065,6 +3156,24 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
                 status: ItemStatus::Cancelled,
             });
             continue;
+        }
+        if let Some(expected) = &req.expected_ids {
+            let expected = expected.get(i).copied().flatten();
+            if expected.is_none() || usable_identity_no_follow(src) != expected {
+                first_error.get_or_insert_with(|| {
+                    format!(
+                        "'{}' was not deleted: could not verify that it is still the item you \
+                         were asked about.",
+                        src.display_name()
+                    )
+                });
+                outcomes.push(ItemOutcome {
+                    source: src.to_string_lossy(),
+                    destination: None,
+                    status: ItemStatus::Skipped,
+                });
+                continue;
+            }
         }
         let (st, detail) = delete_entry_no_follow(&mut ctx, src);
         if st != ItemStatus::Completed
@@ -3095,6 +3204,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
         error_message: first_error,
         completed_pairs: Vec::new(),
         archive_password_needed: None,
+        recycle_vetoed: Vec::new(),
         merged_into_existing: false,
     }
 }
@@ -3693,6 +3803,7 @@ pub fn execute_empty_recycle_bin(
             error_message: Some("Operation cancelled.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -3738,6 +3849,7 @@ pub fn execute_empty_recycle_bin(
         error_message,
         completed_pairs: Vec::new(),
         archive_password_needed: None,
+        recycle_vetoed: Vec::new(),
         merged_into_existing: false,
     }
 }
@@ -3761,6 +3873,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             error_message: Some("Operation cancelled.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -3796,6 +3909,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             error_message: Some("Operation cancelled.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
     }
@@ -4045,6 +4159,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
         error_message: first_error,
         completed_pairs: Vec::new(),
         archive_password_needed: None,
+        recycle_vetoed: Vec::new(),
         merged_into_existing: false,
     }
 }
@@ -4068,6 +4183,7 @@ mod tests {
             rename_on_collision,
             owner_hwnd: 0,
             password: None,
+            expected_ids: None,
         }
     }
 
@@ -4869,6 +4985,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 1,
             password: None,
+            expected_ids: None,
         };
         let ctrl_w = Arc::clone(&ctrl);
         let h = std::thread::spawn(move || execute_permanent_delete(&req, &ctrl_w));
@@ -4940,6 +5057,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 1,
             password: None,
+            expected_ids: None,
         };
         let ctrl_w = Arc::clone(&ctrl);
         let h = std::thread::spawn(move || execute_permanent_delete(&req, &ctrl_w));
@@ -5205,6 +5323,38 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn bl051_measured_size_stops_early_is_cancellable_and_ignores_links() {
+        let root = std::env::temp_dir().join(format!("lc-bl051-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let item = root.join("item");
+        std::fs::create_dir_all(item.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("elsewhere").join("big.bin"), [0u8; 5000]).unwrap();
+        std::fs::write(item.join("a.bin"), [0u8; 100]).unwrap();
+        std::fs::write(item.join("sub").join("b.bin"), [0u8; 20]).unwrap();
+        junction(&item.join("link"), &root.join("elsewhere"));
+
+        std::fs::create_dir_all(item.join("z").join("z2")).unwrap();
+        std::fs::write(item.join("z").join("z2").join("c.bin"), [0u8; 3]).unwrap();
+        std::fs::write(item.join("z").join("z3.bin"), [0u8; 4]).unwrap();
+
+        let measure =
+            |p: &Path, enough: u64, stop: bool| measure_size_no_follow(&wp(p), enough, &|| stop);
+        let got = [
+            measure(&item, u64::MAX, false),
+            measure(&item.join("a.bin"), u64::MAX, false),
+            measure(&item.join("link"), u64::MAX, false),
+            measure(&root.join("missing"), u64::MAX, false),
+            measure(&item, u64::MAX, true),
+        ];
+        let early = measure(&item, 10, false);
+        std::fs::remove_dir(item.join("link")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, [Some(127), Some(100), Some(0), Some(0), None]);
+        assert!(early.is_some_and(|n| n > 10));
     }
 
     #[test]
@@ -5671,6 +5821,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 0,
             password: None,
+            expected_ids: None,
         };
         let rb_dirs = vec![
             WidePath::from_os_str(rb1.as_os_str()),
@@ -5730,6 +5881,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 0,
             password: None,
+            expected_ids: None,
         };
         let res_pre = execute_empty_recycle_bin_in_dirs(&req_pre, &ctrl_pre, &rb_dirs, false);
         assert!(res_pre.aborted);
@@ -5752,6 +5904,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 0,
             password: None,
+            expected_ids: None,
         };
         let ctrl_w = Arc::clone(&ctrl_pause);
         let rb_dirs_w = rb_dirs.clone();
@@ -5798,6 +5951,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 0,
             password: None,
+            expected_ids: None,
         };
         let res = execute_empty_recycle_bin_in_dirs(
             &req,
@@ -5859,6 +6013,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 0,
             password: None,
+            expected_ids: None,
         };
         let res = execute_empty_recycle_bin_in_dirs(
             &req,
@@ -5935,6 +6090,7 @@ mod tests {
             rename_on_collision: false,
             owner_hwnd: 1,
             password: None,
+            expected_ids: None,
         };
         let ctrl_w = Arc::clone(&ctrl);
         let rb_dirs = vec![WidePath::from_os_str(rb.as_os_str())];

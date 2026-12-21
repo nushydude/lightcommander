@@ -16,10 +16,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileAttributeTagInfo, FindClose, FindFirstFileW, GetDriveTypeW, GetFileAttributesW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW,
-    GetVolumePathNameW, INVALID_FILE_ATTRIBUTES, MoveFileExW, OPEN_EXISTING, RemoveDirectoryW,
-    WIN32_FIND_DATAW,
+    FileAttributeTagInfo, FindClose, FindFirstFileW, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, INVALID_FILE_ATTRIBUTES, MoveFileExW,
+    OPEN_EXISTING, RemoveDirectoryW, WIN32_FIND_DATAW,
 };
 #[cfg(test)]
 use windows::Win32::Storage::FileSystem::{
@@ -587,6 +587,54 @@ fn is_volume_nuke_on_delete(vol_guid: &str) -> bool {
     let full_sub =
         format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{vol_guid}");
     read_reg_dword(HKEY_CURRENT_USER, &full_sub, "NukeOnDelete").is_some_and(|v| v != 0)
+}
+
+/// Largest total size the current user's Recycle Bin holds on the volume of `path`, in bytes.
+/// Reads the bin settings and never changes them. `None` when it cannot be determined or nothing
+/// is recycled there: the bin is turned off, or the drive is not a local fixed one.
+pub fn recycle_bin_capacity(path: &WidePath) -> Option<u64> {
+    check_recycle_safety(std::slice::from_ref(path)).ok()?;
+    let guid = volume_guid_for_mount(&volume_mount_for_path(path)?)?;
+    let root: Vec<u16> = format!(r"\\?\Volume{guid}\")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut total = 0u64;
+    let volume_size =
+        unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut total), None) }
+            .is_ok()
+            .then_some(total);
+    let configured_mib = read_reg_dword(
+        HKEY_CURRENT_USER,
+        &format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"),
+        "MaxCapacity",
+    );
+    let policy_percent = read_reg_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+        "RecycleBinSize",
+    );
+    resolve_bin_capacity(configured_mib, policy_percent, volume_size)
+}
+
+fn resolve_bin_capacity(
+    configured_mib: Option<u32>,
+    policy_percent: Option<u32>,
+    volume_size: Option<u64>,
+) -> Option<u64> {
+    // Windows writes MaxCapacity once the bin is first used. Until then use its default, 10% of
+    // the first 40 GiB plus 5% of the rest: observed on real volumes, not documented.
+    let default_capacity = |size: u64| {
+        let first = size.min(40 << 30);
+        first / 10 + (size - first) / 20
+    };
+    let base = configured_mib
+        .map(|mib| u64::from(mib) << 20)
+        .or(volume_size.map(default_capacity))?;
+    match policy_percent {
+        Some(percent) => Some(base.min(volume_size? / 100 * u64::from(percent.min(100)))),
+        None => Some(base),
+    }
 }
 
 /// Format a Win32 error code (e.g. `5`, `32`) or HRESULT (e.g. `0x80070005`) into a human-readable
@@ -1557,6 +1605,25 @@ pub fn show_in_file_explorer(path: &WidePath, select_item: bool) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bl051_bin_capacity_from_settings_policy_or_default() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(resolve_bin_capacity(Some(500), None, None), Some(500 * MIB));
+        assert_eq!(resolve_bin_capacity(Some(0), None, Some(GIB)), Some(0));
+        assert_eq!(resolve_bin_capacity(None, None, None), None);
+        assert_eq!(resolve_bin_capacity(None, None, Some(10 * GIB)), Some(GIB));
+        // Value Windows itself stored for a volume of this size.
+        let default = resolve_bin_capacity(None, None, Some(4_000_768_323_584)).unwrap();
+        assert_eq!(default / MIB, 192_819);
+        // The policy caps the setting, and cannot be applied without the volume size.
+        assert_eq!(
+            resolve_bin_capacity(Some(500), Some(1), Some(100 * MIB)),
+            Some(MIB)
+        );
+        assert_eq!(resolve_bin_capacity(Some(500), Some(1), None), None);
+    }
 
     #[test]
     fn shell_launch_plan_uses_default_verb_and_parent_folder() {

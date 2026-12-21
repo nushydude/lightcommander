@@ -152,6 +152,8 @@ fn format_stats_left(snap: &TransferSnapshot) -> String {
         WriteVerb::Recycle => {
             if snap.is_cancelled {
                 "Cancelling…".to_string()
+            } else if snap.phase == TransferPhase::Scanning {
+                "Checking sizes…".to_string()
             } else {
                 "Moving to Recycle Bin…".to_string()
             }

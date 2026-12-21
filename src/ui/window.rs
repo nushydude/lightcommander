@@ -90,8 +90,9 @@ use crate::shell::file_ops::{
 };
 use crate::shell::ops_sta::{
     ConflictPrompt, ElevatedVerb, InFlightOpsSnapshot, ItemStatus, LockedFilePrompt,
-    LockedFileResolution, OpsStaHost, TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE,
-    WM_APP_OPS_LOCKED, WriteVerb, execute_elevated_file_op, should_acknowledge_ole_move,
+    LockedFileResolution, OpsStaHost, RecycleVetoPrompt, TransferControl, WM_APP_OPS_CONFLICT,
+    WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb, execute_elevated_file_op,
+    should_acknowledge_ole_move,
 };
 use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, StatusBarContext, filter_cue_for_location,
@@ -760,6 +761,8 @@ enum DeferredUiAction {
         sources: Vec<WidePath>,
         folder_name: String,
         reason: Option<String>,
+        /// Set when the question follows a delete that was not recycled, not a direct command.
+        veto: Option<RecycleVetoPrompt>,
     },
     ConfirmExtRename {
         dir: WidePath,
@@ -7491,6 +7494,7 @@ impl WindowInner {
                 sources: cap.sources,
                 folder_name,
                 reason: Some(reason),
+                veto: None,
             });
             return;
         }
@@ -7554,6 +7558,7 @@ impl WindowInner {
             sources: cap.sources,
             folder_name,
             reason: None,
+            veto: None,
         });
     }
 
@@ -7945,6 +7950,15 @@ impl WindowInner {
                     });
                     continue;
                 }
+                if let Some(prompt) = res.recycle_veto_prompt() {
+                    self.deferred_ui = Some(DeferredUiAction::ConfirmPermanentDelete {
+                        sources: res.recycle_vetoed.into_iter().map(|i| i.path).collect(),
+                        folder_name: String::new(),
+                        reason: None,
+                        veto: Some(prompt),
+                    });
+                    continue;
+                }
                 let is_access_denied = fail > 0
                     && res.error_message.as_deref().is_some_and(|em| {
                         let low = em.to_ascii_lowercase();
@@ -7962,9 +7976,20 @@ impl WindowInner {
                 };
                 if is_access_denied
                     && let Some(ev) = elev_verb
-                    && let Some(meta) = op_meta
+                    && let Some(mut meta) = op_meta
                     && !meta.sources.is_empty()
                 {
+                    // Items that were skipped were kept on purpose, so do not retry those.
+                    if res.verb == WriteVerb::PermanentDelete
+                        && res.outcomes.len() == meta.sources.len()
+                    {
+                        let mut outcomes = res.outcomes.iter();
+                        meta.sources.retain(|_| {
+                            outcomes
+                                .next()
+                                .is_some_and(|o| matches!(o.status, ItemStatus::Failed(_)))
+                        });
+                    }
                     self.deferred_ui = Some(DeferredUiAction::ConfirmElevatedRetry {
                         verb: ev,
                         sources: meta.sources,
@@ -12881,8 +12906,15 @@ fn format_operation_summary(
         WriteVerb::ExtractArchive => "Extraction",
     };
 
+    // The shell reported success but no item in the bin, as after a delete the user approved in
+    // the shell's own warning. With an error message, `Unknown` means "never processed" instead.
+    let deleted_for_good =
+        res.verb == WriteVerb::Recycle && unk > 0 && fail == 0 && res.error_message.is_none();
+
     let heading = if res.aborted {
         format!("{verb_label} cancelled")
+    } else if deleted_for_good {
+        "Deleted without a Recycle Bin copy".to_string()
     } else if fail > 0 || unk > 0 {
         if ok > 0 {
             format!("{verb_label} completed with errors")
@@ -12893,9 +12925,9 @@ fn format_operation_summary(
         format!("{verb_label} completed with skipped items")
     };
 
-    let icon = if fail > 0 || unk > 0 {
+    let icon = if fail > 0 || (unk > 0 && !deleted_for_good) {
         MessageIcon::Error
-    } else if res.aborted || skip > 0 {
+    } else if res.aborted || skip > 0 || deleted_for_good {
         MessageIcon::Warning
     } else {
         MessageIcon::Info
@@ -12914,7 +12946,9 @@ fn format_operation_summary(
     if fail > 0 {
         stat_parts.push(format!("{fail} failed"));
     }
-    if unk > 0 {
+    if deleted_for_good {
+        stat_parts.push(format!("{unk} not in the Recycle Bin"));
+    } else if unk > 0 {
         stat_parts.push(format!("{unk} unknown"));
     }
 
@@ -12953,6 +12987,7 @@ fn format_operation_summary(
             ItemStatus::Failed(_) => "Failed",
             ItemStatus::Skipped => "Skipped",
             ItemStatus::Cancelled => "Cancelled",
+            ItemStatus::Unknown if deleted_for_good => "Not in the Recycle Bin",
             ItemStatus::Unknown => "Unknown",
             ItemStatus::Completed => "Completed",
         }
@@ -13385,6 +13420,12 @@ fn build_delete_confirm_options<'a>(title: &'a str, body: &'a str) -> MessageDia
     }
 }
 
+/// This question appears by itself while the user may be typing, so Enter must not delete.
+fn apply_recycle_veto<'a>(opts: &mut MessageDialogOptions<'a>, veto: &'a RecycleVetoPrompt) {
+    opts.default_button = MessageResult::No;
+    opts.details = veto.details.as_deref();
+}
+
 struct ModalPromptGuard<'a>(&'a Rc<RefCell<WindowInner>>);
 
 impl<'a> ModalPromptGuard<'a> {
@@ -13545,6 +13586,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 sources,
                 folder_name,
                 reason,
+                veto,
             } => {
                 let _guard = ModalPromptGuard::enter(state);
                 let palette = state.borrow().theme.palette;
@@ -13553,7 +13595,9 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 } else {
                     format!("{} selected items", sources.len())
                 };
-                let prompt = if let Some(why) = reason {
+                let prompt = if let Some(ref veto) = veto {
+                    veto.body.clone()
+                } else if let Some(why) = reason {
                     format!(
                         "{why}\n\nPermanently delete {desc} in \"{folder_name}\" instead? This cannot be undone."
                     )
@@ -13562,7 +13606,10 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                         "Permanently delete {desc} in \"{folder_name}\"?\n\nThis skips the Recycle Bin and cannot be undone."
                     )
                 };
-                let opts = build_delete_confirm_options("Confirm Permanent Delete", &prompt);
+                let mut opts = build_delete_confirm_options("Confirm Permanent Delete", &prompt);
+                if let Some(ref veto) = veto {
+                    apply_recycle_veto(&mut opts, veto);
+                }
                 let res = show_message_dialog_palette(hwnd, &palette, &opts);
                 drop(_guard);
                 if res == MessageResult::Yes {
@@ -13570,7 +13617,13 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     let hwnd_main = inner.hwnd;
                     let sources_meta = sources.clone();
                     let ops = inner.ensure_ops_sta();
-                    match ops.submit(WriteVerb::PermanentDelete, sources, None, false, hwnd_main) {
+                    let submitted = match veto {
+                        Some(v) => ops.submit_confirmed_delete(sources, v.identities, hwnd_main),
+                        None => {
+                            ops.submit(WriteVerb::PermanentDelete, sources, None, false, hwnd_main)
+                        }
+                    };
+                    match submitted {
                         Ok(op_id) => {
                             inner.pending_op_meta.insert(
                                 op_id,
@@ -18938,6 +18991,7 @@ mod window_helper_tests {
             error_message: Some("Operation cancelled.".to_string()),
             completed_pairs: Vec::new(),
             archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
             merged_into_existing: false,
         };
 
@@ -18995,6 +19049,48 @@ mod window_helper_tests {
             resolve_drag_tab_hover_transition(None, None, 0),
             DragTabHoverAction::Keep
         );
+    }
+
+    #[test]
+    fn recycle_veto_question_defaults_to_no_and_lists_items() {
+        let veto = RecycleVetoPrompt {
+            body: "body".to_string(),
+            details: Some("a\nb".to_string()),
+            identities: Vec::new(),
+        };
+        let mut opts = build_delete_confirm_options("Confirm Permanent Delete", &veto.body);
+        apply_recycle_veto(&mut opts, &veto);
+        assert_eq!(opts.default_button, MessageResult::No);
+        assert_eq!(opts.details, Some("a\nb"));
+    }
+
+    #[test]
+    fn approved_permanent_delete_is_not_reported_as_failed() {
+        let mut res = crate::shell::ops_sta::WriteResult {
+            operation_id: 1,
+            verb: WriteVerb::Recycle,
+            outcomes: vec![crate::shell::ops_sta::ItemOutcome {
+                source: r"C:\A\big.iso".to_string(),
+                destination: None,
+                status: ItemStatus::Unknown,
+            }],
+            aborted: false,
+            affected_locations: Vec::new(),
+            error_message: None,
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
+            merged_into_existing: false,
+        };
+        let (_, heading, body, details, icon, _) = format_operation_summary(&res);
+        assert_eq!(heading, "Deleted without a Recycle Bin copy");
+        assert_eq!(icon, MessageIcon::Warning);
+        assert!(body.contains("1 not in the Recycle Bin"));
+        assert!(details.unwrap().ends_with("Not in the Recycle Bin"));
+
+        // With an error the same status means the item was never processed.
+        res.error_message = Some("Item not found".to_string());
+        assert_eq!(format_operation_summary(&res).1, "Delete failed");
     }
 
     #[test]
