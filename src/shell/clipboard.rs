@@ -325,14 +325,14 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Foundation::HGLOBAL;
         use windows::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+            CloseClipboard, EmptyClipboard, GetClipboardData,
         };
 
         let sample = "C:\\Temp\\日本語 & notes.txt";
         copy_unicode_text_to_clipboard(HWND::default(), sample).expect("copy text");
 
         unsafe {
-            assert!(OpenClipboard(None).is_ok());
+            open_clipboard_retry(HWND::default()).expect("open clipboard");
             let h = GetClipboardData(CF_UNICODETEXT_ID).expect("CF_UNICODETEXT");
             let hg = HGLOBAL(h.0);
             let ptr = GlobalLock(hg) as *const u16;
