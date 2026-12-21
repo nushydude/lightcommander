@@ -1,5 +1,8 @@
 use crate::model::location::WidePath;
-use crate::shell::file_ops::{FileIdentity, capture_file_identity};
+use crate::shell::file_ops::{
+    FileIdentity, FileStamp, UndoRefusal, capture_file_identity, capture_file_stamp,
+    check_created_file_unchanged, check_recycle_safety,
+};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -39,7 +42,8 @@ pub enum UndoOp {
     },
     NewFile {
         path: WidePath,
-        identity: Option<FileIdentity>,
+        /// State right after creation. Undo refuses once the file no longer matches it.
+        stamp: Option<FileStamp>,
         /// Exact bytes to restore on Redo (e.g. `.lnk` shortcut payload).
         contents: Option<Vec<u8>>,
     },
@@ -232,6 +236,27 @@ pub fn verify_undo_identity(path: &WidePath, expected: Option<FileIdentity>) -> 
     Ok(())
 }
 
+/// Check that undoing the creation of `path` may recycle it: it must be the same file, unedited, on
+/// a drive where recycling cannot turn into permanent deletion.
+pub fn check_undo_new_file(path: &WidePath, stamp: Option<FileStamp>) -> Result<(), UndoRefusal> {
+    check_created_file_unchanged(path, stamp)?;
+    check_recycle_safety(std::slice::from_ref(path)).map_err(|reason| {
+        UndoRefusal::permanent(format!(
+            "'{}' was not removed because it cannot be moved to the Recycle Bin. {reason}",
+            path.display_name()
+        ))
+    })
+}
+
+/// Original paths to delete again when redoing a Recycle Bin delete, or why that is not safe.
+pub fn redo_recycle_sources(pairs: &[(WidePath, WidePath)]) -> Result<Vec<WidePath>, UndoRefusal> {
+    let originals: Vec<WidePath> = pairs.iter().map(|(orig, _)| orig.clone()).collect();
+    check_recycle_safety(&originals).map_err(|reason| {
+        UndoRefusal::permanent(format!("The delete was not repeated. {reason}"))
+    })?;
+    Ok(originals)
+}
+
 fn wide_to_extended_pathbuf(path: &WidePath) -> PathBuf {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -261,11 +286,11 @@ pub fn read_bounded_file_bytes(path: &WidePath, max_bytes: usize) -> Option<Vec<
 }
 
 /// Create `path` exclusively (`CREATE_NEW`), optionally writing `contents` (e.g. `.lnk` shortcut bytes),
-/// and return the newly created file's `FileIdentity`.
+/// and return the newly created file's `FileStamp`.
 pub fn write_new_file_exclusive(
     path: &WidePath,
     contents: Option<&[u8]>,
-) -> Result<Option<FileIdentity>, String> {
+) -> Result<Option<FileStamp>, String> {
     let pb = wide_to_extended_pathbuf(path);
     let mut f = OpenOptions::new()
         .write(true)
@@ -284,7 +309,7 @@ pub fn write_new_file_exclusive(
         ));
     }
     drop(f);
-    Ok(capture_file_identity(path))
+    Ok(capture_file_stamp(path))
 }
 
 #[cfg(test)]
@@ -309,7 +334,7 @@ mod tests {
         };
         let op2 = UndoOp::NewFile {
             path: wp(r"C:\Work\Notes.txt"),
-            identity: None,
+            stamp: None,
             contents: None,
         };
         stack.push(op1.clone());
@@ -381,7 +406,7 @@ mod tests {
         for i in 0..(MAX_UNDO_OPS + 3) {
             stack.push_redo(UndoOp::NewFile {
                 path: wp(&format!(r"C:\Work\f{i}.txt")),
-                identity: None,
+                stamp: None,
                 contents: None,
             });
         }
@@ -491,6 +516,64 @@ mod tests {
         assert_eq!(stack.undo_len(), 1);
         assert_eq!(stack.redo_len(), 0);
         assert_eq!(stack.pop_undo(), Some(UndoOp::Recycle { pairs: new_pairs }));
+    }
+
+    #[test]
+    fn undo_new_file_refuses_edited_replaced_or_unknown_files() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-undo-file-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("New Text Document.txt");
+        let path = WidePath::from_os_str(file.as_os_str());
+        let stamp = write_new_file_exclusive(&path, Some(b"abc")).unwrap();
+        assert!(stamp.is_some());
+        let refused = |stamp| {
+            check_undo_new_file(&path, stamp)
+                .is_err_and(|e| e.permanent && e.message.contains("was changed since"))
+        };
+        assert!(!refused(stamp), "an untouched file may be undone");
+        assert!(refused(None), "an unknown original state is refused");
+
+        // Same size, newer write time.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let f = OpenOptions::new().write(true).open(&file).unwrap();
+        (&f).write_all(b"xyz").unwrap();
+        f.set_modified(later).unwrap();
+        drop(f);
+        assert!(refused(stamp));
+
+        // Same write time, different size.
+        let stamp = capture_file_stamp(&path);
+        let f = OpenOptions::new().append(true).open(&file).unwrap();
+        (&f).write_all(b"more").unwrap();
+        f.set_modified(later).unwrap();
+        drop(f);
+        assert!(refused(stamp));
+
+        // Same size and write time, different file.
+        let stamp = capture_file_stamp(&path);
+        std::fs::rename(&file, root.join("moved.txt")).unwrap();
+        std::fs::write(&file, b"xyzmore").unwrap();
+        let f = OpenOptions::new().write(true).open(&file).unwrap();
+        f.set_modified(later).unwrap();
+        drop(f);
+        assert!(refused(stamp));
+        assert_eq!(std::fs::read(&file).unwrap(), b"xyzmore");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redo_delete_refuses_drives_without_a_recycle_bin() {
+        let pairs = vec![(wp(r"\\server\share\a.txt"), wp(r"C:\$Recycle.Bin\R1.txt"))];
+        let err = redo_recycle_sources(&pairs).unwrap_err();
+        assert!(
+            err.permanent && err.message.contains("not repeated"),
+            "{err:?}"
+        );
     }
 
     #[test]

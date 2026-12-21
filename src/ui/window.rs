@@ -47,8 +47,8 @@ use crate::model::tab::{
     MAX_CLOSED_TABS, MAX_HISTORY_SELECTION_KEYS, NavError, PendingNav, SearchBackend, TabState,
 };
 use crate::model::undo::{
-    MAX_UNDO_FILE_CONTENT_BYTES, PendingUndoTransition, UndoOp, UndoStack, read_bounded_file_bytes,
-    verify_undo_identity, write_new_file_exclusive,
+    MAX_UNDO_FILE_CONTENT_BYTES, PendingUndoTransition, UndoOp, UndoStack, check_undo_new_file,
+    read_bounded_file_bytes, redo_recycle_sources, verify_undo_identity, write_new_file_exclusive,
 };
 use crate::settings::{
     DirtyFields, EverythingMode, FolderViewMode, PinEntry, Settings, center_and_clamp_dialog,
@@ -81,12 +81,12 @@ use crate::shell::dnd::{
 };
 use crate::shell::everything::{launch_everything_for_dir_with_query, resolve_everything_exe};
 use crate::shell::file_ops::{
-    FileIdentity, capture_file_identity, check_recycle_safety, compute_relative_path,
-    create_new_folder, create_new_text_file, create_shortcut_lnk, extension_changed,
-    open_multi_shell_properties, open_shell_context_menu, open_shell_properties, open_terminal_at,
-    open_with_default_verb, open_with_dialog, rename_item_safe, rename_stem_selection,
-    resolve_shortcut_target_dir, run_as_administrator, show_in_file_explorer,
-    suggest_unique_folder_name, validate_entry_name,
+    FileIdentity, capture_file_identity, capture_file_stamp, check_recycle_safety,
+    compute_relative_path, create_new_folder, create_new_text_file, create_shortcut_lnk,
+    extension_changed, open_multi_shell_properties, open_shell_context_menu, open_shell_properties,
+    open_terminal_at, open_with_default_verb, open_with_dialog, remove_created_folder,
+    rename_item_safe, rename_stem_selection, resolve_shortcut_target_dir, run_as_administrator,
+    show_in_file_explorer, suggest_unique_folder_name, validate_entry_name,
 };
 use crate::shell::ops_sta::{
     ConflictPrompt, ElevatedVerb, InFlightOpsSnapshot, ItemStatus, LockedFilePrompt,
@@ -1283,7 +1283,10 @@ impl AppWindow {
             SW_SHOWNORMAL
         };
         unsafe {
-            let _ = ShowWindow(hwnd, show_cmd);
+            // Unit tests use the real window but keep it hidden, off the user's desktop.
+            if !cfg!(test) {
+                let _ = ShowWindow(hwnd, show_cmd);
+            }
             SetTimer(Some(hwnd), IDT_DEFER_INIT, 200, None);
         }
         state.borrow_mut().placement_ready = true;
@@ -5827,10 +5830,10 @@ impl WindowInner {
         }
         match create_new_text_file(&dir) {
             Ok(created) => {
-                let identity = capture_file_identity(&created);
+                let stamp = capture_file_stamp(&created);
                 self.undo_stack.push(UndoOp::NewFile {
                     path: created.clone(),
-                    identity,
+                    stamp,
                     contents: None,
                 });
                 let child_u16 = created.file_name_u16().to_vec();
@@ -5961,11 +5964,11 @@ impl WindowInner {
         };
         match create_shortcut_lnk(&target, &dest_dir) {
             Ok(created) => {
-                let identity = capture_file_identity(&created);
+                let stamp = capture_file_stamp(&created);
                 let contents = read_bounded_file_bytes(&created, MAX_UNDO_FILE_CONTENT_BYTES);
                 self.undo_stack.push(UndoOp::NewFile {
                     path: created.clone(),
-                    identity,
+                    stamp,
                     contents,
                 });
                 self.reveal_created_or_renamed(
@@ -6078,6 +6081,7 @@ impl WindowInner {
             return;
         };
         let mut deferred_history = false;
+        let mut drop_entry = false;
         let result: Result<String, String> = match &mut op {
             UndoOp::Rename {
                 dir,
@@ -6224,52 +6228,41 @@ impl WindowInner {
                 }
             }
             UndoOp::NewFolder { path, identity } => {
-                if let Err(e) = verify_undo_identity(path, *identity) {
-                    Err(e)
+                if self.in_flight_ops().blocks_rename(path, None) {
+                    Err(format!(
+                        "'{}' was not removed because an active file operation is using it.",
+                        path.display_name()
+                    ))
                 } else {
-                    let hwnd_main = self.hwnd;
-                    let path_clone = path.clone();
-                    let op_for_transition = op.clone();
-                    let ops = self.ensure_ops_sta();
-                    match ops.submit(
-                        WriteVerb::Recycle,
-                        vec![path_clone.clone()],
-                        None,
-                        false,
-                        hwnd_main,
-                    ) {
-                        Ok(op_id) => {
-                            deferred_history = true;
-                            self.pending_op_meta.insert(
-                                op_id,
-                                PendingOpMeta {
-                                    sources: vec![path_clone.clone()],
-                                    dest: None,
-                                    suppress_undo: true,
-                                    undo_transition: Some(PendingUndoTransition::Undo(
-                                        op_for_transition,
-                                    )),
-                                },
-                            );
-                            if let Some(ref tw) = self.transfer_win {
-                                tw.set_queued_count(ops.queued_count());
+                    match remove_created_folder(path, *identity) {
+                        Ok(()) => {
+                            if let Some(parent) = path.parent() {
+                                self.handle_watcher_dirty(&parent);
                             }
-                            unsafe {
-                                SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
-                            }
-                            Ok(format!("Undid creation of '{}'", path_clone.display_name()))
+                            Ok(format!("Undid creation of '{}'", path.display_name()))
                         }
-                        Err(e) => Err(e.message()),
+                        Err(refusal) => {
+                            drop_entry = refusal.permanent;
+                            Err(refusal.message)
+                        }
                     }
                 }
             }
             UndoOp::NewFile {
                 path,
-                identity,
+                stamp,
                 contents,
             } => {
-                if let Err(e) = verify_undo_identity(path, *identity) {
-                    Err(e)
+                // The recycle request waits behind running operations, and the file could be edited
+                // after this check, so only undo when it can start right away.
+                if self.ops_is_busy() {
+                    Err(
+                        "Wait for the current file operation to finish, then undo again."
+                            .to_string(),
+                    )
+                } else if let Err(refusal) = check_undo_new_file(path, *stamp) {
+                    drop_entry = refusal.permanent;
+                    Err(refusal.message)
                 } else {
                     if contents.is_none() {
                         *contents = read_bounded_file_bytes(path, MAX_UNDO_FILE_CONTENT_BYTES);
@@ -6371,7 +6364,7 @@ impl WindowInner {
                 self.pending_sync.repaint_main = true;
             }
             Err(msg) => {
-                if !deferred_history {
+                if !deferred_history && !drop_entry {
                     self.undo_stack.push_undo_keep_redo(op);
                 }
                 self.deferred_ui = Some(DeferredUiAction::MessageError {
@@ -6387,6 +6380,7 @@ impl WindowInner {
             return;
         };
         let mut deferred_history = false;
+        let mut drop_entry = false;
         let result: Result<String, String> = match &mut op {
             UndoOp::Rename {
                 dir,
@@ -6538,49 +6532,54 @@ impl WindowInner {
             }
             UndoOp::NewFile {
                 path,
-                identity,
+                stamp,
                 contents,
-            } => write_new_file_exclusive(path, contents.as_deref()).map(|new_id| {
-                *identity = new_id;
+            } => write_new_file_exclusive(path, contents.as_deref()).map(|new_stamp| {
+                *stamp = new_stamp;
                 format!("Recreated file '{}'", path.display_name())
             }),
-            UndoOp::Recycle { pairs } => {
-                let originals: Vec<WidePath> = pairs.iter().map(|(o, _)| o.clone()).collect();
-                let hwnd_main = self.hwnd;
-                let count = originals.len();
-                let op_for_transition = op.clone();
-                let ops = self.ensure_ops_sta();
-                match ops.submit(
-                    WriteVerb::Recycle,
-                    originals.clone(),
-                    None,
-                    false,
-                    hwnd_main,
-                ) {
-                    Ok(op_id) => {
-                        deferred_history = true;
-                        self.pending_op_meta.insert(
-                            op_id,
-                            PendingOpMeta {
-                                sources: originals,
-                                dest: None,
-                                suppress_undo: true,
-                                undo_transition: Some(PendingUndoTransition::Redo(
-                                    op_for_transition,
-                                )),
-                            },
-                        );
-                        if let Some(ref tw) = self.transfer_win {
-                            tw.set_queued_count(ops.queued_count());
-                        }
-                        unsafe {
-                            SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
-                        }
-                        Ok(format!("Redid delete ({count} item(s))"))
-                    }
-                    Err(e) => Err(e.message()),
+            UndoOp::Recycle { pairs } => match redo_recycle_sources(pairs) {
+                Err(refusal) => {
+                    drop_entry = refusal.permanent;
+                    Err(refusal.message)
                 }
-            }
+                Ok(originals) => {
+                    let hwnd_main = self.hwnd;
+                    let count = originals.len();
+                    let op_for_transition = op.clone();
+                    let ops = self.ensure_ops_sta();
+                    match ops.submit(
+                        WriteVerb::Recycle,
+                        originals.clone(),
+                        None,
+                        false,
+                        hwnd_main,
+                    ) {
+                        Ok(op_id) => {
+                            deferred_history = true;
+                            self.pending_op_meta.insert(
+                                op_id,
+                                PendingOpMeta {
+                                    sources: originals,
+                                    dest: None,
+                                    suppress_undo: true,
+                                    undo_transition: Some(PendingUndoTransition::Redo(
+                                        op_for_transition,
+                                    )),
+                                },
+                            );
+                            if let Some(ref tw) = self.transfer_win {
+                                tw.set_queued_count(ops.queued_count());
+                            }
+                            unsafe {
+                                SetTimer(Some(hwnd_main), IDT_TRANSFER_SHOW, 180, None);
+                            }
+                            Ok(format!("Redid delete ({count} item(s))"))
+                        }
+                        Err(e) => Err(e.message()),
+                    }
+                }
+            },
         };
 
         match result {
@@ -6594,7 +6593,7 @@ impl WindowInner {
                 self.pending_sync.repaint_main = true;
             }
             Err(msg) => {
-                if !deferred_history {
+                if !deferred_history && !drop_entry {
                     self.undo_stack.push_redo(op);
                 }
                 self.deferred_ui = Some(DeferredUiAction::MessageError {
@@ -18016,6 +18015,118 @@ mod window_helper_tests {
         assert_eq!(refresh.filter_text, "item");
         assert_eq!(refresh.history_cursor, Some(2));
         assert!(should_skip_history_on_refresh(&refresh, false));
+    }
+
+    /// Drives `perform_undo` and `perform_redo` on a real, hidden window whose messages are never
+    /// pumped. Undoing an untouched new file is left out: it would use the user's Recycle Bin.
+    #[test]
+    fn undo_and_redo_drop_permanent_refusals_and_keep_temporary_ones() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "lc-undo-window-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let work_wp = WidePath::from_os_str(work.as_os_str());
+        let app = AppWindow::create_and_show(LaunchOptions {
+            initial_location: Some(Location::FsPath(work_wp.clone())),
+            select_entry: None,
+            limits: crate::model::entry::StorageLimits::default(),
+            fake_mode: None,
+            bench_actions: Vec::new(),
+            bench_exit_after_settled_ms: None,
+            metrics: None,
+            settings_override: Some(root.join("settings.json")),
+            theme_override: Some(ThemeKind::Light),
+            size_override: Some((900, 600)),
+            relaunch: false,
+            shell_integrations: false,
+        })
+        .unwrap();
+        {
+            let mut inner = app.state.borrow_mut();
+            let refusal = |inner: &mut WindowInner| match inner.deferred_ui.take() {
+                Some(DeferredUiAction::MessageError { msg, .. }) => Some(msg),
+                Some(_) => panic!("expected an error message"),
+                None => None,
+            };
+            let new_folder = |name: &str| {
+                let path = create_new_folder(&work_wp, name).unwrap();
+                let identity = capture_file_identity(&path);
+                UndoOp::NewFolder { path, identity }
+            };
+            inner.undo_stack.push(new_folder("older"));
+            let file = create_new_text_file(&work_wp).unwrap();
+            let file_disk = PathBuf::from(file.to_os_string());
+            inner.undo_stack.push(UndoOp::NewFile {
+                stamp: capture_file_stamp(&file),
+                path: file,
+                contents: None,
+            });
+            inner.undo_stack.push(new_folder("filled"));
+            std::fs::write(&file_disk, b"edited").unwrap();
+            std::fs::write(work.join("filled").join("mine.txt"), b"mine").unwrap();
+
+            // Permanent refusals are shown once and leave the history. Nothing is deleted.
+            inner.perform_undo();
+            assert!(refusal(&mut inner).is_some_and(|m| m.contains("no longer empty")));
+            assert_eq!(inner.undo_stack.undo_len(), 2);
+            inner.perform_undo();
+            assert!(refusal(&mut inner).is_some_and(|m| m.contains("was changed")));
+            assert_eq!(inner.undo_stack.undo_len(), 1);
+            assert_eq!(inner.undo_stack.redo_len(), 0);
+            assert!(inner.ops_sta.is_none(), "nothing may reach the ops worker");
+            assert_eq!(std::fs::read(&file_disk).unwrap(), b"edited");
+            assert!(work.join("filled").join("mine.txt").is_file());
+
+            // A temporary refusal keeps the step, and it works once the folder is free.
+            let in_use = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                .open(work.join("older"))
+                .unwrap();
+            inner.perform_undo();
+            assert!(refusal(&mut inner).is_some());
+            assert_eq!(inner.undo_stack.undo_len(), 1);
+            drop(in_use);
+            inner.perform_undo();
+            assert_eq!(refusal(&mut inner), None);
+            assert!(!work.join("older").exists());
+
+            // Redo creates the folder again, and undo then accepts the new folder.
+            inner.perform_redo();
+            assert_eq!(refusal(&mut inner), None);
+            assert!(work.join("older").is_dir());
+            inner.perform_undo();
+            assert_eq!(refusal(&mut inner), None);
+            assert!(!work.join("older").exists());
+
+            // Redoing a delete where nothing can be recycled is refused and dropped.
+            inner.undo_stack.push_redo(UndoOp::Recycle {
+                pairs: vec![(
+                    WidePath::from_str_lossless(r"\\server\share\a.txt"),
+                    WidePath::from_slice(&[]),
+                )],
+            });
+            inner.perform_redo();
+            assert!(refusal(&mut inner).is_some_and(|m| m.contains("not repeated")));
+            assert_eq!(
+                inner.undo_stack.redo_len(),
+                1,
+                "only the older redo step is left"
+            );
+            assert!(inner.ops_sta.is_none(), "nothing may reach the ops worker");
+        }
+        let jobs = Rc::clone(&app.state.borrow().jobs);
+        jobs.shutdown();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

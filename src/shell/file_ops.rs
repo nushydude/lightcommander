@@ -1,25 +1,29 @@
 use crate::fs::drives::{DRIVE_FIXED, is_likely_local_fixed};
+use crate::model::entry::is_name_surrogate_reparse;
 use crate::model::location::WidePath;
+use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use std::sync::Once;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_EXISTS, FreeLibrary, HANDLE,
-    HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, S_OK, WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_DIR_NOT_EMPTY, ERROR_FILE_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FreeLibrary, HANDLE, HINSTANCE, HMODULE, HWND,
+    LPARAM, LRESULT, POINT, S_OK, WIN32_ERROR, WPARAM,
 };
 #[cfg(test)]
 use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_NONE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetFileAttributesW,
-    GetFileInformationByHandle, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    INVALID_FILE_ATTRIBUTES, MoveFileExW, OPEN_EXISTING,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileAttributeTagInfo, FindClose, FindFirstFileW, GetDriveTypeW, GetFileAttributesW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, INVALID_FILE_ATTRIBUTES, MoveFileExW, OPEN_EXISTING, RemoveDirectoryW,
+    WIN32_FIND_DATAW,
 };
 #[cfg(test)]
 use windows::Win32::Storage::FileSystem::{
-    DeleteFileW, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW,
-    FindNextFileW, RemoveDirectoryW, SetFileAttributesW, WIN32_FIND_DATAW,
+    DeleteFileW, FILE_ATTRIBUTE_READONLY, FindNextFileW, SetFileAttributesW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -134,7 +138,9 @@ pub fn path_exists_no_follow(path: &WidePath) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES
 }
 
-pub fn capture_file_identity(path: &WidePath) -> Option<FileIdentity> {
+/// Attributes, identity, size and times of `path` itself (links are not followed), plus its reparse
+/// tag (0 when it is not a reparse point). All values come from one handle.
+fn query_file_info(path: &WidePath) -> windows::core::Result<(BY_HANDLE_FILE_INFORMATION, u32)> {
     let ext = path.to_extended_wide_z();
     unsafe {
         let h: HANDLE = CreateFileW(
@@ -145,18 +151,136 @@ pub fn capture_file_identity(path: &WidePath) -> Option<FileIdentity> {
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
-        )
-        .ok()?;
+        )?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let res = GetFileInformationByHandle(h, &mut info);
+        let mut res = GetFileInformationByHandle(h, &mut info);
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        if res.is_ok() && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            res = GetFileInformationByHandleEx(
+                h,
+                FileAttributeTagInfo,
+                &mut tag as *mut _ as *mut _,
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            );
+        }
         let _ = CloseHandle(h);
-        res.ok()?;
-        Some(FileIdentity {
-            volume_serial: info.dwVolumeSerialNumber,
-            index_high: info.nFileIndexHigh,
-            index_low: info.nFileIndexLow,
-        })
+        res?;
+        Ok((info, tag.ReparseTag))
     }
+}
+
+fn identity_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> FileIdentity {
+    FileIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        index_high: info.nFileIndexHigh,
+        index_low: info.nFileIndexLow,
+    }
+}
+
+pub fn capture_file_identity(path: &WidePath) -> Option<FileIdentity> {
+    let (info, _) = query_file_info(path).ok()?;
+    Some(identity_from_info(&info))
+}
+
+/// Identity, size and last-write time of a file, used to tell whether it was edited since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub identity: FileIdentity,
+    pub size: u64,
+    pub last_write: u64,
+}
+
+fn query_file_stamp(path: &WidePath) -> windows::core::Result<FileStamp> {
+    let (info, _) = query_file_info(path)?;
+    let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    Ok(FileStamp {
+        identity: identity_from_info(&info),
+        size: join(info.nFileSizeHigh, info.nFileSizeLow),
+        last_write: join(
+            info.ftLastWriteTime.dwHighDateTime,
+            info.ftLastWriteTime.dwLowDateTime,
+        ),
+    })
+}
+
+pub fn capture_file_stamp(path: &WidePath) -> Option<FileStamp> {
+    query_file_stamp(path).ok()
+}
+
+/// Why an undo or redo step was not carried out.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UndoRefusal {
+    pub message: String,
+    /// Trying again cannot succeed, so the step should leave the history instead of blocking it.
+    pub permanent: bool,
+}
+
+impl UndoRefusal {
+    pub fn permanent(message: String) -> Self {
+        Self {
+            message,
+            permanent: true,
+        }
+    }
+
+    /// A Windows error on `path`. Only a missing item is permanent; sharing and access errors pass.
+    fn from_error(path: &WidePath, e: &windows::core::Error) -> Self {
+        let code = e.code();
+        Self {
+            message: format!(
+                "Could not remove '{}': {}",
+                path.display_name(),
+                format_win32_error(code.0 as u32)
+            ),
+            permanent: code == ERROR_FILE_NOT_FOUND.to_hresult()
+                || code == ERROR_PATH_NOT_FOUND.to_hresult(),
+        }
+    }
+}
+
+/// Check that a file LightCommander created is still the same file and unedited.
+pub fn check_created_file_unchanged(
+    path: &WidePath,
+    expected: Option<FileStamp>,
+) -> Result<(), UndoRefusal> {
+    let current = query_file_stamp(path).map_err(|e| UndoRefusal::from_error(path, &e))?;
+    if Some(current) != expected {
+        return Err(UndoRefusal::permanent(format!(
+            "'{}' was not removed because it was changed since it was created.",
+            path.display_name()
+        )));
+    }
+    Ok(())
+}
+
+/// Remove a folder that LightCommander created, only while it is still that same folder and empty.
+/// `RemoveDirectoryW` refuses a folder with any contents, so nothing the user added can be lost.
+pub fn remove_created_folder(
+    path: &WidePath,
+    expected: Option<FileIdentity>,
+) -> Result<(), UndoRefusal> {
+    let name = path.display_name();
+    let (info, tag) = query_file_info(path).map_err(|e| UndoRefusal::from_error(path, &e))?;
+    // A folder can become a junction or mount point in place and keep its identity. Removing it
+    // would then drop the link although its target has contents.
+    let is_created_folder = Some(identity_from_info(&info)) == expected
+        && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+        && !is_name_surrogate_reparse(tag);
+    if !is_created_folder {
+        return Err(UndoRefusal::permanent(format!(
+            "'{name}' was not removed because it was replaced since it was created."
+        )));
+    }
+    let ext = path.to_extended_wide_z();
+    unsafe { RemoveDirectoryW(PCWSTR(ext.as_ptr())) }.map_err(|e| {
+        if e.code() == ERROR_DIR_NOT_EMPTY.to_hresult() {
+            UndoRefusal::permanent(format!(
+                "'{name}' was not removed because it is no longer empty."
+            ))
+        } else {
+            UndoRefusal::from_error(path, &e)
+        }
+    })
 }
 
 pub fn create_new_folder(dir: &WidePath, name: &str) -> Result<WidePath, String> {
@@ -246,40 +370,53 @@ pub fn check_recycle_safety(paths: &[WidePath]) -> Result<(), String> {
     if is_global_recycle_policy_disabled() {
         return Err("Recycle Bin is disabled by Windows policy.".to_string());
     }
-    let mut checked_volumes: Vec<String> = Vec::new();
+    // Volume lookups take milliseconds each, so share one between all items of a folder.
+    let mut checked: HashSet<WidePath> = HashSet::new();
     for p in paths {
-        if !is_likely_local_fixed(p) {
-            return Err("Safe recycling is restricted to local fixed drives.".to_string());
+        let lookup = recycle_lookup_path(p);
+        if !checked.contains(&lookup) {
+            check_volume_recycle_safety(&lookup)?;
+            checked.insert(lookup);
         }
-        let ext = p.to_extended_wide_z();
-        let mut mount_buf = vec![0u16; ext.len().max(260) + 16];
-        let drive_type =
-            if unsafe { GetVolumePathNameW(PCWSTR(ext.as_ptr()), &mut mount_buf) }.is_ok() {
-                unsafe { GetDriveTypeW(PCWSTR(mount_buf.as_ptr())) }
-            } else {
-                let s = p.as_slice();
-                if s.len() >= 2 && s[0] < 128 && s[1] == b':' as u16 {
-                    let root = [s[0], b':' as u16, b'\\' as u16, 0];
-                    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }
-                } else {
-                    0
-                }
-            };
-        if drive_type != DRIVE_FIXED {
-            return Err("Safe recycling is not available on this drive type.".to_string());
+    }
+    Ok(())
+}
+
+/// Path whose volume decides whether `item` can be recycled. An ordinary item is on its parent
+/// folder's volume. A drive root, a link or mounted volume, and anything unreadable must be looked
+/// up itself.
+fn recycle_lookup_path(item: &WidePath) -> WidePath {
+    let Some(parent) = item.parent() else {
+        return item.clone();
+    };
+    let ext = item.to_extended_wide_z();
+    let mut find = WIN32_FIND_DATAW::default();
+    let is_ordinary = unsafe { FindFirstFileW(PCWSTR(ext.as_ptr()), &mut find) }.is_ok_and(|h| {
+        unsafe {
+            let _ = FindClose(h);
         }
-        let Some(vol_guid) = volume_guid_for_path(p) else {
-            return Err("Could not verify Recycle Bin policy for this volume.".to_string());
-        };
-        if !checked_volumes
-            .iter()
-            .any(|v| v.eq_ignore_ascii_case(&vol_guid))
-        {
-            if is_volume_nuke_on_delete(&vol_guid) {
-                return Err("Recycle Bin is disabled on this drive.".to_string());
-            }
-            checked_volumes.push(vol_guid);
-        }
+        (find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+            || !is_name_surrogate_reparse(find.dwReserved0)
+    });
+    if is_ordinary { parent } else { item.clone() }
+}
+
+fn check_volume_recycle_safety(path: &WidePath) -> Result<(), String> {
+    if !is_likely_local_fixed(path) {
+        return Err("Safe recycling is restricted to local fixed drives.".to_string());
+    }
+    let mount = volume_mount_for_path(path);
+    let drive_type = mount
+        .as_ref()
+        .map_or(0, |m| unsafe { GetDriveTypeW(PCWSTR(m.as_ptr())) });
+    if drive_type != DRIVE_FIXED {
+        return Err("Safe recycling is not available on this drive type.".to_string());
+    }
+    let Some(vol_guid) = mount.and_then(|m| volume_guid_for_mount(&m)) else {
+        return Err("Could not verify Recycle Bin policy for this volume.".to_string());
+    };
+    if is_volume_nuke_on_delete(&vol_guid) {
+        return Err("Recycle Bin is disabled on this drive.".to_string());
     }
     Ok(())
 }
@@ -413,27 +550,28 @@ fn extract_volume_guid_from_name(vol_name: &str) -> Option<String> {
     Some(vol_name[start..=end].to_string())
 }
 
-/// Resolve the volume GUID (`{...}`) for a path's mount point via `GetVolumePathNameW` +
-/// `GetVolumeNameForVolumeMountPointW` so `BitBucket\Volume\{GUID}\NukeOnDelete` is checked
-/// ONLY for the path's own volume.
-fn volume_guid_for_path(path: &WidePath) -> Option<String> {
+/// Mount point (NUL-terminated) of the volume holding `path`, falling back to the drive root `X:\`
+/// if the path does not exist or the lookup failed.
+fn volume_mount_for_path(path: &WidePath) -> Option<Vec<u16>> {
     let ext = path.to_extended_wide_z();
     let mut mount_buf = vec![0u16; ext.len().max(260) + 16];
-    let got_mount = unsafe { GetVolumePathNameW(PCWSTR(ext.as_ptr()), &mut mount_buf) }.is_ok();
-    let mount_w: Vec<u16> = if got_mount {
-        mount_buf
+    if unsafe { GetVolumePathNameW(PCWSTR(ext.as_ptr()), &mut mount_buf) }.is_ok() {
+        return Some(mount_buf);
+    }
+    let clean = strip_extended_prefix_string(path);
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(vec![bytes[0] as u16, b':' as u16, b'\\' as u16, 0])
     } else {
-        // Fallback to drive root `X:\` if path itself doesn't exist or mount lookup failed
-        let clean = strip_extended_prefix_string(path);
-        let bytes = clean.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            vec![bytes[0] as u16, b':' as u16, b'\\' as u16, 0]
-        } else {
-            return None;
-        }
-    };
+        None
+    }
+}
+
+/// Resolve the volume GUID (`{...}`) of a mount point so `BitBucket\Volume\{GUID}\NukeOnDelete` is
+/// checked ONLY for the path's own volume.
+fn volume_guid_for_mount(mount_z: &[u16]) -> Option<String> {
     let mut vol_buf = [0u16; 128];
-    if unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(mount_w.as_ptr()), &mut vol_buf) }.is_err()
+    if unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(mount_z.as_ptr()), &mut vol_buf) }.is_err()
     {
         return None;
     }
@@ -1468,6 +1606,120 @@ mod tests {
     }
 
     #[test]
+    fn remove_created_folder_keeps_contents_replacements_and_links() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "lc-undo-folder-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root_wp = WidePath::from_os_str(root.as_os_str());
+        let created = create_new_folder(&root_wp, "New folder").unwrap();
+        let id = capture_file_identity(&created);
+        let dir = root.join("New folder");
+
+        // Any contents, including an empty subfolder, keep the folder.
+        std::fs::write(dir.join("mine.txt"), b"user data").unwrap();
+        let err = remove_created_folder(&created, id).unwrap_err();
+        assert!(
+            err.permanent && err.message.contains("no longer empty"),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(dir.join("mine.txt")).unwrap(), b"user data");
+        std::fs::remove_file(dir.join("mine.txt")).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        assert!(remove_created_folder(&created, id).is_err());
+        assert!(dir.join("sub").is_dir());
+        std::fs::remove_dir(dir.join("sub")).unwrap();
+
+        // A folder in use is refused for now, not for good.
+        let in_use = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&dir)
+            .unwrap();
+        let err = remove_created_folder(&created, id).unwrap_err();
+        assert!(!err.permanent, "{err:?}");
+        drop(in_use);
+
+        // An unknown identity is refused.
+        assert!(remove_created_folder(&created, None).is_err());
+        assert!(dir.is_dir());
+
+        // A junction in the folder's place is refused, and its target is untouched.
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let link = root.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success());
+        let link_wp = WidePath::from_os_str(link.as_os_str());
+        let err = remove_created_folder(&link_wp, capture_file_identity(&link_wp)).unwrap_err();
+        assert!(err.permanent, "{err:?}");
+        assert_eq!(std::fs::read(link.join("keep.txt")).unwrap(), b"keep");
+        std::fs::remove_dir(&link).unwrap();
+
+        // The untouched folder is removed; a different folder at the same path is not.
+        remove_created_folder(&created, id).unwrap();
+        assert!(!dir.exists());
+        assert!(remove_created_folder(&created, id).unwrap_err().permanent);
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::rename(&other, &dir).unwrap();
+        assert!(remove_created_folder(&created, id).is_err());
+        assert!(dir.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recycle_lookup_uses_the_parent_only_for_ordinary_items() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-recycle-lookup-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        // A mounted volume is a directory with the same reparse tag as a junction.
+        let link = root.join("link");
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(root.join("sub"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let wp = |p: &std::path::Path| WidePath::from_os_str(p.as_os_str());
+        let root_wp = wp(&root);
+        for name in ["a.txt", "sub"] {
+            assert_eq!(
+                recycle_lookup_path(&wp(&root.join(name))),
+                root_wp,
+                "{name}"
+            );
+        }
+        for own in [link.clone(), root.join("missing.txt")] {
+            assert_eq!(recycle_lookup_path(&wp(&own)), wp(&own));
+        }
+        let drive = WidePath::from_str_lossless(r"C:\");
+        assert_eq!(recycle_lookup_path(&drive), drive);
+
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn filename_validation_and_stem_selection() {
         assert!(validate_entry_name("notes.txt").is_ok());
         assert!(validate_entry_name(".gitignore").is_ok());
@@ -1675,7 +1927,7 @@ mod tests {
         assert_eq!(extract_volume_guid_from_name(r"C:\"), None);
 
         let sys_root = WidePath::from_str_lossless(r"C:\");
-        let guid = volume_guid_for_path(&sys_root);
+        let guid = volume_mount_for_path(&sys_root).and_then(|m| volume_guid_for_mount(&m));
         assert!(
             guid.as_deref()
                 .is_some_and(|g| g.starts_with('{') && g.ends_with('}')),
