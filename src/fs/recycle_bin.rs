@@ -1497,7 +1497,7 @@ mod tests {
 
     #[test]
     fn live_recycle_enumerate_restore_and_delete_round_trip() {
-        use crate::shell::ops_sta::{OpsStaHost, WriteVerb};
+        use crate::shell::ops_sta::{OpsStaHost, OwnBinItems, WriteVerb};
         use std::time::{Duration, Instant};
 
         let root = std::env::temp_dir().join(format!(
@@ -1543,6 +1543,8 @@ mod tests {
         };
 
         let rec_res = wait_op();
+        // Restoring or deleting through the app leaves the `$I` records behind.
+        let _bin_items = OwnBinItems::new(&rec_res);
         assert_eq!(rec_res.summary_counts().0, 2);
         assert!(!f_restore.exists());
         assert!(!f_delete.exists());

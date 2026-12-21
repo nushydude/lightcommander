@@ -1652,6 +1652,79 @@ pub fn execute_elevated_file_op(
     Ok(())
 }
 
+/// Removes the Recycle Bin entries one test operation created when dropped, so also after a failed
+/// assertion. Touches only the exact paths the shell returned, and only while the `$I` record still
+/// names the item this test deleted.
+#[cfg(test)]
+pub(crate) struct OwnBinItems(Vec<(WidePath, WidePath)>);
+
+#[cfg(test)]
+impl OwnBinItems {
+    pub(crate) fn new(res: &WriteResult) -> Self {
+        assert_eq!(res.verb, WriteVerb::Recycle);
+        Self(res.completed_pairs.clone())
+    }
+
+    fn remove(original: &WidePath, bin_path: &WidePath) -> std::io::Result<()> {
+        use crate::fs::recycle_bin::{companion_i_path, parse_recycle_i_file};
+        use std::os::windows::fs::MetadataExt;
+        let refuse = |why: &str| Err(std::io::Error::other(format!("{why}: {bin_path:?}")));
+        let payload = std::path::PathBuf::from(bin_path.to_os_string());
+        let in_bin = payload
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"));
+        let Some(record) = companion_i_path(bin_path).filter(|_| in_bin) else {
+            return refuse("not a Recycle Bin path");
+        };
+        let record = std::path::PathBuf::from(record.to_os_string());
+        let bytes = match std::fs::read(&record) {
+            // The test already removed the entry through the app.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !payload.exists() => {
+                return Ok(());
+            }
+            other => other?,
+        };
+        let same = parse_recycle_i_file(&bytes).is_some_and(|i| {
+            normalize_conflict_path(&i.original_path) == normalize_conflict_path(original)
+        });
+        if !same {
+            return refuse("the record names another item");
+        }
+        match std::fs::symlink_metadata(&payload) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(m) => {
+                const DIRECTORY: u32 = FILE_ATTRIBUTE_DIRECTORY.0;
+                const REPARSE_POINT: u32 =
+                    windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0;
+                let attrs = m.file_attributes();
+                if attrs & DIRECTORY == 0 {
+                    std::fs::remove_file(&payload)?;
+                } else if attrs & REPARSE_POINT != 0 {
+                    // Removes the junction itself, never what it points at.
+                    std::fs::remove_dir(&payload)?;
+                } else {
+                    std::fs::remove_dir_all(&payload)?;
+                }
+            }
+        }
+        std::fs::remove_file(&record)
+    }
+}
+
+#[cfg(test)]
+impl Drop for OwnBinItems {
+    fn drop(&mut self) {
+        for (original, bin_path) in &self.0 {
+            if let Err(e) = Self::remove(original, bin_path) {
+                eprintln!("test left a Recycle Bin entry behind: {e}");
+                // Do not turn an earlier failure into an abort.
+                assert!(thread::panicking(), "Recycle Bin cleanup failed: {e}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
