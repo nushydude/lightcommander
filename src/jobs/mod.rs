@@ -33,6 +33,7 @@ use crate::shell::everything_ipc::{
     EverythingIpcClient, EverythingIpcError, EverythingMatchMode, EverythingQuery,
 };
 use std::collections::{HashMap, VecDeque};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -51,6 +52,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     FOLDERID_ComputerFolder, FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, SHFILEINFOW, SHGFI_ICON,
@@ -249,6 +251,129 @@ struct ReadTask {
     location: Location,
     cancel: Arc<AtomicBool>,
     fake_mode: Option<FakeMode>,
+}
+
+/// Which reader threads serve a read. A read that can stall for long must not share a lane with
+/// reads that should always be quick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadLane {
+    /// Folders on fixed drives, and This PC.
+    Local,
+    /// The Recycle Bin and archives on fixed drives: never hung by a network, but can take seconds.
+    Virtual,
+    /// Network, removable and test paths, including archives stored there.
+    Remote,
+}
+
+fn read_lane(location: &Location, fake_mode: Option<&FakeMode>) -> ReadLane {
+    if fake_mode.is_some() {
+        return ReadLane::Remote;
+    }
+    match location {
+        Location::ThisPc => ReadLane::Local,
+        Location::RecycleBin => ReadLane::Virtual,
+        Location::Archive { archive, .. } if is_likely_local_fixed(archive) => ReadLane::Virtual,
+        Location::FsPath(path) if is_likely_local_fixed(path) => ReadLane::Local,
+        Location::Archive { .. } | Location::FsPath(_) => ReadLane::Remote,
+    }
+}
+
+/// How often a cancelled read that is still running is aborted again. One attempt is not enough:
+/// it does nothing if the reader is between two I/O calls at that moment.
+const READ_ABORT_RETRY: Duration = Duration::from_millis(50);
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(800);
+
+/// The read a reader thread is running now, identified by that read's own cancel flag.
+#[derive(Default)]
+struct CurrentRead(Mutex<Option<Arc<AtomicBool>>>);
+
+impl CurrentRead {
+    fn begin(&self, cancel: &Arc<AtomicBool>) -> CurrentReadGuard<'_> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(cancel));
+        CurrentReadGuard(self)
+    }
+}
+
+struct CurrentReadGuard<'a>(&'a CurrentRead);
+
+impl Drop for CurrentReadGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+struct ReaderThread {
+    thread: OwnedHandle,
+    current: Arc<CurrentRead>,
+}
+
+impl ReaderThread {
+    /// Abort the I/O of the current read if it was cancelled. Returns true while such a read is
+    /// still running. The lock is held across the call, so the thread cannot move on to another
+    /// read between the check and the abort.
+    fn abort_cancelled_read(&self, shutdown: bool) -> bool {
+        let current = self.current.0.lock().unwrap_or_else(|e| e.into_inner());
+        let cancelled = current
+            .as_ref()
+            .is_some_and(|cancel| shutdown || cancel.load(Ordering::Acquire));
+        if cancelled {
+            unsafe {
+                let _ = CancelSynchronousIo(HANDLE(self.thread.as_raw_handle()));
+            }
+        }
+        cancelled
+    }
+}
+
+/// Wakes the `lc-read-abort` thread after a read was cancelled.
+#[derive(Default)]
+struct ReadAbortSignal {
+    pending: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ReadAbortSignal {
+    fn notify(&self) {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_one();
+    }
+
+    /// Wait for the next notification, or at most `READ_ABORT_RETRY` when `retry` is set.
+    fn wait(&self, retry: bool) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if retry && !*pending {
+            pending = self
+                .cv
+                .wait_timeout(pending, READ_ABORT_RETRY)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        while !retry && !*pending {
+            pending = self.cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+        *pending = false;
+    }
+}
+
+/// Free readers stuck in I/O for a read nobody wants any more. Runs on its own thread because
+/// aborting calls into the file system driver, which must not happen on the UI thread.
+fn run_read_aborter(readers: &[ReaderThread], signal: &ReadAbortSignal, shutdown: &AtomicBool) {
+    let mut still_running = false;
+    let mut stop_at = None;
+    loop {
+        signal.wait(still_running);
+        let stopping = shutdown.load(Ordering::Acquire);
+        still_running = false;
+        for reader in readers {
+            still_running |= reader.abort_cancelled_read(stopping);
+        }
+        if stopping {
+            let stop_at = *stop_at.get_or_insert_with(|| Instant::now() + SHUTDOWN_WAIT);
+            if !still_running || Instant::now() >= stop_at {
+                return;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -609,7 +734,9 @@ pub struct JobRuntime {
     ui_rx: Receiver<JobEvent>,
     ui_tx: SyncSender<JobEvent>,
     local_slot: Arc<BlockingQueue<ReadTask>>,
+    virtual_queue: Arc<BlockingQueue<ReadTask>>,
     remote_queue: Arc<BlockingQueue<ReadTask>>,
+    read_abort: Arc<ReadAbortSignal>,
     proj_slot: Arc<BlockingQueue<ProjectionTask>>,
     search_slot: Arc<BlockingQueue<QueuedSearchTask>>,
     icon_queue: Arc<BlockingQueue<IconRequest>>,
@@ -639,7 +766,9 @@ impl JobRuntime {
         let (ui_tx, ui_rx) = mpsc::sync_channel::<JobEvent>(256);
 
         let local_slot = Arc::new(BlockingQueue::<ReadTask>::new(64));
+        let virtual_queue = Arc::new(BlockingQueue::<ReadTask>::new(16));
         let remote_queue = Arc::new(BlockingQueue::<ReadTask>::new(16));
+        let read_abort = Arc::new(ReadAbortSignal::default());
         let proj_slot = Arc::new(BlockingQueue::<ProjectionTask>::new(64));
         let search_slot = Arc::new(BlockingQueue::<QueuedSearchTask>::new(64));
         let icon_queue = Arc::new(BlockingQueue::<IconRequest>::new(256));
@@ -649,71 +778,73 @@ impl JobRuntime {
 
         let mut threads = Vec::new();
 
-        // Lane 1: local foreground reader (1 thread)
-        {
-            let slot = Arc::clone(&local_slot);
+        // Directory readers, each serving its newest request first: 1 local thread, 2 for slow
+        // local views (Recycle Bin, archives), 2 for paths that may hang (network, removable).
+        let mut readers = Vec::new();
+        for (name, queue) in [
+            ("lc-local-reader", &local_slot),
+            ("lc-virtual-reader-0", &virtual_queue),
+            ("lc-virtual-reader-1", &virtual_queue),
+            ("lc-remote-reader-0", &remote_queue),
+            ("lc-remote-reader-1", &remote_queue),
+        ] {
+            let q = Arc::clone(queue);
             let sd = Arc::clone(&shutdown);
             let tx = ui_tx.clone();
             let hw = Arc::clone(&ui_hwnd);
             let wp = Arc::clone(&wake_pending);
             let met = metrics.clone();
             let wg = WorkerGuard::enter(&active_workers);
-            threads.push(
-                thread::Builder::new()
-                    .name("lc-local-reader".into())
-                    .spawn(move || {
-                        let _wg = wg;
-                        loop {
-                            let task = {
-                                let mut g = slot.queue.lock().unwrap();
-                                while g.is_empty() && !sd.load(Ordering::Acquire) {
-                                    g = slot.cv.wait(g).unwrap();
-                                }
-                                if sd.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                g.pop_front()
-                            };
-                            if let Some(t) = task {
-                                execute_read_task(&t, &tx, &hw, &wp, &sd, met.as_deref());
+            let current = Arc::new(CurrentRead::default());
+            let cur = Arc::clone(&current);
+            let handle = thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let _wg = wg;
+                    loop {
+                        let task = {
+                            let mut g = q.queue.lock().unwrap();
+                            while g.is_empty() && !sd.load(Ordering::Acquire) {
+                                g = q.cv.wait(g).unwrap();
                             }
+                            if sd.load(Ordering::Acquire) {
+                                return;
+                            }
+                            g.pop_back()
+                        };
+                        if let Some(t) = task {
+                            // The Recycle Bin can fall back to shell COM code, whose own I/O on
+                            // this thread must not be aborted.
+                            let _current =
+                                (t.location != Location::RecycleBin).then(|| cur.begin(&t.cancel));
+                            execute_read_task(&t, &tx, &hw, &wp, &sd, met.as_deref());
                         }
-                    })
-                    .expect("spawn local reader"),
-            );
+                    }
+                })
+                .expect("spawn directory reader");
+            readers.push(ReaderThread {
+                thread: handle
+                    .as_handle()
+                    .try_clone_to_owned()
+                    .expect("duplicate reader thread handle"),
+                current,
+            });
+            threads.push(handle);
         }
 
-        // Lane 2: potentially blocking / remote / slow reader (2 threads)
-        for idx in 0..2 {
-            let q = Arc::clone(&remote_queue);
+        // Frees readers stuck in I/O for a cancelled read (1 thread)
+        {
+            let signal = Arc::clone(&read_abort);
             let sd = Arc::clone(&shutdown);
-            let tx = ui_tx.clone();
-            let hw = Arc::clone(&ui_hwnd);
-            let wp = Arc::clone(&wake_pending);
-            let met = metrics.clone();
             let wg = WorkerGuard::enter(&active_workers);
             threads.push(
                 thread::Builder::new()
-                    .name(format!("lc-remote-reader-{idx}"))
+                    .name("lc-read-abort".into())
                     .spawn(move || {
                         let _wg = wg;
-                        loop {
-                            let task = {
-                                let mut g = q.queue.lock().unwrap();
-                                while g.is_empty() && !sd.load(Ordering::Acquire) {
-                                    g = q.cv.wait(g).unwrap();
-                                }
-                                if sd.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                g.pop_back()
-                            };
-                            if let Some(t) = task {
-                                execute_read_task(&t, &tx, &hw, &wp, &sd, met.as_deref());
-                            }
-                        }
+                        run_read_aborter(&readers, &signal, &sd);
                     })
-                    .expect("spawn remote reader"),
+                    .expect("spawn read aborter"),
             );
         }
 
@@ -954,7 +1085,9 @@ impl JobRuntime {
             ui_rx,
             ui_tx,
             local_slot,
+            virtual_queue,
             remote_queue,
+            read_abort,
             proj_slot,
             search_slot,
             icon_queue,
@@ -1605,11 +1738,20 @@ impl JobRuntime {
         self.probe_results.lock().ok()?.pop_front()
     }
 
+    /// Remove the tab's queued read from every lane: a tab can move between lanes, and dead
+    /// entries would otherwise push live ones out of a bounded queue.
+    fn remove_queued_reads(&self, tab_id: u64) {
+        for queue in [&self.local_slot, &self.virtual_queue, &self.remote_queue] {
+            queue.remove_where(|t| t.tab_id == tab_id);
+        }
+    }
+
     pub fn cancel_tab(&self, tab_id: u64) {
         if let Ok(mut map) = self.active_read_cancels.lock()
             && let Some(flag) = map.remove(&tab_id)
         {
             flag.store(true, Ordering::Release);
+            self.read_abort.notify();
         }
         if let Ok(mut map) = self.active_proj_cancels.lock()
             && let Some(flag) = map.remove(&tab_id)
@@ -1636,7 +1778,7 @@ impl JobRuntime {
         {
             flag.store(true, Ordering::Release);
         }
-        self.local_slot.remove_where(|t| t.tab_id == tab_id);
+        self.remove_queued_reads(tab_id);
         self.proj_slot.remove_where(|t| t.tab_id == tab_id);
     }
 
@@ -1652,29 +1794,25 @@ impl JobRuntime {
             && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
         {
             prev.store(true, Ordering::Release);
+            self.read_abort.notify();
         }
 
-        let is_local = match &location {
-            Location::ThisPc | Location::RecycleBin | Location::Archive { .. } => false,
-            Location::FsPath(wp) => fake_mode.is_none() && is_likely_local_fixed(wp),
+        let queue = match read_lane(&location, fake_mode.as_ref()) {
+            ReadLane::Local => &self.local_slot,
+            ReadLane::Virtual => &self.virtual_queue,
+            ReadLane::Remote => &self.remote_queue,
         };
-
-        let task = ReadTask {
-            tab_id,
-            nav_gen,
-            location,
-            cancel,
-            fake_mode,
-        };
-        if is_local {
-            let _ = self
-                .local_slot
-                .push_collapse(task, |existing| existing.tab_id == tab_id);
-        } else {
-            let _ = self
-                .remote_queue
-                .push_collapse(task, |existing| existing.tab_id == tab_id);
-        }
+        self.remove_queued_reads(tab_id);
+        let _ = queue.push_collapse(
+            ReadTask {
+                tab_id,
+                nav_gen,
+                location,
+                cancel,
+                fake_mode,
+            },
+            |existing| existing.tab_id == tab_id,
+        );
     }
 
     pub fn request_search(&self, task: SearchTask) {
@@ -1940,7 +2078,9 @@ impl JobRuntime {
         {
             f.store(true, Ordering::Release);
         }
+        self.read_abort.notify();
         self.local_slot.wake_all();
+        self.virtual_queue.wake_all();
         self.remote_queue.wake_all();
         self.proj_slot.wake_all();
         self.search_slot.wake_all();
@@ -1948,7 +2088,7 @@ impl JobRuntime {
         self.thumb_slot.wake_all();
         self.shell_prop_slot.wake_all();
 
-        let deadline = Instant::now() + Duration::from_millis(800);
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
         let all_exited = {
             let (lock, cv) = &*self.active_workers;
             let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3381,5 +3521,303 @@ mod tests {
         assert_eq!(got_count, 55, "all 55 siblings (>40) must be returned");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Collect read events until `want` tabs have ended or failed, in completion order.
+    fn finished_reads(rt: &JobRuntime, want: usize, timeout: Duration) -> Vec<(u64, u64)> {
+        let deadline = Instant::now() + timeout;
+        let mut done = Vec::new();
+        while done.len() < want && Instant::now() < deadline {
+            match rt.try_recv() {
+                Some(JobEvent::Read(
+                    ReadEvent::End {
+                        tab_id, nav_gen, ..
+                    }
+                    | ReadEvent::Failure {
+                        tab_id, nav_gen, ..
+                    },
+                )) => done.push((tab_id, nav_gen)),
+                Some(_) => {}
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        done
+    }
+
+    fn wait_until_taken(queue: &BlockingQueue<ReadTask>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !queue.queue.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "readers never took the queued jobs"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-job-{tag}-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A `.tar` that opens but never delivers data: the reader blocks inside a real ReadFile call,
+    /// as it does on a hung share. The path is not on a fixed drive, so it uses the remote lane.
+    struct HungArchive {
+        location: Location,
+        server: std::os::windows::io::OwnedHandle,
+    }
+
+    impl HungArchive {
+        fn new() -> Self {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreateNamedPipeW(
+                    name: *const u16,
+                    open_mode: u32,
+                    pipe_mode: u32,
+                    max_instances: u32,
+                    out_buffer: u32,
+                    in_buffer: u32,
+                    default_timeout: u32,
+                    security: *const std::ffi::c_void,
+                ) -> *mut std::ffi::c_void;
+            }
+            const PIPE_ACCESS_OUTBOUND: u32 = 2;
+            let name = format!(
+                r"\\?\pipe\lc-job-hung-{}-{}.tar",
+                std::process::id(),
+                crate::metrics::qpc_now()
+            );
+            let name_z: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let raw = unsafe {
+                CreateNamedPipeW(
+                    name_z.as_ptr(),
+                    PIPE_ACCESS_OUTBOUND,
+                    0,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!HANDLE(raw).is_invalid(), "create test pipe");
+            Self {
+                location: Location::Archive {
+                    archive: WidePath::from_str_lossless(&name),
+                    inner: String::new(),
+                },
+                server: unsafe { OwnedHandle::from_raw_handle(raw) },
+            }
+        }
+
+        /// Block until the reader has opened the pipe, then let it enter ReadFile.
+        fn wait_until_reading(&self) {
+            use std::os::windows::io::AsRawHandle;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn ConnectNamedPipe(
+                    pipe: *mut std::ffi::c_void,
+                    overlapped: *mut std::ffi::c_void,
+                ) -> i32;
+            }
+            unsafe {
+                ConnectNamedPipe(self.server.as_raw_handle(), std::ptr::null_mut());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn reads_are_routed_by_how_long_they_can_stall() {
+        let system = std::env::var("SystemDrive").unwrap();
+        let archive = |path: &str| Location::Archive {
+            archive: WidePath::from_str_lossless(path),
+            inner: String::new(),
+        };
+        let folder = |path: &str| Location::FsPath(WidePath::from_str_lossless(path));
+        let lane = |loc: Location| read_lane(&loc, None);
+
+        assert_eq!(lane(Location::ThisPc), ReadLane::Local);
+        assert_eq!(lane(folder(&format!(r"{system}\Windows"))), ReadLane::Local);
+        assert_eq!(lane(Location::RecycleBin), ReadLane::Virtual);
+        assert_eq!(
+            lane(archive(&format!(r"{system}\a.zip"))),
+            ReadLane::Virtual
+        );
+        assert_eq!(lane(archive(r"\\server\share\a.zip")), ReadLane::Remote);
+        assert_eq!(lane(folder(r"\\server\share")), ReadLane::Remote);
+        assert_eq!(
+            read_lane(&Location::ThisPc, Some(&FakeMode::Denied)),
+            ReadLane::Remote
+        );
+    }
+
+    #[test]
+    fn aborting_a_cancelled_read_never_hits_the_next_read_on_the_same_thread() {
+        use std::io::{Read, Write};
+        let (mut rx_a, _tx_a) = std::io::pipe().unwrap();
+        let (mut rx_b, mut tx_b) = std::io::pipe().unwrap();
+        let cancel_a = Arc::new(AtomicBool::new(false));
+        let cancel_b = Arc::new(AtomicBool::new(false));
+        let current = Arc::new(CurrentRead::default());
+        let (started_tx, started_rx) = mpsc::channel();
+
+        let (cur, ca, cb) = (
+            Arc::clone(&current),
+            Arc::clone(&cancel_a),
+            Arc::clone(&cancel_b),
+        );
+        let worker = thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            let first = {
+                let _g = cur.begin(&ca);
+                started_tx.send(()).unwrap();
+                rx_a.read(&mut buf).map_err(|e| e.raw_os_error())
+            };
+            let _g = cur.begin(&cb);
+            started_tx.send(()).unwrap();
+            let second = rx_b.read(&mut buf).map_err(|e| e.raw_os_error());
+            (first, second)
+        });
+        let reader = ReaderThread {
+            thread: worker.as_handle().try_clone_to_owned().unwrap(),
+            current,
+        };
+
+        started_rx.recv().unwrap();
+        assert!(!reader.abort_cancelled_read(false), "not cancelled yet");
+        cancel_a.store(true, Ordering::Release);
+        // Keep aborting while the thread finishes read A, starts read B and blocks in it.
+        let mut b_started_at = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b_started_at.is_none_or(|t: Instant| t.elapsed() < Duration::from_millis(150)) {
+            assert!(Instant::now() < deadline, "read A was never aborted");
+            reader.abort_cancelled_read(false);
+            if b_started_at.is_none() && started_rx.try_recv().is_ok() {
+                b_started_at = Some(Instant::now());
+            }
+        }
+        tx_b.write_all(b"b").unwrap();
+        let (first, second) = worker.join().unwrap();
+        const ERROR_OPERATION_ABORTED: i32 = 995;
+        assert_eq!(first, Err(Some(ERROR_OPERATION_ABORTED)));
+        assert_eq!(second, Ok(1));
+    }
+
+    #[test]
+    fn hung_remote_reads_do_not_block_local_virtual_views() {
+        let dir = unique_test_dir("virtual");
+        let zip = dir.join("empty.zip");
+        // Smallest valid ZIP: an end-of-central-directory record with no entries.
+        let mut eocd = b"PK\x05\x06".to_vec();
+        eocd.resize(22, 0);
+        std::fs::write(&zip, eocd).unwrap();
+
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        for tab_id in [1, 2] {
+            rt.request_read(
+                tab_id,
+                1,
+                Location::FsPath(WidePath::from_str_lossless(r"C:\Fake")),
+                Some(FakeMode::SlowMs(60_000)),
+            );
+        }
+        wait_until_taken(&rt.remote_queue);
+        rt.request_read(3, 1, Location::ThisPc, None);
+        rt.request_read(
+            4,
+            1,
+            Location::Archive {
+                archive: WidePath::from_os_str(zip.as_os_str()),
+                inner: String::new(),
+            },
+            None,
+        );
+        let mut done = finished_reads(&rt, 2, Duration::from_secs(5));
+        done.sort_unstable();
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(done, vec![(3, 1), (4, 1)]);
+    }
+
+    #[test]
+    fn newest_local_read_is_served_first_and_coalesced_per_tab() {
+        let dir = unique_test_dir("newest");
+        let loc = Location::FsPath(WidePath::from_os_str(dir.as_os_str()));
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        // Hold the reader on tab 1 by leaving it no room to deliver its result.
+        while rt
+            .ui_tx
+            .try_send(JobEvent::WatcherDirty {
+                path: WidePath::from_str_lossless(r"C:\Fill"),
+            })
+            .is_ok()
+        {}
+        rt.request_read(1, 1, loc.clone(), None);
+        wait_until_taken(&rt.local_slot);
+        rt.request_read(2, 1, loc.clone(), None);
+        rt.request_read(3, 1, loc.clone(), None);
+        rt.request_read(4, 1, loc.clone(), None);
+        rt.request_read(2, 2, loc, None);
+        let done = finished_reads(&rt, 4, Duration::from_secs(5));
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(done, vec![(1, 1), (2, 2), (4, 1), (3, 1)]);
+    }
+
+    #[test]
+    fn cancelling_hung_reads_frees_their_workers_without_reporting_an_error() {
+        let hung = [HungArchive::new(), HungArchive::new()];
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        for (tab_id, h) in (1..).zip(&hung) {
+            rt.request_read(tab_id, 1, h.location.clone(), None);
+        }
+        for h in &hung {
+            h.wait_until_reading();
+        }
+        // One read is cancelled by closing its tab, the other by navigating the tab elsewhere.
+        rt.cancel_tab(1);
+        rt.request_read(
+            2,
+            2,
+            Location::FsPath(WidePath::from_str_lossless(r"C:\Fake")),
+            Some(FakeMode::Denied),
+        );
+        rt.request_read(
+            3,
+            1,
+            Location::FsPath(WidePath::from_str_lossless(r"C:\Fake")),
+            Some(FakeMode::Denied),
+        );
+        let mut done = finished_reads(&rt, 2, Duration::from_secs(3));
+        done.extend(finished_reads(&rt, 1, Duration::from_millis(200)));
+        done.sort_unstable();
+        // Dropping the pipe servers releases the readers even if the cancel did not work.
+        drop(hung);
+        rt.shutdown();
+        assert_eq!(done, vec![(2, 2), (3, 1)]);
+    }
+
+    #[test]
+    fn shutdown_aborts_a_hung_read_instead_of_waiting_for_the_deadline() {
+        let hung = HungArchive::new();
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        rt.request_read(1, 1, hung.location.clone(), None);
+        hung.wait_until_reading();
+        let t0 = Instant::now();
+        rt.shutdown();
+        let elapsed = t0.elapsed();
+        drop(hung);
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "shutdown took {elapsed:?}"
+        );
     }
 }
