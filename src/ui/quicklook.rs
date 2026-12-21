@@ -18,6 +18,7 @@ use crate::ui::theme::{
 };
 use std::cell::RefCell;
 use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
@@ -455,6 +456,13 @@ enum PreviewContent {
     Text {
         body: String,
         format: TextFormatKind,
+        /// Rendered view of `body` in the request's palette; empty for plain text.
+        rtf: String,
+        style_rev: u64,
+    },
+    /// New rendered view of the text already on screen, after a palette or text-scale change.
+    RestyledText {
+        rtf: String,
     },
     Video {
         path: WidePath,
@@ -476,6 +484,8 @@ struct QuickLookInner {
     hwnd: HWND,
     owner: HWND,
     palette: Palette,
+    /// Bumped with every palette change, so RTF built for an older palette is recognised.
+    style_rev: u64,
     dpi: u32,
     font_ui: HFONT,
     font_title: HFONT,
@@ -504,6 +514,7 @@ struct QuickLookInner {
     zoom_actual_size: bool,
     current_text_active: bool,
     text_raw: String,
+    text_rtf: String,
     text_format: TextFormatKind,
     text_rendered_mode: bool,
     pdf_path: Option<WidePath>,
@@ -809,8 +820,6 @@ impl QuickLookInner {
             && self.hwnd_rich.is_some();
         let show_toggle = self.text_format != TextFormatKind::Plain && self.hwnd_rich.is_some();
         if show_rendered && let Some(hrich) = self.hwnd_rich {
-            let base_pt = (10 * read_text_scale_factor() as i32 + 50) / 100;
-            let rtf = render_text_to_rtf(self.text_format, &self.text_raw, &self.palette, base_pt);
             unsafe {
                 let _ = SendMessageW(
                     hrich,
@@ -819,7 +828,7 @@ impl QuickLookInner {
                     Some(LPARAM(self.palette.input_bg.0 as isize)),
                 );
             }
-            stream_rtf_into_richedit(hrich, &rtf);
+            stream_rtf_into_richedit(hrich, &self.text_rtf);
             unsafe {
                 let _ = SendMessageW(hrich, EM_SETSEL_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
                 let _ = SendMessageW(hrich, WM_VSCROLL, Some(WPARAM(SB_TOP.0 as usize)), None);
@@ -854,6 +863,24 @@ impl QuickLookInner {
         }
     }
 
+    /// Rebuild the rendered view of the current text in the worker. The new generation
+    /// drops any older rebuild still in flight.
+    fn request_restyle(&self) {
+        let generation = self.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        self.worker.submit(QuickLookRequest {
+            gen_counter: Arc::clone(&self.gen_counter),
+            pending_payload: Arc::clone(&self.pending_payload),
+            hwnd_raw: self.hwnd.0 as isize,
+            generation,
+            palette: self.palette,
+            style_rev: self.style_rev,
+            job: QuickLookJob::Restyle {
+                body: self.text_raw.clone(),
+                format: self.text_format,
+            },
+        });
+    }
+
     fn hide_all_mode_controls(&self, keep_pdf_nav: bool) {
         unsafe {
             let _ = ShowWindow(self.hwnd_text, SW_HIDE);
@@ -875,6 +902,13 @@ impl QuickLookInner {
     fn apply_payload(&mut self, payload: QuickLookPayload) -> bool {
         if payload.generation != self.gen_counter.load(Ordering::Acquire) {
             return false;
+        }
+        if let PreviewContent::RestyledText { rtf } = payload.content {
+            self.text_rtf = rtf;
+            if self.text_rendered_mode {
+                self.sync_text_view();
+            }
+            return true;
         }
         self.loading = false;
         self.footer_text = payload.footer;
@@ -938,16 +972,28 @@ impl QuickLookInner {
                     }
                 }
             }
-            PreviewContent::Text { body, format } => {
+            // Handled above, before the current view is torn down.
+            PreviewContent::RestyledText { .. } => {}
+            PreviewContent::Text {
+                body,
+                format,
+                rtf,
+                style_rev,
+            } => {
                 self.current_text_active = true;
                 self.pdf_page_count = 0;
                 self.text_raw = body;
+                self.text_rtf = rtf;
                 self.text_format = format;
                 self.text_rendered_mode =
                     format != TextFormatKind::Plain && self.hwnd_rich.is_some();
                 self.headline.clear();
                 self.subline.clear();
                 self.sync_text_view();
+                // The palette changed while this preview was loading.
+                if format != TextFormatKind::Plain && style_rev != self.style_rev {
+                    self.request_restyle();
+                }
             }
             PreviewContent::Video { path } => {
                 self.current_text_active = false;
@@ -1071,6 +1117,15 @@ pub struct QuickLookWindow {
 
 impl QuickLookWindow {
     pub fn create(owner: HWND, palette: Palette) -> Result<Self, String> {
+        let window = Self::create_hidden(owner, palette)?;
+        unsafe {
+            let _ = ShowWindow(window.hwnd, SW_SHOWNORMAL);
+            let _ = SetFocus(Some(window.hwnd));
+        }
+        Ok(window)
+    }
+
+    fn create_hidden(owner: HWND, palette: Palette) -> Result<Self, String> {
         register_quicklook_class();
         register_video_host_class();
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
@@ -1279,6 +1334,7 @@ impl QuickLookWindow {
                 hwnd,
                 owner,
                 palette,
+                style_rev: 0,
                 dpi,
                 font_ui: HFONT::default(),
                 font_title: HFONT::default(),
@@ -1307,6 +1363,7 @@ impl QuickLookWindow {
                 zoom_actual_size: false,
                 current_text_active: false,
                 text_raw: String::new(),
+                text_rtf: String::new(),
                 text_format: TextFormatKind::Plain,
                 text_rendered_mode: false,
                 pdf_path: None,
@@ -1333,8 +1390,6 @@ impl QuickLookWindow {
         let ptr = Rc::into_raw(Rc::clone(&inner));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-            let _ = SetFocus(Some(hwnd));
         }
 
         Ok(Self { hwnd, inner })
@@ -1347,6 +1402,7 @@ impl QuickLookWindow {
     pub fn update_theme(&self, palette: Palette) {
         let mut st = self.inner.borrow_mut();
         st.palette = palette;
+        st.style_rev += 1;
         unsafe {
             for b in [
                 st.brush_page,
@@ -1380,17 +1436,11 @@ impl QuickLookWindow {
         }
         if let Some(hrich) = st.hwnd_rich {
             apply_control_theme(hrich, dark);
-            unsafe {
-                let _ = SendMessageW(
-                    hrich,
-                    EM_SETBKGNDCOLOR,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(palette.input_bg.0 as isize)),
-                );
-            }
         }
+        // The background colour changes together with the new RTF, in `sync_text_view`,
+        // so the old text colours are never shown on the new background.
         if st.current_text_active && st.text_format != TextFormatKind::Plain {
-            st.sync_text_view();
+            st.request_restyle();
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
@@ -1414,6 +1464,7 @@ impl QuickLookWindow {
             st.preview_is_shell_thumb = false;
             st.current_text_active = false;
             st.text_raw.clear();
+            st.text_rtf.clear();
             st.text_format = TextFormatKind::Plain;
             st.text_rendered_mode = false;
             st.pdf_path = if kind == QuickLookKind::Pdf {
@@ -1535,13 +1586,18 @@ impl QuickLookWindow {
             return;
         }
 
-        self.inner.borrow().worker.submit(QuickLookRequest {
+        let st = self.inner.borrow();
+        st.worker.submit(QuickLookRequest {
             gen_counter: gen_arc,
             pending_payload: pending_arc,
             hwnd_raw,
             generation,
-            path: path.clone(),
-            is_dir,
+            palette: st.palette,
+            style_rev: st.style_rev,
+            job: QuickLookJob::Load {
+                path: path.clone(),
+                is_dir,
+            },
         });
     }
 
@@ -1676,13 +1732,27 @@ impl QuickLookWindow {
     }
 }
 
+enum QuickLookJob {
+    Load {
+        path: WidePath,
+        is_dir: bool,
+    },
+    Restyle {
+        body: String,
+        format: TextFormatKind,
+    },
+    #[cfg(test)]
+    Panic,
+}
+
 struct QuickLookRequest {
     gen_counter: Arc<AtomicU64>,
     pending_payload: Arc<Mutex<Option<QuickLookPayload>>>,
     hwnd_raw: isize,
     generation: u64,
-    path: WidePath,
-    is_dir: bool,
+    palette: Palette,
+    style_rev: u64,
+    job: QuickLookJob,
 }
 
 #[derive(Default)]
@@ -1728,7 +1798,7 @@ impl QuickLookWorker {
                     if req.gen_counter.load(Ordering::Acquire) != req.generation {
                         continue;
                     }
-                    let payload = build_quicklook_payload(req.generation, &req.path, req.is_dir);
+                    let payload = run_quicklook_job(&req);
                     if publish_latest_payload(&req.pending_payload, &req.gen_counter, payload)
                         && req.hwnd_raw != 0
                     {
@@ -1769,6 +1839,52 @@ impl Drop for QuickLookWorker {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Build the payload for `req`. A panic on one item becomes an error preview, so the
+/// worker survives to preview the next item.
+fn run_quicklook_job(req: &QuickLookRequest) -> QuickLookPayload {
+    catch_unwind(AssertUnwindSafe(|| match &req.job {
+        QuickLookJob::Load { path, is_dir } => {
+            let mut payload = build_quicklook_payload(req.generation, path, *is_dir);
+            if let PreviewContent::Text {
+                body,
+                format,
+                rtf,
+                style_rev,
+            } = &mut payload.content
+            {
+                *rtf = build_text_rtf(*format, body, &req.palette);
+                *style_rev = req.style_rev;
+            }
+            payload
+        }
+        QuickLookJob::Restyle { body, format } => QuickLookPayload {
+            generation: req.generation,
+            footer: String::new(),
+            content: PreviewContent::RestyledText {
+                rtf: build_text_rtf(*format, body, &req.palette),
+            },
+        },
+        #[cfg(test)]
+        QuickLookJob::Panic => panic!("test panic in the Quick Look worker"),
+    }))
+    .unwrap_or_else(|_| QuickLookPayload {
+        generation: req.generation,
+        footer: "Preview failed".to_string(),
+        content: PreviewContent::Info {
+            headline: "Unable to preview this file".to_string(),
+            subline: "An unexpected error occurred while building the preview.".to_string(),
+        },
+    })
+}
+
+fn build_text_rtf(format: TextFormatKind, body: &str, palette: &Palette) -> String {
+    if format == TextFormatKind::Plain {
+        return String::new();
+    }
+    let base_pt = (10 * read_text_scale_factor() as i32 + 50) / 100;
+    render_text_to_rtf(format, body, palette, base_pt)
 }
 
 /// Publish `payload` only if it still matches `gen_counter` and is not older than
@@ -2003,7 +2119,12 @@ fn build_quicklook_payload(generation: u64, path: &WidePath, is_dir: bool) -> Qu
                     return QuickLookPayload {
                         generation,
                         footer,
-                        content: PreviewContent::Text { body, format },
+                        content: PreviewContent::Text {
+                            body,
+                            format,
+                            rtf: String::new(),
+                            style_rev: 0,
+                        },
                     };
                 }
             }
@@ -2353,6 +2474,13 @@ unsafe extern "system" fn quicklook_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        quicklook_wndproc_inner(hwnd, msg, wparam, lparam)
+    }));
+    res.unwrap_or(LRESULT(0))
+}
+
+unsafe fn quicklook_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<QuickLookInner>;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -3141,8 +3269,12 @@ mod tests {
                 pending_payload: Arc::clone(&pending),
                 hwnd_raw: 0,
                 generation: i,
-                path: WidePath::from_os_str(last_file.as_os_str()),
-                is_dir: false,
+                palette: Palette::light(),
+                style_rev: 0,
+                job: QuickLookJob::Load {
+                    path: WidePath::from_os_str(last_file.as_os_str()),
+                    is_dir: false,
+                },
             });
         }
 
@@ -3162,6 +3294,115 @@ mod tests {
         assert_eq!(got.generation, 20);
         worker.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worker_shows_an_error_preview_and_keeps_running_after_a_panic() {
+        let worker = QuickLookWorker::start();
+        let gen_counter = Arc::new(AtomicU64::new(0));
+        let pending = Arc::new(Mutex::new(None));
+        let run = |generation: u64, job: QuickLookJob| {
+            gen_counter.store(generation, Ordering::Release);
+            worker.submit(QuickLookRequest {
+                gen_counter: Arc::clone(&gen_counter),
+                pending_payload: Arc::clone(&pending),
+                hwnd_raw: 0,
+                generation,
+                palette: Palette::light(),
+                style_rev: 0,
+                job,
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(p) = pending.lock().unwrap().take() {
+                    break p;
+                }
+                assert!(std::time::Instant::now() < deadline, "worker stopped");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let failed = run(1, QuickLookJob::Panic);
+        assert_eq!(failed.generation, 1);
+        assert!(matches!(failed.content, PreviewContent::Info { .. }));
+
+        let next = run(
+            2,
+            QuickLookJob::Restyle {
+                body: "# Next".into(),
+                format: TextFormatKind::Markdown,
+            },
+        );
+        assert!(
+            matches!(next.content, PreviewContent::RestyledText { rtf } if rtf.contains("Next"))
+        );
+    }
+
+    /// Dispatches this thread's messages until `done`, or fails after five seconds.
+    fn pump_until(ql: &QuickLookWindow, done: impl Fn(&QuickLookInner) -> bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done(&ql.inner.borrow()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Quick Look did not reach the expected state"
+            );
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn rendered_text_follows_the_palette_even_when_it_changes_while_loading() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-ql-theme-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("note.md");
+        std::fs::write(&file, "# Title\n\nR&D 日本語").unwrap();
+        let path = WidePath::from_os_str(file.as_os_str());
+        let expected = |palette: &Palette| {
+            build_text_rtf(TextFormatKind::Markdown, "# Title\n\nR&D 日本語", palette)
+        };
+        let (light, dark) = (Palette::light(), Palette::dark());
+        assert_ne!(expected(&light), expected(&dark));
+
+        let ql = QuickLookWindow::create_hidden(HWND::default(), light).unwrap();
+        ql.show_item(&path, false, "Open");
+        // No message has been dispatched, so the light preview is not applied yet.
+        ql.update_theme(dark);
+        pump_until(&ql, |st| st.text_rtf == expected(&dark));
+
+        // Back-to-back changes while the text is on screen settle on the last one.
+        ql.update_theme(light);
+        ql.update_theme(dark);
+        ql.update_theme(light);
+        pump_until(&ql, |st| st.text_rtf == expected(&light));
+        assert!(ql.inner.borrow().current_text_active);
+
+        ql.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_panic_in_the_window_procedure_does_not_end_the_process() {
+        let ql = QuickLookWindow::create_hidden(HWND::default(), Palette::light()).unwrap();
+        {
+            // WM_CLOSE borrows the state, which panics while it is mutably borrowed.
+            let _busy = ql.inner.borrow_mut();
+            let res = unsafe { SendMessageW(ql.hwnd, WM_CLOSE, None, None) };
+            assert_eq!(res, LRESULT(0));
+        }
+        ql.close();
     }
 
     #[test]
