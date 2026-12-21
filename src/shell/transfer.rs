@@ -1,4 +1,4 @@
-use crate::model::location::WidePath;
+use crate::model::location::{WidePath, eq_ordinal_ignore_case};
 use crate::shell::file_ops::{
     FileIdentity, capture_file_identity, find_locking_processes, format_win32_error,
 };
@@ -8,20 +8,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_INVALID, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE, HWND, LPARAM,
+    WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DeleteFileW,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_BEGIN,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
     FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW,
-    GetFileSizeEx, GetFileTime, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileAttributesW, GetFileInformationByHandle, GetFileSizeEx,
+    GetFileTime, GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
     MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, ReadFile, RemoveDirectoryW,
-    SetEndOfFile, SetFileAttributesW, SetFilePointerEx, SetFileTime, WIN32_FIND_DATAW, WriteFile,
+    SetEndOfFile, SetFileAttributesW, SetFilePointerEx, SetFileTime, VOLUME_NAME_DOS,
+    VOLUME_NAME_GUID, WIN32_FIND_DATAW, WriteFile,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::PCWSTR;
@@ -32,6 +35,8 @@ pub const MAX_UNDO_PAIRS: usize = 2048;
 
 const COPY_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB sequential buffer
 const ERROR_NOT_SAME_DEVICE_CODE: u32 = 17;
+/// Outcome shown for a folder that was about to go into itself.
+const INTO_ITSELF: ItemStatus = ItemStatus::Failed(ERROR_INVALID_PARAMETER.0 as i32);
 const ERROR_SHARING_VIOLATION_CODE: u32 = 32;
 const ERROR_LOCK_VIOLATION_CODE: u32 = 33;
 const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(25);
@@ -549,6 +554,234 @@ fn is_name_surrogate_path(path: &WidePath, attrs: u32) -> bool {
     is_name_surrogate_reparse(query_reparse_tag(path))
 }
 
+/// Why `TransferCtx::scan_entry` stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanError {
+    Os(i32),
+    /// The destination folder lies inside the source.
+    DestinationInside,
+}
+
+/// `None` when the file system reports no usable file index: some servers send zero, and all ones
+/// stands for an ID that does not fit in 64 bits.
+fn usable_identity(info: &BY_HANDLE_FILE_INFORMATION) -> Option<FileIdentity> {
+    let id = FileIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        index_high: info.nFileIndexHigh,
+        index_low: info.nFileIndexLow,
+    };
+    let index = (id.index_high, id.index_low);
+    (index != (0, 0) && index != (u32::MAX, u32::MAX)).then_some(id)
+}
+
+fn handle_identity(h: HANDLE) -> Option<FileIdentity> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(h, &mut info) }.ok()?;
+    usable_identity(&info)
+}
+
+/// What a path really refers to once junctions, `subst` drives and shares are resolved.
+struct ResolvedEntry {
+    id: Option<FileIdentity>,
+    is_dir: bool,
+    created: u64,
+    links: u32,
+    /// `\\?\Volume{guid}` prefix for local volumes. Tells cloned disks apart, which share serial
+    /// numbers and file indexes.
+    volume: Option<Vec<u16>>,
+    final_path: Option<WidePath>,
+}
+
+impl ResolvedEntry {
+    /// `None` when the path cannot be opened.
+    fn open(path: &WidePath) -> Option<Self> {
+        let ext = path.to_extended_wide_z();
+        // Follows links, unlike `capture_file_identity`: the question is where data would land.
+        let h = HandleGuard(
+            unsafe {
+                CreateFileW(
+                    PCWSTR(ext.as_ptr()),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    None,
+                )
+            }
+            .ok()?,
+        );
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(h.0, &mut info) }.ok()?;
+        let volume = final_path_name(h.0, VOLUME_NAME_GUID).map(|p| {
+            let end = p.iter().position(|&c| c == b'}' as u16);
+            p[..end.map_or(p.len(), |i| i + 1)].to_vec()
+        });
+        let final_path = final_path_name(h.0, VOLUME_NAME_DOS).map(|p| {
+            let s = String::from_utf16_lossy(&p[..p.len().min(8)]);
+            if s.eq_ignore_ascii_case(r"\\?\UNC\") {
+                let mut unc = vec![b'\\' as u16; 2];
+                unc.extend_from_slice(&p[8..]);
+                WidePath::from_slice(&unc)
+            } else if s.starts_with(r"\\?\") {
+                WidePath::from_slice(&p[4..])
+            } else {
+                WidePath::from_slice(&p)
+            }
+        });
+        Some(Self {
+            id: usable_identity(&info),
+            is_dir: (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
+            created: ((info.ftCreationTime.dwHighDateTime as u64) << 32)
+                | info.ftCreationTime.dwLowDateTime as u64,
+            links: info.nNumberOfLinks,
+            volume,
+            final_path,
+        })
+    }
+
+    /// `None` when neither file indexes nor real paths can settle it.
+    fn same_object(&self, other: &Self) -> Option<bool> {
+        let (Some(a), Some(b)) = (self.id, other.id) else {
+            let same_path = self
+                .final_path
+                .as_ref()
+                .zip(other.final_path.as_ref())
+                .is_some_and(|(a, b)| eq_ordinal_ignore_case(a.as_slice(), b.as_slice()));
+            return same_path.then_some(true);
+        };
+        if a == b {
+            return Some(match (&self.volume, &other.volume) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            });
+        }
+        // Two share names for one server folder may report different volume serials.
+        Some(
+            self.is_dir
+                && other.is_dir
+                && self.is_unc()
+                && other.is_unc()
+                && (a.index_high, a.index_low) == (b.index_high, b.index_low)
+                && self.created != 0
+                && self.created == other.created,
+        )
+    }
+
+    fn is_same_object(&self, other: &Self) -> bool {
+        self.same_object(other) == Some(true)
+    }
+
+    fn is_unc(&self) -> bool {
+        self.final_path.as_ref().is_some_and(|p| p.is_unc())
+    }
+}
+
+fn final_path_name(h: HANDLE, flags: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<Vec<u16>> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        let len = unsafe { GetFinalPathNameByHandleW(h, &mut buf, flags) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            buf.truncate(len);
+            return Some(buf);
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SameEntry {
+    Same,
+    Different,
+    /// Identity could not be read, so they may be the same.
+    Unknown,
+}
+
+/// Whether two existing paths name one directory entry, so that replacing one with the other and
+/// then deleting the source would destroy the only copy. Two hard links to one file in different
+/// folders are `Different`: either can go without losing the other.
+fn compare_entries(src: &WidePath, target: &WidePath) -> SameEntry {
+    let (Some(a), Some(b)) = (ResolvedEntry::open(src), ResolvedEntry::open(target)) else {
+        return SameEntry::Unknown;
+    };
+    match a.same_object(&b) {
+        None => return SameEntry::Unknown,
+        Some(false) => return SameEntry::Different,
+        // Without an index the match was made on the full path, so links do not matter.
+        Some(true) if a.links <= 1 || a.id.is_none() || b.id.is_none() => return SameEntry::Same,
+        Some(true) => {}
+    }
+    let parent = |p: &WidePath| p.parent().and_then(|d| ResolvedEntry::open(&d));
+    match (parent(src), parent(target)) {
+        (Some(pa), Some(pb)) => match pa.same_object(&pb) {
+            Some(true) => SameEntry::Same,
+            Some(false) => SameEntry::Different,
+            None => SameEntry::Unknown,
+        },
+        _ => SameEntry::Unknown,
+    }
+}
+
+/// The destination folder and every existing folder above it, by both its given and real path.
+struct DestinationChain {
+    dir: Option<ResolvedEntry>,
+    ancestors: Vec<ResolvedEntry>,
+}
+
+impl DestinationChain {
+    fn open(dest_dir: &WidePath) -> Self {
+        let dir = ResolvedEntry::open(dest_dir);
+        let mut ancestors = Vec::new();
+        let real = dir.as_ref().and_then(|d| d.final_path.clone());
+        for start in [Some(dest_dir.clone()), real].into_iter().flatten() {
+            let mut cur = Some(start);
+            while let Some(p) = cur {
+                ancestors.extend(ResolvedEntry::open(&p));
+                cur = p.parent();
+            }
+        }
+        Self { dir, ancestors }
+    }
+
+    /// Whether the destination is the folder `src` or lies inside it.
+    fn is_inside(&self, src: &WidePath) -> bool {
+        ResolvedEntry::open(src)
+            .is_some_and(|s| self.ancestors.iter().any(|a| a.is_same_object(&s)))
+    }
+
+    fn is_dir(&self, path: &WidePath) -> bool {
+        self.dir
+            .as_ref()
+            .zip(ResolvedEntry::open(path).as_ref())
+            .is_some_and(|(d, p)| d.is_same_object(p))
+    }
+
+    /// Folders above a share root cannot be opened, so `ancestors` may be incomplete for a
+    /// network destination. The source tree is searched for the destination instead.
+    fn is_incomplete(&self) -> bool {
+        !self.is_identified()
+            || self
+                .dir
+                .as_ref()
+                .is_none_or(|d| d.final_path.is_none() || d.is_unc())
+    }
+
+    /// Without this, even searching the source tree may miss the destination.
+    fn is_identified(&self) -> bool {
+        self.dir.as_ref().is_some_and(|d| d.id.is_some())
+    }
+}
+
+fn into_itself_message(src: &WidePath) -> String {
+    format!(
+        "Cannot copy or move '{}' into itself or a subfolder.",
+        src.display_name()
+    )
+}
+
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn create_staging_file(dest_dir: &WidePath) -> std::result::Result<(WidePath, HandleGuard), i32> {
@@ -730,6 +963,16 @@ struct TransferCtx<'a> {
     remembered_file_conflict: Option<ConflictResolution>,
     remembered_folder_conflict: Option<ConflictResolution>,
     skip_all_locked: bool,
+    /// Destination folder to look for inside source trees; see `DestinationChain::is_incomplete`.
+    dest_to_find: Option<ResolvedEntry>,
+    /// Folder levels below the current top-level source, and the most seen while scanning it.
+    depth: usize,
+    max_depth: usize,
+    /// Ends the copy of a folder into itself when the destination could not be identified: such a
+    /// copy goes deeper than the source was when scanned.
+    depth_limit: Option<usize>,
+    /// The file that `copy_single_file` read last.
+    copied_src_id: Option<FileIdentity>,
     buf: Vec<u8>,
     active_started: Instant,
     paused_accum: Duration,
@@ -764,6 +1007,11 @@ impl<'a> TransferCtx<'a> {
             remembered_file_conflict: None,
             remembered_folder_conflict: None,
             skip_all_locked: false,
+            dest_to_find: None,
+            depth: 0,
+            max_depth: 0,
+            depth_limit: None,
+            copied_src_id: None,
             buf: vec![0u8; buf_cap],
             active_started: now,
             paused_accum: Duration::ZERO,
@@ -933,13 +1181,50 @@ impl<'a> TransferCtx<'a> {
         }
     }
 
-    fn scan_entry(&mut self, path: &WidePath, attrs: u32) -> std::result::Result<(), i32> {
+    fn is_dest_to_find(&self, dir: &WidePath) -> bool {
+        self.dest_to_find.as_ref().is_some_and(|dest| {
+            ResolvedEntry::open(dir).is_some_and(|entry| entry.is_same_object(dest))
+        })
+    }
+
+    /// Refuses a Replace that would lose data because `src` is `target` under another name.
+    /// `refuse_unknown` is for a source that is deleted afterwards and has no identity of its own.
+    /// With one, `still_copied_file` catches a source that the Replace overwrote.
+    fn refuse_self_replace(
+        src: &WidePath,
+        target: &WidePath,
+        refuse_unknown: bool,
+    ) -> Option<(ItemStatus, String)> {
+        let message = match compare_entries(src, target) {
+            SameEntry::Same => format!(
+                "Source and destination '{}' are the same item.",
+                src.display_name()
+            ),
+            SameEntry::Unknown if refuse_unknown => format!(
+                "Could not verify that source and destination '{}' are different items.",
+                src.display_name()
+            ),
+            _ => return None,
+        };
+        Some((ItemStatus::Failed(ERROR_ALREADY_EXISTS.0 as i32), message))
+    }
+
+    /// Whether `src` still names the file whose bytes were just copied, so that it may be deleted.
+    /// It does not if the commit replaced it under another name that was not recognized.
+    fn still_copied_file(&self, src: &WidePath) -> bool {
+        self.copied_src_id.is_some() && capture_file_identity(src) == self.copied_src_id
+    }
+
+    fn scan_entry(&mut self, path: &WidePath, attrs: u32) -> std::result::Result<(), ScanError> {
         if self.wait_pause_or_cancel() {
-            return Err(0x800704C7u32 as i32);
+            return Err(ScanError::Os(0x800704C7u32 as i32));
         }
         let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
         let is_surrogate = is_name_surrogate_path(path, attrs);
         if is_dir && !is_surrogate {
+            if self.is_dest_to_find(path) {
+                return Err(ScanError::DestinationInside);
+            }
             self.files_total += 1;
             let star = [b'*' as u16];
             let pat = path.join_child(&star).to_extended_wide_z();
@@ -957,12 +1242,12 @@ impl<'a> TransferCtx<'a> {
             let handle = match h {
                 Ok(h) if !h.is_invalid() => h,
                 Ok(_) => return Ok(()),
-                Err(e) => return Err(e.code().0),
+                Err(e) => return Err(ScanError::Os(e.code().0)),
             };
             let _fg = FindGuard(handle);
             loop {
                 if self.wait_pause_or_cancel() {
-                    return Err(0x800704C7u32 as i32);
+                    return Err(ScanError::Os(0x800704C7u32 as i32));
                 }
                 let name = find_entry_name(&find);
                 if !is_dot_or_dotdot(&name) {
@@ -973,7 +1258,11 @@ impl<'a> TransferCtx<'a> {
                     if (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
                         && !child_is_surrogate
                     {
-                        self.scan_entry(&child, find.dwFileAttributes)?;
+                        self.depth += 1;
+                        self.max_depth = self.max_depth.max(self.depth);
+                        let scanned = self.scan_entry(&child, find.dwFileAttributes);
+                        self.depth -= 1;
+                        scanned?;
                     } else {
                         let sz = ((find.nFileSizeHigh as u64) << 32) | (find.nFileSizeLow as u64);
                         self.files_total += 1;
@@ -987,7 +1276,7 @@ impl<'a> TransferCtx<'a> {
                 if unsafe { FindNextFileW(handle, &mut find) }.is_err() {
                     let err = unsafe { GetLastError() };
                     if err != ERROR_NO_MORE_FILES {
-                        return Err(err.0 as i32);
+                        return Err(ScanError::Os(err.0 as i32));
                     }
                     break;
                 }
@@ -1006,6 +1295,7 @@ impl<'a> TransferCtx<'a> {
         src: &WidePath,
         dest_dir: &WidePath,
         dest_file_initial: &WidePath,
+        move_cleanup: bool,
     ) -> (ItemStatus, Option<WidePath>, Option<String>) {
         if self.wait_pause_or_cancel() {
             return (ItemStatus::Cancelled, None, None);
@@ -1073,6 +1363,8 @@ impl<'a> TransferCtx<'a> {
             }
         };
 
+        self.copied_src_id = handle_identity(src_h.0);
+        let refuse_unknown = move_cleanup && self.copied_src_id.is_none();
         let mut file_size_i64 = 0i64;
         if unsafe { GetFileSizeEx(src_h.0, &mut file_size_i64) }.is_err() {
             return (
@@ -1143,6 +1435,10 @@ impl<'a> TransferCtx<'a> {
                                 target.display_name()
                             )),
                         );
+                    }
+                    if let Some((st, why)) = Self::refuse_self_replace(src, &target, refuse_unknown)
+                    {
+                        return (st, None, Some(why));
                     }
                     replace_mode = true;
                     expected_dst_id = dst_id_at_prompt;
@@ -1424,6 +1720,14 @@ impl<'a> TransferCtx<'a> {
                                 }
                             }
                             ConflictResolution::Replace => {
+                                if let Some((st, why)) =
+                                    Self::refuse_self_replace(src, &final_target, refuse_unknown)
+                                {
+                                    unsafe {
+                                        let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+                                    }
+                                    return (st, None, Some(why));
+                                }
                                 if let Err((st, detail)) = commit_replace_file(
                                     &staging_ext,
                                     &final_target,
@@ -1493,13 +1797,30 @@ impl<'a> TransferCtx<'a> {
             );
         }
 
+        let too_deep = self.depth_limit.is_some_and(|limit| self.depth > limit);
+        if is_dir && (too_deep || self.is_dest_to_find(src)) {
+            return (INTO_ITSELF, None, Some(into_itself_message(src)));
+        }
+
         let leaf_u16 = src.file_name_u16();
         let default_dst = dest_dir.join_child(leaf_u16);
 
         if !is_dir {
-            let (status, dst_opt, detail) = self.copy_single_file(src, dest_dir, &default_dst);
+            let (status, dst_opt, detail) =
+                self.copy_single_file(src, dest_dir, &default_dst, move_cleanup);
             if move_cleanup && status == ItemStatus::Completed {
                 loop {
+                    if !self.still_copied_file(src) {
+                        return (
+                            ItemStatus::Failed(ERROR_FILE_INVALID.0 as i32),
+                            None,
+                            Some(format!(
+                                "Copied '{}', but kept the source: could not verify that it is \
+                                 still the file that was copied.",
+                                src.display_name()
+                            )),
+                        );
+                    }
                     strip_readonly(src);
                     match unsafe { DeleteFileW(PCWSTR(src_ext.as_ptr())) } {
                         Ok(()) => break,
@@ -1565,6 +1886,16 @@ impl<'a> TransferCtx<'a> {
                         "Destination '{}' is a reparse point.",
                         target_dir.display_name()
                     )),
+                );
+            }
+            if tgt_is_dir
+                && !(is_top_level && self.rename_on_collision)
+                && compare_entries(src, &target_dir) == SameEntry::Same
+            {
+                return (
+                    ItemStatus::Failed(ERROR_ALREADY_EXISTS.0 as i32),
+                    None,
+                    Some(format!("Cannot merge folder '{name}' with itself.")),
                 );
             }
             if tgt_is_dir && is_top_level && self.rename_on_collision {
@@ -1666,6 +1997,7 @@ impl<'a> TransferCtx<'a> {
                 let child_u16 = find_entry_name(&find);
                 if !is_dot_or_dotdot(&child_u16) {
                     let child_src = src.join_child(&child_u16);
+                    self.depth += 1;
                     let (st, _child_dst, child_detail) = self.copy_entry_recursive(
                         &child_src,
                         &target_dir,
@@ -1673,6 +2005,7 @@ impl<'a> TransferCtx<'a> {
                         move_cleanup,
                         false,
                     );
+                    self.depth -= 1;
                     match st {
                         ItemStatus::Completed => {}
                         ItemStatus::Skipped => {
@@ -1879,7 +2212,11 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
     let mut ctx = TransferCtx::new(control, owner, req.rename_on_collision);
     let mut outcomes: Vec<ItemOutcome> = Vec::with_capacity(req.sources.len());
     let mut completed_pairs: Vec<(WidePath, WidePath)> = Vec::new();
-    let mut cross_or_copy_sources: Vec<(WidePath, u32, bool)> = Vec::new();
+    // (source, attributes, replace already approved, copy under a new name)
+    let mut cross_or_copy_sources: Vec<(WidePath, u32, bool, bool)> = Vec::new();
+    // The UI compares path text only; junctions, subst drives and shares need real identities.
+    let mut dest_chain = DestinationChain::open(dest_dir);
+    let mut last_parent: Option<(WidePath, bool)> = None;
     let mut first_error: Option<String> = None;
 
     for src in &req.sources {
@@ -1902,6 +2239,37 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 source: src.to_string_lossy(),
                 destination: None,
                 status: ItemStatus::Failed(err_code.max(2)),
+            });
+            continue;
+        }
+
+        let is_real_dir = (src_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+            && !is_name_surrogate_path(src, src_attrs);
+        if is_real_dir && dest_chain.is_inside(src) {
+            first_error.get_or_insert_with(|| into_itself_message(src));
+            outcomes.push(ItemOutcome {
+                source: src.to_string_lossy(),
+                destination: None,
+                status: INTO_ITSELF,
+            });
+            continue;
+        }
+        let already_in_dest = match (src.parent(), &last_parent) {
+            (Some(p), Some((known, same))) if p == *known => *same,
+            (Some(p), _) => {
+                let same = dest_chain.is_dir(&p);
+                last_parent = Some((p, same));
+                same
+            }
+            (None, _) => false,
+        };
+        if already_in_dest && req.verb == WriteVerb::Move && !req.rename_on_collision {
+            first_error
+                .get_or_insert_with(|| "Source and destination folders are the same.".to_string());
+            outcomes.push(ItemOutcome {
+                source: src.to_string_lossy(),
+                destination: None,
+                status: ItemStatus::Failed(ERROR_ALREADY_EXISTS.0 as i32),
             });
             continue;
         }
@@ -2014,6 +2382,19 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                                         });
                                         continue;
                                     }
+                                    // A rename cannot lose data when identity is unreadable, so
+                                    // only a proven match is refused.
+                                    if let Some((status, why)) =
+                                        TransferCtx::refuse_self_replace(src, &dst_path, false)
+                                    {
+                                        first_error.get_or_insert(why);
+                                        outcomes.push(ItemOutcome {
+                                            source: src.to_string_lossy(),
+                                            destination: None,
+                                            status,
+                                        });
+                                        continue;
+                                    }
                                     loop {
                                         match commit_replace_file(
                                             &src_ext,
@@ -2095,7 +2476,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                                 }
 
                                 // Directory merge/replace falls through to recursive merge-move.
-                                cross_or_copy_sources.push((src.clone(), src_attrs, true));
+                                cross_or_copy_sources.push((src.clone(), src_attrs, true, false));
                                 continue;
                             }
                             ConflictResolution::KeepBoth => {
@@ -2147,7 +2528,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                             }
                         }
                     } else if win_err.0 == ERROR_NOT_SAME_DEVICE_CODE {
-                        cross_or_copy_sources.push((src.clone(), src_attrs, false));
+                        cross_or_copy_sources.push((src.clone(), src_attrs, false, false));
                         continue;
                     }
                     if first_error.is_none() {
@@ -2161,16 +2542,33 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 }
             }
         } else {
-            cross_or_copy_sources.push((src.clone(), src_attrs, false));
+            // Copying within one folder always means "keep both", whatever name it was reached by.
+            let auto_rename = req.rename_on_collision || already_in_dest;
+            cross_or_copy_sources.push((src.clone(), src_attrs, false, auto_rename));
         }
     }
 
     if !cross_or_copy_sources.is_empty() && !control.is_cancelled() {
-        for (src, attrs, _) in &cross_or_copy_sources {
-            if let Err(code) = ctx.scan_entry(src, *attrs) {
+        let dest_identified = dest_chain.is_identified();
+        if dest_chain.is_incomplete() {
+            ctx.dest_to_find = dest_chain.dir.take();
+        }
+        let mut contains_dest = vec![false; cross_or_copy_sources.len()];
+        let mut depth_limits = vec![None; cross_or_copy_sources.len()];
+        for (i, (src, attrs, _, _)) in cross_or_copy_sources.iter().enumerate() {
+            ctx.max_depth = 0;
+            let scanned = ctx.scan_entry(src, *attrs);
+            if scanned.is_ok() && !dest_identified {
+                depth_limits[i] = Some(ctx.max_depth);
+            }
+            if let Err(err) = scanned {
                 if control.is_cancelled() {
                     break;
                 }
+                let ScanError::Os(code) = err else {
+                    contains_dest[i] = true;
+                    continue;
+                };
                 if first_error.is_none() {
                     first_error = Some(format!(
                         "Failed scanning '{}': {}",
@@ -2183,7 +2581,9 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         ctx.publish_progress(TransferPhase::Transferring, "", 0, 0, true);
 
         let is_move = req.verb == WriteVerb::Move;
-        for (src, _, top_level_replace) in &cross_or_copy_sources {
+        for (i, (src, _, top_level_replace, auto_rename)) in
+            cross_or_copy_sources.iter().enumerate()
+        {
             if control.is_cancelled() {
                 outcomes.push(ItemOutcome {
                     source: src.to_string_lossy(),
@@ -2192,6 +2592,17 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 });
                 continue;
             }
+            if contains_dest[i] {
+                first_error.get_or_insert_with(|| into_itself_message(src));
+                outcomes.push(ItemOutcome {
+                    source: src.to_string_lossy(),
+                    destination: None,
+                    status: INTO_ITSELF,
+                });
+                continue;
+            }
+            ctx.rename_on_collision = *auto_rename;
+            ctx.depth_limit = depth_limits[i];
             let (st, dst_opt, detail) =
                 ctx.copy_entry_recursive(src, dest_dir, true, is_move, *top_level_replace);
             if let Some(d) = detail {
@@ -2225,7 +2636,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             });
         }
     } else if !cross_or_copy_sources.is_empty() && control.is_cancelled() {
-        for (src, _, _) in &cross_or_copy_sources {
+        for (src, _, _, _) in &cross_or_copy_sources {
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
                 destination: None,
@@ -4560,6 +4971,383 @@ mod tests {
         assert_eq!(res_m.completed_pairs.len(), 1);
         assert_eq!(res_m.completed_pairs[0].1.display_name(), "note.txt");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn wp(p: &Path) -> WidePath {
+        WidePath::from_os_str(p.as_os_str())
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J failed");
+    }
+
+    fn fresh_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("lc-bl054-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// No owner window, so every conflict is answered with Replace.
+    fn transfer(verb: WriteVerb, src: &Path, dest: &Path, rename: bool) -> WriteResult {
+        let ctrl = TransferControl::new(verb, String::new(), String::new());
+        execute_native_transfer(&make_req(verb, vec![wp(src)], dest, rename), &ctrl)
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn bl054_transfer_into_the_same_folder_through_a_junction() {
+        let root = fresh_root("same");
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("f.txt"), b"data").unwrap();
+        std::fs::write(real.join("sub").join("in.txt"), b"inner").unwrap();
+        let alias = root.join("alias");
+        junction(&alias, &real);
+
+        for item in ["f.txt", "sub"] {
+            let res = transfer(WriteVerb::Move, &real.join(item), &alias, false);
+            assert!(
+                matches!(res.outcomes[0].status, ItemStatus::Failed(_)),
+                "{item}: {:?}",
+                res.outcomes
+            );
+            assert!(res.completed_pairs.is_empty());
+        }
+        assert_eq!(names_in(&real), ["f.txt", "sub"]);
+
+        // Same as copying within one folder: a new name, never a self-replace or self-merge.
+        for item in ["f.txt", "sub"] {
+            let res = transfer(WriteVerb::Copy, &real.join(item), &alias, false);
+            assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
+        }
+        assert_eq!(
+            names_in(&real),
+            ["f - Copy.txt", "f.txt", "sub", "sub - Copy"]
+        );
+        assert_eq!(std::fs::read(real.join("f.txt")).unwrap(), b"data");
+        assert_eq!(std::fs::read(real.join("f - Copy.txt")).unwrap(), b"data");
+        assert_eq!(names_in(&real.join("sub")), ["in.txt"]);
+        std::fs::remove_dir(&alias).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bl054_folder_into_its_own_subtree_through_a_junction() {
+        let root = fresh_root("subtree");
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("deep").join("er")).unwrap();
+        std::fs::write(src.join("f.txt"), b"data").unwrap();
+        let to_src = root.join("to_src");
+        let to_deep = root.join("to_deep");
+        junction(&to_src, &src);
+        junction(&to_deep, &src.join("deep"));
+
+        for dest in [&to_src, &to_deep, &to_src.join("deep"), &to_deep.join("er")] {
+            for verb in [WriteVerb::Copy, WriteVerb::Move] {
+                let res = transfer(verb, &src, dest, false);
+                assert!(
+                    matches!(res.outcomes[0].status, ItemStatus::Failed(_)),
+                    "{verb:?} to {dest:?}: {:?}",
+                    res.outcomes
+                );
+            }
+        }
+        let kept = names_in(&src) == ["deep", "f.txt"]
+            && names_in(&src.join("deep")) == ["er"]
+            && names_in(&src.join("deep").join("er")).is_empty();
+
+        // Moving the link itself into the folder it points at is fine: it is not that folder.
+        let res = transfer(WriteVerb::Move, &to_deep, &src.join("deep"), false);
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
+        std::fs::remove_dir(src.join("deep").join("to_deep")).unwrap();
+        std::fs::remove_dir(&to_src).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(kept);
+    }
+
+    /// The copy-then-delete route is what a cross-volume or UNC move uses.
+    #[test]
+    fn bl054_replace_never_replaces_a_file_or_folder_with_itself() {
+        let root = fresh_root("self");
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("f.txt"), b"data").unwrap();
+        std::fs::write(real.join("sub").join("in.txt"), b"inner").unwrap();
+        let alias = root.join("alias");
+        junction(&alias, &real);
+
+        for (item, is_move) in [
+            ("f.txt", true),
+            ("f.txt", false),
+            ("sub", true),
+            ("sub", false),
+        ] {
+            let ctrl = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+            let mut ctx = TransferCtx::new(&ctrl, HWND::default(), false);
+            let (st, _, _) =
+                ctx.copy_entry_recursive(&wp(&real.join(item)), &wp(&alias), true, is_move, false);
+            assert!(matches!(st, ItemStatus::Failed(_)), "{item}: {st:?}");
+            assert_eq!(names_in(&real), ["f.txt", "sub"]);
+            assert_eq!(names_in(&real.join("sub")), ["in.txt"]);
+        }
+        assert_eq!(std::fs::read(real.join("f.txt")).unwrap(), b"data");
+        std::fs::remove_dir(&alias).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Stands in for a share destination, whose parents above the share root cannot be opened.
+    #[test]
+    fn bl054_destination_hidden_inside_the_source_is_found_by_the_scan() {
+        let root = fresh_root("scan");
+        let src = root.join("src");
+        let inner = src.join("one").join("two");
+        std::fs::create_dir_all(&inner).unwrap();
+        let ctrl = TransferControl::new(WriteVerb::Copy, String::new(), String::new());
+        let mut ctx = TransferCtx::new(&ctrl, HWND::default(), false);
+        let attrs = FILE_ATTRIBUTE_DIRECTORY.0;
+        assert_eq!(ctx.scan_entry(&wp(&src), attrs), Ok(()));
+        ctx.dest_to_find = ResolvedEntry::open(&wp(&inner));
+        assert!(ctx.dest_to_find.is_some());
+        assert_eq!(
+            ctx.scan_entry(&wp(&src), attrs),
+            Err(ScanError::DestinationInside)
+        );
+        // Even if the scan missed it, the copy does not descend into the destination.
+        let (st, _, _) = ctx.copy_entry_recursive(&wp(&src), &wp(&inner), true, false, false);
+        assert_eq!(st, INTO_ITSELF);
+        assert_eq!(names_in(&inner.join("src").join("one")), [""; 0]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bl054_unreadable_identity_blocks_only_replaces_that_could_lose_the_source() {
+        let root = fresh_root("unknown");
+        let missing = wp(&root.join("missing"));
+        let dir = wp(&root);
+        assert_eq!(compare_entries(&missing, &dir), SameEntry::Unknown);
+        assert!(TransferCtx::refuse_self_replace(&missing, &dir, true).is_some());
+        assert!(TransferCtx::refuse_self_replace(&missing, &dir, false).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bl054_share_folders_are_matched_without_reliable_serials_or_indexes() {
+        let entry = |serial, high, low, path: &str| {
+            let info = BY_HANDLE_FILE_INFORMATION {
+                dwVolumeSerialNumber: serial,
+                nFileIndexHigh: high,
+                nFileIndexLow: low,
+                ..Default::default()
+            };
+            ResolvedEntry {
+                id: usable_identity(&info),
+                is_dir: true,
+                created: 7,
+                links: 1,
+                volume: None,
+                final_path: Some(WidePath::from_os_str(path.as_ref())),
+            }
+        };
+        let a = entry(1, 0, 9, r"\\srv\one\X");
+        let b = entry(2, 0, 9, r"\\srv\two\X");
+        assert_eq!(a.same_object(&b), Some(true));
+        let newer = ResolvedEntry {
+            created: 8,
+            ..entry(2, 0, 9, r"\\srv\two\X")
+        };
+        assert_eq!(a.same_object(&newer), Some(false));
+        let undated = || ResolvedEntry {
+            created: 0,
+            ..entry(1, 0, 9, r"\\srv\one\X")
+        };
+        let undated_b = ResolvedEntry {
+            created: 0,
+            ..entry(2, 0, 9, r"\\srv\two\X")
+        };
+        assert_eq!(undated().same_object(&undated_b), Some(false));
+        assert_eq!(a.same_object(&entry(2, 0, 9, r"C:\X")), Some(false));
+        let file = |e| ResolvedEntry { is_dir: false, ..e };
+        assert_eq!(file(a).same_object(&file(b)), Some(false));
+
+        for index in [0, u32::MAX] {
+            let dir = entry(1, index, index, r"\\srv\one\X");
+            assert!(dir.id.is_none());
+            assert_eq!(dir.same_object(&entry(1, 0, 9, r"\\SRV\one\x")), Some(true));
+            assert_eq!(
+                dir.same_object(&entry(1, index, index, r"\\srv\two\X")),
+                None
+            );
+            let chain = DestinationChain {
+                dir: Some(dir),
+                ancestors: Vec::new(),
+            };
+            assert!(chain.is_incomplete() && !chain.is_identified());
+        }
+        let unreadable = DestinationChain {
+            dir: None,
+            ancestors: Vec::new(),
+        };
+        assert!(unreadable.is_incomplete() && !unreadable.is_identified());
+    }
+
+    /// The two names stop being recognizable as one after the check, as with share names that
+    /// report different serials.
+    #[test]
+    fn bl054_move_keeps_a_source_that_is_no_longer_the_copied_file() {
+        for replaced_by_commit in [true, false] {
+            let root = fresh_root("recheck");
+            let (a, d) = (root.join("a"), root.join("d"));
+            for dir in [&a, &d] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::write(a.join("f.txt"), b"data").unwrap();
+            std::fs::write(d.join("f.txt"), b"old").unwrap();
+            let ctrl = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+            ctrl.pause_before_commit.store(true, Ordering::Release);
+            let worker = {
+                let (ctrl, src, dest) = (Arc::clone(&ctrl), wp(&a.join("f.txt")), wp(&d));
+                std::thread::spawn(move || {
+                    let mut ctx = TransferCtx::new(&ctrl, HWND::default(), false);
+                    ctx.copy_entry_recursive(&src, &dest, true, true, false)
+                })
+            };
+            while !ctrl.is_paused() && !worker.is_finished() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::fs::rename(&a, root.join("moved")).unwrap();
+            if replaced_by_commit {
+                junction(&a, &d);
+            } else {
+                std::fs::create_dir(&a).unwrap();
+                std::fs::write(a.join("f.txt"), b"other").unwrap();
+            }
+            ctrl.set_paused(false);
+            let (st, _, detail) = worker.join().unwrap();
+            let kept = std::fs::read(a.join("f.txt")).ok();
+            let arrived = std::fs::read(d.join("f.txt")).ok();
+            if replaced_by_commit {
+                std::fs::remove_dir(&a).unwrap();
+            }
+            let _ = std::fs::remove_dir_all(&root);
+
+            let expected: &[u8] = if replaced_by_commit {
+                b"data"
+            } else {
+                b"other"
+            };
+            assert_eq!(kept.as_deref(), Some(expected));
+            assert_eq!(arrived.as_deref(), Some(&b"data"[..]));
+            assert!(matches!(st, ItemStatus::Failed(_)), "{st:?}");
+            assert!(detail.is_some_and(|d| d.contains("kept the source")));
+        }
+    }
+
+    #[test]
+    fn bl054_copy_into_an_unidentified_destination_inside_the_source_ends() {
+        let root = fresh_root("depth");
+        let src = root.join("src");
+        let inner = src.join("one").join("two");
+        std::fs::create_dir_all(&inner).unwrap();
+        let ctrl = TransferControl::new(WriteVerb::Copy, String::new(), String::new());
+        let mut ctx = TransferCtx::new(&ctrl, HWND::default(), false);
+        assert_eq!(
+            ctx.scan_entry(&wp(&src), FILE_ATTRIBUTE_DIRECTORY.0),
+            Ok(())
+        );
+        assert_eq!((ctx.depth, ctx.max_depth), (0, 2));
+        ctx.depth_limit = Some(ctx.max_depth);
+        let (st, _, _) = ctx.copy_entry_recursive(&wp(&src), &wp(&inner), true, false, false);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(st, INTO_ITSELF);
+    }
+
+    #[test]
+    fn bl054_hard_links_in_different_folders_are_not_the_same_entry() {
+        let root = fresh_root("hard");
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let a = root.join("a").join("f.txt");
+        let b = root.join("b").join("f.txt");
+        let c = root.join("c").join("f.txt");
+        std::fs::write(&a, b"data").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        std::fs::hard_link(&a, &c).unwrap();
+
+        let res = transfer(WriteVerb::Copy, &a, &root.join("b"), false);
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
+        assert!(
+            [&a, &b, &c]
+                .iter()
+                .all(|p| std::fs::read(p).unwrap() == b"data")
+        );
+
+        // a and c are still links to one file; the destination must survive both move routes.
+        let res = transfer(WriteVerb::Move, &a, &root.join("c"), false);
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed, "{res:?}");
+        assert_eq!(std::fs::read(&c).unwrap(), b"data");
+        assert!(!a.exists());
+
+        std::fs::hard_link(&c, &a).unwrap();
+        let ctrl = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+        let mut ctx = TransferCtx::new(&ctrl, HWND::default(), false);
+        let (st, _, _) = ctx.copy_entry_recursive(&wp(&a), &wp(&root.join("c")), true, true, false);
+        assert_eq!(st, ItemStatus::Completed);
+        assert_eq!(std::fs::read(&c).unwrap(), b"data");
+        assert!(!a.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bl054_ordinary_transfers_still_work() {
+        let root = fresh_root("ok");
+        for d in ["a", "b", "real"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let a = root.join("a").join("f.txt");
+        let b = root.join("b").join("f.txt");
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"old").unwrap();
+        junction(&root.join("alias"), &root.join("real"));
+
+        // Keep both in the same folder.
+        let res = transfer(WriteVerb::Copy, &a, &root.join("a"), true);
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
+        assert_eq!(names_in(&root.join("a")), ["f - Copy.txt", "f.txt"]);
+        // Replace a different file of the same name.
+        let res = transfer(WriteVerb::Move, &a, &root.join("b"), false);
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+        // A junction to some other folder is an ordinary destination.
+        let res = transfer(WriteVerb::Move, &root.join("b"), &root.join("alias"), false);
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
+        assert!(root.join("real").join("b").join("f.txt").exists());
+        // Case-only rename does not go through here, but shares the identity helper.
+        crate::shell::file_ops::rename_item_safe(
+            &wp(&root),
+            &"a".encode_utf16().collect::<Vec<_>>(),
+            "A",
+            capture_file_identity(&wp(&root.join("a"))),
+        )
+        .unwrap();
+        assert!(names_in(&root).contains(&"A".to_string()));
+        std::fs::remove_dir(root.join("alias")).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

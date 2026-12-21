@@ -892,6 +892,14 @@ fn normalize_separators_and_trailing(mut v: Vec<u16>) -> Vec<u16> {
     v
 }
 
+/// Case-insensitive equality the way NTFS compares names, so `Ärger` equals `ärger`.
+pub fn eq_ordinal_ignore_case(a: &[u16], b: &[u16]) -> bool {
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    // The API rejects empty slices, which have no valid pointer.
+    a.len() == b.len()
+        && (a.is_empty() || unsafe { CompareStringOrdinal(a, b, true) } == CSTR_EQUAL)
+}
+
 pub fn eq_ignore_ascii_case_u16(a: &[u16], b: &[u16]) -> bool {
     if a.len() != b.len() {
         return false;
