@@ -67,9 +67,9 @@ use crate::shell::columns::{
     reorder_details_columns, resolve_descriptor_by_canonical,
 };
 use crate::shell::companions::{
-    CompanionApp, file_ext_lower, is_drive_root, is_lightframe_folder_allowed,
-    is_lightframe_image_ext, is_lightpad_candidate_path, is_lightpad_text_ext, launch_companion,
-    resolve_companion_exe,
+    CompanionApp, default_open_companion, file_ext_lower, is_drive_root,
+    is_lightframe_folder_allowed, is_lightframe_image_ext, is_lightpad_candidate_path,
+    launch_companion, resolve_companion_exe,
 };
 use crate::shell::default_explorer::{
     MAIN_WND_CLASS_NAME, PROP_IS_BENCH_OR_TEST, decode_external_open_copydata,
@@ -84,8 +84,9 @@ use crate::shell::file_ops::{
     FileIdentity, capture_file_identity, check_recycle_safety, compute_relative_path,
     create_new_folder, create_new_text_file, create_shortcut_lnk, extension_changed,
     open_multi_shell_properties, open_shell_context_menu, open_shell_properties, open_terminal_at,
-    open_with_dialog, rename_item_safe, rename_stem_selection, resolve_shortcut_target_dir,
-    run_as_administrator, show_in_file_explorer, suggest_unique_folder_name, validate_entry_name,
+    open_with_default_verb, open_with_dialog, rename_item_safe, rename_stem_selection,
+    resolve_shortcut_target_dir, run_as_administrator, show_in_file_explorer,
+    suggest_unique_folder_name, validate_entry_name,
 };
 use crate::shell::ops_sta::{
     ConflictPrompt, ElevatedVerb, InFlightOpsSnapshot, ItemStatus, LockedFilePrompt,
@@ -184,8 +185,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-    SEE_MASK_FLAG_NO_UI, SHACF_FILESYS_DIRS, SHAutoComplete, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
-    ShellExecuteExW,
+    SHACF_FILESYS_DIRS, SHAutoComplete, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
@@ -393,6 +393,7 @@ const IDM_CMD_INVERT_SEL: u32 = 12_348;
 const IDM_CMD_SELECT_PATTERN: u32 = 12_349;
 const IDM_CMD_MULTI_RENAME: u32 = 12_350;
 const IDM_CMD_RECYCLE_BIN_PROPS: u32 = 12_351;
+const IDM_CMD_RUN: u32 = 12_352;
 const IDM_TAB_DUPLICATE: u32 = 12_401;
 const IDM_TAB_CLOSE: u32 = 12_402;
 const IDM_TAB_CLOSE_OTHERS: u32 = 12_403;
@@ -2802,7 +2803,7 @@ impl WindowInner {
                 Ok(temp_paths) => match intent {
                     ArchiveTempIntent::Open => {
                         if let Some(temp_path) = temp_paths.first() {
-                            self.open_file_smart(temp_path);
+                            self.open_file_smart(temp_path, true);
                         }
                     }
                     ArchiveTempIntent::Copy => {
@@ -5463,7 +5464,7 @@ impl WindowInner {
                             None,
                         );
                     } else {
-                        self.open_file_smart(&target);
+                        self.open_file_smart(&target, false);
                     }
                 }
             }
@@ -5628,6 +5629,11 @@ impl WindowInner {
                         let _ = GetCursorPos(&mut pt);
                     }
                     self.deferred_ui = Some(DeferredUiAction::OpenShellMoreOptions { paths, pt });
+                }
+            }
+            Command::RunFile => {
+                if let Some((false, p)) = self.focused_row_target() {
+                    self.deferred_ui = Some(DeferredUiAction::OpenFileViaShell(p));
                 }
             }
             Command::RunAsAdmin => {
@@ -8403,14 +8409,13 @@ impl WindowInner {
         if is_dir {
             return "Open folder";
         }
-        let ext = file_ext_lower(target);
-        if is_lightframe_image_ext(&ext) && self.is_companion_available(CompanionApp::LightFrame) {
-            return "Open in LightFrame";
+        match default_open_companion(&file_ext_lower(target), false) {
+            Some(app) if self.is_companion_available(app) => match app {
+                CompanionApp::LightFrame => "Open in LightFrame",
+                CompanionApp::LightPad => "Open in LightPad",
+            },
+            _ => "Open",
         }
-        if is_lightpad_text_ext(&ext) && self.is_companion_available(CompanionApp::LightPad) {
-            return "Open in LightPad";
-        }
-        "Open"
     }
 
     fn toggle_quicklook(&mut self) {
@@ -8541,31 +8546,23 @@ impl WindowInner {
         }
     }
 
-    fn open_file_smart(&mut self, target: &WidePath) {
-        let ext = file_ext_lower(target);
-        if is_lightframe_image_ext(&ext)
-            && self.is_companion_available(CompanionApp::LightFrame)
-            && launch_companion(
-                CompanionApp::LightFrame,
-                self.settings.lightframe_mode,
-                &self.settings.lightframe_custom_path,
-                std::slice::from_ref(target),
-            )
-            .is_ok()
+    fn open_file_smart(&mut self, target: &WidePath, from_archive: bool) {
+        if let Some(app) = default_open_companion(&file_ext_lower(target), from_archive)
+            && self.is_companion_available(app)
         {
-            return;
-        }
-        if is_lightpad_text_ext(&ext)
-            && self.is_companion_available(CompanionApp::LightPad)
-            && launch_companion(
-                CompanionApp::LightPad,
-                self.settings.lightpad_mode,
-                &self.settings.lightpad_custom_path,
-                std::slice::from_ref(target),
-            )
-            .is_ok()
-        {
-            return;
+            let (mode, custom_path) = match app {
+                CompanionApp::LightFrame => (
+                    self.settings.lightframe_mode,
+                    &self.settings.lightframe_custom_path,
+                ),
+                CompanionApp::LightPad => (
+                    self.settings.lightpad_mode,
+                    &self.settings.lightpad_custom_path,
+                ),
+            };
+            if launch_companion(app, mode, custom_path, std::slice::from_ref(target)).is_ok() {
+                return;
+            }
         }
         self.deferred_ui = Some(DeferredUiAction::OpenFileViaShell(target.clone()));
     }
@@ -10774,13 +10771,7 @@ impl WindowInner {
                 }
             } else if single_file {
                 if let Some((false, ref fp)) = focused_target {
-                    if is_runas_executable(fp) {
-                        items.push(
-                            PopupMenuItem::new(IDM_CMD_RUN_AS_ADMIN, "Run as administrator")
-                                .glyph(0xEA18)
-                                .into(),
-                        );
-                    }
+                    append_run_actions(&mut items, fp);
                     if is_archive_path(fp).is_some() {
                         items.push(
                             PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open archive in new tab")
@@ -12006,6 +11997,7 @@ impl WindowInner {
             IDM_CMD_PROPS => self.execute_command(Command::Properties),
             IDM_CMD_WIN_PROPS => self.execute_command(Command::WindowsProperties),
             IDM_CMD_SHELL_MORE => self.execute_command(Command::ShellMoreOptions),
+            IDM_CMD_RUN => self.execute_command(Command::RunFile),
             IDM_CMD_RUN_AS_ADMIN => self.execute_command(Command::RunAsAdmin),
             IDM_CMD_DISCONNECT_DRIVE => self.execute_command(Command::DisconnectDrive),
             IDM_CMD_RECYCLE_BIN_PROPS => self.execute_command(Command::OpenRecycleBinProperties),
@@ -12722,23 +12714,6 @@ fn launch_new_window_at(loc: &Location) {
         Location::ThisPc => {}
     }
     let _ = cmd.spawn();
-}
-
-fn open_file_via_shell(owner: HWND, path: &WidePath) {
-    let verb: Vec<u16> = "open\0".encode_utf16().collect();
-    let file_z = path.to_wide_z();
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI,
-        hwnd: owner,
-        lpVerb: PCWSTR(verb.as_ptr()),
-        lpFile: PCWSTR(file_z.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = ShellExecuteExW(&mut sei);
-    }
 }
 
 fn pick_exe_dialog(owner: HWND, title: &str) -> Option<String> {
@@ -14268,7 +14243,13 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 }
             }
             DeferredUiAction::OpenFileViaShell(path) => {
-                open_file_via_shell(hwnd, &path);
+                // No borrow is held here: ShellExecuteExW can pump messages.
+                if let Err(msg) = open_with_default_verb(hwnd, &path) {
+                    state.borrow_mut().deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: "Open".to_string(),
+                        msg,
+                    });
+                }
             }
             DeferredUiAction::OpenTerminalHere(dir) => {
                 if let Err(msg) = open_terminal_at(&dir) {
@@ -16796,6 +16777,24 @@ fn is_runas_executable(path: &WidePath) -> bool {
     )
 }
 
+/// Types whose default verb runs them. PowerShell scripts are excluded: theirs opens an editor.
+fn is_runnable_file(path: &WidePath) -> bool {
+    is_runas_executable(path) && file_ext_lower(path) != "ps1"
+}
+
+fn append_run_actions(items: &mut Vec<PopupMenuEntry>, path: &WidePath) {
+    if is_runnable_file(path) {
+        items.push(PopupMenuItem::new(IDM_CMD_RUN, "Run").glyph(0xE768).into());
+    }
+    if is_runas_executable(path) {
+        items.push(
+            PopupMenuItem::new(IDM_CMD_RUN_AS_ADMIN, "Run as administrator")
+                .glyph(0xEA18)
+                .into(),
+        );
+    }
+}
+
 /// Compact themed single-line input prompt (for Select by Pattern & Archive Password).
 fn show_text_input_modal(
     owner: HWND,
@@ -18017,6 +18016,26 @@ mod window_helper_tests {
         assert_eq!(refresh.filter_text, "item");
         assert_eq!(refresh.history_cursor, Some(2));
         assert!(should_skip_history_on_refresh(&refresh, false));
+    }
+
+    #[test]
+    fn run_actions_offer_non_elevated_run_only_for_runnable_files() {
+        let ids = |name: &str| -> Vec<u32> {
+            let mut items = Vec::new();
+            append_run_actions(&mut items, &WidePath::from_str_lossless(name));
+            items
+                .iter()
+                .filter_map(|entry| match entry {
+                    PopupMenuEntry::Item(item) => Some(item.id),
+                    PopupMenuEntry::Separator | PopupMenuEntry::Submenu(_) => None,
+                })
+                .collect()
+        };
+        for name in [r"C:\W\a.bat", r"C:\W\a.CMD", r"C:\W\a.exe"] {
+            assert_eq!(ids(name), vec![IDM_CMD_RUN, IDM_CMD_RUN_AS_ADMIN], "{name}");
+        }
+        assert_eq!(ids(r"C:\W\a.ps1"), vec![IDM_CMD_RUN_AS_ADMIN]);
+        assert!(ids(r"C:\W\a.txt").is_empty());
     }
 
     #[test]

@@ -87,6 +87,7 @@ pub enum Command {
     ExtractToFolder,
     WindowsProperties,
     ShellMoreOptions,
+    RunFile,
     RunAsAdmin,
     NewTextFile,
     CreateShortcut,

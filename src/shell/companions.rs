@@ -101,6 +101,22 @@ pub fn is_lightpad_text_ext(ext: &str) -> bool {
         .any(|e| clean.eq_ignore_ascii_case(e))
 }
 
+/// Companion that opens a file with extension `ext` on `Enter`/double-click, if any.
+/// `.bat` and `.cmd` scripts are runnable, so they go to the shell; LightPad stays available for
+/// them through the explicit "Open in LightPad" command. Scripts extracted from an archive
+/// (`from_archive`) still go to LightPad, so browsing a download does not run them.
+pub fn default_open_companion(ext: &str, from_archive: bool) -> Option<CompanionApp> {
+    let clean = ext.trim_start_matches('.');
+    let is_script = clean.eq_ignore_ascii_case("bat") || clean.eq_ignore_ascii_case("cmd");
+    if is_lightframe_image_ext(clean) {
+        Some(CompanionApp::LightFrame)
+    } else if is_lightpad_text_ext(clean) && (from_archive || !is_script) {
+        Some(CompanionApp::LightPad)
+    } else {
+        None
+    }
+}
+
 pub fn file_ext_lower(path: &WidePath) -> String {
     let name = path.display_name();
     match name.rfind('.') {
@@ -463,6 +479,37 @@ mod tests {
         assert!(is_lightpad_text_ext(".Markdown"));
         assert!(is_lightpad_text_ext("jsonc"));
         assert!(!is_lightpad_text_ext("png"));
+    }
+
+    #[test]
+    fn scripts_open_via_shell_but_stay_lightpad_candidates() {
+        for ext in ["bat", "cmd", "CMD", ".bat"] {
+            assert_eq!(default_open_companion(ext, false), None, "{ext}");
+            assert_eq!(
+                default_open_companion(ext, true),
+                Some(CompanionApp::LightPad),
+                "{ext} from an archive"
+            );
+        }
+        for name in ["build.bat", "run.CMD"] {
+            assert!(is_lightpad_candidate_file(name), "{name}");
+        }
+        assert_eq!(
+            default_open_companion("txt", false),
+            Some(CompanionApp::LightPad)
+        );
+        assert_eq!(
+            default_open_companion("ps1", false),
+            Some(CompanionApp::LightPad)
+        );
+        assert_eq!(
+            default_open_companion("png", false),
+            Some(CompanionApp::LightFrame)
+        );
+        for ext in ["iso", "vhd", "cpl", "ttf", "exe", ""] {
+            assert_eq!(default_open_companion(ext, false), None, "{ext}");
+            assert_eq!(default_open_companion(ext, true), None, "{ext}");
+        }
     }
 
     #[test]

@@ -3,8 +3,8 @@ use crate::model::location::WidePath;
 use std::os::windows::process::CommandExt;
 use std::sync::Once;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, FreeLibrary, HANDLE, HINSTANCE, HMODULE,
-    HWND, LPARAM, LRESULT, POINT, S_OK, WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_EXISTS, FreeLibrary, HANDLE,
+    HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, S_OK, WIN32_ERROR, WPARAM,
 };
 #[cfg(test)]
 use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError};
@@ -33,9 +33,10 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2,
-    IContextMenu3, ILFree, IShellFolder, IShellLinkW, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE,
-    SHBindToParent, SHCreateShellItemArrayFromIDLists, SHELLEXECUTEINFOW, SHGetPathFromIDListW,
-    SHMultiFileProperties, SHParseDisplayName, ShellExecuteExW, ShellExecuteW, ShellLink,
+    IContextMenu3, ILFree, IShellFolder, IShellLinkW, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
+    SEE_MASK_UNICODE, SHBindToParent, SHCreateShellItemArrayFromIDLists, SHELLEXECUTEINFOW,
+    SHGetPathFromIDListW, SHMultiFileProperties, SHParseDisplayName, ShellExecuteExW,
+    ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA,
@@ -734,33 +735,89 @@ pub fn open_multi_shell_properties(owner: HWND, paths: &[WidePath]) -> Result<()
     }
 }
 
-/// Launch a file or executable elevated via Windows Shell `runas` verb (UAC prompt).
-pub fn run_as_administrator(owner: HWND, path: &WidePath) -> Result<(), String> {
-    let clean = strip_extended_prefix_string(path);
-    let parent = path.parent().map(|p| strip_extended_prefix_string(&p));
-    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let file: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
-    let dir_w: Option<Vec<u16>> = parent.map(|d| d.encode_utf16().chain(Some(0)).collect());
+/// `path` as a NUL-terminated string without the `\\?\` prefix, which `cmd.exe` and many
+/// programs reject. Lossless, unlike `strip_extended_prefix_string`.
+fn plain_wide_z(path: &WidePath) -> Vec<u16> {
+    let s = path.as_slice();
+    let starts_with = |prefix: &str| s.starts_with(&prefix.encode_utf16().collect::<Vec<u16>>());
+    let mut out: Vec<u16> = if starts_with(r"\\?\UNC\") {
+        r"\\".encode_utf16().chain(s[8..].iter().copied()).collect()
+    } else if starts_with(r"\\?\") {
+        s[4..].to_vec()
+    } else {
+        s.to_vec()
+    };
+    out.push(0);
+    out
+}
+
+/// Arguments for launching a file through `ShellExecuteExW` (all strings NUL-terminated).
+#[derive(Debug, PartialEq, Eq)]
+struct ShellLaunchPlan {
+    /// `None` selects the type's default verb. `.iso`, `.vhd`, `.cpl` and fonts have no `open` verb.
+    verb: Option<Vec<u16>>,
+    file: Vec<u16>,
+    /// The parent folder, so relative paths inside scripts resolve as they do in Explorer.
+    directory: Option<Vec<u16>>,
+}
+
+fn plan_shell_launch(path: &WidePath, elevated: bool) -> ShellLaunchPlan {
+    // Windows rejects a working directory of MAX_PATH or more (counting its trailing backslash and
+    // NUL), which would stop the file from opening at all, so leave it unset for such folders.
+    const MAX_WORKING_DIR_Z: usize = 259;
+    ShellLaunchPlan {
+        verb: elevated.then(|| "runas\0".encode_utf16().collect()),
+        file: plain_wide_z(path),
+        directory: path
+            .parent()
+            .map(|p| plain_wide_z(&p))
+            .filter(|d| d.len() <= MAX_WORKING_DIR_Z),
+    }
+}
+
+/// Error text for a failed launch, or `None` when the user cancelled it (such as the UAC prompt).
+fn shell_launch_error(path: &WidePath, elevated: bool, code: HRESULT) -> Option<String> {
+    if code == ERROR_CANCELLED.to_hresult() {
+        return None;
+    }
+    let reason = format_win32_error(code.0 as u32);
+    let name = path.display_name();
+    Some(if elevated {
+        format!("Failed to run '{name}' as administrator: {reason}")
+    } else {
+        format!("Could not open '{name}': {reason}")
+    })
+}
+
+fn launch_via_shell(owner: HWND, path: &WidePath, elevated: bool) -> Result<(), String> {
+    let plan = plan_shell_launch(path, elevated);
+    let as_pcwstr =
+        |s: &Option<Vec<u16>>| s.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: 0,
+        fMask: SEE_MASK_FLAG_NO_UI,
         hwnd: owner,
-        lpVerb: PCWSTR(verb.as_ptr()),
-        lpFile: PCWSTR(file.as_ptr()),
-        lpDirectory: dir_w
-            .as_ref()
-            .map(|v| PCWSTR(v.as_ptr()))
-            .unwrap_or(PCWSTR::null()),
+        lpVerb: as_pcwstr(&plan.verb),
+        lpFile: PCWSTR(plan.file.as_ptr()),
+        lpDirectory: as_pcwstr(&plan.directory),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| {
-        format!(
-            "Failed to run '{}' as administrator: {}",
-            path.display_name(),
-            e.message()
-        )
-    })
+    match unsafe { ShellExecuteExW(&mut sei) } {
+        Ok(()) => Ok(()),
+        Err(e) => shell_launch_error(path, elevated, e.code()).map_or(Ok(()), Err),
+    }
+}
+
+/// Open a file (or run a program or script) with its default shell verb, in its own folder.
+/// The caller must show the error and must not hold a `RefCell` borrow.
+pub fn open_with_default_verb(owner: HWND, path: &WidePath) -> Result<(), String> {
+    launch_via_shell(owner, path, false)
+}
+
+/// Launch a file or executable elevated via Windows Shell `runas` verb (UAC prompt).
+pub fn run_as_administrator(owner: HWND, path: &WidePath) -> Result<(), String> {
+    launch_via_shell(owner, path, true)
 }
 
 /// Atomically create a new empty text file (`New Text Document.txt`, `New Text Document (2).txt`, …)
@@ -1362,6 +1419,53 @@ pub fn show_in_file_explorer(path: &WidePath, select_item: bool) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_launch_plan_uses_default_verb_and_parent_folder() {
+        let z = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        let plan = |s: &str, elevated| plan_shell_launch(&WidePath::from_str_lossless(s), elevated);
+
+        for name in ["build.bat", "disc.iso", "main.cpl", "font.ttf"] {
+            let p = plan(&format!(r"C:\Work Dir\{name}"), false);
+            assert_eq!(p.verb, None, "{name}");
+            assert_eq!(p.file, z(&format!(r"C:\Work Dir\{name}")));
+            assert_eq!(p.directory, Some(z(r"C:\Work Dir")));
+        }
+        let admin = plan(r"C:\Work\setup.exe", true);
+        assert_eq!(admin.verb, Some(z("runas")));
+        assert_eq!(admin.directory, Some(z(r"C:\Work")));
+
+        assert_eq!(plan(r"C:\run.cmd", false).directory, Some(z(r"C:\")));
+        let ext = plan(r"\\?\C:\Work\run.cmd", false);
+        assert_eq!(ext.file, z(r"C:\Work\run.cmd"));
+        assert_eq!(ext.directory, Some(z(r"C:\Work")));
+        let unc = plan(r"\\?\UNC\srv\share\d\run.cmd", false);
+        assert_eq!(unc.file, z(r"\\srv\share\d\run.cmd"));
+        assert_eq!(unc.directory, Some(z(r"\\srv\share\d")));
+
+        // A folder too long to be a working directory must not stop the file from opening.
+        let longest = format!(r"C:\{}", "d".repeat(255));
+        assert!(
+            plan(&format!(r"{longest}\a.txt"), false)
+                .directory
+                .is_some()
+        );
+        assert_eq!(plan(&format!(r"{longest}d\a.txt"), false).directory, None);
+    }
+
+    #[test]
+    fn shell_launch_errors_are_reported_except_user_cancel() {
+        let path = WidePath::from_str_lossless(r"C:\Work\thing.xyz");
+        for elevated in [false, true] {
+            let err = |code| shell_launch_error(&path, elevated, HRESULT::from_win32(code));
+            assert_eq!(err(1223), None, "ERROR_CANCELLED is silent");
+            for code in [2, 5, 1155] {
+                let msg = err(code).expect("failure must be reported");
+                assert!(msg.contains("thing.xyz"), "{msg}");
+                assert!(msg.contains(&format_win32_error(code)), "{msg}");
+            }
+        }
+    }
 
     #[test]
     fn filename_validation_and_stem_selection() {
