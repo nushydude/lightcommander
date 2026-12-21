@@ -1,5 +1,5 @@
 use crate::model::entry::{DirSnapshot, EntryKey};
-use crate::model::sort::{SortContext, SortSpec, sort_indices_with_context};
+use crate::model::sort::{SortContext, SortSpec, sort_indices_cancellable};
 use regex_lite::{Regex, RegexBuilder};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -656,10 +656,13 @@ pub fn build_projection_query(
         show_protected_system,
         sort,
         SortContext::default(),
+        &AtomicBool::new(false),
     )
+    .unwrap_or_default()
 }
 
 /// Build filtered & sorted projection indices with optional folder-size & type-name sort context.
+/// Returns `None` when `cancel` was set before the work finished.
 pub fn build_projection_query_with_context(
     snap: &DirSnapshot,
     query: &CompiledQuery,
@@ -667,7 +670,8 @@ pub fn build_projection_query_with_context(
     show_protected_system: bool,
     sort: SortSpec,
     sort_ctx: SortContext<'_>,
-) -> (Vec<u32>, ProjectionStats) {
+    cancel: &AtomicBool,
+) -> Option<(Vec<u32>, ProjectionStats)> {
     let mut stats = ProjectionStats::default();
 
     let mut out = Vec::with_capacity(if query.is_empty() {
@@ -677,6 +681,9 @@ pub fn build_projection_query_with_context(
     });
 
     for (idx, rec) in snap.entries.iter().enumerate() {
+        if (idx & 2047) == 0 && cancel.load(Ordering::Acquire) {
+            return None;
+        }
         if rec.is_protected_system() {
             if !show_protected_system {
                 continue;
@@ -693,8 +700,7 @@ pub fn build_projection_query_with_context(
     }
 
     stats.matched_count = out.len();
-    sort_indices_with_context(snap, &mut out, sort, sort_ctx);
-    (out, stats)
+    sort_indices_cancellable(snap, &mut out, sort, sort_ctx, cancel).then_some((out, stats))
 }
 
 /// Build filtered projection indices for an entry sub-range without sorting (for streaming batches).
@@ -1129,6 +1135,18 @@ mod tests {
         cancel.store(true, Ordering::Release);
         assert!(
             filter_sorted_indices_query_cancellable(&snap, &base_sorted, &regex, &cancel).is_none()
+        );
+        assert!(
+            build_projection_query_with_context(
+                &snap,
+                &CompiledQuery::empty(),
+                true,
+                true,
+                SortSpec::default(),
+                SortContext::default(),
+                &cancel,
+            )
+            .is_none()
         );
 
         // Selection pruning skips work when unfiltered and prunes accurately when filtered

@@ -29,6 +29,7 @@ LightCommander separates the Win32 UI thread from all filesystem, projection, ic
 - **Cached Base Sort & Fast Filtering (`src/model/filter.rs`, `src/model/tab.rs`, `src/ui/window.rs`)**:
   - When an unfiltered listing finishes sorting, `CommittedView::base_sorted` caches `(SortSpec, show_hidden, ordered_indices)`.
   - Subsequent filter typing or clearing filters via `filter_sorted_indices` directly over `base_sorted` without re-sorting, eliminating sort spikes on 100k-entry folders.
+- **Name ordering (`src/model/sort.rs`)**: Uses precomputed `LCMapStringEx` sort keys that match `StrCmpLogicalW`. Names outside the verified character ranges, and groups under 32, are compared directly. Projection sorts check their cancel flag throughout.
 - **Generation Gating & Streaming (`src/fs/enum_dir.rs`, `src/ui/window.rs`)**:
   - Every `TabState` increments `(tab_id, nav_gen, view_rev)` monotonically. Worker batches carrying stale generations are discarded and counted in `MetricsSink`.
   - First batch flushes at 64 entries or `20 ms` (`FIRST_BATCH_US`), painting the initial viewport before remaining entries stream in 4,096-entry batches.

@@ -894,14 +894,18 @@ impl JobRuntime {
                                         folder_sizes: t.folder_sizes.as_deref(),
                                         type_names: t.type_names.as_deref(),
                                     };
-                                    build_projection_query_with_context(
+                                    let Some(projected) = build_projection_query_with_context(
                                         &t.snapshot,
                                         &t.query,
                                         t.show_hidden,
                                         t.show_protected_system,
                                         t.sort,
                                         sort_ctx,
-                                    )
+                                        &t.cancel,
+                                    ) else {
+                                        continue;
+                                    };
+                                    projected
                                 };
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
