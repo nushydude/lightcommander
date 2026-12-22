@@ -1577,6 +1577,14 @@ pub fn compute_relative_path(path: &WidePath, base_dir: &WidePath) -> String {
     relative_windows_path(path, anchor)
 }
 
+/// Windows Terminal reads `;` as the start of its next command, also inside quotes, and `\;` as a
+/// plain `;`.
+fn windows_terminal_command(dir: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("wt.exe");
+    cmd.arg("-d").arg(dir.replace(';', "\\;"));
+    cmd
+}
+
 pub fn open_terminal_at(dir: &WidePath) -> Result<(), String> {
     let ext = dir.to_extended_wide_z();
     let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
@@ -1584,12 +1592,7 @@ pub fn open_terminal_at(dir: &WidePath) -> Result<(), String> {
         return Err(format!("Folder not found: {}", dir.to_string_lossy()));
     }
     let dir_str = strip_extended_prefix_string(dir);
-    if std::process::Command::new("wt.exe")
-        .arg("-d")
-        .arg(&dir_str)
-        .spawn()
-        .is_ok()
-    {
+    if windows_terminal_command(&dir_str).spawn().is_ok() {
         return Ok(());
     }
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -1652,6 +1655,23 @@ pub fn show_in_file_explorer(path: &WidePath, select_item: bool) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bl087_the_terminal_gets_the_folder_as_one_argument() {
+        for (dir, want) in [
+            (r"C:\", r"C:\"),
+            (r"C:\a b", r"C:\a b"),
+            (r"C:\a;calc.exe", r"C:\a\;calc.exe"),
+            (r"C:\a;b; c;", r"C:\a\;b\; c\;"),
+            (r"C:\;a", r"C:\\;a"),
+            (r"C:\it's 100% & (1)", r"C:\it's 100% & (1)"),
+            (r"\\server\my share", r"\\server\my share"),
+        ] {
+            let cmd = windows_terminal_command(dir);
+            assert_eq!(cmd.get_program(), "wt.exe");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-d", want], "{dir}");
+        }
+    }
 
     #[test]
     fn bl080_a_listed_link_is_looked_up_itself_and_other_items_with_their_folder() {

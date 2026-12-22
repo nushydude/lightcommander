@@ -36,7 +36,7 @@ LightCommander separates the Win32 UI thread from all filesystem, projection, ic
 - **Name ordering (`src/model/sort.rs`)**: Uses precomputed `LCMapStringEx` sort keys that match `StrCmpLogicalW`. Names outside the verified character ranges, and groups under 32, are compared directly. Projection sorts check their cancel flag throughout.
 - **Generation Gating & Streaming (`src/fs/enum_dir.rs`, `src/ui/window.rs`)**:
   - Every `TabState` increments `(tab_id, nav_gen, view_rev)` monotonically. Worker batches carrying stale generations are discarded and counted in `MetricsSink`.
-  - First batch flushes at 64 entries or `20 ms` (`FIRST_BATCH_US`), painting the initial viewport before remaining entries stream in 4,096-entry batches.
+  - First batch flushes at 64 entries or `8 ms` after the first entry (`FIRST_BATCH_US`), painting the initial viewport before remaining entries stream in batches of up to 512 entries (`STREAM_BATCH_MAX`).
 - **Deferred UI & Safe ComCtl Usage (`src/ui/window.rs`)**:
   - Context menus, `MessageBoxW` prompts, `IFileOpenDialog`, `DoDragDrop`, and `ShellExecuteExW` (`OpenFileViaShell`) are queued into `WindowInner::deferred_ui` and executed in `drain_deferred_ui` after dropping `RefCell<WindowInner>` borrows, preventing Win32 re-entrant borrow panics and blank-row paint glitches.
   - `sync_tooltips` tracks `tooltip_count` so `TTM_ADDTOOLW` is called once per toolbar slot and updated via `TTM_NEWTOOLRECTW`/`TTM_UPDATETIPTEXTW` (preventing Win32 tooltip heap growth under heavy churn).

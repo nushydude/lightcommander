@@ -5691,6 +5691,20 @@ impl WindowInner {
         self.suppress_edit_change = false;
         self.set_address_editing(false);
 
+        // A folder that is still loading was opened in the background, or left before it said so.
+        // The branches below start the timer themselves if they load the folder.
+        let list_gets_focus = self.tabs[new_idx].last_focused_region == FocusRegion::List;
+        if let Some(ref mut pend) = self.tabs[new_idx].pending {
+            pend.focus_was_in_list = list_gets_focus;
+            unsafe {
+                SetTimer(Some(self.hwnd), IDT_PENDING_OVERLAY, 150, None);
+            }
+        } else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
+            }
+        }
+
         if self.tabs[new_idx].committed.is_some() {
             self.sync_active_view_to_listview(true, false);
             self.refresh_chrome_and_overlays();
@@ -6238,19 +6252,8 @@ impl WindowInner {
                         );
                     }
                 }
-                if let Some(sort) = applied_sort
-                    && sort.column != SortColumn::Folder
-                {
-                    if let Some(ref wp) = fs_path
-                        && get_folder_sort(&self.settings, wp).is_some()
-                    {
-                        set_folder_sort(&mut self.settings, wp, sort);
-                        self.dirty_settings.folder_sorts = true;
-                    } else {
-                        self.settings.default_sort = sort;
-                        self.dirty_settings.default_sort = true;
-                    }
-                    self.request_settings_save();
+                if let Some(sort) = applied_sort {
+                    self.save_chosen_sort(fs_path.as_ref(), sort);
                 }
             }
             Command::OpenSortMenu => self.prepare_sort_menu(),
@@ -10835,20 +10838,30 @@ impl WindowInner {
                 );
             }
         }
-        if let Some(sort) = applied_sort
-            && sort.column != SortColumn::Folder
-        {
-            if let Some(ref wp) = fs_path
-                && get_folder_sort(&self.settings, wp).is_some()
-            {
-                set_folder_sort(&mut self.settings, wp, sort);
-                self.dirty_settings.folder_sorts = true;
-            } else {
-                self.settings.default_sort = sort;
-                self.dirty_settings.default_sort = true;
-            }
-            self.request_settings_save();
+        if let Some(sort) = applied_sort {
+            self.save_chosen_sort(fs_path.as_ref(), sort);
         }
+    }
+
+    /// Saves a sort that the user chose: for the shown folder if it has its own, else as the
+    /// default. The Recycle Bin always opens with the latest deletions first, so a sort there
+    /// lasts only as long as the view and says nothing about folders.
+    fn save_chosen_sort(&mut self, fs_path: Option<&WidePath>, sort: SortSpec) {
+        if sort.column == SortColumn::Folder
+            || matches!(self.active_tab().visible_location(), Location::RecycleBin)
+        {
+            return;
+        }
+        if let Some(wp) = fs_path
+            && get_folder_sort(&self.settings, wp).is_some()
+        {
+            set_folder_sort(&mut self.settings, wp, sort);
+            self.dirty_settings.folder_sorts = true;
+        } else {
+            self.settings.default_sort = sort;
+            self.dirty_settings.default_sort = true;
+        }
+        self.request_settings_save();
     }
 
     fn view_mode_menu_items(&self) -> Vec<PopupMenuEntry> {
@@ -21669,6 +21682,53 @@ mod window_helper_tests {
         t.app.state.borrow_mut().open_tab(loc, true);
         t.pump_until("the other tab", |inner| {
             inner.active_tab().committed.is_some() && rows(inner) == files && refresh_is_over(inner)
+        });
+    }
+
+    #[test]
+    fn bl087_sorting_the_recycle_bin_leaves_the_default_for_folders() {
+        let t = RefreshTestApp::new("bin-sort", 1);
+        let mut inner = t.app.state.borrow_mut();
+        let by_type = SortSpec {
+            column: SortColumn::Type,
+            direction: default_direction_for_column(SortColumn::Type),
+        };
+        let before = inner.settings.default_sort;
+        assert_ne!(before, by_type);
+        // Only the location matters here. The user's real Recycle Bin is not read.
+        inner.tabs[0].committed.as_mut().unwrap().location = Location::RecycleBin;
+        inner.tabs[0].logical_location = Location::RecycleBin;
+        inner.execute_command(Command::SortBy(SortColumn::Type));
+        assert_eq!(shown(&inner).sort, by_type);
+        assert_eq!(inner.settings.default_sort, before);
+        inner.set_sort_direction(by_type.direction.flipped());
+        assert_eq!(shown(&inner).sort.direction, by_type.direction.flipped());
+        assert_eq!(inner.settings.default_sort, before);
+        assert!(!inner.dirty_settings.default_sort);
+
+        let folder = Location::FsPath(t.work_path());
+        inner.tabs[0].committed.as_mut().unwrap().location = folder.clone();
+        inner.tabs[0].logical_location = folder;
+        inner.execute_command(Command::SortBy(SortColumn::Size));
+        assert_eq!(inner.settings.default_sort.column, SortColumn::Size);
+    }
+
+    #[test]
+    fn bl087_a_slow_background_tab_says_that_it_is_loading() {
+        let t = RefreshTestApp::new("slow-tab", 1);
+        let mut inner = t.app.state.borrow_mut();
+        let slow = t.root.join("slow");
+        std::fs::create_dir(&slow).unwrap();
+        let slow = Location::FsPath(WidePath::from_os_str(slow.as_os_str()));
+        inner.fake_target = Some(slow.clone());
+        inner.fake_mode = Some(FakeMode::SlowMs(120_000));
+        inner.open_tab(slow, false);
+        inner.switch_to_tab(1);
+        drop(inner);
+        flush_win_sync(&t.app.state);
+        t.pump_until("the loading state", |inner| {
+            let pending = inner.active_tab().pending.as_ref();
+            pending.expect("still loading").show_overlay
         });
     }
 
