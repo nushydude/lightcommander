@@ -124,6 +124,8 @@ jobs:
         run: cargo test --locked --workspace -- --test-threads=1
 
       - name: Build release binary
+        env:
+          LC_LINK_MAP: ${{ github.workspace }}\target\release\lightcommander.map
         run: cargo build --release --workspace --locked
 
       - name: Generate release notes
@@ -165,6 +167,9 @@ jobs:
           }
           $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath "dist/latest.json" -Encoding utf8
 
+      - name: Check that the packaged executable starts
+        run: target/release/lc-bench.exe launch-test dist/lightcommander-windows-x64.exe
+
       # The hashes travel as a job output, apart from the files, so the publish job can check them.
       - name: Hash release files
         id: hash
@@ -190,6 +195,16 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
+
+      # Turns the offsets in a user's crash log into function names. Not part of the release.
+      - name: Keep linker map
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linker-map-${{ needs.detect-release.outputs.version }}
+          path: target/release/lightcommander.map
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
 
   # The only job that can write to the repository. It has no checkout and runs no repository code.
   publish-release:

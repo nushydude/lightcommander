@@ -310,8 +310,8 @@ fn format_record(event: &Event<'_>, missed: u32) -> String {
         let _ = write!(out, "not recorded before this: {missed}\r\n");
     }
     if !event.frames.is_empty() {
-        // Release builds have no symbols. An offset into the exe can be looked up in the PDB of
-        // the same version; other addresses are in system DLLs.
+        // Release builds have no symbols. An offset into the exe can be looked up in the linker
+        // map that the release workflow keeps for each version; other addresses are in system DLLs.
         let base = EXE_BASE.load(Ordering::Relaxed);
         let size = EXE_SIZE.load(Ordering::Relaxed);
         let _ = write!(out, "stack (exe at {base:#x}, exe+offset):");

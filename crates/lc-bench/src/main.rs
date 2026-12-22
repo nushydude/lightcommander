@@ -30,6 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HSTRING};
 
+mod launch_test;
+
 const MARKER_FILE: &str = ".lightcommander-fixture-marker.json";
 
 #[derive(Serialize, Deserialize)]
@@ -155,6 +157,16 @@ fn main() {
                 .unwrap_or_else(|| PathBuf::from("reports"));
             if let Err(e) = run_explorer_compare(&exe, fixture_root, &out_dir) {
                 eprintln!("explorer-compare failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        "launch-test" => {
+            let exe = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r".\target\release\lightcommander.exe"));
+            if let Err(e) = launch_test::run(&exe) {
+                eprintln!("launch-test failed: {e}");
                 std::process::exit(1);
             }
         }
