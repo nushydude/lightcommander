@@ -920,8 +920,11 @@ impl ChromeLayout {
             return Some(self.tab_slots[0].rect.left);
         }
         if let Some(pos) = self.tab_slots.iter().position(|s| s.index == drop_index) {
-            let prev = &self.tab_slots[pos - 1];
             let curr = &self.tab_slots[pos];
+            // The first visible tab of a scrolled strip has no tab to its left.
+            let Some(prev) = pos.checked_sub(1).map(|p| &self.tab_slots[p]) else {
+                return Some(curr.rect.left);
+            };
             return Some((prev.rect.right + curr.rect.left) / 2);
         }
         self.tab_slots.last().map(|s| s.rect.right + 2)
@@ -1961,6 +1964,19 @@ mod tests {
 
         let empty = ChromeLayout::default();
         assert_eq!(empty.tab_drop_index(50), None);
+    }
+
+    #[test]
+    fn tab_drop_indicator_handles_a_scrolled_strip() {
+        let mut lay = test_layout(4, 1200, 800);
+        let r2 = lay.tab_slots[2].rect;
+        let r3 = lay.tab_slots[3].rect;
+        // Scrolled so that tab 2 is the first one shown.
+        lay.tab_slots.drain(..2);
+        assert_eq!(lay.tab_drop_index(r2.left), Some(2));
+        assert_eq!(lay.tab_drop_indicator_x(2), Some(r2.left));
+        assert_eq!(lay.tab_drop_indicator_x(3), Some((r2.right + r3.left) / 2));
+        assert_eq!(lay.tab_drop_indicator_x(4), Some(r3.right + 2));
     }
 
     #[test]

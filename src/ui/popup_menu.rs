@@ -29,9 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, DrawIconEx, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
     HICON, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SetCursor, SetWindowLongPtrW, TranslateMessage, WM_ACTIVATEAPP, WM_CANCELMODE,
+    SetCursor, SetWindowLongPtrW, TranslateMessage, WHEEL_DELTA, WM_ACTIVATEAPP, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -559,7 +559,12 @@ impl Drop for MenuPaintResources {
 
 struct PopupLayout {
     width: i32,
+    /// Window height, at most the height of the work area.
     height: i32,
+    /// Height of all rows with padding. Larger than `height` when the menu scrolls.
+    content_h: i32,
+    /// How far the rows are scrolled up, in pixels.
+    scroll: i32,
     pad_x: i32,
     pad_y: i32,
     label_offset: i32,
@@ -567,6 +572,57 @@ struct PopupLayout {
     shortcut_gap: i32,
     right_inner_pad: i32,
     rows: Vec<RowBand>,
+}
+
+impl PopupLayout {
+    fn can_scroll(&self) -> bool {
+        self.content_h > self.height
+    }
+
+    fn contains(&self, pt: POINT) -> bool {
+        pt.x >= 0 && pt.y >= 0 && pt.x < self.width && pt.y < self.height
+    }
+
+    /// Row at a point in window coordinates.
+    fn hit_test(&self, entries: &[PopupMenuEntry], pt: POINT) -> Option<usize> {
+        // Rows scrolled out of view continue above and below the window.
+        if !self.contains(pt) {
+            return None;
+        }
+        hit_test_row(
+            &self.rows,
+            entries,
+            pt.x,
+            pt.y + self.scroll,
+            self.width,
+            self.pad_x,
+        )
+    }
+
+    fn scroll_to(&mut self, scroll: i32) -> bool {
+        let next = scroll.clamp(0, (self.content_h - self.height).max(0));
+        std::mem::replace(&mut self.scroll, next) != next
+    }
+
+    /// Scroll as little as needed to show the whole row.
+    fn reveal_row(&mut self, row: Option<usize>) {
+        if let Some(&band) = row.and_then(|idx| self.rows.get(idx)) {
+            let highest = band.top - self.pad_y;
+            let lowest = band.bottom + self.pad_y - self.height;
+            self.scroll_to(self.scroll.min(highest).max(lowest));
+        }
+    }
+
+    /// Top and bottom of the scroll thumb in window coordinates.
+    fn scroll_thumb(&self, min_h: i32) -> Option<(i32, i32)> {
+        if !self.can_scroll() {
+            return None;
+        }
+        let track = self.height - 2 * self.pad_y;
+        let thumb = (track * self.height / self.content_h).max(min_h).min(track);
+        let top = self.pad_y + (track - thumb) * self.scroll / (self.content_h - self.height);
+        Some((top, top + thumb))
+    }
 }
 
 struct OpenSubmenu {
@@ -594,6 +650,8 @@ struct PopupRuntimeState<'a> {
     open_sub: Option<OpenSubmenu>,
     last_mouse_pt: Option<POINT>,
     pressed_in_menu: bool,
+    /// Wheel movement too small to scroll by a pixel yet.
+    wheel_rest: i32,
     chosen: u32,
     done: bool,
 }
@@ -608,6 +666,51 @@ impl PopupRuntimeState<'_> {
         }
     }
 
+    /// Scroll the menu under the pointer. Returns false if there is nothing to scroll there.
+    fn wheel(&mut self, screen_pt: POINT, delta: i32) -> bool {
+        let relative_to = |pos: POINT| POINT {
+            x: screen_pt.x - pos.x,
+            y: screen_pt.y - pos.y,
+        };
+        let total = self.wheel_rest + delta * WHEEL_ROWS * scale_dip(32, self.dpi);
+        let px = total / WHEEL_DELTA as i32;
+        let rest = total % WHEEL_DELTA as i32;
+
+        if let Some(ref mut sub) = self.open_sub {
+            let pt = relative_to(sub.pos);
+            if sub.layout.contains(pt) {
+                if !sub.layout.can_scroll() {
+                    return false;
+                }
+                self.wheel_rest = rest;
+                if sub.layout.scroll_to(sub.layout.scroll - px)
+                    && let Some(PopupMenuEntry::Submenu(sm)) = self.entries.get(sub.parent_row)
+                {
+                    sub.active_index = sub.layout.hit_test(&sm.children, pt);
+                    unsafe {
+                        let _ = InvalidateRect(Some(sub.hwnd), None, false);
+                    }
+                }
+                return true;
+            }
+        }
+
+        let pt = relative_to(self.pos);
+        if !self.layout.contains(pt) || !self.layout.can_scroll() {
+            return false;
+        }
+        self.wheel_rest = rest;
+        if self.layout.scroll_to(self.layout.scroll - px) {
+            // The row a submenu belongs to has moved away from it.
+            self.close_open_submenu();
+            self.active_index = self.layout.hit_test(self.entries, pt);
+            unsafe {
+                let _ = InvalidateRect(Some(self.parent_hwnd), None, false);
+            }
+        }
+        true
+    }
+
     fn open_submenu_for_row(&mut self, row_idx: usize, select_first: bool) {
         if let Some(ref mut sub) = self.open_sub
             && sub.parent_row == row_idx
@@ -617,6 +720,7 @@ impl PopupRuntimeState<'_> {
                 && let Some(PopupMenuEntry::Submenu(sm)) = self.entries.get(row_idx)
             {
                 sub.active_index = first_enabled_index(&sm.children);
+                sub.layout.reveal_row(sub.active_index);
                 unsafe {
                     let _ = InvalidateRect(Some(sub.hwnd), None, false);
                 }
@@ -633,12 +737,17 @@ impl PopupRuntimeState<'_> {
         let Some(band) = self.layout.rows.get(row_idx) else {
             return;
         };
-        let sub_layout = compute_layout(&sm.children, &self.res, self.dpi);
+        let mut sub_layout = compute_layout(
+            &sm.children,
+            &self.res,
+            self.dpi,
+            self.work_area.bottom - self.work_area.top,
+        );
         let overlap = scale_dip(4, self.dpi);
         let sub_pos = place_submenu_on_monitor(
             self.pos,
             self.layout.width,
-            band.top,
+            band.top - self.layout.scroll,
             self.layout.pad_y,
             overlap,
             sub_layout.width,
@@ -670,6 +779,7 @@ impl PopupRuntimeState<'_> {
         } else {
             None
         };
+        sub_layout.reveal_row(initial_idx);
         self.open_sub = Some(OpenSubmenu {
             parent_row: row_idx,
             hwnd: sub_hwnd,
@@ -686,6 +796,9 @@ impl PopupRuntimeState<'_> {
         }
     }
 }
+
+/// Rows scrolled by one notch of the mouse wheel.
+const WHEEL_ROWS: i32 = 3;
 
 static REGISTER_POPUP_CLASS: Once = Once::new();
 const POPUP_CLASS_NAME: &str = "LightCommanderPopupMenu";
@@ -768,7 +881,12 @@ fn measure_text_width(hdc: HDC, font: HFONT, text: &str) -> i32 {
     }
 }
 
-fn compute_layout(entries: &[PopupMenuEntry], res: &MenuPaintResources, dpi: u32) -> PopupLayout {
+fn compute_layout(
+    entries: &[PopupMenuEntry],
+    res: &MenuPaintResources,
+    dpi: u32,
+    max_height: i32,
+) -> PopupLayout {
     let pad_x = scale_dip(5, dpi);
     let pad_y = scale_dip(6, dpi);
     let text_scale = read_text_scale_factor();
@@ -840,7 +958,9 @@ fn compute_layout(entries: &[PopupMenuEntry], res: &MenuPaintResources, dpi: u32
 
     PopupLayout {
         width,
-        height: y + pad_y,
+        height: (y + pad_y).min(max_height),
+        content_h: y + pad_y,
+        scroll: 0,
         pad_x,
         pad_y,
         label_offset,
@@ -849,6 +969,18 @@ fn compute_layout(entries: &[PopupMenuEntry], res: &MenuPaintResources, dpi: u32
         right_inner_pad,
         rows,
     }
+}
+
+/// Fetch the next message for the menu loop, or false when the app is quitting. GetMessage
+/// takes WM_QUIT off the queue, so it is posted again for the main loop.
+fn next_menu_message(msg: &mut MSG) -> bool {
+    let ret = unsafe { GetMessageW(msg, None, 0, 0).0 };
+    if ret == 0 {
+        unsafe {
+            PostQuitMessage(msg.wParam.0 as i32);
+        }
+    }
+    ret > 0
 }
 
 pub fn show_popup_menu(
@@ -867,8 +999,6 @@ pub fn show_popup_menu(
     ensure_popup_class(hinst);
 
     let res = MenuPaintResources::new(palette, dpi);
-    let layout = compute_layout(&clean_entries, &res, dpi);
-
     let monitor = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -884,6 +1014,7 @@ pub fn show_popup_menu(
             bottom: 1080,
         }
     };
+    let layout = compute_layout(&clean_entries, &res, dpi, work_area.bottom - work_area.top);
     let pos = place_menu_on_monitor(anchor, layout.width, layout.height, work_area);
 
     let cls: Vec<u16> = POPUP_CLASS_NAME.encode_utf16().chain(Some(0)).collect();
@@ -924,6 +1055,7 @@ pub fn show_popup_menu(
         open_sub: None,
         last_mouse_pt: None,
         pressed_in_menu: false,
+        wheel_rest: 0,
         chosen: 0,
         done: false,
     };
@@ -935,15 +1067,8 @@ pub fn show_popup_menu(
     }
 
     let mut msg = MSG::default();
-    while !state.done && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+    while !state.done && next_menu_message(&mut msg) {
         match msg.message {
-            WM_QUIT => {
-                state.done = true;
-                unsafe {
-                    PostQuitMessage(msg.wParam.0 as i32);
-                }
-                break;
-            }
             WM_ACTIVATEAPP => {
                 if msg.wParam.0 == 0 {
                     state.done = true;
@@ -961,7 +1086,15 @@ pub fn show_popup_menu(
                 }
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                state.done = true;
+                let delta = if msg.message == WM_MOUSEWHEEL {
+                    ((msg.wParam.0 >> 16) & 0xFFFF) as i16 as i32
+                } else {
+                    0
+                };
+                // Wheel messages carry screen coordinates.
+                if !state.wheel(decode_client_pt(msg.lParam), delta) {
+                    state.done = true;
+                }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = msg.wParam.0 as u16;
@@ -1005,6 +1138,7 @@ pub fn show_popup_menu(
                             } else {
                                 last_enabled_index(&sm.children)
                             };
+                            sub.layout.reveal_row(sub.active_index);
                             let sub_hwnd = sub.hwnd;
                             unsafe {
                                 let _ = InvalidateRect(Some(sub_hwnd), None, false);
@@ -1020,6 +1154,7 @@ pub fn show_popup_menu(
                         } else {
                             last_enabled_index(state.entries)
                         };
+                        state.layout.reveal_row(state.active_index);
                         unsafe {
                             let _ = InvalidateRect(Some(popup), None, false);
                         }
@@ -1066,6 +1201,7 @@ pub fn show_popup_menu(
                                 next_mnemonic_index(&sm.children, sub.active_index, ch)
                         {
                             sub.active_index = Some(next);
+                            sub.layout.reveal_row(Some(next));
                             let sub_hwnd = sub.hwnd;
                             unsafe {
                                 let _ = InvalidateRect(Some(sub_hwnd), None, false);
@@ -1075,6 +1211,7 @@ pub fn show_popup_menu(
                         next_mnemonic_index(state.entries, state.active_index, ch)
                     {
                         state.active_index = Some(next);
+                        state.layout.reveal_row(Some(next));
                         unsafe {
                             let _ = InvalidateRect(Some(popup), None, false);
                         }
@@ -1152,14 +1289,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     && sub_pt.y < sub.layout.height
                 {
                     if let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row) {
-                        let next_sub = hit_test_row(
-                            &sub.layout.rows,
-                            &sm.children,
-                            sub_pt.x,
-                            sub_pt.y,
-                            sub.layout.width,
-                            sub.layout.pad_x,
-                        );
+                        let next_sub = sub.layout.hit_test(&sm.children, sub_pt);
                         if next_sub != sub.active_index {
                             sub.active_index = next_sub;
                             let sub_hwnd = sub.hwnd;
@@ -1181,14 +1311,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let in_parent =
                 pt.x >= 0 && pt.y >= 0 && pt.x < state.layout.width && pt.y < state.layout.height;
             if in_parent {
-                let next = hit_test_row(
-                    &state.layout.rows,
-                    state.entries,
-                    pt.x,
-                    pt.y,
-                    state.layout.width,
-                    state.layout.pad_x,
-                );
+                let next = state.layout.hit_test(state.entries, pt);
                 if let Some(idx) = next {
                     if matches!(state.entries.get(idx), Some(PopupMenuEntry::Submenu(_))) {
                         state.active_index = Some(idx);
@@ -1253,14 +1376,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 {
                     state.pressed_in_menu = true;
                     if let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row) {
-                        let hit = hit_test_row(
-                            &sub.layout.rows,
-                            &sm.children,
-                            sub_pt.x,
-                            sub_pt.y,
-                            sub.layout.width,
-                            sub.layout.pad_x,
-                        );
+                        let hit = sub.layout.hit_test(&sm.children, sub_pt);
                         if hit != sub.active_index {
                             sub.active_index = hit;
                             let sub_hwnd = sub.hwnd;
@@ -1277,14 +1393,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 return LRESULT(0);
             }
             state.pressed_in_menu = true;
-            let hit = hit_test_row(
-                &state.layout.rows,
-                state.entries,
-                pt.x,
-                pt.y,
-                state.layout.width,
-                state.layout.pad_x,
-            );
+            let hit = state.layout.hit_test(state.entries, pt);
             if hit != state.active_index {
                 state.active_index = hit;
                 unsafe {
@@ -1316,14 +1425,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         && sub_pt.x < sub.layout.width
                         && sub_pt.y < sub.layout.height
                         && let Some(PopupMenuEntry::Submenu(sm)) = state.entries.get(sub.parent_row)
-                        && let Some(cidx) = hit_test_row(
-                            &sub.layout.rows,
-                            &sm.children,
-                            sub_pt.x,
-                            sub_pt.y,
-                            sub.layout.width,
-                            sub.layout.pad_x,
-                        )
+                        && let Some(cidx) = sub.layout.hit_test(&sm.children, sub_pt)
                         && let Some(PopupMenuEntry::Item(item)) = sm.children.get(cidx)
                         && item.enabled
                     {
@@ -1332,14 +1434,8 @@ unsafe extern "system" fn popup_wnd_proc(
                         return LRESULT(0);
                     }
                 }
-                if let Some(idx) = hit_test_row(
-                    &state.layout.rows,
-                    state.entries,
-                    pt.x,
-                    pt.y,
-                    state.layout.width,
-                    state.layout.pad_x,
-                ) && let Some(PopupMenuEntry::Item(item)) = state.entries.get(idx)
+                if let Some(idx) = state.layout.hit_test(state.entries, pt)
+                    && let Some(PopupMenuEntry::Item(item)) = state.entries.get(idx)
                     && item.enabled
                 {
                     state.chosen = item.id;
@@ -1533,7 +1629,14 @@ unsafe fn paint_menu_surface(
         let ico_sz = scale_dip(16, dpi);
         let sep_inset = lay.pad_x + scale_dip(10, dpi);
 
-        for (idx, (band, entry)) in lay.rows.iter().zip(entries.iter()).enumerate() {
+        for (idx, (row, entry)) in lay.rows.iter().zip(entries.iter()).enumerate() {
+            let band = RowBand {
+                top: row.top - lay.scroll,
+                bottom: row.bottom - lay.scroll,
+            };
+            if band.bottom <= 0 || band.top >= lay.height {
+                continue;
+            }
             match entry {
                 PopupMenuEntry::Separator => {
                     let mid_y = (band.top + band.bottom) / 2;
@@ -1812,12 +1915,23 @@ unsafe fn paint_menu_surface(
                 }
             }
         }
+
+        if let Some((top, bottom)) = lay.scroll_thumb(scale_dip(16, dpi)) {
+            let thumb = RECT {
+                left: lay.width - scale_dip(4, dpi),
+                top,
+                right: lay.width - scale_dip(1, dpi),
+                bottom,
+            };
+            FillRect(hdc, &thumb, r.brush_focus);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, WM_QUIT};
 
     fn sample_entries() -> Vec<PopupMenuEntry> {
         vec![
@@ -1936,6 +2050,109 @@ mod tests {
         assert_eq!(hit_test_row(&rows, &entries, 40, 74, 240, 5), None);
         // Enabled item below separator hits
         assert_eq!(hit_test_row(&rows, &entries, 40, 90, 240, 5), Some(3));
+    }
+
+    /// 20 rows of 30 px in a window that shows 200 px.
+    fn scrolling_layout() -> (PopupLayout, Vec<PopupMenuEntry>) {
+        let rows = (0..20)
+            .map(|i| RowBand {
+                top: 6 + i * 30,
+                bottom: 36 + i * 30,
+            })
+            .collect();
+        let entries = (0..20)
+            .map(|i| PopupMenuItem::new(i + 1, format!("Row {i}")).into())
+            .collect();
+        let layout = PopupLayout {
+            width: 240,
+            height: 200,
+            content_h: 612,
+            scroll: 0,
+            pad_x: 5,
+            pad_y: 6,
+            label_offset: 36,
+            shortcut_w: 0,
+            shortcut_gap: 28,
+            right_inner_pad: 12,
+            rows,
+        };
+        (layout, entries)
+    }
+
+    #[test]
+    fn keyboard_selection_stays_inside_a_scrolled_menu() {
+        let (mut lay, entries) = scrolling_layout();
+        let mut current = None;
+        // Down through every row and around to the first one, then up through all of them.
+        for step in 0..45 {
+            current = if step < 21 {
+                next_enabled_index(&entries, current)
+            } else {
+                prev_enabled_index(&entries, current)
+            };
+            lay.reveal_row(current);
+            let band = lay.rows[current.unwrap()];
+            assert!(band.top - lay.scroll >= lay.pad_y, "step {step}");
+            assert!(
+                band.bottom - lay.scroll <= lay.height - lay.pad_y,
+                "step {step}"
+            );
+        }
+
+        lay.reveal_row(Some(19));
+        assert_eq!(lay.scroll, 412);
+        // A row that is already visible does not move the menu.
+        lay.reveal_row(Some(16));
+        assert_eq!(lay.scroll, 412);
+        lay.reveal_row(Some(0));
+        assert_eq!(lay.scroll, 0);
+        lay.reveal_row(None);
+        assert_eq!(lay.scroll, 0);
+    }
+
+    #[test]
+    fn hit_test_follows_the_scroll_offset() {
+        let (mut lay, entries) = scrolling_layout();
+        let at = |y| POINT { x: 40, y };
+        assert_eq!(lay.hit_test(&entries, at(10)), Some(0));
+        assert!(lay.scroll_to(60));
+        assert_eq!(lay.hit_test(&entries, at(10)), Some(2));
+        // Hidden rows cannot be hit from outside the window.
+        assert_eq!(lay.hit_test(&entries, at(-10)), None);
+        assert_eq!(lay.hit_test(&entries, at(200)), None);
+    }
+
+    #[test]
+    fn scroll_offset_and_thumb_stay_in_range() {
+        let (mut lay, _) = scrolling_layout();
+        assert_eq!(lay.scroll_thumb(16), Some((6, 67)));
+        assert!(!lay.scroll_to(-50));
+        assert!(lay.scroll_to(9999));
+        assert_eq!(lay.scroll, 412);
+        assert_eq!(lay.scroll_thumb(16), Some((133, 194)));
+
+        lay.height = lay.content_h;
+        assert!(lay.scroll_to(50));
+        assert_eq!(lay.scroll, 0);
+        assert!(!lay.can_scroll());
+        assert_eq!(lay.scroll_thumb(16), None);
+    }
+
+    #[test]
+    fn menu_loop_passes_quit_on_with_its_exit_code() {
+        // On its own thread, so the quit message cannot reach another test.
+        std::thread::spawn(|| {
+            let mut msg = MSG::default();
+            unsafe {
+                PostQuitMessage(7);
+            }
+            assert!(!next_menu_message(&mut msg));
+            let mut again = MSG::default();
+            assert!(unsafe { PeekMessageW(&mut again, None, 0, 0, PM_REMOVE).as_bool() });
+            assert_eq!((again.message, again.wParam.0), (WM_QUIT, 7));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
