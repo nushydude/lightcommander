@@ -1530,7 +1530,8 @@ mod tests {
         .expect("submit recycle");
 
         let wait_op = || {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            // Only ends a hang: the shell can be slow on a busy machine.
+            let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
                 if !host.is_busy()
                     && let Some(r) = host.pop_result()

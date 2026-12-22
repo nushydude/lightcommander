@@ -19147,7 +19147,8 @@ mod window_helper_tests {
             use windows::Win32::UI::WindowsAndMessaging::{
                 DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
             };
-            let deadline = Instant::now() + Duration::from_secs(20);
+            // Only ends a hang. On a busy machine a refresh alone may wait REFRESH_WAIT_MAX.
+            let deadline = Instant::now() + 3 * REFRESH_WAIT_MAX;
             loop {
                 if done(&mut self.app.state.borrow_mut()) {
                     return;
