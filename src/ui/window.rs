@@ -988,6 +988,8 @@ struct WindowInner {
     main_drop_registered: bool,
     defer_init_done: bool,
     undo_stack: UndoStack,
+    /// Operations up to this ID are not recorded for Undo. See `finish_elevated_op`.
+    no_undo_through: u64,
     folder_sizes: HashMap<u64, HashMap<EntryKey, u64>>,
     archive_passwords: HashMap<String, String>,
     pending_op_meta: HashMap<u64, PendingOpMeta>,
@@ -1347,6 +1349,7 @@ impl AppWindow {
             main_drop_registered: false,
             defer_init_done: false,
             undo_stack: UndoStack::new(),
+            no_undo_through: 0,
             folder_sizes: HashMap::new(),
             archive_passwords: HashMap::new(),
             pending_op_meta: HashMap::new(),
@@ -8138,6 +8141,38 @@ impl WindowInner {
         });
     }
 
+    /// Report an operation that ran with administrator rights. It does not say what it did, and may
+    /// have merged folders even if it failed, so after a copy or move no step that was made before
+    /// it ended is safe to use.
+    fn finish_elevated_op(&mut self, verb: ElevatedVerb, result: Result<(), String>) {
+        let mut cleared = "";
+        if matches!(verb, ElevatedVerb::Copy | ElevatedVerb::Move) {
+            let mut had_history = self.undo_stack.can_undo() || self.undo_stack.can_redo();
+            self.undo_stack.clear();
+            for meta in self.pending_op_meta.values_mut() {
+                had_history |= meta.undo_transition.take().is_some();
+            }
+            // Moves and deletes that ran meanwhile report later and must not be recorded.
+            self.no_undo_through = self.ops_sta.as_ref().map_or(0, |o| o.last_operation_id());
+            if had_history {
+                cleared = " Earlier undo steps were cleared.";
+            }
+        }
+        match result {
+            Ok(()) => {
+                self.status_banner_notice = Some(format!("Completed elevated operation.{cleared}"));
+                let active = self.active_tab;
+                self.start_in_place_refresh(active, true);
+            }
+            Err(msg) => {
+                self.deferred_ui = Some(DeferredUiAction::MessageError {
+                    title: "Elevated operation failed".to_string(),
+                    msg: format!("{msg}{cleared}"),
+                });
+            }
+        }
+    }
+
     fn handle_ops_done(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), IDT_TRANSFER_SHOW);
@@ -8183,6 +8218,7 @@ impl WindowInner {
                 .map(|transition| self.undo_stack.settle(transition, &res));
             // Only Undo and Redo move without recording a new step.
             let is_history_move = suppress_undo && res.verb == WriteVerb::Move;
+            let suppress_undo = suppress_undo || res.operation_id <= self.no_undo_through;
             // Before this operation's own step is pushed: that one covers unmerged items only.
             let merge_note = self.undo_stack.clear_after_merge(res.merged_into_existing);
             if merge_note.is_some() {
@@ -14748,21 +14784,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     let _guard2 = ModalPromptGuard::enter(state);
                     let elev_res = execute_elevated_file_op(hwnd, verb, &sources, dest.as_ref());
                     drop(_guard2);
-                    let mut inner = state.borrow_mut();
-                    match elev_res {
-                        Ok(()) => {
-                            inner.status_banner_notice =
-                                Some("Completed elevated operation.".to_string());
-                            let active = inner.active_tab;
-                            inner.start_in_place_refresh(active, true);
-                        }
-                        Err(msg) => {
-                            inner.deferred_ui = Some(DeferredUiAction::MessageError {
-                                title: "Elevated operation failed".to_string(),
-                                msg,
-                            });
-                        }
-                    }
+                    state.borrow_mut().finish_elevated_op(verb, elev_res);
                 }
             }
             DeferredUiAction::MultiRename {
@@ -20031,6 +20053,65 @@ mod window_helper_tests {
         assert_eq!(t.finish_ops(&mut inner), None);
         assert_eq!(inner.undo_stack.undo_len(), 0, "a merge clears the history");
         assert_eq!(t.read("dest\\X\\new.txt").as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn bl099_an_elevated_copy_or_move_clears_the_undo_history() {
+        let t = RefreshTestApp::new("undo-elevated", 0);
+        let mut inner = t.app.state.borrow_mut();
+        let failed = || Err("Operation was cancelled.".to_string());
+        for (verb, result, clears) in [
+            (ElevatedVerb::Move, Ok(()), true),
+            (ElevatedVerb::Move, failed(), true),
+            (ElevatedVerb::Copy, Ok(()), true),
+            (ElevatedVerb::Copy, failed(), true),
+            (ElevatedVerb::Delete, Ok(()), false),
+        ] {
+            let tag = format!("{verb:?} {result:?}");
+            let is_ok = result.is_ok();
+            let _ = std::fs::remove_dir_all(t.root.join("dest"));
+            let _ = std::fs::remove_dir_all(t.work.join("older"));
+            inner.undo_stack.clear();
+            t.move_to_dest(&mut inner, &["a.txt"]);
+            t.push_older_step(&mut inner);
+            assert_eq!(t.undo(&mut inner), None);
+            // One queued undo, and one move that finished while administrator rights were used.
+            inner.perform_undo();
+            std::fs::write(t.work.join("b.txt"), "b").unwrap();
+            assert!(inner.dispatch_transfer(
+                vec![t.wide("work\\b.txt")],
+                t.wide("dest"),
+                true,
+                None
+            ));
+            inner.finish_elevated_op(verb, result);
+            let msg = match inner.deferred_ui.take() {
+                Some(DeferredUiAction::MessageError { msg, .. }) => msg,
+                _ => inner.status_banner_notice.clone().unwrap_or_default(),
+            };
+            assert_eq!(msg.contains("cancelled"), !is_ok, "{tag}: {msg}");
+            assert_eq!(
+                msg.contains("undo steps were cleared"),
+                clears,
+                "{tag}: {msg}"
+            );
+            assert_eq!(t.finish_ops(&mut inner), None);
+            let left = (inner.undo_stack.undo_len(), inner.undo_stack.redo_len());
+            // Without the clearing, the finished move is a step, and as a new one it ends all redo.
+            assert_eq!(left, if clears { (0, 0) } else { (1, 0) }, "{tag}");
+            // Steps that are made afterwards count again.
+            let len = inner.undo_stack.undo_len();
+            t.push_older_step(&mut inner);
+            std::fs::write(t.work.join("c.txt"), "c").unwrap();
+            assert!(inner.dispatch_transfer(
+                vec![t.wide("work\\c.txt")],
+                t.wide("dest"),
+                true,
+                None
+            ));
+            assert_eq!(t.finish_ops(&mut inner), None);
+            assert_eq!(inner.undo_stack.undo_len(), len + 2, "{tag}");
+        }
     }
 
     #[test]

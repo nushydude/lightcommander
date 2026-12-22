@@ -1420,6 +1420,11 @@ impl OpsStaHost {
         Ok(op_id)
     }
 
+    /// ID of the operation that was submitted last, or 0. Later ones get higher IDs.
+    pub fn last_operation_id(&self) -> u64 {
+        self.next_op_id.load(Ordering::Relaxed) - 1
+    }
+
     /// Whether a finished operation has not been handled with `pop_result` yet.
     pub fn has_results(&self) -> bool {
         self.results_queue.lock().is_ok_and(|q| !q.is_empty())
