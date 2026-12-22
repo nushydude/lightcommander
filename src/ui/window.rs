@@ -19142,7 +19142,9 @@ mod window_helper_tests {
             me
         }
 
-        /// Handles window messages until `done`, and checks `done` after each of them.
+        /// Handles window messages until `done`, and checks `done` after each of them. One message
+        /// can deliver several results of the workers, so a state between two of them may never be
+        /// seen here. To act in such a state, use `handle_results_until`.
         fn pump_until(&self, what: &str, mut done: impl FnMut(&mut WindowInner) -> bool) {
             use windows::Win32::UI::WindowsAndMessaging::{
                 DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
@@ -19159,6 +19161,23 @@ mod window_helper_tests {
                     unsafe { DispatchMessageW(&msg) };
                 } else {
                     std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+
+        /// Handles the results of the workers one at a time until `done`, and no window messages.
+        fn handle_results_until(
+            &self,
+            what: &str,
+            inner: &mut WindowInner,
+            done: impl Fn(&WindowInner) -> bool,
+        ) {
+            let deadline = Instant::now() + 3 * REFRESH_WAIT_MAX;
+            while !done(inner) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                match inner.jobs.try_recv() {
+                    Some(event) => inner.handle_job_event(event),
+                    None => std::thread::sleep(Duration::from_millis(1)),
                 }
             }
         }
@@ -19216,17 +19235,22 @@ mod window_helper_tests {
         std::fs::write(t.work.join("new_a.txt"), b"x").unwrap();
         t.app.state.borrow_mut().handle_watcher_dirty(&dir);
         let mut fewest = usize::MAX;
-        let mut steps = 0;
+        let mut notices = 0;
         t.pump_until("both new files", |inner| {
             let view = shown(inner);
             let rows = view.ordered_indices.len();
             let settled = !view.is_streaming && inner.active_tab().pending.is_none();
             fewest = fewest.min(rows);
-            steps += 1;
-            if steps == 5 {
+            // The second file comes once the folder is being read, or at the latest after that.
+            let reading = inner
+                .refresh
+                .as_ref()
+                .is_none_or(|r| !r.snapshot.entries.is_empty());
+            if reading && notices == 0 {
                 std::fs::write(t.work.join("new_b.txt"), b"x").unwrap();
             }
-            if (5..10).contains(&steps) {
+            if (reading || notices > 0) && notices < 5 {
+                notices += 1;
                 inner.handle_watcher_dirty(&dir);
             }
             rows == 12_002 && settled && !inner.proj_pending && inner.pending_sync.lv_sync.is_none()
@@ -19294,8 +19318,11 @@ mod window_helper_tests {
             let mut inner = t.app.state.borrow_mut();
             inner.refresh_not_before = Some((tab_id, due));
             inner.handle_watcher_dirty(&t.work_path());
-            assert!(inner.refresh.is_none(), "the wait is not over");
-            assert!(inner.active_tab().last_dirty);
+            // Unless this thread was held up for so long that the wait is over.
+            if Instant::now() < due {
+                assert!(inner.refresh.is_none(), "the wait is not over");
+                assert!(inner.active_tab().last_dirty);
+            }
         }
         t.pump_until("the new file", |inner| {
             shown(inner).ordered_indices.len() == 101
@@ -19728,20 +19755,20 @@ mod window_helper_tests {
         std::fs::write(t.work.join("new.txt"), b"x").unwrap();
         let tab_id = t.app.state.borrow().active_tab().tab_id;
         t.app.state.borrow_mut().start_in_place_refresh(0, true);
-        let start = Instant::now();
         let mut sizes = 0;
         t.pump_until("the new file", |inner| {
             sizes += 1;
             let known = inner.folder_sizes.entry(tab_id).or_default();
             known.insert(key(&format!("folder_{sizes}")), 1);
-            rows(inner) == 3001 || start.elapsed() > Duration::from_secs(5)
+            rows(inner) == 3001
         });
-        assert_eq!(rows(&t.app.state.borrow()), 3001);
     }
 
     #[test]
     fn folder_sizes_that_become_known_during_a_refresh_are_sorted_by() {
         let t = RefreshTestApp::new("refresh-size-sort", 100);
+        // A refresh for a change notice could hide that the sizes were missed.
+        t.app.state.borrow_mut().watcher = None;
         std::fs::create_dir(t.work.join("folder_a")).unwrap();
         std::fs::create_dir(t.work.join("folder_b")).unwrap();
         {
@@ -19754,27 +19781,29 @@ mod window_helper_tests {
             rows(inner) == 102 && refresh_is_over(inner)
         });
         std::fs::write(t.work.join("new.txt"), b"x").unwrap();
-        // The calculation ends while the refreshed list is being sorted.
-        t.app.state.borrow_mut().start_in_place_refresh(0, true);
-        t.pump_until("the projection request", |inner| {
-            let refresh = inner.refresh.as_ref().expect("still sorting");
-            if !refresh.snapshot.is_complete {
-                return false;
-            }
-            let tab = inner.active_tab();
-            let (tab_id, nav_gen) = (tab.tab_id, tab.nav_gen);
+        {
+            let mut inner = t.app.state.borrow_mut();
+            // One size is known already, so that the end of the calculation is the only sign that
+            // the order is out of date.
+            let tab_id = inner.active_tab().tab_id;
+            let known = inner.folder_sizes.entry(tab_id).or_default();
+            known.insert(key("folder_a"), 10);
+            inner.start_in_place_refresh(0, true);
+            t.handle_results_until("the folder to be read", &mut inner, |inner| {
+                inner.refresh.as_ref().is_some_and(|r| r.projection > 0)
+            });
+            // The list is being sorted, or the result has not been handled yet. Now the
+            // calculation ends.
+            assert_eq!(rows(&inner), 102);
+            let nav_gen = inner.active_tab().nav_gen;
             inner
                 .jobs
                 .request_folder_sizes(tab_id, nav_gen, t.work_path(), Vec::new());
             let known = inner.folder_sizes.entry(tab_id).or_default();
-            known.insert(key("folder_a"), 10);
             known.insert(key("folder_b"), 20);
             inner.handle_job_event(JobEvent::FolderSizesDone { tab_id, nav_gen });
-            true
-        });
-        t.pump_until("the new file", |inner| {
-            rows(inner) == 103 && refresh_is_over(inner)
-        });
+        }
+        t.pump_until("the new file", |inner| rows(inner) == 103);
         let first = |inner: &WindowInner| {
             let view = shown(inner);
             view.snapshot.entry_key(view.entry_index_at_row(0).unwrap())
@@ -19796,14 +19825,14 @@ mod window_helper_tests {
     #[test]
     fn cancelling_a_refresh_keeps_a_change_that_came_in_meanwhile() {
         let t = RefreshTestApp::new("refresh-cancel", 100);
+        // Only the notice below may start the refresh that is expected.
+        t.app.state.borrow_mut().watcher = None;
         std::fs::write(t.work.join("new.txt"), b"x").unwrap();
         {
             let mut inner = t.app.state.borrow_mut();
             inner.start_in_place_refresh(0, false);
             inner.handle_watcher_dirty(&t.work_path());
             inner.execute_command(Command::CancelPending);
-            // The change notice itself is used up, so nothing else would start the refresh.
-            inner.watcher = None;
         }
         t.pump_until("the new file", |inner| {
             rows(inner) == 101 && refresh_is_over(inner)
@@ -20183,7 +20212,7 @@ mod window_helper_tests {
                 undo_transition: None,
             },
         );
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + 3 * REFRESH_WAIT_MAX;
         while ops.is_busy() {
             assert!(Instant::now() < deadline, "the move did not finish");
             std::thread::sleep(Duration::from_millis(5));
