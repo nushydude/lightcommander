@@ -298,6 +298,15 @@ enum ReadLane {
     Remote,
 }
 
+impl ReadLane {
+    /// Whether a cancelled read that is blocked in I/O is aborted. Only where a read can hang for
+    /// long: a volume query on a fixed drive never came back once it was aborted, and then not
+    /// even the process could be ended. Other reads stop at their cancel flag between two calls.
+    fn aborts_blocked_reads(self) -> bool {
+        self == ReadLane::Remote
+    }
+}
+
 fn read_lane(location: &Location, fake_mode: Option<&FakeMode>) -> ReadLane {
     if fake_mode.is_some() {
         return ReadLane::Remote;
@@ -329,6 +338,15 @@ impl CurrentRead {
 
 struct CurrentReadGuard<'a>(&'a CurrentRead);
 
+/// Let `lc-read-abort` abort a preview's reads, if they can hang like those of the remote lane.
+fn begin_archive_read<'a>(
+    current: &'a CurrentRead,
+    archive: &WidePath,
+    cancel: &Arc<AtomicBool>,
+) -> Option<CurrentReadGuard<'a>> {
+    (!is_likely_local_fixed(archive)).then(|| current.begin(cancel))
+}
+
 impl Drop for CurrentReadGuard<'_> {
     fn drop(&mut self) {
         *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -336,6 +354,8 @@ impl Drop for CurrentReadGuard<'_> {
 }
 
 struct ReaderThread {
+    #[cfg(test)]
+    name: &'static str,
     thread: OwnedHandle,
     current: Arc<CurrentRead>,
 }
@@ -584,10 +604,7 @@ impl PreviewWorker {
     fn read_item(&self, task: &PreviewTask) {
         let mut stage = None;
         let result = {
-            // Between two reads the flag is enough. Only a read that can hang is aborted, since
-            // some drivers do not cope well with that.
-            let _current =
-                (!is_likely_local_fixed(&task.archive)).then(|| self.current.begin(&task.cancel));
+            let _current = begin_archive_read(&self.current, &task.archive, &task.cancel);
             crash::catch(|| {
                 extract_archive_entry_for_preview(
                     &self.temp,
@@ -959,6 +976,8 @@ pub struct JobRuntime {
     virtual_queue: Arc<BlockingQueue<ReadTask>>,
     remote_queue: Arc<BlockingQueue<ReadTask>>,
     read_abort: Arc<ReadAbortSignal>,
+    #[cfg(test)]
+    abortable_threads: Vec<&'static str>,
     proj_slot: Arc<BlockingQueue<ProjectionTask>>,
     search_slot: Arc<BlockingQueue<QueuedSearchTask>>,
     icon_queue: Arc<BlockingQueue<IconRequest>>,
@@ -1005,13 +1024,14 @@ impl JobRuntime {
 
         // Directory readers, each serving its newest request first: 1 local thread, 2 for slow
         // local views (Recycle Bin, archives), 2 for paths that may hang (network, removable).
-        let mut readers = Vec::new();
-        for (name, queue) in [
-            ("lc-local-reader", &local_slot),
-            ("lc-virtual-reader-0", &virtual_queue),
-            ("lc-virtual-reader-1", &virtual_queue),
-            ("lc-remote-reader-0", &remote_queue),
-            ("lc-remote-reader-1", &remote_queue),
+        // `abortable` gets the threads whose blocked I/O `lc-read-abort` may abort.
+        let mut abortable = Vec::new();
+        for (name, lane, queue) in [
+            ("lc-local-reader", ReadLane::Local, &local_slot),
+            ("lc-virtual-reader-0", ReadLane::Virtual, &virtual_queue),
+            ("lc-virtual-reader-1", ReadLane::Virtual, &virtual_queue),
+            ("lc-remote-reader-0", ReadLane::Remote, &remote_queue),
+            ("lc-remote-reader-1", ReadLane::Remote, &remote_queue),
         ] {
             let q = Arc::clone(queue);
             let sd = Arc::clone(&shutdown);
@@ -1038,22 +1058,23 @@ impl JobRuntime {
                             g.pop_back()
                         };
                         if let Some(t) = task {
-                            // The Recycle Bin can fall back to shell COM code, whose own I/O on
-                            // this thread must not be aborted.
-                            let _current =
-                                (t.location != Location::RecycleBin).then(|| cur.begin(&t.cancel));
+                            let _current = cur.begin(&t.cancel);
                             read_or_report_panic(&t, &tx, &hw, &wp, &sd, met.as_deref());
                         }
                     }
                 })
                 .expect("spawn directory reader");
-            readers.push(ReaderThread {
-                thread: handle
-                    .as_handle()
-                    .try_clone_to_owned()
-                    .expect("duplicate reader thread handle"),
-                current,
-            });
+            if lane.aborts_blocked_reads() {
+                abortable.push(ReaderThread {
+                    #[cfg(test)]
+                    name,
+                    thread: handle
+                        .as_handle()
+                        .try_clone_to_owned()
+                        .expect("duplicate reader thread handle"),
+                    current,
+                });
+            }
             threads.push(handle);
         }
 
@@ -1079,7 +1100,9 @@ impl JobRuntime {
                     worker.run();
                 })
                 .expect("spawn archive preview worker");
-            readers.push(ReaderThread {
+            abortable.push(ReaderThread {
+                #[cfg(test)]
+                name: "lc-arch-preview",
                 thread: handle
                     .as_handle()
                     .try_clone_to_owned()
@@ -1088,6 +1111,9 @@ impl JobRuntime {
             });
             threads.push(handle);
         }
+
+        #[cfg(test)]
+        let abortable_threads = abortable.iter().map(|reader| reader.name).collect();
 
         // Frees readers stuck in I/O for a cancelled read (1 thread)
         {
@@ -1099,7 +1125,7 @@ impl JobRuntime {
                     .name("lc-read-abort".into())
                     .spawn(move || {
                         let _wg = wg;
-                        run_read_aborter(&readers, &signal, &sd);
+                        run_read_aborter(&abortable, &signal, &sd);
                     })
                     .expect("spawn read aborter"),
             );
@@ -1366,6 +1392,8 @@ impl JobRuntime {
             virtual_queue,
             remote_queue,
             read_abort,
+            #[cfg(test)]
+            abortable_threads,
             proj_slot,
             search_slot,
             icon_queue,
@@ -4478,6 +4506,51 @@ mod tests {
     }
 
     #[test]
+    fn only_reads_that_can_hang_are_aborted() {
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        let threads = rt.abortable_threads.clone();
+        rt.shutdown();
+        assert_eq!(
+            threads,
+            [
+                "lc-remote-reader-0",
+                "lc-remote-reader-1",
+                "lc-arch-preview"
+            ]
+        );
+
+        // The preview thread serves every kind of archive, so it decides for each one.
+        let system = std::env::var("SystemDrive").unwrap();
+        let current = CurrentRead::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let registers = |path: &str| {
+            let guard = begin_archive_read(&current, &WidePath::from_str_lossless(path), &cancel);
+            let registered = current.0.lock().unwrap().is_some();
+            assert_eq!(guard.is_some(), registered);
+            registered
+        };
+        assert!(!registers(&format!(r"{system}\a.zip")));
+        assert!(!registers(&format!(r"\\?\{system}\a.zip")));
+        assert!(registers(r"\\server\share\a.zip"));
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_longer_for_a_reader_that_is_stuck() {
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        // Stands for a local reader blocked in a driver: a worker that never reports its end.
+        let stuck = WorkerGuard::enter(&rt.active_workers);
+        let t0 = Instant::now();
+        rt.shutdown();
+        let elapsed = t0.elapsed();
+        drop(stuck);
+        assert!(elapsed >= SHUTDOWN_WAIT, "it did not wait: {elapsed:?}");
+        assert!(
+            elapsed < SHUTDOWN_WAIT + Duration::from_millis(700),
+            "shutdown took {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn aborting_a_cancelled_read_never_hits_the_next_read_on_the_same_thread() {
         use std::io::{Read, Write};
         let (mut rx_a, _tx_a) = std::io::pipe().unwrap();
@@ -4505,6 +4578,7 @@ mod tests {
             (first, second)
         });
         let reader = ReaderThread {
+            name: "test",
             thread: worker.as_handle().try_clone_to_owned().unwrap(),
             current,
         };
