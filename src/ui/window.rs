@@ -17066,17 +17066,6 @@ unsafe fn handle_treeview_notify(
             }
             LRESULT(0)
         }
-        NM_RCLICK => {
-            let nmia = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
-            if let Ok(mut inner) = state.try_borrow_mut() {
-                let mut screen_pt = nmia.ptAction;
-                unsafe {
-                    let _ = ClientToScreen(inner.listview.hwnd, &mut screen_pt);
-                }
-                inner.sync_list_selection_for_context_click(screen_pt);
-            }
-            LRESULT(0)
-        }
         NM_CUSTOMDRAW => {
             let cd = unsafe { &mut *(lparam.0 as *mut NMTVCUSTOMDRAW) };
             let Ok(inner) = state.try_borrow() else {
@@ -19563,6 +19552,35 @@ mod window_helper_tests {
         assert!(inner.inline_mode.is_none());
         assert!(!is_hwnd_visible(inner.edit_inline));
         assert_eq!(unsafe { GetFocus() }, inner.treeview.hwnd);
+    }
+
+    #[test]
+    fn a_right_click_in_the_tree_keeps_the_file_selection() {
+        let t = RefreshTestApp::new("tree-right-click", 5);
+        t.select(&["item_0001.txt", "item_0003.txt"]);
+        // The tree sends a plain NMHDR. The rest stands for the memory behind it.
+        let notification = NMITEMACTIVATE {
+            hdr: NMHDR {
+                hwndFrom: t.app.state.borrow().treeview.hwnd,
+                idFrom: IDC_TREEVIEW,
+                code: NM_RCLICK,
+            },
+            ptAction: POINT { x: 5, y: 5000 },
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                t.app.hwnd(),
+                WM_NOTIFY,
+                Some(WPARAM(IDC_TREEVIEW)),
+                Some(LPARAM(&notification as *const _ as isize)),
+            );
+        }
+        let inner = t.app.state.borrow();
+        assert_eq!(
+            shown(&inner).selected_keys,
+            HashSet::from([key("item_0001.txt"), key("item_0003.txt")])
+        );
     }
 
     #[test]
