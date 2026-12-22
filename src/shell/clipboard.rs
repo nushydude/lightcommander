@@ -478,6 +478,7 @@ mod tests {
     /// The program behind such a cut is told about the move and clears the clipboard itself.
     #[test]
     fn bl088_a_cut_with_an_ole_source_is_not_ours_to_clear() {
+        use windows::Win32::Foundation::CLIPBRD_E_CANT_OPEN;
         use windows::Win32::System::Ole::{OleInitialize, OleSetClipboard, OleUninitialize};
         use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
         use windows::core::HSTRING;
@@ -490,6 +491,18 @@ mod tests {
             crate::metrics::qpc_now()
         ));
         std::fs::write(&path, b"x").unwrap();
+        // Another program can have the clipboard open for a moment.
+        let set_clipboard = |object: Option<&IDataObject>| {
+            for _ in 0..40 {
+                match unsafe { OleSetClipboard(object) } {
+                    Err(e) if e.code() == CLIPBRD_E_CANT_OPEN => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    result => return result.unwrap(),
+                }
+            }
+            panic!("the clipboard stayed open in another program");
+        };
         unsafe { OleInitialize(None) }.unwrap();
         let clip = unsafe {
             let item: IShellItem =
@@ -497,9 +510,9 @@ mod tests {
             // What File Explorer puts on the clipboard.
             let object: IDataObject = item.BindToHandler(None, &BHID_DataObject).unwrap();
             set_effect(&object, CFSTR_PREFERREDDROPEFFECT, DROPEFFECT_MOVE.0);
-            OleSetClipboard(&object).unwrap();
+            set_clipboard(Some(&object));
             let clip = read_clipboard_files(HWND::default());
-            OleSetClipboard(None).unwrap();
+            set_clipboard(None);
             clip
         };
         std::fs::remove_file(&path).unwrap();
