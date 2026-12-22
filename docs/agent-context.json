@@ -223,6 +223,7 @@
     "ui": {
       "entryPoints": [
         "src/ui/window.rs",
+        "src/ui/accessibility.rs",
         "src/ui/chrome.rs",
         "src/ui/listview.rs",
         "src/ui/treeview.rs",

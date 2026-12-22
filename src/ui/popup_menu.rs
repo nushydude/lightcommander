@@ -1,3 +1,4 @@
+use crate::ui::accessibility::{announce, spoken_text};
 use crate::ui::dpi::scale_dip;
 use crate::ui::theme::{Palette, ThemeKind, make_font, read_text_scale_factor};
 use std::path::Path;
@@ -173,6 +174,25 @@ pub enum PopupMenuEntry {
 impl PopupMenuEntry {
     pub fn separator() -> Self {
         Self::Separator
+    }
+
+    /// What a screen reader says for this row: name, state and shortcut.
+    fn accessible_name(&self) -> String {
+        let disabled = if is_enabled_item(self) {
+            ""
+        } else {
+            "disabled"
+        };
+        match self {
+            Self::Separator => String::new(),
+            Self::Item(item) => spoken_text(&[
+                &item.label,
+                if item.checked { "checked" } else { "" },
+                disabled,
+                &item.shortcut,
+            ]),
+            Self::Submenu(sub) => spoken_text(&[&sub.label, "submenu", disabled]),
+        }
     }
 
     #[allow(dead_code)]
@@ -656,7 +676,24 @@ struct PopupRuntimeState<'a> {
     done: bool,
 }
 
-impl PopupRuntimeState<'_> {
+impl<'a> PopupRuntimeState<'a> {
+    /// The highlighted row, and the one in its submenu if that is open.
+    fn highlighted_row(&self) -> (Option<usize>, Option<usize>) {
+        match self.open_sub {
+            Some(ref sub) => (Some(sub.parent_row), sub.active_index),
+            None => (self.active_index, None),
+        }
+    }
+
+    fn highlighted_entry(&self) -> Option<&'a PopupMenuEntry> {
+        let (row, child) = self.highlighted_row();
+        let entry = self.entries.get(row?)?;
+        match (entry, child) {
+            (PopupMenuEntry::Submenu(sub), Some(child)) => sub.children.get(child),
+            _ => Some(entry),
+        }
+    }
+
     fn close_open_submenu(&mut self) {
         if let Some(sub) = self.open_sub.take() {
             unsafe {
@@ -1068,6 +1105,7 @@ pub fn show_popup_menu(
 
     let mut msg = MSG::default();
     while !state.done && next_menu_message(&mut msg) {
+        let row_before = state.highlighted_row();
         match msg.message {
             WM_ACTIVATEAPP => {
                 if msg.wParam.0 == 0 {
@@ -1222,6 +1260,15 @@ pub fn show_popup_menu(
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             },
+        }
+
+        // The menu never takes the focus, so its owner speaks for it.
+        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR)
+            && !state.done
+            && state.highlighted_row() != row_before
+            && let Some(entry) = state.highlighted_entry()
+        {
+            announce(owner, || entry.accessible_name());
         }
     }
 
@@ -2276,5 +2323,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn row_names_tell_state_and_shortcut() {
+        let name = |entry: PopupMenuEntry| entry.accessible_name();
+        let item = |text| PopupMenuItem::new(1, text);
+        assert_eq!(name(item("Cut\tCtrl+X").into()), "Cut, Ctrl+X");
+        assert_eq!(
+            name(item("Paste\tCtrl+V").enabled(false).into()),
+            "Paste, disabled, Ctrl+V"
+        );
+        assert_eq!(name(item("Name").checked(true).into()), "Name, checked");
+        let sub =
+            |enabled| PopupSubmenu::new("Sort by", vec![item("Name").enabled(enabled).into()]);
+        assert_eq!(name(sub(true).into()), "Sort by, submenu");
+        assert_eq!(name(sub(false).into()), "Sort by, submenu, disabled");
+    }
+
+    unsafe extern "system" fn take_popup(hwnd: HWND, out: LPARAM) -> windows::core::BOOL {
+        let mut name = [0u16; 64];
+        let len =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut name) };
+        if String::from_utf16_lossy(&name[..len as usize]) == POPUP_CLASS_NAME {
+            unsafe { *(out.0 as *mut HWND) = hwnd };
+        }
+        true.into()
+    }
+
+    /// Runs the real menu loop on its own thread. All keys are in the queue before the menu
+    /// opens, so mouse movement of the user cannot get in between.
+    #[test]
+    fn keyboard_moves_in_a_menu_are_spoken_and_mouse_moves_are_not() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumThreadWindows, PostThreadMessageW, SendMessageW,
+        };
+        let spoken = std::thread::spawn(|| {
+            let thread = unsafe { GetCurrentThreadId() };
+            let entries: Vec<PopupMenuEntry> = vec![
+                PopupMenuItem::new(1, "Open\tEnter").into(),
+                PopupMenuItem::new(2, "Cut").enabled(false).into(),
+                PopupMenuItem::new(3, "Details\tCtrl+1")
+                    .checked(true)
+                    .into(),
+                PopupSubmenu::new(
+                    "Sort by",
+                    vec![
+                        PopupMenuItem::new(4, "Name").checked(true).into(),
+                        PopupMenuItem::new(5, "Size").into(),
+                    ],
+                )
+                .into(),
+            ];
+            let key = |msg: u32, code: u16| unsafe {
+                PostThreadMessageW(thread, msg, WPARAM(code as usize), LPARAM(0)).unwrap();
+            };
+            for vk in [VK_DOWN, VK_SHIFT, VK_DOWN] {
+                key(WM_KEYDOWN, vk.0);
+            }
+            key(WM_CHAR, u16::from(b's'));
+            for vk in [
+                VK_RIGHT, VK_DOWN, VK_HOME, VK_END, VK_LEFT, VK_HOME, VK_HOME, VK_ESCAPE, VK_ESCAPE,
+            ] {
+                key(WM_KEYDOWN, vk.0);
+            }
+
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let listener_log = Rc::clone(&log);
+            let _listening = crate::ui::accessibility::testing::listen(move |_, text| {
+                listener_log.borrow_mut().push(text);
+                if listener_log.borrow().len() == 9 {
+                    // The mouse passes over every row, up to the first, while the menu speaks.
+                    let mut popup = HWND::default();
+                    unsafe {
+                        let out = LPARAM(&mut popup as *mut _ as isize);
+                        let _ = EnumThreadWindows(thread, Some(take_popup), out);
+                        assert!(!popup.is_invalid());
+                        for y in (10..130).step_by(8).rev() {
+                            let at = LPARAM(40 | y << 16);
+                            SendMessageW(popup, WM_MOUSEMOVE, None, Some(at));
+                        }
+                    }
+                }
+            });
+            let chosen = show_popup_menu(
+                HWND::default(),
+                POINT { x: 0, y: 0 },
+                &entries,
+                Palette::light(),
+                96,
+            );
+            assert_eq!(chosen, 0);
+            log.take()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            spoken,
+            [
+                "Open, Enter",
+                "Details, checked, Ctrl+1",
+                "Sort by, submenu",
+                "Name, checked",
+                "Size",
+                "Name, checked",
+                "Size",
+                "Sort by, submenu",
+                "Open, Enter",
+            ]
+        );
     }
 }

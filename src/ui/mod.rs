@@ -1,3 +1,4 @@
+pub mod accessibility;
 pub mod chrome;
 pub mod columns_dialog;
 pub mod default_explorer_dialog;

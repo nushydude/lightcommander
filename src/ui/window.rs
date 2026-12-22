@@ -96,6 +96,7 @@ use crate::shell::ops_sta::{
     TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb,
     execute_elevated_file_op, normalize_conflict_path, should_acknowledge_ole_move,
 };
+use crate::ui::accessibility::announce;
 use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, StatusBarContext, filter_cue_for_location,
     format_chrome_button_accessible_name, middle_click_folder_location, next_enabled_chrome_index,
@@ -1896,12 +1897,15 @@ impl AppWindow {
             None
         };
         if let Some(idx) = next_idx {
+            let moved = inner.focused_chrome_idx != Some(idx);
             inner.focused_chrome_idx = Some(idx);
             inner.hover_target = Some(inner.chrome.buttons[idx].target.clone());
-            let _a11y_label = format_chrome_button_accessible_name(&inner.chrome.buttons[idx]);
             unsafe {
                 let _ = InvalidateRect(Some(inner.hwnd), None, false);
-                NotifyWinEvent(EVENT_OBJECT_NAMECHANGE_ID, inner.hwnd, OBJID_CLIENT_ID, 0);
+            }
+            drop(inner);
+            if moved {
+                announce_focused_chrome_button(&self.state);
             }
             return true;
         }
@@ -13782,6 +13786,22 @@ fn copy_unicode_text_to_clipboard(owner: HWND, text: &str) {
     let _ = clipboard_copy_unicode_text(owner, text);
 }
 
+/// Speaks the toolbar button that the keyboard focus has moved to.
+fn announce_focused_chrome_button(state: &RefCell<WindowInner>) {
+    let (hwnd, button) = {
+        let Ok(inner) = state.try_borrow() else {
+            return;
+        };
+        let button = inner
+            .focused_chrome_idx
+            .and_then(|idx| inner.chrome.buttons.get(idx).cloned());
+        (inner.hwnd, button)
+    };
+    if let Some(button) = button {
+        announce(hwnd, || format_chrome_button_accessible_name(&button));
+    }
+}
+
 fn announce_accessibility(hwnd: HWND) {
     unsafe {
         NotifyWinEvent(EVENT_OBJECT_NAMECHANGE_ID, hwnd, OBJID_CLIENT_ID, 0);
@@ -18610,6 +18630,9 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
                 );
             }
         }
+        if focus_hwnd == hwnd_main {
+            announce_focused_chrome_button(state);
+        }
     }
 
     if sync.repaint_main {
@@ -19512,6 +19535,48 @@ mod window_helper_tests {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keyboard_moves_on_the_toolbar_are_spoken_once_and_without_a_borrow() {
+        let t = RefreshTestApp::new("toolbar-speech", 1);
+        let spoken = Rc::new(RefCell::new(Vec::new()));
+        let state = Rc::clone(&t.app.state);
+        let log = Rc::clone(&spoken);
+        let _listening = crate::ui::accessibility::testing::listen(move |hwnd, text| {
+            // A screen reader may call the window procedure from here.
+            let inner = state.try_borrow_mut().expect("the state is still borrowed");
+            assert_eq!(hwnd, inner.hwnd);
+            log.borrow_mut().push(text);
+        });
+
+        // F6 until the toolbar has the focus.
+        for _ in 0..5 {
+            t.app.state.borrow_mut().cycle_focus_region(true);
+            flush_win_sync(&t.app.state);
+            if t.app.state.borrow().focused_chrome_idx.is_some() {
+                break;
+            }
+        }
+        let name = |idx: usize| {
+            format_chrome_button_accessible_name(&t.app.state.borrow().chrome.buttons[idx])
+        };
+        assert_eq!(spoken.take(), [name(0)]);
+
+        assert!(t.app.handle_chrome_focus_key(VK_END.0));
+        let last = t.app.state.borrow().focused_chrome_idx.unwrap();
+        assert_eq!(spoken.take(), [name(last)]);
+        assert_eq!(name(last), "More options (Alt+M)");
+        assert!(t.app.handle_chrome_focus_key(VK_END.0));
+        assert!(spoken.take().is_empty(), "the focus did not move");
+        assert!(t.app.handle_chrome_focus_key(VK_LEFT.0));
+        assert_eq!(spoken.take(), ["View options, menu"]);
+
+        // The mouse does not speak.
+        let rect = t.app.state.borrow().chrome.buttons[last].rect;
+        let at = LPARAM((rect.left + 4) as isize | ((rect.top + 4) as isize) << 16);
+        unsafe { wnd_proc_inner(t.app.hwnd(), WM_MOUSEMOVE, WPARAM(0), at) };
+        assert!(spoken.take().is_empty());
     }
 
     /// A real window on a folder of its own, whose messages are handled by `pump_until`.

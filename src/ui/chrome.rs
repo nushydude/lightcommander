@@ -2,6 +2,7 @@ use crate::model::commands::{Command, CommandEligibility};
 use crate::model::location::{Location, WidePath};
 use crate::model::tab::{SearchBackend, TabState};
 use crate::settings::FolderViewMode;
+use crate::ui::accessibility::spoken_text;
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{format_thousands, format_total_size_human};
 use crate::ui::theme::{Palette, ThemeResources};
@@ -62,24 +63,20 @@ pub struct ChromeButton {
 
 /// Formats an accessible name and state summary for a custom-drawn chrome button.
 pub fn format_chrome_button_accessible_name(btn: &ChromeButton) -> String {
-    let base = if !btn.label.is_empty() {
-        btn.label
-    } else if !btn.tooltip.is_empty() {
+    // The tooltip says more than the label, such as the shortcut.
+    let base = if !btn.tooltip.is_empty() {
         btn.tooltip
+    } else if !btn.label.is_empty() {
+        btn.label
     } else {
         "Toolbar button"
     };
-    let mut parts = vec![base.to_string()];
-    if btn.active_badge {
-        parts.push("active".to_string());
-    }
-    if btn.has_dropdown {
-        parts.push("menu".to_string());
-    }
-    if !btn.enabled {
-        parts.push("disabled".to_string());
-    }
-    parts.join(", ")
+    spoken_text(&[
+        base,
+        if btn.active_badge { "active" } else { "" },
+        if btn.has_dropdown { "menu" } else { "" },
+        if btn.enabled { "" } else { "disabled" },
+    ])
 }
 
 /// Steps keyboard focus across chrome buttons, preferring enabled buttons while wrapping cleanly.
