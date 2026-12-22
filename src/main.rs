@@ -451,7 +451,7 @@ impl Drop for HeadlessComGuard {
 
 fn unpin_saved_folder(path: &crate::model::location::WidePath) -> Result<(), String> {
     let loaded = load_settings(None);
-    let mut settings = loaded.settings;
+    let mut settings = loaded.settings.clone();
     let target = path.to_string_lossy();
     let before = settings.pins.len();
     settings
@@ -465,7 +465,7 @@ fn unpin_saved_folder(path: &crate::model::location::WidePath) -> Result<(), Str
         pins: true,
         ..Default::default()
     };
-    crate::settings::save_settings_merged(&loaded.path, &settings, dirty)?;
+    crate::settings::save_settings_merged(&loaded.path, &loaded.settings, &settings, dirty)?;
 
     let _com = HeadlessComGuard(
         unsafe {

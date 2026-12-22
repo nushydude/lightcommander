@@ -56,7 +56,7 @@ Want it to replace Explorer for folders? See [Default File Explorer](#default-fi
 > The sections below are the full technical reference. Screenshots show an earlier build; the UI continues to evolve.
 ## Download
 
-Download the latest portable Windows x64 executable from the [Releases page](https://github.com/nushydude/lightcommander/releases) and place it in any folder. No installer is required; LightCommander checks for updates automatically in the background and upgrades in place via SHA-256 verified WinHTTP downloads. Settings persist under `%LocalAppData%\LightCommander\settings.json` with `Local\LightCommander.SettingsLock` field-level merge, a 256 KiB cap (a larger file is left unchanged), and automatic `.corrupt` backup recovery.
+Download the latest portable Windows x64 executable from the [Releases page](https://github.com/nushydude/lightcommander/releases) and place it in any folder. No installer is required; LightCommander checks for updates automatically in the background and upgrades in place via SHA-256 verified WinHTTP downloads. Settings persist under `%LocalAppData%\LightCommander\settings.json` with a merge per field and per list item between windows (`Local\LightCommander.SettingsLock`), a 256 KiB cap (a larger file is left unchanged), and up to five dated `settings.json.corrupt-…` backups. A damaged value resets only itself.
 
 ## Build & Verify
 

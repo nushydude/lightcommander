@@ -51,9 +51,9 @@ use crate::model::undo::{
     read_bounded_file_bytes, redo_recycle_sources, verify_undo_identity, write_new_file_exclusive,
 };
 use crate::settings::{
-    DirtyFields, EverythingMode, FolderViewMode, PinEntry, Settings, center_and_clamp_dialog,
-    clamp_rect_to_monitor, clear_folder_sort, get_folder_sort, load_settings, save_settings_merged,
-    set_folder_sort,
+    DirtyFields, EverythingMode, FolderViewMode, PinEntry, Settings, SettingsSaver,
+    center_and_clamp_dialog, clamp_rect_to_monitor, clear_folder_sort, get_folder_sort,
+    load_settings, notice_with_error, set_folder_sort,
 };
 use crate::shell::clipboard::{
     copy_unicode_text_to_clipboard as clipboard_copy_unicode_text, has_clipboard_files,
@@ -230,6 +230,10 @@ const WM_APP_DRAIN_DEFERRED: u32 = WM_APP + 18;
 const WM_APP_JUMPLIST: u32 = WM_APP + 19;
 const WM_APP_UNPIN: u32 = WM_APP + 20;
 const WM_APP_SAVE_SETTINGS: u32 = WM_APP + 21;
+/// `wParam` of `WM_APP_SAVE_SETTINGS` when the background save keeps failing.
+const SETTINGS_SAVE_FAILED: usize = 1;
+/// How long closing or updating the app may wait for a slow disk to take the settings.
+const SETTINGS_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
 const MAX_RECENT_DESTINATIONS: usize = 32;
 
@@ -928,8 +932,9 @@ struct WindowInner {
     proj_pending: bool,
     metrics: Option<Arc<MetricsSink>>,
     settings: Settings,
-    /// `None` when this session must not save settings.
-    settings_path: Option<PathBuf>,
+    /// Saves to the settings file in the background. `None` when the session must not save.
+    settings_saver: Option<Rc<SettingsSaver>>,
+    /// Changes not yet handed to `settings_saver`, which keeps them until they are on disk.
     dirty_settings: DirtyFields,
     settings_save_posted: bool,
     cut_paths: HashSet<Vec<u16>>,
@@ -1012,6 +1017,22 @@ impl AppWindow {
                 None,
             )
             .map_err(|e| format!("CreateWindowExW failed: {e}"))?
+        };
+        let settings_saver = match settings_path {
+            Some(path) if opts.bench_exit_after_settled_ms.is_none() => {
+                let hwnd_raw = hwnd.0 as isize;
+                let saver = SettingsSaver::start(path, settings.clone(), move || unsafe {
+                    let hwnd = HWND(hwnd_raw as *mut _);
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_APP_SAVE_SETTINGS,
+                        WPARAM(SETTINGS_SAVE_FAILED),
+                        LPARAM(0),
+                    );
+                })?;
+                Some(Rc::new(saver))
+            }
+            _ => None,
         };
 
         let startup_dpi_val = if settings.placement.x != i32::MIN && opts.size_override.is_none() {
@@ -1250,7 +1271,7 @@ impl AppWindow {
             proj_pending: false,
             metrics: opts.metrics,
             settings,
-            settings_path,
+            settings_saver,
             dirty_settings: DirtyFields::default(),
             settings_save_posted: false,
             cut_paths: HashSet::new(),
@@ -2137,17 +2158,14 @@ impl AppWindow {
     }
 
     pub fn shutdown(&self) {
-        let (jobs, ops_sta, snapshot) = {
+        let (jobs, ops_sta) = {
             let mut inner = self.state.borrow_mut();
             inner.watcher.take();
             inner.settings_save_posted = false;
             inner.capture_window_placement();
-            let snapshot = settings_snapshot(&inner);
-            (Rc::clone(&inner.jobs), inner.ops_sta.clone(), snapshot)
+            (Rc::clone(&inner.jobs), inner.ops_sta.clone())
         };
-        if let Some((path, settings, dirty)) = snapshot {
-            let _ = save_settings_merged(&path, &settings, dirty);
-        }
+        flush_settings_outside(&self.state);
         jobs.shutdown();
         if let Some(ops) = ops_sta {
             ops.shutdown();
@@ -3181,6 +3199,7 @@ impl WindowInner {
                     path: s.path.to_string_lossy(),
                 });
             }
+            self.settings.first_run_pins = self.settings.pins.clone();
         }
         self.settings.pins_seeded = true;
         self.dirty_settings.pins = true;
@@ -12499,7 +12518,7 @@ impl WindowInner {
 
     fn request_settings_save(&mut self) {
         if self.bench_exit_after_settled_ms.is_some()
-            || self.settings_path.is_none()
+            || self.settings_saver.is_none()
             || self.settings_save_posted
             || !self.dirty_settings.any()
         {
@@ -14712,42 +14731,25 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
     }
 }
 
-fn settings_snapshot(inner: &WindowInner) -> Option<(PathBuf, Settings, DirtyFields)> {
-    if inner.bench_exit_after_settled_ms.is_some() || !inner.dirty_settings.any() {
-        None
-    } else {
-        Some((
-            inner.settings_path.clone()?,
-            inner.settings.clone(),
-            inner.dirty_settings,
-        ))
+/// Hand changed settings to the background saver. Never waits for the disk.
+fn submit_settings(inner: &mut WindowInner, now: bool) {
+    if let Some(ref saver) = inner.settings_saver
+        && inner.dirty_settings.any()
+    {
+        let dirty = std::mem::take(&mut inner.dirty_settings);
+        saver.submit(inner.settings.clone(), dirty, now);
     }
 }
 
+/// Wait, for a limited time, until all settings are on disk. Only for the ways out of the app.
 fn flush_settings_outside(state: &Rc<RefCell<WindowInner>>) {
-    let snapshot = {
-        let inner = state.borrow();
-        settings_snapshot(&inner)
+    let saver = {
+        let mut inner = state.borrow_mut();
+        submit_settings(&mut inner, true);
+        inner.settings_saver.clone()
     };
-    let Some((path, settings, dirty)) = snapshot else {
-        return;
-    };
-    match save_settings_merged(&path, &settings, dirty) {
-        Ok(()) => {
-            let mut inner = state.borrow_mut();
-            inner.dirty_settings.clear_written(dirty);
-            if inner.dirty_settings.any() {
-                inner.request_settings_save();
-            }
-        }
-        Err(err) => {
-            let mut inner = state.borrow_mut();
-            if inner.status_banner_notice.is_none() {
-                inner.status_banner_notice = Some(err);
-                inner.layout_children();
-                inner.pending_sync.repaint_main = true;
-            }
-        }
+    if let Some(saver) = saver {
+        let _ = saver.flush(SETTINGS_FLUSH_TIMEOUT);
     }
 }
 
@@ -16262,8 +16264,21 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             return LRESULT(0);
         }
         WM_APP_SAVE_SETTINGS => {
-            state.borrow_mut().settings_save_posted = false;
-            flush_settings_outside(&state);
+            {
+                let mut inner = state.borrow_mut();
+                if wparam.0 == SETTINGS_SAVE_FAILED {
+                    let error = inner.settings_saver.as_ref().and_then(|s| s.last_error());
+                    if let Some(error) = error {
+                        let current = inner.status_banner_notice.take();
+                        inner.status_banner_notice = Some(notice_with_error(current, &error));
+                        inner.layout_children();
+                        inner.pending_sync.repaint_main = true;
+                    }
+                } else {
+                    inner.settings_save_posted = false;
+                    submit_settings(&mut inner, false);
+                }
+            }
             flush_win_sync(&state);
             return LRESULT(0);
         }
@@ -16291,8 +16306,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     inner.dirty_settings.session_tabs = true;
                 }
                 inner.settings_save_posted = false;
+                // Start saving now. `shutdown` waits for it once the window is gone.
+                submit_settings(&mut inner, true);
             }
-            flush_settings_outside(&state);
         }
         WM_DESTROY => {
             let (
