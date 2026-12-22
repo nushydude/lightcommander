@@ -4108,7 +4108,9 @@ impl WindowInner {
                     let (ordered_indices, stats) =
                         build_projection_query(&snap, &query, show_hidden, show_protected, sort);
 
-                    let mut committed = CommittedView {
+                    // Without a focused item, the first row gets the focus once the list is sorted.
+                    // The first row of this batch could end up anywhere.
+                    let committed = CommittedView {
                         location: pending.target.clone(),
                         snapshot: Arc::new(snap),
                         ordered_indices,
@@ -4124,10 +4126,6 @@ impl WindowInner {
                         is_streaming: true,
                         is_dirty: false,
                     };
-                    if committed.focused_key.is_none() && !committed.ordered_indices.is_empty() {
-                        let ei = committed.ordered_indices[0] as usize;
-                        committed.focused_key = Some(committed.snapshot.entry_key(ei));
-                    }
 
                     self.tabs[tab_idx].logical_location = pending.target.clone();
                     self.tabs[tab_idx].saved_filter = filter_text.clone();
@@ -4473,6 +4471,9 @@ impl WindowInner {
             return;
         }
         if let Some(ref mut view) = tab.committed {
+            // The first projection of a loaded listing: the selection may be older than it.
+            let complete = view.snapshot.is_complete;
+            let listing_changed = complete && view.base_sorted.is_none();
             view.ordered_indices = pres.ordered_indices;
             view.stats = pres.stats;
             if view.filter_text.is_empty() && view.snapshot.is_complete {
@@ -4486,9 +4487,10 @@ impl WindowInner {
                 &view.snapshot,
                 &view.ordered_indices,
                 view.stats.total_visible,
+                listing_changed,
                 &mut view.selected_keys,
             );
-            if view.focused_key.is_none() && !view.ordered_indices.is_empty() {
+            if complete && view.focused_key.is_none() && !view.ordered_indices.is_empty() {
                 let ei = view.ordered_indices[0] as usize;
                 view.focused_key = Some(view.snapshot.entry_key(ei));
             }
@@ -12871,6 +12873,7 @@ impl WindowInner {
                             &view.snapshot,
                             &view.ordered_indices,
                             view.stats.total_visible,
+                            false,
                             &mut view.selected_keys,
                         );
                         if view.focused_key.is_none() && !view.ordered_indices.is_empty() {
@@ -18346,6 +18349,7 @@ fn swap_listing(
         &view.snapshot,
         &view.ordered_indices,
         view.stats.total_visible,
+        true,
         &mut view.selected_keys,
     );
     let keep_or_replace = |key: &Option<EntryKey>, old_row: Option<usize>| {
@@ -19425,6 +19429,43 @@ mod window_helper_tests {
         let empty = Arc::new(new_snapshot_for(&view.location));
         swap_listing(&mut view, empty, Vec::new(), ProjectionStats::default());
         assert_eq!((&view.focused_key, &view.top_anchor_key), (&None, &None));
+    }
+
+    #[test]
+    fn deleted_items_do_not_stay_selected() {
+        let t = RefreshTestApp::new("refresh-deleted", 100);
+        t.select(&["item_0050.txt", "item_0051.txt"]);
+        std::fs::remove_file(t.work.join("item_0051.txt")).unwrap();
+        t.app.state.borrow_mut().start_in_place_refresh(0, true);
+        t.pump_until("the refresh", |inner| {
+            shown(inner).ordered_indices.len() == 99 && refresh_is_over(inner)
+        });
+        assert_eq!(
+            shown(&t.app.state.borrow()).selected_keys,
+            HashSet::from([key("item_0050.txt")])
+        );
+    }
+
+    #[test]
+    fn a_large_folder_opens_at_the_top() {
+        let t = RefreshTestApp::new("open-top", 0);
+        let numbers = t.root.join("numbers");
+        std::fs::create_dir_all(&numbers).unwrap();
+        // On disk 10.txt comes first. Sorted by name, 2.txt does.
+        for i in 2..400 {
+            std::fs::write(numbers.join(format!("{i}.txt")), b"x").unwrap();
+        }
+        let target = Location::FsPath(WidePath::from_os_str(numbers.as_os_str()));
+        t.app
+            .state
+            .borrow_mut()
+            .start_navigation(0, target, None, None);
+        t.pump_until("the folder", |inner| {
+            refresh_is_over(inner) && shown(inner).ordered_indices.len() == 398
+        });
+        let inner = t.app.state.borrow();
+        assert_eq!(inner.listview.top_visible_row(), 0);
+        assert_eq!(shown(&inner).focused_key, Some(key("2.txt")));
     }
 
     #[test]

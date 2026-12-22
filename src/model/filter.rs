@@ -608,15 +608,26 @@ pub(crate) fn filter_sorted_indices_query_cancellable(
 }
 
 /// Prunes `selected_keys` to entries present in `ordered_indices`.
-/// When no visible entries were filtered out (`ordered_indices.len() == total_visible`), skips
-/// the O(N) `EntryKey` allocation pass completely.
+/// `listing_changed` says that the selection may come from another listing of the folder, so it can
+/// name deleted items. Otherwise nothing can be missing while no visible entry is filtered out
+/// (`ordered_indices.len() == total_visible`), and the O(N) pass is skipped completely.
 pub(crate) fn prune_selected_keys_to_visible(
     snap: &DirSnapshot,
     ordered_indices: &[u32],
     total_visible: usize,
+    listing_changed: bool,
     selected_keys: &mut HashSet<EntryKey>,
 ) {
-    if selected_keys.is_empty() || ordered_indices.len() == total_visible {
+    if selected_keys.is_empty() || (!listing_changed && ordered_indices.len() == total_visible) {
+        return;
+    }
+    // Usually every item is still there, which ends the pass at the last selected row.
+    let all_present = ordered_indices
+        .iter()
+        .filter(|&&ei| snap.is_idx_in_key_set(ei as usize, selected_keys))
+        .nth(selected_keys.len() - 1)
+        .is_some();
+    if all_present {
         return;
     }
     let mut visible_sel = HashSet::with_capacity(selected_keys.len().min(ordered_indices.len()));
@@ -1152,10 +1163,17 @@ mod tests {
         // Selection pruning skips work when unfiltered and prunes accurately when filtered
         let mut sel: HashSet<EntryKey> =
             [snap.entry_key(0), snap.entry_key(1)].into_iter().collect();
-        prune_selected_keys_to_visible(&snap, &base_sorted, count, &mut sel);
+        prune_selected_keys_to_visible(&snap, &base_sorted, count, false, &mut sel);
         assert_eq!(sel.len(), 2);
 
-        prune_selected_keys_to_visible(&snap, &sync_res, count, &mut sel);
+        // A deleted item is dropped even though nothing is filtered out
+        let deleted = EntryKey::from_slice(&[b'g' as u16]);
+        sel.insert(deleted.clone());
+        prune_selected_keys_to_visible(&snap, &base_sorted, count, true, &mut sel);
+        assert_eq!(sel.len(), 2);
+        assert!(!sel.contains(&deleted));
+
+        prune_selected_keys_to_visible(&snap, &sync_res, count, false, &mut sel);
         assert_eq!(sel.len(), 1);
         assert!(sel.contains(&snap.entry_key(0)));
         assert!(!sel.contains(&snap.entry_key(1)));
