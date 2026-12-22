@@ -410,14 +410,84 @@ fn extract_exe_from_command(raw: &str) -> Option<PathBuf> {
     }
 }
 
+/// The entries as another program or Windows left them. Our own may still be there without a
+/// backup, for example after the settings folder was deleted. They are not an original.
 fn capture_backup_snapshot(scope: &RegistryScope, registered_exe: &str) -> DefaultExplorerBackup {
+    let is_managed = |command_key: &str| {
+        let key = scope.key(command_key);
+        read_reg_dword(HKEY_CURRENT_USER, &key, MANAGED_VALUE_NAME) == Some(1)
+    };
+    let win_e_managed =
+        |verb: &str| is_managed(&format!(r"CLSID\{WIN_E_CLSID}\shell\{verb}\command"));
     DefaultExplorerBackup {
         version: 1,
         registered_exe: registered_exe.to_string(),
-        directory: capture_verb_group(scope, "Directory"),
-        drive: capture_verb_group(scope, "Drive"),
-        win_e: capture_win_e(scope),
+        directory: without_own_verb(
+            capture_verb_group(scope, "Directory"),
+            is_managed(r"Directory\shell\open\command"),
+        ),
+        drive: without_own_verb(
+            capture_verb_group(scope, "Drive"),
+            is_managed(r"Drive\shell\open\command"),
+        ),
+        win_e: without_own_win_e(
+            capture_win_e(scope),
+            win_e_managed("open"),
+            win_e_managed("opennewwindow"),
+        ),
     }
+}
+
+/// `managed` says that our marker is beside the command. That alone is not enough: another program
+/// may have replaced the command and left the marker.
+fn is_own_command(command: &RegValueBackup, managed: bool) -> bool {
+    command.value.as_deref().is_some_and(|cmd| {
+        is_lightcommander_shell_command(cmd)
+            || managed && cmd.to_ascii_lowercase().contains("--shell-open")
+    })
+}
+
+/// If the verb is ours, what is left when it is gone. Restoring that removes our entries, so the
+/// ones that Windows has for all users apply again.
+fn without_own_verb(bk: VerbGroupBackup, managed: bool) -> VerbGroupBackup {
+    if !is_own_command(&bk.command_default, managed) {
+        return bk;
+    }
+    // We set "open" as the default verb. Any other was chosen after that.
+    let ours = |v: &str| v.eq_ignore_ascii_case("open");
+    let shell_default = match bk.shell_default.value.as_deref() {
+        Some(verb) if !ours(verb) => bk.shell_default,
+        _ => RegValueBackup::default(),
+    };
+    VerbGroupBackup {
+        shell_key_existed: shell_default.exists,
+        shell_default,
+        ..Default::default()
+    }
+}
+
+fn without_own_win_e(mut bk: WinEBackup, open: bool, opennewwindow: bool) -> WinEBackup {
+    let none = WinEBackup::default();
+    let own_open = is_own_command(&bk.open_command_default, open);
+    let own_new = is_own_command(&bk.opennewwindow_command_default, opennewwindow);
+    if own_open {
+        bk.open_key_existed = false;
+        bk.open_command_key_existed = false;
+        bk.open_command_default = none.open_command_default;
+        bk.open_command_delegate_execute = none.open_command_delegate_execute;
+    }
+    if own_new {
+        bk.opennewwindow_key_existed = false;
+        bk.opennewwindow_command_key_existed = false;
+        bk.opennewwindow_command_default = none.opennewwindow_command_default;
+        bk.opennewwindow_command_delegate_execute = none.opennewwindow_command_delegate_execute;
+    }
+    if own_open || own_new {
+        // Restoring removes these only if nothing else is in them.
+        bk.clsid_key_existed = false;
+        bk.shell_key_existed = false;
+    }
+    bk
 }
 
 fn capture_verb_group(scope: &RegistryScope, class_name: &str) -> VerbGroupBackup {
@@ -712,7 +782,13 @@ fn read_backup_if_valid(path: &Path) -> Result<Option<DefaultExplorerBackup>, St
     let clean = raw.trim_start_matches('\u{FEFF}');
     let parsed: DefaultExplorerBackup =
         serde_json::from_str(clean).map_err(|e| format!("Invalid backup JSON: {e}"))?;
-    Ok(Some(parsed))
+    // Up to version 0.11.2 a backup could contain our own commands.
+    Ok(Some(DefaultExplorerBackup {
+        directory: without_own_verb(parsed.directory, false),
+        drive: without_own_verb(parsed.drive, false),
+        win_e: without_own_win_e(parsed.win_e, false, false),
+        ..parsed
+    }))
 }
 
 fn preserve_corrupt_backup(path: &Path) {
@@ -1650,6 +1726,81 @@ mod tests {
             HKEY_CURRENT_USER,
             &env.scope.key(r"Drive\shell\open")
         ));
+    }
+
+    #[test]
+    fn bl088_our_own_commands_are_never_the_original() {
+        let value = |v: &str| RegValueBackup {
+            exists: true,
+            kind: Some("REG_SZ".into()),
+            value: Some(v.into()),
+        };
+        let verb = |shell_default: &str, command: &str| VerbGroupBackup {
+            shell_key_existed: true,
+            shell_default: value(shell_default),
+            open_key_existed: true,
+            open_default: value("Open"),
+            command_key_existed: true,
+            command_default: value(command),
+            command_delegate_execute: value(""),
+        };
+        let own = r#""C:\Apps\LightCommander.exe" --shell-open "%1""#;
+        let renamed = r#""C:\Apps\lc.exe" --shell-open "%1""#;
+        let other = r#""C:\Other\fm.exe" "%1""#;
+
+        // Nothing of ours is kept, so restoring removes the entries and Windows' own apply.
+        let nothing = VerbGroupBackup::default();
+        assert_eq!(without_own_verb(verb("open", own), false), nothing);
+        assert_eq!(without_own_verb(verb("open", renamed), true), nothing);
+        // What the user chose after us is kept.
+        let chosen = without_own_verb(verb("Cursor", own), true);
+        assert_eq!(chosen.shell_default, value("Cursor"));
+        assert!(chosen.shell_key_existed && !chosen.command_key_existed);
+        // A program that replaced our command is an original, also with our marker beside it.
+        for managed in [false, true] {
+            let bk = verb("open", other);
+            assert_eq!(without_own_verb(bk.clone(), managed), bk);
+        }
+
+        let win_e = |open: &str, new: &str| WinEBackup {
+            clsid_key_existed: true,
+            shell_key_existed: true,
+            open_key_existed: true,
+            open_command_key_existed: true,
+            open_command_default: value(open),
+            open_command_delegate_execute: value(""),
+            opennewwindow_key_existed: true,
+            opennewwindow_command_key_existed: true,
+            opennewwindow_command_default: value(new),
+            opennewwindow_command_delegate_execute: value(""),
+        };
+        let nothing = WinEBackup::default();
+        assert_eq!(without_own_win_e(win_e(own, own), false, false), nothing);
+        let half = without_own_win_e(win_e(other, own), false, false);
+        assert_eq!(half.open_command_default, value(other));
+        assert!(half.open_command_key_existed && !half.opennewwindow_key_existed);
+        assert_eq!(
+            without_own_win_e(win_e(other, other), true, true),
+            win_e(other, other)
+        );
+
+        // A backup that an older version wrote with our own commands in it is healed.
+        let dir = std::env::temp_dir().join(format!("lc-own-backup-{}", qpc_now()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("backup.json");
+        let bad = DefaultExplorerBackup {
+            version: 1,
+            registered_exe: "x".into(),
+            directory: verb("open", own),
+            drive: verb("open", other),
+            win_e: win_e(own, own),
+        };
+        write_backup_atomic(&path, &bad).unwrap();
+        let read = read_backup_if_valid(&path).unwrap().unwrap();
+        assert_eq!(read.directory, VerbGroupBackup::default());
+        assert_eq!(read.drive, bad.drive);
+        assert_eq!(read.win_e, nothing);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
