@@ -26,6 +26,7 @@ LightCommander separates the Win32 UI thread from all filesystem, projection, ic
 
 - **Compact Snapshot (`src/model/entry.rs`)**:
   - Each `EntryRecord` is 32 bytes (`#[repr(C)]`, compile-time asserted), paired with one contiguous UTF-16 `name_arena` (`Vec<u16>`). This PC keeps the drive root (`C:\`) in that arena; volume labels and free space are display text only.
+  - The projection worker adds a table of entry numbers for lookups by name (about 7 bytes per item, counted in the snapshot size). The UI thread never builds it and searches the list until it is there.
   - Enforces default caps (`DEFAULT_MAX_ENTRIES = 1,000,000`, `DEFAULT_MAX_STORAGE_BYTES = 96 MiB`).
 - **Inactive Tab Cache (`src/model/tab.rs`)**:
   - `InactiveCache` retains up to `16 MiB` of recently used inactive tab `Arc<DirSnapshot>`s via LRU eviction, keeping 10 open S tabs settled around ~4 MiB Private Working Set.
@@ -49,6 +50,7 @@ LightCommander separates the Win32 UI thread from all filesystem, projection, ic
   - `IFileOperation` Recycle Bin (`FOFX_RECYCLEONDELETE`) validates non-null `PostDeleteItem` shell items so permanent-delete policy fallbacks cannot happen silently. Explicit `Shift+Delete` or user-confirmed policy fallback runs `delete_paths_permanently_no_follow` using Win32 APIs without recursing into junctions/symlinks.
   - Before recycling, the ops worker compares each item's size with the Recycle Bin capacity of its volume, and the progress sink stops any delete the shell would make permanent. A delete the user confirms afterwards checks that each item is still the one they were asked about.
   - Multi-rename and all multi-item undo and redo steps run on the ops worker, which checks `FileIdentity` directly before each action, and again after a question, and returns the new identities in `WriteResult`.
+  - Each queued or running operation keeps its paths ready for conflict checks. They are made once and go with the operation.
   - Copy, move and replace compare real file identity, not path text, so a junction, `subst` drive or share name cannot make an item replace itself or go into its own subfolder. A move flushes each copy to another volume, then opens the source without sharing writes, checks its identity, size and modification time, and deletes it through that same handle.
 
 ## Self-Contained Integrations & Native Updater

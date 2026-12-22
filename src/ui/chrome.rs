@@ -9,8 +9,8 @@ use crate::ui::theme::{Palette, ThemeResources};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, FillRect, FrameRect, HDC, HGDIOBJ, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    DrawTextW, FillRect, FrameRect, HDC, HGDIOBJ, RectVisible, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +46,19 @@ pub enum ChromeTarget {
     ScrollToTop,
     StatusViewDetails,
     StatusViewThumbnails,
+}
+
+impl ChromeTarget {
+    /// Whether it is drawn in the status bar, and not in the bars above the list.
+    pub fn is_in_status_bar(&self) -> bool {
+        matches!(
+            self,
+            Self::StatusAction
+                | Self::ScrollToTop
+                | Self::StatusViewDetails
+                | Self::StatusViewThumbnails
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1283,14 +1296,11 @@ impl ChromeLayout {
 
                 SelectObject(hdc, HGDIOBJ(theme.font_body.0));
                 for (idx, seg) in self.breadcrumb_slots.iter().enumerate() {
-                    let hovered = hover_target
-                        == seg
-                            .target
-                            .as_ref()
-                            .map(|l| ChromeTarget::BreadcrumbSegment(l.clone()))
-                            .as_ref()
-                        || (seg.target.is_none()
-                            && hover_target == Some(&ChromeTarget::BreadcrumbElided));
+                    let hovered = match (hover_target, &seg.target) {
+                        (Some(ChromeTarget::BreadcrumbSegment(at)), Some(l)) => at == l,
+                        (Some(ChromeTarget::BreadcrumbElided), None) => true,
+                        _ => false,
+                    };
                     if hovered {
                         FillRect(hdc, &seg.rect, theme.brush_sel);
                     }
@@ -1557,14 +1567,17 @@ impl ChromeLayout {
                 right: client_w,
                 bottom: self.status_top,
             };
-            FillRect(hdc, &div_status, theme.brush_divider);
-
             let st_bg = RECT {
                 left: 0,
                 top: self.status_top,
                 right: client_w,
                 bottom: client_h,
             };
+            // Adding up a large selection takes a while, so not for a repaint of the other bars.
+            if !RectVisible(hdc, &div_status).as_bool() && !RectVisible(hdc, &st_bg).as_bool() {
+                return;
+            }
+            FillRect(hdc, &div_status, theme.brush_divider);
             FillRect(hdc, &st_bg, theme.brush_bar);
 
             let mut status_text = format_status_bar_with_context(

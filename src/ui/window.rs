@@ -152,9 +152,9 @@ use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
     DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetDC, GetTextMetricsW, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    GetDC, GetTextMetricsW, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
     MonitorFromRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject, SetBkMode,
-    SetTextColor, TEXTMETRICW, TRANSPARENT, UpdateWindow,
+    SetTextColor, SetViewportOrgEx, TEXTMETRICW, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
@@ -742,6 +742,9 @@ struct PendingWinSync {
     inline_show: Option<(RECT, String, usize, usize)>,
     inline_hide: bool,
     repaint_main: bool,
+    /// Only the bars above the list, or only the status bar.
+    repaint_top_bars: bool,
+    repaint_status_bar: bool,
     repaint_lv: bool,
     repaint_this_pc: bool,
     repaint_tv: bool,
@@ -773,6 +776,8 @@ impl PendingWinSync {
             && self.inline_show.is_none()
             && !self.inline_hide
             && !self.repaint_main
+            && !self.repaint_top_bars
+            && !self.repaint_status_bar
             && !self.repaint_lv
             && !self.repaint_this_pc
             && !self.repaint_tv
@@ -2466,6 +2471,18 @@ impl WindowInner {
         {
             let ind_x = self.chrome.tab_drop_indicator_x(drag.drop_idx);
             self.chrome.set_drag_indicator(ind_x);
+        }
+    }
+
+    /// Highlight what the mouse is over, and repaint only the bars that this changes.
+    fn set_hover_target(&mut self, target: Option<ChromeTarget>) {
+        let old = std::mem::replace(&mut self.hover_target, target);
+        for target in [&old, &self.hover_target].into_iter().flatten() {
+            if target.is_in_status_bar() {
+                self.pending_sync.repaint_status_bar = true;
+            } else {
+                self.pending_sync.repaint_top_bars = true;
+            }
         }
     }
 
@@ -13496,46 +13513,43 @@ impl WindowInner {
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
 
-        let (target_dc, mem_dc, mem_bmp, old_bmp) = unsafe {
-            let mdc = CreateCompatibleDC(Some(hdc));
-            if !mdc.is_invalid() {
-                let mbmp = CreateCompatibleBitmap(hdc, w, h);
-                if !mbmp.is_invalid() {
-                    let obmp = SelectObject(mdc, HGDIOBJ(mbmp.0));
-                    (mdc, mdc, mbmp, obmp)
-                } else {
-                    let _ = DeleteDC(mdc);
-                    (
-                        hdc,
-                        windows::Win32::Graphics::Gdi::HDC::default(),
-                        windows::Win32::Graphics::Gdi::HBITMAP::default(),
-                        HGDIOBJ::default(),
-                    )
-                }
-            } else {
-                (
-                    hdc,
-                    windows::Win32::Graphics::Gdi::HDC::default(),
-                    windows::Win32::Graphics::Gdi::HBITMAP::default(),
-                    HGDIOBJ::default(),
-                )
-            }
-        };
-
-        self.paint_chrome_onto(target_dc, w, h);
-
+        self.paint_chrome_buffered(hdc, &ps.rcPaint, w, h);
         unsafe {
-            if !mem_dc.is_invalid() {
-                let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
-                let _ = SelectObject(mem_dc, old_bmp);
-                let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
-                let _ = DeleteDC(mem_dc);
-            }
             let _ = EndPaint(self.hwnd, &ps);
         }
     }
 
-    fn paint_chrome_onto(&self, hdc: windows::Win32::Graphics::Gdi::HDC, w: i32, h: i32) {
+    /// Paint the part `area` of the window, through a bitmap of that size to avoid flicker.
+    fn paint_chrome_buffered(&self, hdc: HDC, area: &RECT, w: i32, h: i32) {
+        let (area_w, area_h) = (area.right - area.left, area.bottom - area.top);
+        if area_w <= 0 || area_h <= 0 {
+            return;
+        }
+        unsafe {
+            let mem_dc = CreateCompatibleDC(Some(hdc));
+            let bitmap = if mem_dc.is_invalid() {
+                HBITMAP::default()
+            } else {
+                CreateCompatibleBitmap(hdc, area_w, area_h)
+            };
+            if bitmap.is_invalid() {
+                self.paint_chrome_onto(hdc, w, h);
+            } else {
+                let old_bitmap = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+                let _ = SetViewportOrgEx(mem_dc, -area.left, -area.top, None);
+                self.paint_chrome_onto(mem_dc, w, h);
+                let (x, y) = (area.left, area.top);
+                let _ = BitBlt(hdc, x, y, area_w, area_h, Some(mem_dc), x, y, SRCCOPY);
+                let _ = SelectObject(mem_dc, old_bitmap);
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            }
+            if !mem_dc.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+            }
+        }
+    }
+
+    fn paint_chrome_onto(&self, hdc: HDC, w: i32, h: i32) {
         let d = self.dpi;
         let p = &self.theme.palette;
 
@@ -15922,8 +15936,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 } else {
                     let new_hover = inner.chrome.hit_test(x, y);
                     if new_hover != inner.hover_target {
-                        inner.hover_target = new_hover;
-                        inner.pending_sync.repaint_main = true;
+                        inner.set_hover_target(new_hover);
                         need_flush = true;
                         let mut tme = TRACKMOUSEEVENT {
                             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -15947,8 +15960,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             {
                 let mut inner = state.borrow_mut();
                 if inner.hover_target.is_some() {
-                    inner.hover_target = None;
-                    inner.pending_sync.repaint_main = true;
+                    inner.set_hover_target(None);
                     need_flush = true;
                 }
             }
@@ -18356,6 +18368,7 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
         old_tip_count,
         list_view_intended_visible,
         this_pc_intended_visible,
+        (top_bars_end, status_bar_start),
         mut sync,
     ) = {
         let Ok(mut inner) = state.try_borrow_mut() else {
@@ -18383,6 +18396,8 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
             inner.tooltip_count,
             inner.list_view_intended_visible,
             inner.this_pc_intended_visible,
+            // The lines between the bars and the list belong to the bars.
+            (inner.chrome.content_top, inner.chrome.status_top - 1),
             sync,
         )
     };
@@ -18638,6 +18653,25 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
     if sync.repaint_main {
         unsafe {
             let _ = InvalidateRect(Some(hwnd_main), None, false);
+        }
+    } else {
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd_main, &mut client) };
+        let top_bars = RECT {
+            bottom: top_bars_end,
+            ..client
+        };
+        let status_bar = RECT {
+            top: status_bar_start,
+            ..client
+        };
+        for (repaint, bar) in [
+            (sync.repaint_top_bars, top_bars),
+            (sync.repaint_status_bar, status_bar),
+        ] {
+            if repaint {
+                let _ = unsafe { InvalidateRect(Some(hwnd_main), Some(&bar), false) };
+            }
         }
     }
     if sync.repaint_lv {
@@ -20412,6 +20446,159 @@ mod window_helper_tests {
             crate::ui::chrome::format_status_bar(inner.active_tab()),
             status
         );
+    }
+
+    /// What painting only `area` puts on a white window of this size.
+    fn painted(inner: &WindowInner, area: RECT, w: i32, h: i32) -> Vec<u32> {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDIBits, PatBlt, WHITENESS,
+        };
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(dc, HGDIOBJ(bitmap.0));
+            let _ = PatBlt(dc, 0, 0, w, h, WHITENESS);
+            inner.paint_chrome_buffered(dc, &area, w, h);
+            let _ = SelectObject(dc, old);
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let bits = Some(pixels.as_mut_ptr().cast());
+            let lines = GetDIBits(dc, bitmap, 0, h as u32, bits, &mut info, DIB_RGB_COLORS);
+            assert_eq!(lines, h);
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            pixels.iter().map(|p| p & 0xFF_FFFF).collect()
+        }
+    }
+
+    #[test]
+    fn commands_follow_the_selection_and_the_operations_that_run_now() {
+        let t = RefreshTestApp::new("eligible", 200);
+        std::fs::create_dir_all(t.root.join("dest")).unwrap();
+        std::fs::write(t.root.join("dest/item_0007.txt"), b"other").unwrap();
+        let mut inner = t.app.state.borrow_mut();
+        // Delete, rename and copy to another folder, with these items selected.
+        let can = |inner: &mut WindowInner, names: &[&str]| {
+            let idx = inner.active_tab;
+            let view = inner.tabs[idx].committed.as_mut().unwrap();
+            view.selected_keys = names.iter().copied().map(key).collect();
+            view.focused_key = names.last().copied().map(key);
+            let e = inner.active_eligibility(false);
+            (e.can_delete, e.can_rename, e.can_copy_to)
+        };
+        let (used, free) = ("item_0007.txt", "item_0008.txt");
+        assert_eq!(can(&mut inner, &[used]), (true, true, true));
+        during_a_copy(&t, &mut inner, r"work\item_0007.txt", "dest", |inner| {
+            for _ in 0..2 {
+                assert_eq!(can(inner, &[free]), (true, true, true));
+                assert_eq!(can(inner, &[used]), (false, false, true));
+                assert_eq!(can(inner, &[free, used]), (false, false, true));
+            }
+            // A second operation counts from the moment it is submitted.
+            let second = vec![t.wide(r"work\item_0008.txt")];
+            assert!(inner.dispatch_transfer(second, t.wide("dest"), true, None));
+            assert_eq!(can(inner, &[free]), (false, false, false));
+            assert_eq!(can(inner, &["item_0009.txt"]), (true, true, true));
+            inner.ops_sta.as_ref().unwrap().request_cancel();
+        });
+        assert_eq!(can(&mut inner, &[free, used]), (true, false, true));
+        assert_eq!(can(&mut inner, &[used]), (true, true, true));
+    }
+
+    #[test]
+    fn hovering_repaints_only_the_bar_with_the_highlight() {
+        let t = RefreshTestApp::new("hover", 3);
+        t.select(&["item_0001.txt"]);
+        let mut inner = t.app.state.borrow_mut();
+        let (w, h) = (1100, 400);
+
+        inner.compute_chrome_and_tips(w, h);
+        let dpi = inner.dpi;
+        inner.chrome.set_scroll_top(w, &dpi, true);
+        inner.chrome.set_status_action(w, &dpi, Some("Show files"));
+        let (top_end, status_start) = (inner.chrome.content_top, inner.chrome.status_top - 1);
+        // The list, which is a window of its own, is not painted here.
+        let part = |top, bottom| RECT {
+            left: 0,
+            top,
+            right: w,
+            bottom,
+        };
+        let full = part(0, h);
+        inner.hover_target = None;
+        let plain = painted(&inner, full, w, h);
+        let mut targets: Vec<ChromeTarget> = Vec::new();
+        for y in (0..top_end).chain(status_start..h).step_by(4) {
+            for x in (0..w).step_by(4) {
+                if let Some(target) = inner.chrome.hit_test(x, y)
+                    && !targets.contains(&target)
+                {
+                    targets.push(target);
+                }
+            }
+        }
+        for wanted in [
+            ChromeTarget::Tab(0),
+            ChromeTarget::CmdNewFolder,
+            ChromeTarget::StatusAction,
+            ChromeTarget::ScrollToTop,
+            ChromeTarget::StatusViewDetails,
+            ChromeTarget::StatusViewThumbnails,
+        ] {
+            assert!(targets.contains(&wanted), "{wanted:?} in {targets:?}");
+        }
+        let mut visible = 0;
+        for target in targets {
+            inner.pending_sync = PendingWinSync::default();
+            inner.set_hover_target(Some(target.clone()));
+            let in_status = inner.pending_sync.repaint_status_bar;
+            assert_ne!(in_status, inner.pending_sync.repaint_top_bars, "{target:?}");
+            assert!(!inner.pending_sync.repaint_main);
+            let bar = if in_status {
+                part(status_start, h)
+            } else {
+                part(0, top_end)
+            };
+            let hovered = painted(&inner, full, w, h);
+            let only_bar = painted(&inner, bar, w, h);
+            for y in 0..h {
+                let row = (y * w) as usize..((y + 1) * w) as usize;
+                if (bar.top..bar.bottom).contains(&y) {
+                    assert!(hovered[row.clone()] == only_bar[row], "{target:?} row {y}");
+                } else {
+                    assert!(
+                        hovered[row.clone()] == plain[row.clone()],
+                        "{target:?} row {y}"
+                    );
+                    assert!(
+                        only_bar[row].iter().all(|&p| p == 0xFF_FFFF),
+                        "{target:?} row {y}"
+                    );
+                }
+            }
+            visible += usize::from(hovered != plain);
+            inner.set_hover_target(None);
+            assert_eq!(inner.pending_sync.repaint_status_bar, in_status);
+        }
+        assert!(visible > 10, "{visible}");
+        // From one bar to the other, both change.
+        inner.set_hover_target(Some(ChromeTarget::StatusAction));
+        inner.pending_sync = PendingWinSync::default();
+        inner.set_hover_target(Some(ChromeTarget::NavUp));
+        assert!(inner.pending_sync.repaint_status_bar && inner.pending_sync.repaint_top_bars);
     }
 
     fn refresh_is_over(inner: &WindowInner) -> bool {

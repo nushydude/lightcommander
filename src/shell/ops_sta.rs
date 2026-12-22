@@ -768,7 +768,74 @@ pub struct InFlightOp {
 /// used by the UI thread for zero-I/O conflict gating without blocking unrelated commands.
 #[derive(Clone, Debug, Default)]
 pub struct InFlightOpsSnapshot {
-    ops: Vec<InFlightOp>,
+    ops: Vec<Arc<IndexedOp>>,
+}
+
+/// An operation with the paths it uses, ready for comparing. An operation never changes once it is
+/// submitted, so the sets are made once, when they are first needed, and go when it is finished.
+#[derive(Debug)]
+struct IndexedOp {
+    op: InFlightOp,
+    in_use: OnceLock<ConflictPathSet>,
+    changing: OnceLock<ConflictPathSet>,
+}
+
+impl IndexedOp {
+    fn new(op: InFlightOp) -> Self {
+        Self {
+            op,
+            in_use: OnceLock::new(),
+            changing: OnceLock::new(),
+        }
+    }
+
+    /// The paths that must not overlap an item that is to be moved, renamed or deleted
+    /// (`is_mutating`) or only read.
+    fn paths(&self, is_mutating: bool) -> &ConflictPathSet {
+        let cell = if is_mutating {
+            &self.in_use
+        } else {
+            &self.changing
+        };
+        cell.get_or_init(|| {
+            let InFlightOp {
+                verb,
+                sources,
+                destination,
+            } = &self.op;
+            let mut set = ConflictPathSet::default();
+            if is_mutating || is_source_mutating_verb(*verb) {
+                let mut last = None;
+                for src in sources {
+                    let name = src.file_name_u16();
+                    let dir = &src.as_slice()[..src.as_slice().len() - name.len()];
+                    let dir = dir.strip_suffix(&[b'\\' as u16]).unwrap_or(dir);
+                    if !set.insert_item(&mut last, dir, name) {
+                        set.insert_path(normalize_conflict_path(src));
+                    }
+                }
+            }
+            let Some(dest) = destination else {
+                return set;
+            };
+            if is_mutating {
+                set.insert_container(&normalize_conflict_path(dest));
+                if matches!(verb, WriteVerb::Copy | WriteVerb::Move) {
+                    let mut last = None;
+                    for name in sources.iter().map(|src| src.file_name_u16()) {
+                        if !set.insert_item(&mut last, dest.as_slice(), name) {
+                            set.insert_path(normalize_conflict_path(&dest.join_child(name)));
+                        }
+                    }
+                } else {
+                    set.insert_path(normalize_conflict_path(dest));
+                }
+            } else if matches!(verb, WriteVerb::CompressZip | WriteVerb::Compress7z) {
+                set.insert_path(normalize_conflict_path(dest));
+            }
+            set
+        })
+    }
 }
 
 pub(crate) fn normalize_conflict_path(path: &WidePath) -> String {
@@ -790,19 +857,13 @@ pub(crate) fn normalize_conflict_path(path: &WidePath) -> String {
 
 /// O(depth) ancestor-indexed path set so `blocks_selection` runs in O((M + N) * depth) instead
 /// of O(M * N) when checking large selections against large in-flight batches.
+#[derive(Debug, Default)]
 struct ConflictPathSet {
     exact: std::collections::HashSet<String>,
     ancestors: std::collections::HashSet<String>,
 }
 
 impl ConflictPathSet {
-    fn new() -> Self {
-        Self {
-            exact: std::collections::HashSet::new(),
-            ancestors: std::collections::HashSet::new(),
-        }
-    }
-
     fn insert_path(&mut self, norm: String) {
         if norm.is_empty() {
             return;
@@ -811,6 +872,55 @@ impl ConflictPathSet {
             self.ancestors.insert(anc.to_string());
         });
         self.exact.insert(norm);
+    }
+
+    /// A folder that receives items. It and the folders above it are in use, but not what is in it.
+    fn insert_container(&mut self, norm: &str) {
+        if norm.is_empty() {
+            return;
+        }
+        Self::for_each_proper_ancestor(norm, |anc| {
+            self.ancestors.insert(anc.to_string());
+        });
+        self.ancestors.insert(norm.to_string());
+    }
+
+    /// Add item `name` of folder `dir`. Most follow one of the same folder, `last`, whose text is
+    /// then made only once. Does nothing for paths with rules of their own, and returns `false`.
+    fn insert_item<'a>(
+        &mut self,
+        last: &mut Option<(&'a [u16], String)>,
+        dir: &'a [u16],
+        name: &[u16],
+    ) -> bool {
+        let slashes = [b'\\' as u16, b'/' as u16];
+        // Not for drives and the first part of a network path.
+        if dir.len() <= 8
+            || dir.last().is_some_and(|c| slashes.contains(c))
+            || name.is_empty()
+            || name.iter().any(|c| slashes.contains(c))
+        {
+            return false;
+        }
+        if last.as_ref().is_none_or(|(last_dir, _)| *last_dir != dir) {
+            let norm = normalize_conflict_path(&WidePath::from_slice(dir));
+            self.insert_container(&norm);
+            *last = Some((dir, norm));
+        }
+        if let Some((_, norm)) = last {
+            let mut path = String::with_capacity(norm.len() + 1 + name.len());
+            path.push_str(norm);
+            push_conflict_name(&mut path, name);
+            self.exact.insert(path);
+        }
+        true
+    }
+
+    /// Whether `dir` or a folder above it is in the set, and with it everything in `dir`.
+    fn has_folder(&self, dir: &str) -> bool {
+        let mut hit = self.exact.contains(dir);
+        Self::for_each_proper_ancestor(dir, |anc| hit = hit || self.exact.contains(anc));
+        hit
     }
 
     fn overlaps(&self, norm: &str) -> bool {
@@ -842,6 +952,18 @@ impl ConflictPathSet {
                 f(prefix);
             }
         }
+    }
+}
+
+/// Append a name, or a path below the folder in `path`, as `normalize_conflict_path` writes it.
+fn push_conflict_name(path: &mut String, name: &[u16]) {
+    if !path.ends_with('\\') {
+        path.push('\\');
+    }
+    if name.iter().all(|&c| c < 128) {
+        path.extend(name.iter().map(|&c| (c as u8).to_ascii_lowercase() as char));
+    } else {
+        path.push_str(&String::from_utf16_lossy(name).to_lowercase());
     }
 }
 
@@ -880,7 +1002,8 @@ fn is_source_mutating_verb(verb: WriteVerb) -> bool {
 impl InFlightOpsSnapshot {
     #[cfg(test)]
     pub fn from_ops(ops: Vec<InFlightOp>) -> Self {
-        Self { ops }
+        let ops = ops.into_iter().map(|op| Arc::new(IndexedOp::new(op)));
+        Self { ops: ops.collect() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -894,18 +1017,10 @@ impl InFlightOpsSnapshot {
             return false;
         }
         let dir_n = normalize_conflict_path(dir);
-        for op in &self.ops {
-            if !is_source_mutating_verb(op.verb) {
-                continue;
-            }
-            for src in &op.sources {
-                let src_n = normalize_conflict_path(src);
-                if is_same_or_ancestor_norm(&src_n, &dir_n) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.ops
+            .iter()
+            .filter(|op| is_source_mutating_verb(op.op.verb))
+            .any(|op| op.paths(false).has_folder(&dir_n))
     }
 
     /// Protects pending transfer targets and active sources when committing a specific child path
@@ -915,7 +1030,7 @@ impl InFlightOpsSnapshot {
             return false;
         }
         let prop_n = normalize_conflict_path(proposed_path);
-        for op in &self.ops {
+        for IndexedOp { op, .. } in self.ops.iter().map(|op| &**op) {
             for src in &op.sources {
                 let src_n = normalize_conflict_path(src);
                 if paths_overlap_norm(&prop_n, &src_n) {
@@ -953,30 +1068,8 @@ impl InFlightOpsSnapshot {
             return false;
         }
         let tgt_n = normalize_conflict_path(target_path);
-        for op in &self.ops {
-            for src in &op.sources {
-                let src_n = normalize_conflict_path(src);
-                if paths_overlap_norm(&tgt_n, &src_n) {
-                    return true;
-                }
-            }
-            if let Some(ref dest) = op.destination {
-                let dest_n = normalize_conflict_path(dest);
-                if is_same_or_ancestor_norm(&tgt_n, &dest_n) {
-                    return true;
-                }
-                if matches!(op.verb, WriteVerb::Copy | WriteVerb::Move) {
-                    for src in &op.sources {
-                        let planned = dest.join_child(src.file_name_u16());
-                        let planned_n = normalize_conflict_path(&planned);
-                        if paths_overlap_norm(&tgt_n, &planned_n) {
-                            return true;
-                        }
-                    }
-                } else if paths_overlap_norm(&tgt_n, &dest_n) {
-                    return true;
-                }
-            }
+        if self.ops.iter().any(|op| op.paths(true).overlaps(&tgt_n)) {
+            return true;
         }
         if let Some(np) = new_path
             && self.conflicts_with_proposed_child(np)
@@ -994,52 +1087,43 @@ impl InFlightOpsSnapshot {
         if self.ops.is_empty() || sources.is_empty() {
             return false;
         }
-        let mut overlap_set = ConflictPathSet::new();
-        let mut dest_ancestors = std::collections::HashSet::new();
+        sources.iter().any(|src| {
+            let src_n = normalize_conflict_path(src);
+            let mut ops = self.ops.iter();
+            ops.any(|op| op.paths(is_mutating_source).overlaps(&src_n))
+        })
+    }
+
+    /// `blocks_selection` for items of one folder, given as their paths below `dir`. Usually no
+    /// operation uses anything in the folder, and then the items are not looked at.
+    pub fn blocks_items_in<'a>(
+        &self,
+        dir: &WidePath,
+        mut items: impl Iterator<Item = &'a [u16]>,
+        is_mutating_source: bool,
+    ) -> bool {
+        let dir_n = normalize_conflict_path(dir);
+        let mut inside = Vec::new();
         for op in &self.ops {
-            if is_mutating_source {
-                for src in &op.sources {
-                    overlap_set.insert_path(normalize_conflict_path(src));
-                }
-                if let Some(ref dest) = op.destination {
-                    let dest_n = normalize_conflict_path(dest);
-                    if !dest_n.is_empty() {
-                        dest_ancestors.insert(dest_n.clone());
-                        ConflictPathSet::for_each_proper_ancestor(&dest_n, |anc| {
-                            dest_ancestors.insert(anc.to_string());
-                        });
-                    }
-                    if matches!(op.verb, WriteVerb::Copy | WriteVerb::Move) {
-                        for src in &op.sources {
-                            let planned = dest.join_child(src.file_name_u16());
-                            overlap_set.insert_path(normalize_conflict_path(&planned));
-                        }
-                    } else {
-                        overlap_set.insert_path(dest_n);
-                    }
-                }
-            } else {
-                if is_source_mutating_verb(op.verb) {
-                    for src in &op.sources {
-                        overlap_set.insert_path(normalize_conflict_path(src));
-                    }
-                }
-                if matches!(op.verb, WriteVerb::CompressZip | WriteVerb::Compress7z)
-                    && let Some(ref dest) = op.destination
-                {
-                    overlap_set.insert_path(normalize_conflict_path(dest));
-                }
+            let paths = op.paths(is_mutating_source);
+            if paths.has_folder(&dir_n) {
+                return items.next().is_some();
+            }
+            // The folders above every path in the set are in it too.
+            if paths.ancestors.contains(&dir_n) {
+                inside.push(paths);
             }
         }
-        for sel in sources {
-            let sel_n = normalize_conflict_path(sel);
-            if overlap_set.overlaps(&sel_n)
-                || (is_mutating_source && dest_ancestors.contains(&sel_n))
-            {
-                return true;
-            }
+        if inside.is_empty() {
+            return false;
         }
-        false
+        let mut path = dir_n;
+        let dir_len = path.len();
+        items.any(|item| {
+            path.truncate(dir_len);
+            push_conflict_name(&mut path, item);
+            inside.iter().any(|paths| paths.overlaps(&path))
+        })
     }
 
     /// Empty Recycle Bin is blocked while any Recycle Bin operation is in flight so it
@@ -1047,9 +1131,21 @@ impl InFlightOpsSnapshot {
     pub fn blocks_recycle_bin_empty(&self) -> bool {
         self.ops.iter().any(|op| {
             matches!(
-                op.verb,
+                op.op.verb,
                 WriteVerb::Recycle
                     | WriteVerb::RestoreRecycle
+                    | WriteVerb::DeleteFromRecycle
+                    | WriteVerb::EmptyRecycleBin
+            )
+        })
+    }
+
+    /// Whether any items of the Recycle Bin can be blocked at all.
+    pub fn uses_recycle_items(&self) -> bool {
+        self.ops.iter().any(|op| {
+            matches!(
+                op.op.verb,
+                WriteVerb::RestoreRecycle
                     | WriteVerb::DeleteFromRecycle
                     | WriteVerb::EmptyRecycleBin
             )
@@ -1059,32 +1155,19 @@ impl InFlightOpsSnapshot {
     /// Restore/Delete specific Recycle Bin items is blocked if EmptyRecycleBin is running
     /// or if any of those items are already in flight.
     pub fn blocks_recycle_items(&self, items: &[WidePath]) -> bool {
-        if self.ops.is_empty() {
-            return false;
-        }
-        if self
-            .ops
-            .iter()
-            .any(|op| op.verb == WriteVerb::EmptyRecycleBin)
-        {
+        let using = |verb| self.ops.iter().filter(move |op| op.op.verb == verb);
+        if using(WriteVerb::EmptyRecycleBin).next().is_some() {
             return true;
         }
-        for item in items {
-            let item_n = normalize_conflict_path(item);
-            for op in &self.ops {
-                if matches!(
-                    op.verb,
-                    WriteVerb::RestoreRecycle | WriteVerb::DeleteFromRecycle
-                ) && op
-                    .sources
-                    .iter()
-                    .any(|s| normalize_conflict_path(s) == item_n)
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        let sets: Vec<_> = using(WriteVerb::RestoreRecycle)
+            .chain(using(WriteVerb::DeleteFromRecycle))
+            .map(|op| op.paths(false))
+            .collect();
+        !sets.is_empty()
+            && items.iter().any(|item| {
+                let item_n = normalize_conflict_path(item);
+                sets.iter().any(|set| set.exact.contains(&item_n))
+            })
     }
 }
 
@@ -1101,7 +1184,7 @@ impl From<&WriteRequest> for InFlightOp {
     }
 }
 
-type QueuedWrite = (WriteRequest, Arc<TransferControl>);
+type QueuedWrite = (WriteRequest, Arc<TransferControl>, Arc<IndexedOp>);
 
 pub struct OpsStaHost {
     sta_thread_id: u32,
@@ -1110,7 +1193,7 @@ pub struct OpsStaHost {
     cancel_requested: Arc<AtomicBool>,
     pending_queue: Arc<Mutex<VecDeque<QueuedWrite>>>,
     active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>>,
-    active_request: Arc<Mutex<Option<WriteRequest>>>,
+    active_op: Arc<Mutex<Option<Arc<IndexedOp>>>>,
     results_queue: Arc<Mutex<VecDeque<WriteResult>>>,
     exited: Arc<(Mutex<bool>, Condvar)>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -1176,7 +1259,7 @@ impl OpsStaHost {
         let pending_queue: Arc<Mutex<VecDeque<QueuedWrite>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let active_transfer: Arc<Mutex<Option<Arc<TransferControl>>>> = Arc::new(Mutex::new(None));
-        let active_request: Arc<Mutex<Option<WriteRequest>>> = Arc::new(Mutex::new(None));
+        let active_op: Arc<Mutex<Option<Arc<IndexedOp>>>> = Arc::new(Mutex::new(None));
         let results_queue = Arc::new(Mutex::new(VecDeque::new()));
         let exited = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -1185,7 +1268,7 @@ impl OpsStaHost {
         let c_c = Arc::clone(&cancel_requested);
         let p_c = Arc::clone(&pending_queue);
         let t_c = Arc::clone(&active_transfer);
-        let req_c = Arc::clone(&active_request);
+        let req_c = Arc::clone(&active_op);
         let r_c = Arc::clone(&results_queue);
         let e_c = Arc::clone(&exited);
 
@@ -1227,13 +1310,13 @@ impl OpsStaHost {
                                     };
                                     let item = q.pop_front();
                                     let rem = q.len();
-                                    if let Some((ref req, ref ctrl)) = item {
+                                    if let Some((_, ref ctrl, ref op)) = item {
                                         ctrl.set_queued_count(rem);
                                         if let Ok(mut g) = t_c.lock() {
                                             *g = Some(Arc::clone(ctrl));
                                         }
                                         if let Ok(mut g) = req_c.lock() {
-                                            *g = Some(req.clone());
+                                            *g = Some(Arc::clone(op));
                                         }
                                         c_c.store(false, Ordering::Release);
                                     } else {
@@ -1248,7 +1331,7 @@ impl OpsStaHost {
                                     }
                                     item
                                 };
-                                let Some((req, ctrl)) = next_item else {
+                                let Some((req, ctrl, _)) = next_item else {
                                     break;
                                 };
                                 let res = crate::crash::catch(|| {
@@ -1321,7 +1404,7 @@ impl OpsStaHost {
             cancel_requested,
             pending_queue,
             active_transfer,
-            active_request,
+            active_op,
             results_queue,
             exited,
             thread: Mutex::new(Some(handle)),
@@ -1341,7 +1424,7 @@ impl OpsStaHost {
     }
 
     /// Snapshot currently running and queued operations for conflict-aware command gating.
-    /// Locks `pending_queue` before `active_request` (matching the STA handoff lock order) so an
+    /// Locks `pending_queue` before `active_op` (matching the STA handoff lock order) so an
     /// operation transitioning from queued -> active is never missed.
     pub fn in_flight_snapshot(&self) -> InFlightOpsSnapshot {
         if !self.is_busy() {
@@ -1349,12 +1432,12 @@ impl OpsStaHost {
         }
         let mut ops = Vec::new();
         if let Ok(q) = self.pending_queue.lock() {
-            if let Ok(g) = self.active_request.lock()
-                && let Some(ref req) = *g
+            if let Ok(g) = self.active_op.lock()
+                && let Some(ref op) = *g
             {
-                ops.push(req.into());
+                ops.push(Arc::clone(op));
             }
-            ops.extend(q.iter().map(|(req, _)| req.into()));
+            ops.extend(q.iter().map(|(_, _, op)| Arc::clone(op)));
         }
         InFlightOpsSnapshot { ops }
     }
@@ -1363,7 +1446,7 @@ impl OpsStaHost {
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::Release);
         if let Ok(mut q) = self.pending_queue.lock() {
-            for (_, ctrl) in q.drain(..) {
+            for (_, ctrl, _) in q.drain(..) {
                 ctrl.request_cancel();
             }
         }
@@ -1552,6 +1635,7 @@ impl OpsStaHost {
         let ctrl = build_transfer_control(req.verb, &req.sources, req.destination.as_ref());
         let op_id = self.next_op_id.fetch_add(1, Ordering::Relaxed);
         req.operation_id = op_id;
+        let op = Arc::new(IndexedOp::new((&req).into()));
         let was_idle = {
             let mut q = self.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
             let idle = !self.busy.swap(true, Ordering::AcqRel);
@@ -1561,7 +1645,7 @@ impl OpsStaHost {
                     *g = Some(Arc::clone(&ctrl));
                 }
             }
-            q.push_back((req, ctrl));
+            q.push_back((req, ctrl, op));
             let queued = if idle { 0 } else { q.len() };
             if !idle && let Some(active) = self.active_transfer() {
                 active.set_queued_count(queued);
@@ -3171,6 +3255,247 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The conflict checks without prepared sets, to compare with.
+    struct PlainChecks {
+        ops: Vec<InFlightOp>,
+    }
+
+    impl PlainChecks {
+        fn blocks_new_item_in_dir(&self, dir: &WidePath) -> bool {
+            if self.ops.is_empty() {
+                return false;
+            }
+            let dir_n = normalize_conflict_path(dir);
+            for op in &self.ops {
+                if !is_source_mutating_verb(op.verb) {
+                    continue;
+                }
+                for src in &op.sources {
+                    let src_n = normalize_conflict_path(src);
+                    if is_same_or_ancestor_norm(&src_n, &dir_n) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn blocks_rename(&self, target_path: &WidePath) -> bool {
+            if self.ops.is_empty() {
+                return false;
+            }
+            let tgt_n = normalize_conflict_path(target_path);
+            for op in &self.ops {
+                for src in &op.sources {
+                    let src_n = normalize_conflict_path(src);
+                    if paths_overlap_norm(&tgt_n, &src_n) {
+                        return true;
+                    }
+                }
+                if let Some(ref dest) = op.destination {
+                    let dest_n = normalize_conflict_path(dest);
+                    if is_same_or_ancestor_norm(&tgt_n, &dest_n) {
+                        return true;
+                    }
+                    if matches!(op.verb, WriteVerb::Copy | WriteVerb::Move) {
+                        for src in &op.sources {
+                            let planned = dest.join_child(src.file_name_u16());
+                            let planned_n = normalize_conflict_path(&planned);
+                            if paths_overlap_norm(&tgt_n, &planned_n) {
+                                return true;
+                            }
+                        }
+                    } else if paths_overlap_norm(&tgt_n, &dest_n) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn blocks_selection(&self, sources: &[WidePath], is_mutating_source: bool) -> bool {
+            if self.ops.is_empty() || sources.is_empty() {
+                return false;
+            }
+            let mut overlap_set = ConflictPathSet::default();
+            let mut dest_ancestors = std::collections::HashSet::new();
+            for op in &self.ops {
+                if is_mutating_source {
+                    for src in &op.sources {
+                        overlap_set.insert_path(normalize_conflict_path(src));
+                    }
+                    if let Some(ref dest) = op.destination {
+                        let dest_n = normalize_conflict_path(dest);
+                        if !dest_n.is_empty() {
+                            dest_ancestors.insert(dest_n.clone());
+                            ConflictPathSet::for_each_proper_ancestor(&dest_n, |anc| {
+                                dest_ancestors.insert(anc.to_string());
+                            });
+                        }
+                        if matches!(op.verb, WriteVerb::Copy | WriteVerb::Move) {
+                            for src in &op.sources {
+                                let planned = dest.join_child(src.file_name_u16());
+                                overlap_set.insert_path(normalize_conflict_path(&planned));
+                            }
+                        } else {
+                            overlap_set.insert_path(dest_n);
+                        }
+                    }
+                } else {
+                    if is_source_mutating_verb(op.verb) {
+                        for src in &op.sources {
+                            overlap_set.insert_path(normalize_conflict_path(src));
+                        }
+                    }
+                    if matches!(op.verb, WriteVerb::CompressZip | WriteVerb::Compress7z)
+                        && let Some(ref dest) = op.destination
+                    {
+                        overlap_set.insert_path(normalize_conflict_path(dest));
+                    }
+                }
+            }
+            for sel in sources {
+                let sel_n = normalize_conflict_path(sel);
+                if overlap_set.overlaps(&sel_n)
+                    || (is_mutating_source && dest_ancestors.contains(&sel_n))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn blocks_recycle_items(&self, items: &[WidePath]) -> bool {
+            if self.ops.is_empty() {
+                return false;
+            }
+            if self
+                .ops
+                .iter()
+                .any(|op| op.verb == WriteVerb::EmptyRecycleBin)
+            {
+                return true;
+            }
+            for item in items {
+                let item_n = normalize_conflict_path(item);
+                for op in &self.ops {
+                    if matches!(
+                        op.verb,
+                        WriteVerb::RestoreRecycle | WriteVerb::DeleteFromRecycle
+                    ) && op
+                        .sources
+                        .iter()
+                        .any(|s| normalize_conflict_path(s) == item_n)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn prepared_conflict_checks_answer_like_a_comparison_of_all_paths() {
+        use WriteVerb::*;
+        let dirs = [
+            r"C:\",
+            r"C:\Data",
+            r"C:\Data\Work",
+            r"c:\data\WORK\Sub",
+            r"C:\Data\Workshop",
+            "C:\\Data\\\u{c4}\u{3a3}",
+            r"\\?\C:\Data\Work",
+            r"\\Server\Share",
+            r"\\Server\Share\Work",
+            r"\\?\UNC\server\share\Work",
+        ];
+        let names = [
+            "a.txt",
+            "A.TXT",
+            "Work",
+            "Sub",
+            "\u{e4}\u{3c3}",
+            "\u{c4}\u{3a3}",
+            "a.txt.bak",
+        ];
+        let wide = |s: &str| WidePath::from_str_lossless(s);
+        let mut paths: Vec<WidePath> = dirs.iter().map(|d| wide(d)).collect();
+        for dir in dirs {
+            paths.extend(
+                names
+                    .iter()
+                    .map(|n| wide(dir).join_child(&n.encode_utf16().collect::<Vec<_>>())),
+            );
+        }
+        paths.push(wide(r"C:\Data\Work").join_child(&[0xD800, 0x41]));
+        let verbs = [
+            Copy,
+            Move,
+            Recycle,
+            PermanentDelete,
+            Rename,
+            CompressZip,
+            ExtractArchive,
+            RestoreRecycle,
+            DeleteFromRecycle,
+            EmptyRecycleBin,
+        ];
+        let mut seed = 7usize;
+        let mut pick = |n: usize| {
+            seed = seed
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            (seed >> 33) % n
+        };
+        let mut blocked = [0usize; 5];
+        for _ in 0..4_000 {
+            let ops: Vec<InFlightOp> = (0..1 + pick(2))
+                .map(|_| InFlightOp {
+                    verb: verbs[pick(verbs.len())],
+                    sources: (0..pick(4))
+                        .map(|_| paths[pick(paths.len())].clone())
+                        .collect(),
+                    destination: (pick(3) > 0).then(|| paths[pick(paths.len())].clone()),
+                })
+                .collect();
+            let plain = PlainChecks { ops: ops.clone() };
+            let snap = InFlightOpsSnapshot::from_ops(ops);
+            let path = &paths[pick(paths.len())];
+            let dir = wide(dirs[pick(dirs.len())]);
+            let items: Vec<Vec<u16>> = (0..pick(3))
+                .map(|i| ["", r"Sub\"][i].to_string() + names[pick(names.len())])
+                .map(|n| n.encode_utf16().collect())
+                .collect();
+            let full: Vec<WidePath> = items.iter().map(|n| dir.join_child(n)).collect();
+            let mut same = |i: usize, new: bool, old: bool| {
+                assert_eq!(new, old, "{i} {path:?} {dir:?} {full:?} {:?}", plain.ops);
+                blocked[i] += usize::from(new);
+            };
+            same(
+                0,
+                snap.blocks_new_item_in_dir(path),
+                plain.blocks_new_item_in_dir(path),
+            );
+            same(1, snap.blocks_rename(path, None), plain.blocks_rename(path));
+            same(
+                2,
+                snap.blocks_recycle_items(&full),
+                plain.blocks_recycle_items(&full),
+            );
+            for mutating in [false, true] {
+                let old = plain.blocks_selection(&full, mutating);
+                same(3, snap.blocks_selection(&full, mutating), old);
+                let keys = items.iter().map(|n| n.as_slice());
+                same(4, snap.blocks_items_in(&dir, keys, mutating), old);
+            }
+        }
+        assert!(
+            blocked.iter().all(|&n| (100..3_900).contains(&n)),
+            "{blocked:?}"
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::model::entry::EntryKey;
 use crate::model::location::{Location, WidePath};
 use crate::model::sort::SortColumn;
 use crate::model::tab::TabState;
@@ -249,37 +250,35 @@ impl CommandEligibility {
                     elig.can_paste = false;
                     elig.can_drop = false;
                 }
-                let selected = capture_selection(tab)
-                    .map(|cap| cap.sources)
-                    .unwrap_or_default();
-                if !selected.is_empty() {
-                    if in_flight.blocks_selection(&selected, true) {
+                if !c.selected_keys.is_empty() {
+                    // In a folder and in its search results, a key is the path below the folder.
+                    let blocked = |is_mutating| {
+                        let keys = c.selected_keys.iter().map(EntryKey::as_slice);
+                        in_flight.blocks_items_in(&c.snapshot.parent, keys, is_mutating)
+                    };
+                    if blocked(true) {
                         elig.can_cut = false;
                         elig.can_move_to = false;
                         elig.can_delete = false;
                     }
-                    if in_flight.blocks_selection(&selected, false) {
+                    if blocked(false) {
                         elig.can_copy_to = false;
                         elig.can_drag = false;
                     }
                 }
                 if elig.can_rename {
-                    let rename_target = if selected.len() == 1 {
-                        selected.first().cloned()
-                    } else {
-                        c.focused_key
-                            .as_ref()
-                            .and_then(|k| c.shown_entry(k))
-                            .map(|idx| c.snapshot.entry_full_path(idx))
-                    };
-                    if let Some(ref target) = rename_target
-                        && in_flight.blocks_rename(target, None)
-                    {
+                    let only_selected = c.selected_keys.iter().next();
+                    let target = only_selected
+                        .filter(|_| c.selected_keys.len() == 1)
+                        .and_then(|k| c.shown_entry(k))
+                        .or_else(|| c.shown_entry(c.focused_key.as_ref()?))
+                        .map(|idx| c.snapshot.entry_full_path(idx));
+                    if target.is_some_and(|t| in_flight.blocks_rename(&t, None)) {
                         elig.can_rename = false;
                     }
                 }
             }
-            Location::RecycleBin => {
+            Location::RecycleBin if in_flight.uses_recycle_items() => {
                 let selected_rb = capture_recycle_selection(tab);
                 if !selected_rb.is_empty() && in_flight.blocks_recycle_items(&selected_rb) {
                     elig.can_delete = false;
@@ -568,6 +567,40 @@ mod tests {
         assert!(!gated.can_copy_to);
         assert!(!gated.can_drag);
         assert!(gated.can_copy);
+
+        // The same for an item that a search found in a subfolder.
+        let root = Arc::new(WidePath::from_str_lossless(r"C:\Temp"));
+        let mut found = DirSnapshot::new_recursive(root);
+        let u16s = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        for name in ["one.txt", "two.txt"] {
+            assert!(found.push_search_entry(&u16s(r"Sub\Deep"), &u16s(name), 0x20, 0, 1, 1));
+        }
+        found.is_complete = true;
+        let (one, two) = (found.entry_key(0), found.entry_key(1));
+        let view = tab.committed.as_mut().unwrap();
+        (view.ordered_indices, view.stats) =
+            build_projection(&found, "", true, SortSpec::default());
+        view.snapshot = Arc::new(found);
+        for (source, one_is_free) in [
+            (r"c:\temp\sub\deep\ONE.txt", false),
+            (r"C:\Temp\Sub", false),
+            (r"C:\Temp\Sub\Deeper", true),
+        ] {
+            let ops = InFlightOpsSnapshot::from_ops(vec![InFlightOp {
+                verb: WriteVerb::Move,
+                sources: vec![WidePath::from_str_lossless(source)],
+                destination: None,
+            }]);
+            let view = tab.committed.as_mut().unwrap();
+            view.selected_keys = HashSet::from([one.clone()]);
+            view.focused_key = Some(two.clone());
+            let e = CommandEligibility::compute_with_in_flight(&tab, false, &ops);
+            assert_eq!(
+                (e.can_delete, e.can_rename),
+                (one_is_free, one_is_free),
+                "{source}"
+            );
+        }
     }
 
     #[test]
