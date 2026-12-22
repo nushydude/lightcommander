@@ -1,7 +1,7 @@
 use crate::model::entry::{DirSnapshot, EntryKey};
-use crate::model::sort::{SortContext, SortSpec, sort_indices_cancellable};
+use crate::model::sort::{SortColumn, SortContext, SortSpec, sort_indices_cancellable};
 use regex_lite::{Regex, RegexBuilder};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +53,8 @@ pub struct ProjectionInputs {
     pub use_regex: bool,
     pub show_hidden: bool,
     pub show_protected: bool,
+    /// Sorted by size with calculated folder sizes, which can be forgotten later.
+    pub by_folder_sizes: bool,
 }
 
 impl ProjectionInputs {
@@ -61,6 +63,7 @@ impl ProjectionInputs {
         show_hidden: bool,
         show_protected: bool,
         sort: SortSpec,
+        folder_sizes: Option<&HashMap<EntryKey, u64>>,
     ) -> Self {
         Self {
             sort,
@@ -68,6 +71,8 @@ impl ProjectionInputs {
             use_regex: !query.is_empty() && query.mode() == SearchMatchMode::Regex,
             show_hidden,
             show_protected,
+            by_folder_sizes: sort.column == SortColumn::Size
+                && folder_sizes.is_some_and(|sizes| !sizes.is_empty()),
         }
     }
 }
@@ -718,6 +723,7 @@ pub fn build_projection_query_with_context(
             show_hidden,
             show_protected_system,
             sort,
+            sort_ctx.folder_sizes,
         )),
         ..Default::default()
     };

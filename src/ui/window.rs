@@ -2728,12 +2728,15 @@ impl WindowInner {
     }
 
     /// Whether the tab shows a complete list that can stay on screen during a refresh. A first
-    /// visit, an unfinished load and an error page load into the list directly instead.
+    /// visit, an unfinished load, an error page and search results do not: the folder is then loaded
+    /// into the list directly.
     fn can_refresh_off_screen(&self, tab_idx: usize) -> bool {
         let tab = &self.tabs[tab_idx];
         tab_idx == self.active_tab
             && tab.pending.is_none()
             && tab.error.is_none()
+            && !tab.search_in_progress
+            && !tab.is_showing_search_results()
             && tab.committed.as_ref().is_some_and(|v| !v.is_streaming)
     }
 
@@ -2863,7 +2866,13 @@ impl WindowInner {
         let query = CompiledQuery::compile(&view.filter_text, tab.search_regex)
             .unwrap_or_else(|_| CompiledQuery::empty());
         let show_protected = self.settings.show_protected_system;
-        let inputs = ProjectionInputs::new(&query, view.show_hidden, show_protected, view.sort);
+        let inputs = ProjectionInputs::new(
+            &query,
+            view.show_hidden,
+            show_protected,
+            view.sort,
+            self.folder_sizes.get(&tab.tab_id),
+        );
         Some((query, inputs))
     }
 
@@ -2874,13 +2883,8 @@ impl WindowInner {
         let Some((_, wanted)) = self.active_projection_inputs() else {
             return false;
         };
-        // Folder sizes may have become known after the rows were sorted by size.
-        let sizes_matter = wanted.sort.column == SortColumn::Size
-            && self
-                .folder_sizes
-                .get(&tab.tab_id)
-                .is_some_and(|sizes| !sizes.is_empty());
-        !sizes_matter
+        // More folder sizes may have become known after the rows were sorted by them.
+        !wanted.by_folder_sizes
             && tab
                 .committed
                 .as_ref()
@@ -3100,7 +3104,10 @@ impl WindowInner {
             self.tabs[idx].parked_reveal = None;
             self.start_off_screen_refresh(false, Some(reveal));
         } else {
-            let target = self.tabs[idx].visible_location().clone();
+            let tab = &mut self.tabs[idx];
+            let target = tab.visible_location().clone();
+            // The folder replaces search results for good, with the list kept from before them.
+            tab.clear_search_runtime_state();
             self.start_navigation_inner(idx, target, None, None, Some(refresh), arm_overlay);
         }
     }
@@ -7845,7 +7852,7 @@ impl WindowInner {
 
     fn reveal_created_or_renamed(&mut self, dir: &WidePath, child_u16: &[u16], reason: &str) {
         let idx = self.active_tab;
-        if self.tabs[idx].is_showing_search_results() {
+        if self.tabs[idx].is_showing_search_results() || self.tabs[idx].search_in_progress {
             let text = self.tabs[idx].saved_filter.clone();
             self.status_banner_notice = Some(format!("{reason}."));
             self.apply_filter_text(text);
@@ -10071,9 +10078,11 @@ impl WindowInner {
                 }
                 return;
             }
+            // Search results are not the folder's list, even if they contain the files.
             let all_present = self.tabs[tab_idx]
                 .committed
                 .as_ref()
+                .filter(|v| !v.snapshot.is_recursive_search())
                 .is_some_and(|v| keys.iter().all(|k| v.snapshot.find_by_key(k).is_some()));
             let tab = &mut self.tabs[tab_idx];
             if all_present && let Some(ref mut view) = tab.committed {
@@ -10104,6 +10113,7 @@ impl WindowInner {
                     .committed
                     .as_ref()
                     .map(|v| v.sort)
+                    .filter(|sort| sort.column != SortColumn::Folder)
                     .unwrap_or(self.tabs[tab_idx].saved_sort);
                 let refresh = InPlaceRefreshState {
                     history_cursor: self.tabs[tab_idx].history_cursor,
@@ -12914,13 +12924,19 @@ impl WindowInner {
                     .made_for
                     .as_ref()
                     .is_some_and(|m| m.show_hidden == sh && m.show_protected == show_protected);
-                let unfiltered =
-                    ProjectionInputs::new(&CompiledQuery::empty(), sh, show_protected, sort);
+                let fsizes = self.folder_sizes.get(&tid);
+                let unfiltered = ProjectionInputs::new(
+                    &CompiledQuery::empty(),
+                    sh,
+                    show_protected,
+                    sort,
+                    fsizes,
+                );
                 if let Some((ref cached_for, ref base_idx)) = view.base_sorted
                     && *cached_for == unfiltered
                     && counts_fit
                 {
-                    let made_for = ProjectionInputs::new(&query, sh, show_protected, sort);
+                    let made_for = ProjectionInputs::new(&query, sh, show_protected, sort, fsizes);
                     if should_filter_cached_inline(base_idx.len(), &query, view.selected_keys.len())
                     {
                         let new_indices =
@@ -19791,6 +19807,151 @@ mod window_helper_tests {
         t.pump_until("the new file", |inner| {
             rows(inner) == 101 && refresh_is_over(inner)
         });
+    }
+
+    #[test]
+    fn transferred_files_are_shown_over_search_results() {
+        // The second file is among the search results as well.
+        for name in ["copied.txt", "item_0003.txt"] {
+            let t = RefreshTestApp::new("reveal-search", 100);
+            {
+                let mut inner = t.app.state.borrow_mut();
+                inner.settings.search_use_everything_index = false;
+                inner.active_tab_mut().search_subfolders = true;
+                inner.suppress_edit_change = true;
+                set_window_text_str(inner.edit_filter, "item_000");
+                inner.suppress_edit_change = false;
+                inner.apply_filter_text("item_000".into());
+            }
+            t.pump_until("the search results", |inner| {
+                let tab = inner.active_tab();
+                tab.is_showing_search_results() && !tab.search_in_progress && rows(inner) == 10
+            });
+            flush_win_sync(&t.app.state);
+            std::fs::write(t.work.join("copied.txt"), b"x").unwrap();
+            t.app
+                .state
+                .borrow_mut()
+                .reveal_transfer_targets(t.work_path(), vec![key(name)]);
+            flush_win_sync(&t.app.state);
+            t.pump_until("the folder", |inner| {
+                refresh_is_over(inner) && !inner.active_tab().is_showing_search_results()
+            });
+            let inner = t.app.state.borrow();
+            assert_eq!(get_window_text_string(inner.edit_filter), "");
+            assert_eq!(rows(&inner), 101);
+            assert_eq!(shown(&inner).selected_keys, HashSet::from([key(name)]));
+            assert!(
+                inner.active_tab().saved_base_view.is_none(),
+                "the list from before the search must not come back"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_sorted_by_forgotten_folder_sizes_are_sorted_again() {
+        let t = RefreshTestApp::new("refresh-forgotten-sizes", 5);
+        std::fs::create_dir(t.work.join("folder_a")).unwrap();
+        std::fs::create_dir(t.work.join("folder_b")).unwrap();
+        let other = t.root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other = Location::FsPath(WidePath::from_os_str(other.as_os_str()));
+        let first = |inner: &WindowInner| {
+            let view = shown(inner);
+            view.snapshot
+                .entry_key(view.entry_index_at_row(0).expect("a row"))
+        };
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.execute_command(Command::SortBy(SortColumn::Size));
+            inner.start_in_place_refresh(0, true);
+        }
+        t.pump_until("the folders", |inner| {
+            rows(inner) == 7 && refresh_is_over(inner)
+        });
+        assert_eq!(first(&t.app.state.borrow()), key("folder_a"));
+        for fails in [false, true] {
+            {
+                let mut inner = t.app.state.borrow_mut();
+                let tab_id = inner.active_tab().tab_id;
+                let known = inner.folder_sizes.entry(tab_id).or_default();
+                known.insert(key("folder_a"), 10);
+                known.insert(key("folder_b"), 20);
+                inner.request_tab_projection(0);
+            }
+            t.pump_until("the order by known sizes", |inner| {
+                first(inner) == key("folder_b")
+            });
+            {
+                // The sizes are forgotten as soon as another folder is about to open.
+                let mut inner = t.app.state.borrow_mut();
+                inner.start_navigation(0, other.clone(), None, None);
+                if fails {
+                    let tab = inner.active_tab();
+                    let failure = ReadEvent::Failure {
+                        tab_id: tab.tab_id,
+                        nav_gen: tab.nav_gen,
+                        title: "Access denied".to_string(),
+                        detail: String::new(),
+                    };
+                    inner.handle_job_event(JobEvent::Read(failure));
+                } else {
+                    inner.execute_command(Command::CancelPending);
+                }
+                // The rows cached for quick filtering are in the old order too.
+                inner.apply_filter_text("folder".into());
+            }
+            t.pump_until("the filtered rows", |inner| rows(inner) == 2);
+            assert_eq!(first(&t.app.state.borrow()), key("folder_a"), "{fails}");
+            {
+                let mut inner = t.app.state.borrow_mut();
+                inner.apply_filter_text(String::new());
+            }
+            t.pump_until("all rows", |inner| rows(inner) == 7);
+            assert_eq!(first(&t.app.state.borrow()), key("folder_a"), "{fails}");
+        }
+    }
+
+    #[test]
+    fn refreshing_after_a_cancelled_navigation_drops_the_order_by_folder_sizes() {
+        let t = RefreshTestApp::new("refresh-size-cancel", 5);
+        std::fs::create_dir(t.work.join("folder_a")).unwrap();
+        std::fs::create_dir(t.work.join("folder_b")).unwrap();
+        let other = t.root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other = Location::FsPath(WidePath::from_os_str(other.as_os_str()));
+        let first = |inner: &WindowInner| {
+            let view = shown(inner);
+            view.snapshot
+                .entry_key(view.entry_index_at_row(0).expect("a row"))
+        };
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.execute_command(Command::SortBy(SortColumn::Size));
+            inner.start_in_place_refresh(0, true);
+        }
+        t.pump_until("the folders", |inner| {
+            rows(inner) == 7 && refresh_is_over(inner)
+        });
+        {
+            let mut inner = t.app.state.borrow_mut();
+            let tab_id = inner.active_tab().tab_id;
+            let known = inner.folder_sizes.entry(tab_id).or_default();
+            known.insert(key("folder_a"), 10);
+            known.insert(key("folder_b"), 20);
+            inner.request_tab_projection(0);
+        }
+        t.pump_until("the order by known sizes", |inner| {
+            first(inner) == key("folder_b")
+        });
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.start_navigation(0, other, None, None);
+            inner.execute_command(Command::CancelPending);
+            inner.execute_command(Command::Refresh);
+        }
+        t.pump_until("the refresh", |inner| refresh_is_over(inner));
+        assert_eq!(first(&t.app.state.borrow()), key("folder_a"));
     }
 
     #[test]

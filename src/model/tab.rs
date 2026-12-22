@@ -577,8 +577,13 @@ mod tests {
         let mut weak_snaps = Vec::new();
         for tab_id in 1..=20u64 {
             let mut view = make_large_committed_view(&format!(r"C:\Big_{tab_id}"), 25_000);
-            let made_for =
-                ProjectionInputs::new(&CompiledQuery::empty(), true, false, SortSpec::default());
+            let made_for = ProjectionInputs::new(
+                &CompiledQuery::empty(),
+                true,
+                false,
+                SortSpec::default(),
+                None,
+            );
             view.base_sorted = Some((made_for, Arc::new(vec![0; 1024])));
             let expected_bytes = view.memory_bytes();
             assert!(expected_bytes > view.snapshot.memory_bytes());
