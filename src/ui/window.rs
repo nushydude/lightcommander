@@ -31,8 +31,9 @@ use crate::model::entry::{
     DirSnapshot, EntryKey, RecycleItemMeta, StorageLimits, is_entry_visible,
 };
 use crate::model::filter::{
-    CompiledQuery, build_projection, build_projection_query, build_projection_range_query,
-    filter_sorted_indices_query, prune_selected_keys_to_visible, should_filter_cached_inline,
+    CompiledQuery, ProjectionStats, build_projection, build_projection_query,
+    build_projection_range_query, filter_sorted_indices_query, prune_selected_keys_to_visible,
+    should_filter_cached_inline,
 };
 use crate::model::location::{Location, WidePath, eq_ignore_ascii_case_u16, parse_address_input};
 use crate::model::picker::{
@@ -246,6 +247,14 @@ const IDT_TRANSFER_SHOW: usize = 6;
 const IDT_CLICK_RENAME: usize = 7;
 const IDT_DRIVE_SPACE_REFRESH: usize = 8;
 const IDT_DRAG_TAB_HOVER: usize = 9;
+const IDT_REFRESH_DUE: usize = 10;
+/// After a load, the next refresh for a change on disk waits this many times as long as the load
+/// took, so a folder that keeps changing cannot keep the disk and processor busy.
+const REFRESH_WAIT_FACTOR: u32 = 4;
+const REFRESH_WAIT_MAX: Duration = Duration::from_secs(30);
+/// Marks the background jobs of a tab's off-screen refresh, so that they and the jobs of the
+/// visible view never cancel each other or get mixed up.
+const REFRESH_JOB_BIT: u64 = 1 << 63;
 const DRAG_TAB_HOVER_MS: u32 = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -677,6 +686,33 @@ struct PendingChildLayout {
     buttons_for_tips: Vec<(RECT, &'static str)>,
 }
 
+/// What a projection was made for. If the tab no longer matches, it must be made again.
+#[derive(Clone, PartialEq)]
+struct ProjectionInputs {
+    sort: SortSpec,
+    filter_text: String,
+    use_regex: bool,
+    show_hidden: bool,
+    show_protected: bool,
+    known_folder_sizes: usize,
+}
+
+/// A new listing of the active tab's folder, read and sorted while the old list stays usable.
+struct OffScreenRefresh {
+    tab_id: u64,
+    generation: u64,
+    started: Instant,
+    snapshot: Arc<DirSnapshot>,
+    projected_for: Option<ProjectionInputs>,
+    /// The selection when an item to reveal was requested. If the user selects something else
+    /// before the swap, their selection wins.
+    selection_before: Option<HashSet<EntryKey>>,
+    by_user: bool,
+    show_status: bool,
+    changed_again: bool,
+    rerun_now: bool,
+}
+
 #[derive(Default)]
 struct PendingWinSync {
     title: Option<String>,
@@ -930,6 +966,13 @@ struct WindowInner {
     fake_mode: Option<FakeMode>,
     fake_target: Option<Location>,
     proj_pending: bool,
+    /// The refresh being prepared for the active tab. Its list stays in use until the swap.
+    refresh: Option<OffScreenRefresh>,
+    refresh_generation: u64,
+    /// Tab, navigation and start time of the last load that streams into the list.
+    load_started: Option<(u64, u64, Instant)>,
+    /// Tab, and when its next refresh for a change on disk may start.
+    refresh_not_before: Option<(u64, Instant)>,
     metrics: Option<Arc<MetricsSink>>,
     settings: Settings,
     /// Saves to the settings file in the background. `None` when the session must not save.
@@ -1269,6 +1312,10 @@ impl AppWindow {
             fake_mode: opts.fake_mode,
             fake_target,
             proj_pending: false,
+            refresh: None,
+            refresh_generation: 0,
+            load_started: None,
+            refresh_not_before: None,
             metrics: opts.metrics,
             settings,
             settings_saver,
@@ -1645,7 +1692,9 @@ impl AppWindow {
             let has_pending = {
                 let s = self.state.borrow();
                 let tid = s.active_tab().tab_id;
-                s.active_tab().pending.is_some() || s.pending_probes.contains_key(&tid)
+                s.active_tab().pending.is_some()
+                    || s.pending_probes.contains_key(&tid)
+                    || s.refresh.as_ref().is_some_and(|r| r.by_user)
             };
             if has_pending {
                 self.dispatch_command(Command::CancelPending);
@@ -2603,19 +2652,19 @@ impl WindowInner {
             }
             return;
         }
-        let existing_pending_refresh = if self.tabs[tab_idx].pending.is_some() {
-            self.tabs[tab_idx].pending_refresh.clone()
-        } else {
-            None
-        };
+        if self.can_refresh_off_screen(tab_idx) {
+            self.start_off_screen_refresh(!silent);
+            return;
+        }
+        let existing_pending_refresh = self.tabs[tab_idx].pending_refresh.clone();
+        if tab_idx == self.active_tab {
+            self.read_active_list_state();
+        }
         let history_cursor = self.tabs[tab_idx].history_cursor;
         let tab_saved_sort = self.tabs[tab_idx].saved_sort;
         let refresh = if let Some(prev) = existing_pending_refresh {
             prev
-        } else if let Some(ref mut view) = self.tabs[tab_idx].committed {
-            if tab_idx == self.active_tab && !matches!(view.location, Location::ThisPc) {
-                self.listview.read_selected_rows_into_model(view);
-            }
+        } else if let Some(ref view) = self.tabs[tab_idx].committed {
             let safe_sort = if view.sort.column == SortColumn::Folder {
                 if tab_saved_sort.column == SortColumn::Folder {
                     SortSpec::default()
@@ -2659,6 +2708,392 @@ impl WindowInner {
         self.start_navigation_inner(tab_idx, loc, None, None, Some(refresh), !silent);
     }
 
+    /// Copy the list control's selection, focus and scroll position into the active tab's view.
+    /// Does nothing while the control does not show that whole view yet (rows are still arriving,
+    /// or a sync is queued), because its rows would then name other files or miss some.
+    fn read_active_list_state(&mut self) {
+        if self.proj_pending || self.pending_sync.lv_sync.is_some() {
+            return;
+        }
+        if let Some(ref mut view) = self.tabs[self.active_tab].committed
+            && !view.is_streaming
+            && !matches!(view.location, Location::ThisPc)
+        {
+            self.listview.read_selected_rows_into_model(view);
+        }
+    }
+
+    /// Whether the tab shows a complete list that can stay on screen during a refresh. A first
+    /// visit, an unfinished load and an error page load into the list directly instead.
+    fn can_refresh_off_screen(&self, tab_idx: usize) -> bool {
+        let tab = &self.tabs[tab_idx];
+        tab_idx == self.active_tab
+            && tab.pending.is_none()
+            && tab.error.is_none()
+            && tab.committed.as_ref().is_some_and(|v| !v.is_streaming)
+    }
+
+    /// Read the active tab's folder again off screen. A `pending_refresh` on the tab names an item
+    /// to select and show after the swap; otherwise selection, focus and position are kept.
+    fn start_off_screen_refresh(&mut self, by_user: bool) {
+        let idx = self.active_tab;
+        let reveal_filter = self.tabs[idx]
+            .pending_refresh
+            .as_ref()
+            .map(|r| r.filter_text.clone());
+        let mut selection_before = self.refresh.take().and_then(|r| r.selection_before);
+        if let Some(filter_text) = reveal_filter {
+            if let Some(ref mut view) = self.tabs[idx].committed
+                && view.filter_text != filter_text
+            {
+                view.filter_text = filter_text;
+                self.request_tab_projection(idx);
+            }
+            if selection_before.is_none() {
+                self.read_active_list_state();
+                selection_before = self.tabs[idx]
+                    .committed
+                    .as_ref()
+                    .map(|v| v.selected_keys.clone());
+            }
+        } else {
+            selection_before = None;
+        }
+        let tab = &mut self.tabs[idx];
+        tab.last_dirty = false;
+        tab.needs_reconcile = false;
+        let tab_id = tab.tab_id;
+        let target = tab.visible_location().clone();
+        self.refresh_generation += 1;
+        let generation = self.refresh_generation;
+        self.refresh = Some(OffScreenRefresh {
+            tab_id,
+            generation,
+            started: Instant::now(),
+            snapshot: Arc::new(new_snapshot_for(&target)),
+            projected_for: None,
+            selection_before,
+            by_user,
+            show_status: false,
+            changed_again: false,
+            rerun_now: false,
+        });
+        self.jobs.cancel_tab(tab_id | REFRESH_JOB_BIT);
+        self.attach_watcher_for_active_tab();
+        if by_user {
+            unsafe {
+                SetTimer(Some(self.hwnd), IDT_PENDING_OVERLAY, 150, None);
+            }
+        }
+        if let Some(ref m) = self.metrics {
+            m.record("refresh_start", Some(tab_id), Some(generation), None, None);
+        }
+        if matches!(target, Location::ThisPc) {
+            self.maybe_refresh_drives(false);
+        }
+        let fake = if self.fake_target.as_ref() == Some(&target) {
+            self.fake_mode.clone()
+        } else {
+            None
+        };
+        self.jobs
+            .request_read(tab_id | REFRESH_JOB_BIT, generation, target, fake);
+    }
+
+    /// Give up the tab's off-screen refresh. The tab stays marked as changed, so that the refresh
+    /// is made up for when its list is used again.
+    fn drop_off_screen_refresh(&mut self, tab_idx: usize) {
+        let tab_id = self.tabs[tab_idx].tab_id;
+        if self.refresh.take_if(|r| r.tab_id == tab_id).is_some() {
+            self.jobs.cancel_tab(tab_id | REFRESH_JOB_BIT);
+            self.tabs[tab_idx].last_dirty = true;
+        }
+    }
+
+    /// The active tab's folder changed on disk. `urgent` skips the wait after the last load: the
+    /// user is waiting for the result of their own action.
+    fn active_folder_changed(&mut self, urgent: bool) {
+        let idx = self.active_tab;
+        let tab = &mut self.tabs[idx];
+        if tab.is_showing_search_results() || tab.search_in_progress {
+            tab.last_dirty = false;
+            if let Some(ref mut b) = tab.saved_base_view {
+                b.is_dirty = true;
+            }
+        } else if tab.pending.is_some() || tab.committed.as_ref().is_some_and(|c| c.is_streaming) {
+            tab.dirty_during_pending = true;
+        } else if let Some(ref mut refresh) = self.refresh {
+            if urgent {
+                refresh.rerun_now = true;
+            } else {
+                refresh.changed_again = true;
+            }
+        } else if self.inline_mode.is_some() {
+            tab.needs_reconcile = true;
+        } else if urgent {
+            self.start_in_place_refresh(idx, true);
+        } else {
+            self.refresh_when_due(idx);
+        }
+    }
+
+    /// Refresh the active tab now, or once the wait after its last load is over. The timer makes
+    /// sure that the last change is always picked up.
+    fn refresh_when_due(&mut self, tab_idx: usize) {
+        let tab = &mut self.tabs[tab_idx];
+        tab.last_dirty = true;
+        if tab_idx != self.active_tab {
+            return;
+        }
+        let wait = self
+            .refresh_not_before
+            .filter(|(tab_id, _)| *tab_id == tab.tab_id)
+            .map_or(Duration::ZERO, |(_, at)| {
+                at.saturating_duration_since(Instant::now())
+            });
+        if wait.is_zero() {
+            self.start_in_place_refresh(tab_idx, true);
+        } else {
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    IDT_REFRESH_DUE,
+                    wait.as_millis() as u32 + 1,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn note_load_finished(&mut self, tab_id: u64, started: Instant) {
+        let wait = started
+            .elapsed()
+            .saturating_mul(REFRESH_WAIT_FACTOR)
+            .min(REFRESH_WAIT_MAX);
+        self.refresh_not_before = Some((tab_id, Instant::now() + wait));
+    }
+
+    fn active_projection_inputs(&self) -> Option<ProjectionInputs> {
+        let tab = self.active_tab();
+        let view = tab.committed.as_ref()?;
+        Some(ProjectionInputs {
+            sort: view.sort,
+            filter_text: view.filter_text.clone(),
+            use_regex: tab.search_regex,
+            show_hidden: view.show_hidden,
+            show_protected: self.settings.show_protected_system,
+            known_folder_sizes: self.folder_sizes.get(&tab.tab_id).map_or(0, HashMap::len),
+        })
+    }
+
+    fn handle_refresh_read_event(&mut self, ev: ReadEvent) {
+        let (ReadEvent::Batch { nav_gen, .. }
+        | ReadEvent::End { nav_gen, .. }
+        | ReadEvent::Failure { nav_gen, .. }) = ev;
+        let limits = self.limits;
+        let Some(refresh) = self.refresh.as_mut().filter(|r| r.generation == nav_gen) else {
+            if let Some(ref m) = self.metrics {
+                m.record_drop();
+            }
+            return;
+        };
+        match ev {
+            ReadEvent::Batch { batch, .. } => {
+                // Past the limit the snapshot records why it is cut off, as in a first load.
+                let _ = Arc::make_mut(&mut refresh.snapshot).append_batch(&batch, limits);
+            }
+            ReadEvent::End { .. } => {
+                Arc::make_mut(&mut refresh.snapshot).is_complete = true;
+                let snapshot = Arc::clone(&refresh.snapshot);
+                if self.set_refresh_aside() {
+                    return;
+                }
+                let unchanged = self
+                    .active_tab()
+                    .committed
+                    .as_ref()
+                    .is_some_and(|v| same_listing(&v.snapshot, &snapshot));
+                if unchanged {
+                    self.finish_refresh(None);
+                } else {
+                    self.request_refresh_projection();
+                }
+            }
+            ReadEvent::Failure { title, detail, .. } => {
+                let started = refresh.started;
+                self.refresh = None;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
+                }
+                let tab = self.active_tab_mut();
+                let tab_id = tab.tab_id;
+                tab.error = Some(NavError {
+                    target: tab.visible_location().clone(),
+                    title,
+                    detail,
+                    can_go_back: true,
+                    after_partial: false,
+                });
+                self.note_load_finished(tab_id, started);
+                self.refresh_chrome_and_overlays();
+                announce_accessibility(self.hwnd);
+            }
+        }
+    }
+
+    /// Drop a finished refresh that must not replace the list now: search results are on screen,
+    /// or a name is being edited in a row. Each is followed by a refresh of its own.
+    fn set_refresh_aside(&mut self) -> bool {
+        let inline = self.inline_mode.is_some();
+        let tab = self.active_tab_mut();
+        if tab.is_showing_search_results() || tab.search_in_progress {
+            if let Some(ref mut base) = tab.saved_base_view {
+                base.is_dirty = true;
+            }
+        } else if inline {
+            tab.needs_reconcile = true;
+        } else {
+            return false;
+        }
+        self.refresh = None;
+        true
+    }
+
+    fn request_refresh_projection(&mut self) {
+        let Some(inputs) = self.active_projection_inputs() else {
+            self.refresh = None;
+            return;
+        };
+        let Some(ref mut refresh) = self.refresh else {
+            return;
+        };
+        let query = CompiledQuery::compile(&inputs.filter_text, inputs.use_regex)
+            .unwrap_or_else(|_| CompiledQuery::empty());
+        self.jobs.request_projection_with_context(
+            refresh.tab_id | REFRESH_JOB_BIT,
+            refresh.generation,
+            0,
+            Arc::clone(&refresh.snapshot),
+            query,
+            inputs.show_hidden,
+            inputs.show_protected,
+            inputs.sort,
+            self.folder_sizes
+                .get(&refresh.tab_id)
+                .cloned()
+                .map(Arc::new),
+            None,
+        );
+        refresh.projected_for = Some(inputs);
+    }
+
+    fn handle_refresh_projection(&mut self, pres: crate::jobs::ProjectionResult) {
+        let current = self.active_projection_inputs();
+        let Some(refresh) = self
+            .refresh
+            .as_ref()
+            .filter(|r| r.generation == pres.nav_gen)
+        else {
+            return;
+        };
+        let up_to_date = refresh.projected_for == current;
+        if self.set_refresh_aside() {
+            return;
+        }
+        if up_to_date {
+            self.finish_refresh(Some((pres.ordered_indices, pres.stats)));
+        } else {
+            // The user sorted or filtered in the meantime.
+            self.request_refresh_projection();
+        }
+    }
+
+    /// Swap in the refreshed listing with its projected rows, or only end the refresh if there is
+    /// nothing new (`None`).
+    fn finish_refresh(&mut self, projected: Option<(Vec<u32>, ProjectionStats)>) {
+        self.read_active_list_state();
+        let Some(refresh) = self.refresh.take() else {
+            return;
+        };
+        let idx = self.active_tab;
+        let tab = &mut self.tabs[idx];
+        let reveal = tab.pending_refresh.take();
+        let Some(ref mut view) = tab.committed else {
+            return;
+        };
+        let reveal = reveal.filter(|_| {
+            refresh
+                .selection_before
+                .as_ref()
+                .is_none_or(|before| *before == view.selected_keys)
+        });
+        let swapped = projected.is_some();
+        let revealed = reveal.is_some();
+        let count = refresh.snapshot.len();
+        if let Some(reveal) = reveal {
+            view.selected_keys = reveal.selected_keys;
+            view.focused_key = reveal.focused_key;
+            view.top_anchor_key = reveal.top_anchor_key;
+            view.keep_focused_visible = reveal.keep_focused_visible;
+        }
+        view.is_dirty = false;
+        if let Some((ordered_indices, stats)) = projected {
+            swap_listing(view, refresh.snapshot, ordered_indices, stats);
+            tab.view_rev += 1;
+            self.proj_pending = false;
+            self.cancel_pending_click_rename();
+        }
+        if let Some(ref m) = self.metrics {
+            let event = if swapped {
+                "refresh_swap"
+            } else {
+                "refresh_unchanged"
+            };
+            m.record(
+                event,
+                Some(refresh.tab_id),
+                Some(refresh.generation),
+                Some(count),
+                None,
+            );
+        }
+        if swapped || refresh.by_user {
+            self.thumb_failed.clear();
+        }
+        if swapped || revealed {
+            self.sync_active_view_to_listview(true, false);
+            self.refresh_chrome_and_overlays();
+            announce_accessibility(self.hwnd);
+            self.pending_sync.force_update_window = true;
+        } else if refresh.by_user {
+            self.request_visible_thumbnails();
+        }
+        if refresh.by_user {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
+            }
+            self.pending_sync.repaint_main = true;
+        }
+        self.note_load_finished(refresh.tab_id, refresh.started);
+        if refresh.rerun_now {
+            self.start_in_place_refresh(idx, true);
+        } else if refresh.changed_again {
+            self.refresh_when_due(idx);
+        }
+    }
+
+    /// Refresh the active tab, which shows the folder already, and then select and show an item.
+    fn start_reveal_refresh(&mut self, refresh: InPlaceRefreshState, arm_overlay: bool) {
+        let idx = self.active_tab;
+        if self.can_refresh_off_screen(idx) {
+            self.tabs[idx].pending_refresh = Some(refresh);
+            self.start_off_screen_refresh(false);
+        } else {
+            let target = self.tabs[idx].visible_location().clone();
+            self.start_navigation_inner(idx, target, None, None, Some(refresh), arm_overlay);
+        }
+    }
+
     fn start_navigation_inner(
         &mut self,
         tab_idx: usize,
@@ -2669,16 +3104,14 @@ impl WindowInner {
         arm_overlay: bool,
     ) {
         let is_active = tab_idx == self.active_tab;
+        self.drop_off_screen_refresh(tab_idx);
         if is_active {
             self.cancel_pending_click_rename();
         }
         if is_active && pending_refresh.is_none() {
             self.close_quicklook();
-            if let Some(ref mut view) = self.tabs[tab_idx].committed
-                && !view.snapshot.is_recursive_search()
-                && !matches!(view.location, Location::ThisPc)
-            {
-                self.listview.read_selected_rows_into_model(view);
+            if !self.tabs[tab_idx].is_showing_search_results() {
+                self.read_active_list_state();
             }
         }
         let tab = &mut self.tabs[tab_idx];
@@ -2762,6 +3195,7 @@ impl WindowInner {
             None
         };
         self.proj_pending = false;
+        self.load_started = Some((tab_id, nav_gen, Instant::now()));
         self.jobs.request_read(tab_id, nav_gen, target, fake);
         if !is_active {
             // Any read cancels the running property batch, also one for the active tab.
@@ -3514,6 +3948,10 @@ impl WindowInner {
     }
 
     fn handle_watcher_dirty(&mut self, path: &WidePath) {
+        self.handle_folder_changed(path, false);
+    }
+
+    fn handle_folder_changed(&mut self, path: &WidePath, urgent: bool) {
         self.inactive_cache.mark_dirty_for_path(path);
         // Mark matching inactive tabs dirty; coalesce/refresh matching active tab while preserving anchor
         for idx in 0..self.tabs.len() {
@@ -3532,23 +3970,8 @@ impl WindowInner {
                 if let Some(ref mut b) = self.tabs[idx].saved_base_view {
                     b.is_dirty = true;
                 }
-            } else if self.tabs[idx].is_showing_search_results()
-                || self.tabs[idx].search_in_progress
-            {
-                if let Some(ref mut b) = self.tabs[idx].saved_base_view {
-                    b.is_dirty = true;
-                }
-            } else if self.tabs[idx].pending.is_some()
-                || self.tabs[idx]
-                    .committed
-                    .as_ref()
-                    .is_some_and(|c| c.is_streaming)
-            {
-                self.tabs[idx].dirty_during_pending = true;
-            } else if self.inline_mode.is_some() {
-                self.tabs[idx].needs_reconcile = true;
             } else {
-                self.start_in_place_refresh(idx, true);
+                self.active_folder_changed(urgent);
             }
         }
     }
@@ -3581,6 +4004,10 @@ impl WindowInner {
                 tab_id, nav_gen, ..
             } => (*tab_id, *nav_gen),
         };
+        if tab_id & REFRESH_JOB_BIT != 0 {
+            self.handle_refresh_read_event(ev);
+            return;
+        }
         let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == tab_id) else {
             if let Some(ref m) = self.metrics {
                 m.record_drop();
@@ -3604,15 +4031,7 @@ impl WindowInner {
                             let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
                         }
                     }
-                    let mut snap = match &pending.target {
-                        Location::ThisPc => {
-                            DirSnapshot::new(Arc::new(WidePath::from_str_lossless("This PC")))
-                        }
-                        Location::RecycleBin => DirSnapshot::new_recycle_bin(),
-                        Location::FsPath(wp) | Location::Archive { archive: wp, .. } => {
-                            DirSnapshot::new(Arc::new(wp.clone()))
-                        }
-                    };
+                    let mut snap = new_snapshot_for(&pending.target);
                     let _ = snap.append_batch(&batch, self.limits);
 
                     let refresh_opt = self.tabs[tab_idx].pending_refresh.take();
@@ -3714,6 +4133,9 @@ impl WindowInner {
                     self.tabs[tab_idx].saved_filter = filter_text.clone();
                     self.tabs[tab_idx].committed = Some(committed);
                     self.tabs[tab_idx].error = None;
+                    if tab_idx == self.active_tab {
+                        self.tabs[tab_idx].last_dirty = false;
+                    }
                     self.tabs[tab_idx].view_rev += 1;
 
                     if !skip_history
@@ -3801,6 +4223,13 @@ impl WindowInner {
                 }
             }
             ReadEvent::End { total_raw, .. } => {
+                if let Some((_, _, started)) = self
+                    .load_started
+                    .take_if(|(id, g, _)| *id == tab_id && *g == nav_gen)
+                    && tab_idx == self.active_tab
+                {
+                    self.note_load_finished(tab_id, started);
+                }
                 if let Some(pending) = self.tabs[tab_idx].pending.take() {
                     if tab_idx == self.active_tab {
                         unsafe {
@@ -3831,15 +4260,7 @@ impl WindowInner {
                     } else {
                         (self.tabs[tab_idx].saved_sort, String::new(), false)
                     };
-                    let mut snap = match &pending.target {
-                        Location::ThisPc => {
-                            DirSnapshot::new(Arc::new(WidePath::from_str_lossless("This PC")))
-                        }
-                        Location::RecycleBin => DirSnapshot::new_recycle_bin(),
-                        Location::FsPath(wp) | Location::Archive { archive: wp, .. } => {
-                            DirSnapshot::new(Arc::new(wp.clone()))
-                        }
-                    };
+                    let mut snap = new_snapshot_for(&pending.target);
                     snap.is_complete = true;
                     let committed = CommittedView {
                         location: pending.target.clone(),
@@ -3861,6 +4282,9 @@ impl WindowInner {
                     self.tabs[tab_idx].saved_filter = filter_text.clone();
                     self.tabs[tab_idx].committed = Some(committed);
                     self.tabs[tab_idx].error = None;
+                    if tab_idx == self.active_tab {
+                        self.tabs[tab_idx].last_dirty = false;
+                    }
                     self.tabs[tab_idx].view_rev += 1;
                     if !skip_history
                         && pending.is_history_move.is_none()
@@ -3904,29 +4328,7 @@ impl WindowInner {
                     }
                     if self.tabs[tab_idx].dirty_during_pending {
                         self.tabs[tab_idx].dirty_during_pending = false;
-                        if tab_idx == self.active_tab {
-                            self.start_in_place_refresh(tab_idx, true);
-                        } else {
-                            self.tabs[tab_idx].last_dirty = true;
-                        }
-                    }
-                    return;
-                }
-
-                if self.tabs[tab_idx].dirty_during_pending {
-                    self.tabs[tab_idx].dirty_during_pending = false;
-                    if let Some(ref mut view) = self.tabs[tab_idx].committed {
-                        let snap_mut = Arc::make_mut(&mut view.snapshot);
-                        snap_mut.is_complete = true;
-                        view.is_streaming = false;
-                    }
-                    if tab_idx == self.active_tab {
-                        self.start_in_place_refresh(tab_idx, true);
-                    } else {
-                        self.tabs[tab_idx].last_dirty = true;
-                        if let Some(ref mut c) = self.tabs[tab_idx].committed {
-                            c.is_dirty = true;
-                        }
+                        self.refresh_when_due(tab_idx);
                     }
                     return;
                 }
@@ -4015,6 +4417,16 @@ impl WindowInner {
                         );
                     }
                 }
+                // Something changed while the list was loading. Show it sorted first, and only
+                // then read the folder again.
+                if std::mem::take(&mut self.tabs[tab_idx].dirty_during_pending) {
+                    if tab_idx != self.active_tab
+                        && let Some(ref mut c) = self.tabs[tab_idx].committed
+                    {
+                        c.is_dirty = true;
+                    }
+                    self.refresh_when_due(tab_idx);
+                }
             }
             ReadEvent::Failure { title, detail, .. } => {
                 if tab_idx == self.active_tab {
@@ -4049,6 +4461,10 @@ impl WindowInner {
     }
 
     fn handle_projection_result(&mut self, pres: crate::jobs::ProjectionResult) {
+        if pres.tab_id & REFRESH_JOB_BIT != 0 {
+            self.handle_refresh_projection(pres);
+            return;
+        }
         let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == pres.tab_id) else {
             return;
         };
@@ -4101,8 +4517,48 @@ impl WindowInner {
         }
     }
 
+    /// Sorting the staged listing ended without a result. The old list stays in use.
+    fn handle_refresh_projection_failed(&mut self, generation: u64) {
+        // The generation is enough: a refresh has one request at a time.
+        let current = self.active_projection_inputs();
+        let Some(refresh) = self.refresh.as_ref().filter(|r| r.generation == generation) else {
+            return;
+        };
+        let up_to_date = refresh.projected_for == current;
+        if self.set_refresh_aside() {
+            return;
+        }
+        if !up_to_date {
+            // The user sorted or filtered in the meantime, which may well work.
+            self.request_refresh_projection();
+            return;
+        }
+        let Some(refresh) = self.refresh.take() else {
+            return;
+        };
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
+        }
+        let idx = self.active_tab;
+        let tab = &mut self.tabs[idx];
+        tab.last_dirty = true;
+        // Too late to select a new item: the user may select another one before the next refresh.
+        tab.pending_refresh = None;
+        self.note_load_finished(refresh.tab_id, refresh.started);
+        self.status_banner_notice =
+            Some("This list could not be refreshed. Press F5 to try again.".to_string());
+        self.refresh_chrome_and_overlays();
+        if refresh.rerun_now || refresh.changed_again {
+            self.refresh_when_due(idx);
+        }
+    }
+
     /// Sorting or filtering ended without a result, so the rows stay as they were.
     fn handle_projection_failed(&mut self, tab_id: u64, nav_gen: u64, view_rev: u64) {
+        if tab_id & REFRESH_JOB_BIT != 0 {
+            self.handle_refresh_projection_failed(nav_gen);
+            return;
+        }
         let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == tab_id) else {
             return;
         };
@@ -4869,11 +5325,8 @@ impl WindowInner {
             FocusRegion::List
         };
         self.tabs[old_idx].needs_reconcile = true;
-        if let Some(ref mut view) = self.tabs[old_idx].committed
-            && !matches!(view.location, Location::ThisPc)
-        {
-            self.listview.read_selected_rows_into_model(view);
-        }
+        self.drop_off_screen_refresh(old_idx);
+        self.read_active_list_state();
         let tab = &mut self.tabs[old_idx];
         if let Some(ref view) = tab.committed {
             if view.sort.column != SortColumn::Folder {
@@ -5104,10 +5557,10 @@ impl WindowInner {
             }
             return;
         }
-        if idx == self.active_tab
-            && let Some(ref mut view) = self.tabs[idx].committed
-        {
-            self.listview.read_selected_rows_into_model(view);
+        self.drop_off_screen_refresh(idx);
+        if idx == self.active_tab {
+            self.read_active_list_state();
+            self.proj_pending = false;
         }
         let record = build_closed_tab_record(&self.tabs[idx]);
         self.closed_tabs.push_back(record);
@@ -5216,6 +5669,12 @@ impl WindowInner {
                 let tab_id = self.tabs[self.active_tab].tab_id;
                 self.cancel_tab_address_probe(tab_id);
                 let tab = &mut self.tabs[self.active_tab];
+                if tab.pending.is_none() && self.refresh.as_ref().is_some_and(|r| r.by_user) {
+                    tab.pending_refresh = None;
+                    self.drop_off_screen_refresh(self.active_tab);
+                    self.pending_sync.repaint_main = true;
+                    return;
+                }
                 if let Some(pending) = tab.pending.take() {
                     tab.pending_refresh = None;
                     tab.dirty_during_pending = false;
@@ -5236,6 +5695,16 @@ impl WindowInner {
                     self.refresh_chrome_and_overlays();
                     if pending.focus_was_in_list {
                         self.pending_sync.focus_target = Some(self.active_list_hwnd());
+                    }
+                    // The old list is back. Watch its folder again and make up for a refresh that
+                    // the cancelled navigation replaced.
+                    let unwatched = self.watched_dir.as_ref()
+                        != self.active_tab().visible_location().as_fs_path();
+                    self.attach_watcher_for_active_tab();
+                    if self.active_tab().committed.is_some()
+                        && (unwatched || self.active_tab().last_dirty)
+                    {
+                        self.refresh_when_due(self.active_tab);
                     }
                 }
             }
@@ -6315,7 +6784,7 @@ impl WindowInner {
                     match remove_created_folder(path, *identity) {
                         Ok(()) => {
                             if let Some(parent) = path.parent() {
-                                self.handle_watcher_dirty(&parent);
+                                self.handle_folder_changed(&parent, true);
                             }
                             Ok(format!("Undid creation of '{}'", path.display_name()))
                         }
@@ -7363,7 +7832,7 @@ impl WindowInner {
             // Refresh in place. A history move would restore the old selection instead.
             self.close_quicklook();
             let refresh = reveal_refresh_state(&self.tabs[idx], key);
-            self.start_navigation_inner(idx, target, None, None, Some(refresh), true);
+            self.start_reveal_refresh(refresh, true);
         } else {
             self.start_navigation(idx, target, Some(key), None);
         }
@@ -7960,6 +8429,8 @@ impl WindowInner {
                                     .is_some_and(|c| c.is_streaming))
                         {
                             self.tabs[idx].dirty_during_pending = true;
+                        } else if !is_search_tab && let Some(ref mut refresh) = self.refresh {
+                            refresh.rerun_now = true;
                         } else {
                             self.start_in_place_refresh(idx, true);
                         }
@@ -9600,7 +10071,7 @@ impl WindowInner {
                     top_anchor_key: None,
                     keep_focused_visible: true,
                 };
-                self.start_navigation_inner(tab_idx, target_loc, None, None, Some(refresh), false);
+                self.start_reveal_refresh(refresh, false);
                 self.pending_sync.focus_target = Some(self.listview.hwnd);
             }
         } else {
@@ -12354,6 +12825,12 @@ impl WindowInner {
             }
         }
 
+        // The folder may have changed while search results were on screen.
+        let restored_stale = self
+            .active_tab_mut()
+            .committed
+            .as_mut()
+            .is_some_and(|v| std::mem::take(&mut v.is_dirty));
         let mut fast_painted: Option<(u64, u64, usize)> = None;
         {
             let WindowInner {
@@ -12463,6 +12940,9 @@ impl WindowInner {
         } else {
             self.refresh_chrome_and_overlays();
         }
+        if restored_stale {
+            self.active_folder_changed(false);
+        }
     }
 
     fn capture_window_placement(&mut self) {
@@ -12563,6 +13043,7 @@ impl WindowInner {
         } else if act == "wait_settled" {
             let settled = self.active_tab().pending.is_none()
                 && !self.proj_pending
+                && self.refresh.is_none()
                 && self
                     .active_tab()
                     .committed
@@ -12651,7 +13132,11 @@ impl WindowInner {
                     .and_then(|dr| dr.free_bytes)
             });
         let status_ctx = StatusBarContext {
-            notice: self.status_banner_notice.as_deref(),
+            notice: if self.refresh.as_ref().is_some_and(|r| r.show_status) {
+                Some("Refreshing… Press Esc to stop.")
+            } else {
+                self.status_banner_notice.as_deref()
+            },
             drive_free_bytes,
             hidden_shown: self.settings.show_hidden,
         };
@@ -15555,6 +16040,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 }
                 {
                     let mut inner = state.borrow_mut();
+                    if let Some(ref mut refresh) = inner.refresh {
+                        refresh.show_status = refresh.by_user;
+                    }
                     let focus_btn = if let Some(ref mut pend) = inner.active_tab_mut().pending {
                         pend.show_overlay = true;
                         pend.focus_was_in_list
@@ -15574,6 +16062,19 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 }
                 let text = get_window_text_string(state.borrow().edit_filter);
                 state.borrow_mut().apply_filter_text(text);
+                flush_win_sync(&state);
+                return LRESULT(0);
+            } else if id == IDT_REFRESH_DUE {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_REFRESH_DUE);
+                }
+                {
+                    let mut inner = state.borrow_mut();
+                    // A navigation in progress replaces the list, or refreshes it if cancelled.
+                    if inner.active_tab().last_dirty && inner.active_tab().pending.is_none() {
+                        inner.active_folder_changed(false);
+                    }
+                }
                 flush_win_sync(&state);
                 return LRESULT(0);
             } else if id == IDT_BENCH_STEP {
@@ -16370,6 +16871,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 let _ = KillTimer(Some(hwnd), IDT_DEFER_INIT);
                 let _ = KillTimer(Some(hwnd), IDT_TRANSFER_SHOW);
                 let _ = KillTimer(Some(hwnd), IDT_CLICK_RENAME);
+                let _ = KillTimer(Some(hwnd), IDT_REFRESH_DUE);
                 let prop_w: Vec<u16> = format!("{PROP_IS_BENCH_OR_TEST}\0")
                     .encode_utf16()
                     .collect();
@@ -17781,6 +18283,94 @@ fn picker_badge_for_candidate(
     }
 }
 
+fn new_snapshot_for(target: &Location) -> DirSnapshot {
+    match target {
+        Location::ThisPc => DirSnapshot::new(Arc::new(WidePath::from_str_lossless("This PC"))),
+        Location::RecycleBin => DirSnapshot::new_recycle_bin(),
+        Location::FsPath(wp) | Location::Archive { archive: wp, .. } => {
+            DirSnapshot::new(Arc::new(wp.clone()))
+        }
+    }
+}
+
+/// Whether two complete listings of one folder hold the same items, in the same order on disk.
+fn same_listing(a: &DirSnapshot, b: &DirSnapshot) -> bool {
+    a.is_complete
+        && b.is_complete
+        && a.rel_dirs.is_none()
+        && b.rel_dirs.is_none()
+        && a.entries.len() == b.entries.len()
+        && a.truncated_reason == b.truncated_reason
+        && a.name_arena == b.name_arena
+        && a.created_ft == b.created_ft
+        && a.accessed_ft == b.accessed_ft
+        && a.recycle_meta == b.recycle_meta
+        && a.entries.iter().zip(&b.entries).all(|(x, y)| {
+            x.name_offset == y.name_offset
+                && x.name_len == y.name_len
+                && x.attrs == y.attrs
+                && x.reparse_tag == y.reparse_tag
+                && x.size == y.size
+                && x.modified_ft == y.modified_ft
+        })
+}
+
+/// Replace the view's listing by a newer one of the same folder. Selection, focus and scroll
+/// position stay on the same items. If the focused or the topmost item is gone, the one that is
+/// now in its row takes over. In a list that was empty, the first item gets the focus.
+fn swap_listing(
+    view: &mut CommittedView,
+    snapshot: Arc<DirSnapshot>,
+    ordered_indices: Vec<u32>,
+    stats: ProjectionStats,
+) {
+    let row_of = |view: &CommittedView, key: &EntryKey| {
+        view.ordered_indices
+            .iter()
+            .position(|&ei| view.snapshot.entry_key_matches(ei as usize, key))
+    };
+    let was_empty = view.ordered_indices.is_empty();
+    let old_rows = [&view.focused_key, &view.top_anchor_key]
+        .map(|key| key.as_ref().and_then(|k| row_of(view, k)));
+    view.base_sorted = (view.filter_text.is_empty() && snapshot.is_complete).then(|| {
+        (
+            view.sort,
+            view.show_hidden,
+            Arc::new(ordered_indices.clone()),
+        )
+    });
+    view.snapshot = snapshot;
+    view.ordered_indices = ordered_indices;
+    view.stats = stats;
+    prune_selected_keys_to_visible(
+        &view.snapshot,
+        &view.ordered_indices,
+        view.stats.total_visible,
+        &mut view.selected_keys,
+    );
+    let keep_or_replace = |key: &Option<EntryKey>, old_row: Option<usize>| {
+        let key = key.as_ref()?;
+        if row_of(view, key).is_some() {
+            return Some(key.clone());
+        }
+        let row = old_row?.min(view.ordered_indices.len().checked_sub(1)?);
+        let entry = view.entry_index_at_row(row)?;
+        Some(view.snapshot.entry_key(entry))
+    };
+    let focused = keep_or_replace(&view.focused_key, old_rows[0]);
+    let anchor = keep_or_replace(&view.top_anchor_key, old_rows[1]);
+    let first = || {
+        view.entry_index_at_row(0)
+            .map(|entry| view.snapshot.entry_key(entry))
+    };
+    view.focused_key = if was_empty {
+        focused.or_else(first)
+    } else {
+        focused
+    };
+    view.top_anchor_key = anchor;
+}
+
 /// Re-read the tab's folder, keeping its filter and sort, with only `key` selected and in view.
 fn reveal_refresh_state(tab: &TabState, key: EntryKey) -> InPlaceRefreshState {
     InPlaceRefreshState {
@@ -18380,6 +18970,461 @@ mod window_helper_tests {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A real window on a folder of its own, whose messages are handled by `pump_until`.
+    struct RefreshTestApp {
+        app: AppWindow,
+        root: PathBuf,
+        work: PathBuf,
+    }
+
+    impl RefreshTestApp {
+        fn new(tag: &str, files: usize) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "lc-{tag}-{}-{}",
+                std::process::id(),
+                crate::metrics::qpc_now()
+            ));
+            let work = root.join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            for i in 0..files {
+                std::fs::write(work.join(format!("item_{i:04}.txt")), b"x").unwrap();
+            }
+            let app = AppWindow::create_and_show(LaunchOptions {
+                initial_location: Some(Location::FsPath(WidePath::from_os_str(work.as_os_str()))),
+                select_entry: None,
+                limits: crate::model::entry::StorageLimits::default(),
+                fake_mode: None,
+                bench_actions: Vec::new(),
+                bench_exit_after_settled_ms: None,
+                metrics: None,
+                settings_override: Some(root.join("settings.json")),
+                theme_override: Some(ThemeKind::Light),
+                size_override: Some((900, 600)),
+                relaunch: false,
+                shell_integrations: false,
+            })
+            .unwrap();
+            let me = Self { app, root, work };
+            me.pump_until("the first load", |inner| {
+                let view = inner.active_tab().committed.as_ref();
+                view.is_some_and(|v| !v.is_streaming && v.ordered_indices.len() == files)
+                    && !inner.proj_pending
+                    && inner.pending_sync.lv_sync.is_none()
+            });
+            me
+        }
+
+        /// Handles window messages until `done`, and checks `done` after each of them.
+        fn pump_until(&self, what: &str, mut done: impl FnMut(&mut WindowInner) -> bool) {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if done(&mut self.app.state.borrow_mut()) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                let mut msg = MSG::default();
+                if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&msg) };
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+
+        fn work_path(&self) -> WidePath {
+            WidePath::from_os_str(self.work.as_os_str())
+        }
+
+        /// Selects rows by name, as a click would leave them in both the model and the control.
+        fn select(&self, names: &[&str]) {
+            {
+                let mut inner = self.app.state.borrow_mut();
+                let idx = inner.active_tab;
+                let view = inner.tabs[idx].committed.as_mut().unwrap();
+                view.selected_keys = names.iter().copied().map(key).collect();
+                view.focused_key = names.first().copied().map(key);
+                view.top_anchor_key = None;
+                inner.sync_active_view_to_listview(true, false);
+            }
+            flush_win_sync(&self.app.state);
+        }
+    }
+
+    impl Drop for RefreshTestApp {
+        fn drop(&mut self) {
+            let jobs = Rc::clone(&self.app.state.borrow().jobs);
+            jobs.shutdown();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.app.hwnd());
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn key(name: &str) -> EntryKey {
+        EntryKey::from_slice(&name.encode_utf16().collect::<Vec<u16>>())
+    }
+
+    fn shown(inner: &WindowInner) -> &CommittedView {
+        inner.active_tab().committed.as_ref().unwrap()
+    }
+
+    #[test]
+    fn a_change_during_a_refresh_never_shows_a_partial_list_or_loses_the_selection() {
+        let t = RefreshTestApp::new("refresh-partial", 12_000);
+        let picked = ["item_0002.txt", "item_1500.txt", "item_11999.txt"];
+        t.select(&picked);
+        let want: HashSet<EntryKey> = picked.iter().copied().map(key).collect();
+        let dir = t.work_path();
+        std::fs::write(t.work.join("new_a.txt"), b"x").unwrap();
+        t.app.state.borrow_mut().handle_watcher_dirty(&dir);
+        let mut fewest = usize::MAX;
+        let mut steps = 0;
+        t.pump_until("both new files", |inner| {
+            let view = shown(inner);
+            let rows = view.ordered_indices.len();
+            let settled = !view.is_streaming && inner.active_tab().pending.is_none();
+            fewest = fewest.min(rows);
+            steps += 1;
+            if steps == 5 {
+                std::fs::write(t.work.join("new_b.txt"), b"x").unwrap();
+            }
+            if (5..10).contains(&steps) {
+                inner.handle_watcher_dirty(&dir);
+            }
+            rows == 12_002 && settled && !inner.proj_pending && inner.pending_sync.lv_sync.is_none()
+        });
+        assert_eq!(
+            fewest, 12_000,
+            "the old list must stay until the new one is ready"
+        );
+        let inner = t.app.state.borrow();
+        assert_eq!(shown(&inner).selected_keys, want);
+        assert_eq!(shown(&inner).focused_key, Some(key("item_0002.txt")));
+        assert_eq!(
+            unsafe { SendMessageW(inner.listview.hwnd, LVM_GETSELECTEDCOUNT, None, None) }.0,
+            3
+        );
+    }
+
+    fn refresh_is_over(inner: &WindowInner) -> bool {
+        inner.refresh.is_none()
+            && !inner.active_tab().last_dirty
+            && inner.active_tab().pending.is_none()
+            && !shown(inner).is_streaming
+            && !inner.proj_pending
+            && inner.pending_sync.lv_sync.is_none()
+    }
+
+    #[test]
+    fn a_refresh_that_finds_nothing_new_leaves_the_list_alone() {
+        let t = RefreshTestApp::new("refresh-same", 100);
+        let before = Arc::clone(&shown(&t.app.state.borrow()).snapshot);
+        t.app.state.borrow_mut().execute_command(Command::Refresh);
+        assert!(t.app.state.borrow().refresh.is_some());
+        t.pump_until("the refresh", |inner| refresh_is_over(inner));
+        let inner = t.app.state.borrow();
+        assert!(Arc::ptr_eq(&before, &shown(&inner).snapshot));
+    }
+
+    #[test]
+    fn sorting_during_a_refresh_applies_to_the_new_listing() {
+        let t = RefreshTestApp::new("refresh-sort", 100);
+        std::fs::write(t.work.join("zz_biggest.txt"), vec![b'x'; 5000]).unwrap();
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.start_in_place_refresh(0, true);
+            inner.execute_command(Command::SortBy(SortColumn::Size));
+            if shown(&inner).sort.direction == SortDirection::Ascending {
+                inner.execute_command(Command::SortBy(SortColumn::Size));
+            }
+        }
+        t.pump_until("the refresh", |inner| refresh_is_over(inner));
+        let inner = t.app.state.borrow();
+        let view = shown(&inner);
+        assert_eq!(view.ordered_indices.len(), 101);
+        let first = view.entry_index_at_row(0).unwrap();
+        assert_eq!(view.snapshot.entry_key(first), key("zz_biggest.txt"));
+    }
+
+    #[test]
+    fn changes_soon_after_a_load_are_shown_after_the_wait() {
+        let t = RefreshTestApp::new("refresh-wait", 100);
+        let tab_id = t.app.state.borrow().active_tab().tab_id;
+        std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+        let due = Instant::now() + Duration::from_millis(1500);
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.refresh_not_before = Some((tab_id, due));
+            inner.handle_watcher_dirty(&t.work_path());
+            assert!(inner.refresh.is_none(), "the wait is not over");
+            assert!(inner.active_tab().last_dirty);
+        }
+        t.pump_until("the new file", |inner| {
+            shown(inner).ordered_indices.len() == 101
+        });
+        assert!(Instant::now() >= due);
+    }
+
+    #[test]
+    fn a_failed_refresh_reports_the_error_and_the_next_one_recovers() {
+        let t = RefreshTestApp::new("refresh-fail", 100);
+        t.select(&["item_0050.txt"]);
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.start_in_place_refresh(0, true);
+            let refresh = inner.refresh.as_ref().unwrap();
+            let failure = ReadEvent::Failure {
+                tab_id: refresh.tab_id | REFRESH_JOB_BIT,
+                nav_gen: refresh.generation,
+                title: "Access denied".to_string(),
+                detail: String::new(),
+            };
+            inner.handle_job_event(JobEvent::Read(failure));
+            assert!(inner.refresh.is_none());
+            let error = inner.active_tab().error.as_ref().unwrap();
+            assert_eq!(error.title, "Access denied");
+            assert_eq!(shown(&inner).ordered_indices.len(), 100);
+            inner.execute_command(Command::Refresh);
+        }
+        t.pump_until("the folder to load again", |inner| {
+            inner.active_tab().error.is_none() && refresh_is_over(inner)
+        });
+        let inner = t.app.state.borrow();
+        assert_eq!(shown(&inner).ordered_indices.len(), 100);
+        assert_eq!(
+            shown(&inner).selected_keys,
+            HashSet::from([key("item_0050.txt")])
+        );
+    }
+
+    #[test]
+    fn a_refresh_that_cannot_be_sorted_keeps_the_old_list_and_a_later_one_works() {
+        let t = RefreshTestApp::new("refresh-panic", 100);
+        t.select(&["item_0050.txt"]);
+        std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+        // Starts a refresh that waits for its sorted list, and returns the answer of a worker
+        // that panicked on it.
+        let start = |inner: &mut WindowInner| {
+            inner.start_in_place_refresh(0, false);
+            inner.request_refresh_projection();
+            let refresh = inner.refresh.as_ref().unwrap();
+            (refresh.tab_id | REFRESH_JOB_BIT, refresh.generation)
+        };
+        let failed = |tab_id, nav_gen| JobEvent::ProjectionFailed {
+            tab_id,
+            nav_gen,
+            view_rev: 0,
+        };
+        {
+            let mut inner = t.app.state.borrow_mut();
+            let view_rev = inner.active_tab().view_rev;
+            let (job, generation) = start(&mut inner);
+            inner.handle_job_event(failed(job, generation - 1));
+            assert!(inner.refresh.is_some(), "an older refresh failed");
+
+            inner.handle_job_event(failed(job, generation));
+            assert!(inner.refresh.is_none());
+            assert!(inner.status_banner_notice.is_some());
+            assert!(inner.active_tab().error.is_none());
+            assert_eq!(inner.active_tab().view_rev, view_rev);
+            let view = shown(&inner);
+            assert_eq!(view.ordered_indices.len(), 100);
+            assert_eq!(view.selected_keys, HashSet::from([key("item_0050.txt")]));
+
+            // Sorted differently in the meantime: tried again that way instead.
+            let (job, generation) = start(&mut inner);
+            inner.execute_command(Command::SortBy(SortColumn::Size));
+            inner.handle_job_event(failed(job, generation));
+            assert!(inner.refresh.is_some());
+            inner.handle_job_event(failed(job, generation));
+            assert!(inner.refresh.is_none());
+
+            // A change that came in during the failed refresh starts the next one by itself.
+            let (job, generation) = start(&mut inner);
+            inner.handle_watcher_dirty(&t.work_path());
+            inner.handle_job_event(failed(job, generation));
+        }
+        t.pump_until("the new file", |inner| {
+            shown(inner).ordered_indices.len() == 101 && refresh_is_over(inner)
+        });
+        assert_eq!(
+            shown(&t.app.state.borrow()).selected_keys,
+            HashSet::from([key("item_0050.txt")])
+        );
+    }
+
+    #[test]
+    fn a_refresh_does_not_stop_the_loading_of_shell_properties() {
+        let t = RefreshTestApp::new("refresh-props", 10);
+        let column = "System.FileOwner".to_string();
+        {
+            let mut inner = t.app.state.borrow_mut();
+            let mut columns = inner.settings.effective_details_columns();
+            columns.push(column.clone());
+            inner.apply_details_columns(columns);
+            assert!(!inner.shell_prop_pending.is_empty());
+            let pending = inner.shell_prop_pending.clone();
+            std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+            inner.start_in_place_refresh(0, true);
+            assert_eq!(inner.shell_prop_pending, pending);
+        }
+        t.pump_until("the properties of all rows", |inner| {
+            let view = shown(inner);
+            let needed = [column.clone()];
+            view.ordered_indices.len() == 11
+                && (0..11).all(|i| {
+                    let key = thumb_cache_key(view, i);
+                    inner.listview.has_shell_props_for_key(&key, &needed)
+                })
+        });
+        assert!(t.app.state.borrow().shell_prop_pending.is_empty());
+    }
+
+    #[test]
+    fn leaving_during_a_refresh_drops_it_and_coming_back_makes_up_for_it() {
+        let t = RefreshTestApp::new("refresh-leave", 100);
+        t.select(&["item_0050.txt"]);
+        let sub = t.root.join("other");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("only.txt"), b"x").unwrap();
+        std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+        let sub_loc = Location::FsPath(WidePath::from_os_str(sub.as_os_str()));
+
+        // To another tab and back.
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.start_in_place_refresh(0, true);
+            inner.open_tab(sub_loc.clone(), true);
+            assert!(inner.refresh.is_none());
+        }
+        t.pump_until("the other tab", |inner| {
+            inner
+                .active_tab()
+                .committed
+                .as_ref()
+                .is_some_and(|v| v.ordered_indices.len() == 1)
+                && refresh_is_over(inner)
+        });
+        t.app.state.borrow_mut().switch_to_tab(0);
+        t.pump_until("the first tab", |inner| {
+            shown(inner).ordered_indices.len() == 101 && refresh_is_over(inner)
+        });
+        assert_eq!(
+            shown(&t.app.state.borrow()).selected_keys,
+            HashSet::from([key("item_0050.txt")])
+        );
+
+        // To another folder, given up before it opens: the changed list is still refreshed.
+        std::fs::write(t.work.join("newer.txt"), b"x").unwrap();
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.start_in_place_refresh(0, true);
+            inner.start_navigation(0, sub_loc, None, None);
+            assert!(inner.refresh.is_none());
+            inner.execute_command(Command::CancelPending);
+        }
+        t.pump_until("the refresh after cancelling", |inner| {
+            shown(inner).ordered_indices.len() == 102 && refresh_is_over(inner)
+        });
+    }
+
+    #[test]
+    fn a_created_item_is_selected_after_the_refresh_unless_the_user_selects_another() {
+        let t = RefreshTestApp::new("refresh-reveal", 100);
+        t.select(&["item_0050.txt"]);
+        let reveal = |name: &str| {
+            std::fs::write(t.work.join(name), b"x").unwrap();
+            let name: Vec<u16> = name.encode_utf16().collect();
+            t.app.state.borrow_mut().reveal_created_or_renamed(
+                &t.work_path(),
+                &name,
+                "Created text file",
+            );
+        };
+        reveal("zz_new.txt");
+        // A change notice for the same file must not undo the selection.
+        t.app
+            .state
+            .borrow_mut()
+            .handle_watcher_dirty(&t.work_path());
+        t.pump_until("the new file", |inner| {
+            shown(inner).ordered_indices.len() == 101 && refresh_is_over(inner)
+        });
+        {
+            let inner = t.app.state.borrow();
+            assert_eq!(
+                shown(&inner).selected_keys,
+                HashSet::from([key("zz_new.txt")])
+            );
+            assert_eq!(shown(&inner).focused_key, Some(key("zz_new.txt")));
+            assert!(inner.listview.is_row_visible(100));
+        }
+
+        reveal("zzz_newer.txt");
+        t.select(&["item_0007.txt"]);
+        t.pump_until("the newer file", |inner| {
+            shown(inner).ordered_indices.len() == 102 && refresh_is_over(inner)
+        });
+        assert_eq!(
+            shown(&t.app.state.borrow()).selected_keys,
+            HashSet::from([key("item_0007.txt")])
+        );
+    }
+
+    #[test]
+    fn a_refresh_waits_for_a_rename_in_progress() {
+        let t = RefreshTestApp::new("refresh-rename", 100);
+        t.select(&["item_0050.txt"]);
+        std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.start_in_place_refresh(0, true);
+            inner.begin_inline_rename();
+            assert!(inner.inline_mode.is_some());
+        }
+        t.pump_until("the refresh to end", |inner| inner.refresh.is_none());
+        {
+            let inner = t.app.state.borrow();
+            assert_eq!(shown(&inner).ordered_indices.len(), 100);
+            assert!(inner.active_tab().needs_reconcile);
+        }
+        t.app.cancel_inline_edit();
+        t.pump_until("the new file", |inner| {
+            shown(inner).ordered_indices.len() == 101
+        });
+    }
+
+    #[test]
+    fn swapping_a_listing_moves_focus_and_position_off_deleted_items() {
+        let mut view = make_test_view(r"C:\Work", 10, 0);
+        let mut newer = DirSnapshot::new(Arc::clone(&view.snapshot.parent));
+        for i in (0..10).filter(|i| ![3, 6].contains(i)) {
+            let name = view.snapshot.name_slice(i).to_vec();
+            let mut record = view.snapshot.entries[i];
+            record.name_offset = newer.name_arena.len() as u32;
+            newer.name_arena.extend_from_slice(&name);
+            newer.entries.push(record);
+        }
+        newer.is_complete = true;
+        let (ordered, stats) = build_projection(&newer, "", true, SortSpec::default());
+        assert!(!same_listing(&view.snapshot, &newer));
+        assert!(same_listing(&newer, &newer.clone()));
+        view.focused_key = Some(key("item_0006.txt"));
+        view.top_anchor_key = Some(key("item_0003.txt"));
+        let newer = Arc::new(newer);
+        swap_listing(&mut view, Arc::clone(&newer), ordered, stats);
+        assert_eq!(view.top_anchor_key, Some(key("item_0004.txt")));
+        assert_eq!(view.focused_key, Some(key("item_0008.txt")));
+
+        let empty = Arc::new(new_snapshot_for(&view.location));
+        swap_listing(&mut view, empty, Vec::new(), ProjectionStats::default());
+        assert_eq!((&view.focused_key, &view.top_anchor_key), (&None, &None));
     }
 
     #[test]
