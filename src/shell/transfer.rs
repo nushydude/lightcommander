@@ -3,7 +3,9 @@ use crate::shell::file_ops::{
     FileIdentity, FileStamp, capture_file_identity, find_locking_processes, format_win32_error,
     stamp_from_info,
 };
-use crate::shell::ops_sta::{ItemOutcome, ItemStatus, WriteRequest, WriteResult, WriteVerb};
+use crate::shell::ops_sta::{
+    ChildProblems, ItemOutcome, ItemStatus, WriteRequest, WriteResult, WriteVerb,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1352,6 +1354,7 @@ struct TransferCtx<'a> {
     skip_all_locked: bool,
     /// Set when the current top-level folder went into a folder that already existed.
     merged_into_existing: bool,
+    child_problems: ChildProblems,
     /// Destination folder to look for inside source trees; see `DestinationChain::is_incomplete`.
     dest_to_find: Option<ResolvedEntry>,
     /// Folder levels below the current top-level source, and the most seen while scanning it.
@@ -1408,6 +1411,7 @@ impl<'a> TransferCtx<'a> {
             remembered_folder_conflict: None,
             skip_all_locked: false,
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
             dest_to_find: None,
             depth: 0,
             max_depth: 0,
@@ -2732,6 +2736,7 @@ impl<'a> TransferCtx<'a> {
                 let child_u16 = find_entry_name(&find);
                 if !is_dot_or_dotdot(&child_u16) {
                     let child_src = src.join_child(&child_u16);
+                    let known_problems = self.child_problems.total();
                     self.depth += 1;
                     let (st, _child_dst, child_detail) = self.copy_entry_recursive(
                         &child_src,
@@ -2741,6 +2746,11 @@ impl<'a> TransferCtx<'a> {
                         false,
                     );
                     self.depth -= 1;
+                    // A folder only repeats what is already listed for its content.
+                    if self.child_problems.total() == known_problems {
+                        self.child_problems
+                            .add(&child_src, st, child_detail.clone());
+                    }
                     match st {
                         ItemStatus::Completed => {}
                         ItemStatus::Skipped => {
@@ -2766,6 +2776,8 @@ impl<'a> TransferCtx<'a> {
                     let err = unsafe { GetLastError() };
                     if err != ERROR_NO_MORE_FILES {
                         all_children_completed = false;
+                        self.child_problems
+                            .add(src, ItemStatus::Failed(err.0 as i32), None);
                         if first_failure.is_none() {
                             first_failure = Some(ItemStatus::Failed(err.0 as i32));
                         }
@@ -2901,6 +2913,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -2925,6 +2938,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     };
 
@@ -2951,6 +2965,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -3471,6 +3486,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         archive_password_needed: None,
         recycle_vetoed: Vec::new(),
         merged_into_existing,
+        child_problems: ctx.child_problems,
     }
 }
 
@@ -3797,6 +3813,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -3879,6 +3896,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
         archive_password_needed: None,
         recycle_vetoed: Vec::new(),
         merged_into_existing: false,
+        child_problems: ChildProblems::default(),
     }
 }
 
@@ -4478,6 +4496,7 @@ pub fn execute_empty_recycle_bin(
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -4524,6 +4543,7 @@ pub fn execute_empty_recycle_bin(
         archive_password_needed: None,
         recycle_vetoed: Vec::new(),
         merged_into_existing: false,
+        child_problems: ChildProblems::default(),
     }
 }
 
@@ -4548,6 +4568,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -4584,6 +4605,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -4834,6 +4856,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
         archive_password_needed: None,
         recycle_vetoed: Vec::new(),
         merged_into_existing: false,
+        child_problems: ChildProblems::default(),
     }
 }
 
@@ -7121,6 +7144,75 @@ mod tests {
                 assert_eq!(attrs & both.0, both.0, "{tag}");
             }
         }
+    }
+
+    #[test]
+    fn bl065_failed_and_skipped_files_inside_folders_are_listed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = fresh_root("bl065-list");
+        let (src, dest) = (root.join("a").join("dir"), root.join("d"));
+        std::fs::create_dir_all(src.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(dest.join("dir/sub/deep")).unwrap();
+        for f in ["fine.txt", "sub/deep/locked.txt", "sub/deep/exists.txt"] {
+            std::fs::write(src.join(f), "new").unwrap();
+        }
+        std::fs::write(dest.join("dir/sub/deep/exists.txt"), "old").unwrap();
+        let link = src.join("sub").join("link");
+        junction(&link, &root.join("d"));
+
+        let ctrl = new_control(WriteVerb::Copy);
+        let locked = src.join("sub/deep/locked.txt");
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        let mut req = make_req(WriteVerb::Copy, vec![wp(&src)], &dest, false);
+        req.owner_hwnd = 1;
+        let worker = {
+            let ctrl = Arc::clone(&ctrl);
+            std::thread::spawn(move || execute_native_transfer(&req, &ctrl))
+        };
+        while !worker.is_finished() {
+            if let Some(p) = ctrl.take_pending_conflict() {
+                let resolution = if p.is_folder_merge {
+                    ConflictResolution::Replace
+                } else {
+                    ConflictResolution::Skip
+                };
+                ctrl.resolve_conflict(ConflictDecision {
+                    resolution,
+                    apply_all: false,
+                });
+            }
+            if ctrl.take_pending_locked_file().is_some() {
+                ctrl.resolve_locked_file(LockedFileResolution::Skip);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let res = worker.join().unwrap();
+        std::fs::remove_dir(&link).unwrap();
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let problems = &res.child_problems;
+        let path = |f: &str| src.join(f).to_string_lossy().replace('/', "\\");
+        let mut listed: Vec<_> = problems
+            .items
+            .iter()
+            .map(|p| (p.path.clone(), p.status))
+            .collect();
+        listed.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            listed,
+            [
+                (path("sub/deep/exists.txt"), ItemStatus::Skipped),
+                (path("sub/deep/locked.txt"), ItemStatus::Skipped),
+                (path("sub/link"), ItemStatus::Failed(5)),
+            ]
+        );
+        assert_eq!((problems.failed, problems.skipped), (1, 2));
+        assert_eq!(res.outcomes.len(), 1);
     }
 
     fn make_test_recycle_i_v2(orig: &str) -> Vec<u8> {

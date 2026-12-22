@@ -143,4 +143,5 @@ LightCommander.exe --unpin-folder <folder>
 - **Folder merges cannot be undone**: Merging into a folder that already exists clears the earlier undo and redo steps, because undoing them could move or recycle the files that were there before. A banner says so.
 - **Conflict questions ignore stray keys**: File conflicts open on `Skip`, and keys pressed in the first half second are ignored, so typing meant for the file list cannot overwrite a file.
 - **Moves to another drive are checked before the source is deleted**: Each copy is written to the disk first, and the source is kept, with a message, if it changed while it was being moved. This makes moving many small files to another drive slower.
+- **Problems inside folders are listed**: The operation summary names the files inside copied or moved folders that failed or were skipped, with the reason for each failure (up to 200 names).
 - **Crash log**: If something goes wrong inside the app, details are written to `%LocalAppData%\LightCommander\crash.log`. The file stays on your computer and is never sent, but it can contain file names.

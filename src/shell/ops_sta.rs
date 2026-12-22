@@ -3,7 +3,7 @@ use crate::fs::archive::{
 };
 use crate::fs::recycle_bin::{delete_recycle_items_sta, restore_recycle_items_sta};
 use crate::model::location::WidePath;
-use crate::shell::file_ops::{FileIdentity, recycle_bin_capacity};
+use crate::shell::file_ops::{FileIdentity, format_win32_error, recycle_bin_capacity};
 pub use crate::shell::transfer::{
     ConflictPrompt, LockedFilePrompt, LockedFileResolution, TransferControl, WM_APP_OPS_CONFLICT,
     WM_APP_OPS_LOCKED,
@@ -126,6 +126,92 @@ pub struct WriteResult {
     /// A transfer merged into a folder that already existed, even if it then failed or was
     /// cancelled. Undo history from before it is no longer safe to replay.
     pub merged_into_existing: bool,
+    pub child_problems: ChildProblems,
+}
+
+/// Something inside a copied or moved folder that failed or was skipped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildProblem {
+    pub path: String,
+    pub status: ItemStatus,
+    /// Says more than the error code, when there is more to say.
+    pub detail: Option<String>,
+}
+
+/// `outcomes` holds one entry per item the user selected, so failures inside folders are listed
+/// here. Counts all of them but keeps only the first ones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChildProblems {
+    pub items: Vec<ChildProblem>,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+impl ChildProblems {
+    pub const MAX_ITEMS: usize = 200;
+
+    pub fn total(&self) -> usize {
+        self.failed + self.skipped
+    }
+
+    /// Ignores items that were completed or cancelled.
+    pub fn add(&mut self, path: &WidePath, status: ItemStatus, detail: Option<String>) {
+        match status {
+            ItemStatus::Failed(_) => self.failed += 1,
+            ItemStatus::Skipped => self.skipped += 1,
+            _ => return,
+        }
+        if self.items.len() >= Self::MAX_ITEMS {
+            // Skipping is usually the user's own choice, so failures take precedence.
+            let skipped = |p: &ChildProblem| p.status == ItemStatus::Skipped;
+            match self.items.iter().rposition(skipped) {
+                Some(i) if status != ItemStatus::Skipped => _ = self.items.remove(i),
+                _ => return,
+            }
+        }
+        self.items.push(ChildProblem {
+            path: path.to_string_lossy(),
+            status,
+            detail,
+        });
+    }
+
+    /// One line per item, failures first. `None` when there was no problem.
+    pub fn describe(&self) -> Option<String> {
+        if self.total() == 0 {
+            return None;
+        }
+        let counts: Vec<String> = [(self.failed, "failed"), (self.skipped, "skipped")]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+        let mut lines = vec![format!("Inside folders: {}", counts.join(", "))];
+        let mut items: Vec<&ChildProblem> = self.items.iter().collect();
+        items.sort_by_key(|p| p.status == ItemStatus::Skipped);
+        lines.extend(items.into_iter().map(|p| match p.status {
+            ItemStatus::Failed(code) => {
+                let why = p
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| format_win32_error(code as u32));
+                // Windows errors arrive as plain codes or wrapped in an HRESULT.
+                let code = if (code as u32) >> 16 == 0x8007 {
+                    format!("error {}", code & 0xFFFF)
+                } else if code >= 0 {
+                    format!("error {code}")
+                } else {
+                    format!("error 0x{code:08X}")
+                };
+                format!("{} — Failed ({code}): {why}", p.path)
+            }
+            _ => format!("{} — Skipped", p.path),
+        }));
+        if self.total() > self.items.len() {
+            lines.push(format!("... and {} more", self.total() - self.items.len()));
+        }
+        Some(lines.join("\n"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1355,6 +1441,7 @@ fn unknown_outcome(req: &WriteRequest) -> WriteResult {
         recycle_vetoed: Vec::new(),
         // It may have merged, and then older undo steps are not safe to replay.
         merged_into_existing: matches!(req.verb, WriteVerb::Copy | WriteVerb::Move),
+        child_problems: ChildProblems::default(),
     }
 }
 
@@ -1423,6 +1510,7 @@ fn execute_on_sta_with_control(
                 archive_password_needed: None,
                 recycle_vetoed: Vec::new(),
                 merged_into_existing: false,
+                child_problems: ChildProblems::default(),
             };
         };
         let ctrl = transfer_control.unwrap_or_else(|| {
@@ -1450,6 +1538,7 @@ fn execute_on_sta_with_control(
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -1467,6 +1556,7 @@ fn execute_on_sta_with_control(
                 archive_password_needed: None,
                 recycle_vetoed: Vec::new(),
                 merged_into_existing: false,
+                child_problems: ChildProblems::default(),
             };
         };
         let inner_filter: Vec<String> = req
@@ -1511,6 +1601,7 @@ fn execute_on_sta_with_control(
             archive_password_needed,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -1546,6 +1637,7 @@ fn execute_on_sta_with_control(
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -1581,6 +1673,7 @@ fn execute_on_sta_with_control(
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
     }
 
@@ -1767,6 +1860,7 @@ fn execute_on_sta_with_control(
         archive_password_needed: None,
         recycle_vetoed,
         merged_into_existing: false,
+        child_problems: ChildProblems::default(),
     }
 }
 
@@ -2156,6 +2250,32 @@ mod tests {
     }
 
     #[test]
+    fn bl065_child_problem_list_is_bounded_and_keeps_failures() {
+        let path = |n: usize| WidePath::from_os_str(format!(r"C:\d\{n}.txt").as_ref());
+        let mut problems = ChildProblems::default();
+        assert_eq!(problems.describe(), None);
+        problems.add(&path(0), ItemStatus::Completed, None);
+        problems.add(&path(0), ItemStatus::Cancelled, None);
+        assert_eq!(problems, ChildProblems::default());
+
+        for n in 0..ChildProblems::MAX_ITEMS + 50 {
+            problems.add(&path(n), ItemStatus::Skipped, None);
+        }
+        problems.add(&path(900), ItemStatus::Failed(32), None);
+        let sharing = 0x8007_0020u32 as i32;
+        problems.add(&path(901), ItemStatus::Failed(sharing), Some("why".into()));
+        assert_eq!(problems.items.len(), ChildProblems::MAX_ITEMS);
+
+        let text = problems.describe().unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Inside folders: 2 failed, 250 skipped");
+        assert!(lines[1].starts_with(r"C:\d\900.txt — Failed (error 32): "));
+        assert_eq!(lines[2], r"C:\d\901.txt — Failed (error 32): why");
+        assert_eq!(lines[3], r"C:\d\0.txt — Skipped");
+        assert_eq!(lines.last(), Some(&"... and 52 more"));
+    }
+
+    #[test]
     fn f2_copy_move_and_same_parent_copy() {
         let root = std::env::temp_dir().join(format!("lc-ops-f2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2352,6 +2472,7 @@ mod tests {
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: ChildProblems::default(),
         };
 
         assert!(should_acknowledge_ole_move(&mk(
@@ -2827,6 +2948,7 @@ mod tests {
                     })
                     .collect(),
                 merged_into_existing: false,
+                child_problems: ChildProblems::default(),
             }
             .recycle_veto_prompt()
         };

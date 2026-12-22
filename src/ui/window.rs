@@ -13059,6 +13059,11 @@ fn format_operation_summary(
         }
         Some(lines.join("\n"))
     };
+    let child_problems = res.child_problems.describe();
+    let details = match (details, &child_problems) {
+        (Some(items), Some(inside)) => Some(format!("{items}\n\n{inside}")),
+        (items, inside) => items.or_else(|| inside.clone()),
+    };
 
     let copy_text = if !affected.is_empty() || err_line.is_some() {
         let mut copy_lines = vec![heading.clone()];
@@ -13074,6 +13079,10 @@ fn format_operation_summary(
             for o in &affected {
                 copy_lines.push(format!("{} — {}", o.source, status_label(o.status)));
             }
+        }
+        if let Some(inside) = &child_problems {
+            copy_lines.push(String::new());
+            copy_lines.extend(inside.lines().map(str::to_string));
         }
         Some(copy_lines.join("\r\n"))
     } else {
@@ -19121,6 +19130,7 @@ mod window_helper_tests {
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: Default::default(),
         };
 
         let (title, heading, body, details, icon, copy_text) = format_operation_summary(&res);
@@ -19144,6 +19154,38 @@ mod window_helper_tests {
         assert!(copy.contains(
             r"C:\Users\CDAND\Pictures\Screenshots\april.carter.official_2025.jpg — Skipped"
         ));
+    }
+
+    #[test]
+    fn operation_summary_lists_problems_inside_folders() {
+        let mut child_problems = crate::shell::ops_sta::ChildProblems::default();
+        let child = WidePath::from_os_str(r"C:\A\dir\sub\bad.txt".as_ref());
+        child_problems.add(&child, ItemStatus::Failed(32), None);
+        let res = crate::shell::ops_sta::WriteResult {
+            operation_id: 1,
+            verb: WriteVerb::Copy,
+            outcomes: vec![crate::shell::ops_sta::ItemOutcome {
+                source: r"C:\A\dir".to_string(),
+                destination: None,
+                status: ItemStatus::Failed(32),
+            }],
+            aborted: false,
+            affected_locations: Vec::new(),
+            error_message: None,
+            completed_pairs: Vec::new(),
+            archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
+            merged_into_existing: false,
+            child_problems,
+        };
+        let (_, _, _, details, _, copy_text) = format_operation_summary(&res);
+        for text in [details.unwrap(), copy_text.unwrap()] {
+            assert!(text.contains("Inside folders: 1 failed"), "{text}");
+            assert!(
+                text.contains(r"C:\A\dir\sub\bad.txt — Failed (error 32)"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -19209,6 +19251,7 @@ mod window_helper_tests {
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
+            child_problems: Default::default(),
         };
         let (_, heading, body, details, icon, _) = format_operation_summary(&res);
         assert_eq!(heading, "Deleted without a Recycle Bin copy");
