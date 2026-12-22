@@ -45,11 +45,40 @@ impl SizePredicate {
     }
 }
 
+/// What a list of rows was made for. If the tab wants something else, it must be made again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionInputs {
+    pub sort: SortSpec,
+    pub filter: String,
+    pub use_regex: bool,
+    pub show_hidden: bool,
+    pub show_protected: bool,
+}
+
+impl ProjectionInputs {
+    pub fn new(
+        query: &CompiledQuery,
+        show_hidden: bool,
+        show_protected: bool,
+        sort: SortSpec,
+    ) -> Self {
+        Self {
+            sort,
+            filter: query.raw_pattern().to_string(),
+            use_regex: !query.is_empty() && query.mode() == SearchMatchMode::Regex,
+            show_hidden,
+            show_protected,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProjectionStats {
     pub total_visible: usize,
     pub hidden_only_count: usize,
     pub matched_count: usize,
+    /// `None` if the rows are not known to match any settings, such as while they are arriving.
+    pub made_for: Option<ProjectionInputs>,
 }
 
 #[derive(Clone, Debug)]
@@ -683,7 +712,15 @@ pub fn build_projection_query_with_context(
     sort_ctx: SortContext<'_>,
     cancel: &AtomicBool,
 ) -> Option<(Vec<u32>, ProjectionStats)> {
-    let mut stats = ProjectionStats::default();
+    let mut stats = ProjectionStats {
+        made_for: Some(ProjectionInputs::new(
+            query,
+            show_hidden,
+            show_protected_system,
+            sort,
+        )),
+        ..Default::default()
+    };
 
     let mut out = Vec::with_capacity(if query.is_empty() {
         snap.entries.len()
@@ -744,6 +781,7 @@ pub fn build_projection_range_query(
 }
 
 /// Build filtered & sorted projection indices for `snap` (literal/wildcard mode, protected OS hidden).
+#[allow(dead_code)]
 pub fn build_projection(
     snap: &DirSnapshot,
     filter_text: &str,

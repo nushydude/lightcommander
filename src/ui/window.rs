@@ -31,7 +31,7 @@ use crate::model::entry::{
     DirSnapshot, EntryKey, RecycleItemMeta, StorageLimits, is_entry_visible,
 };
 use crate::model::filter::{
-    CompiledQuery, ProjectionStats, build_projection, build_projection_query,
+    CompiledQuery, ProjectionInputs, ProjectionStats, build_projection_query,
     build_projection_range_query, filter_sorted_indices_query, prune_selected_keys_to_visible,
     should_filter_cached_inline,
 };
@@ -45,7 +45,8 @@ use crate::model::sort::{
 };
 use crate::model::tab::{
     ClosedTabRecord, CommittedView, FocusRegion, InPlaceRefreshState, InactiveViewCache,
-    MAX_CLOSED_TABS, MAX_HISTORY_SELECTION_KEYS, NavError, PendingNav, SearchBackend, TabState,
+    MAX_CLOSED_TABS, MAX_HISTORY_SELECTION_KEYS, NavError, PendingNav, PendingReveal,
+    SearchBackend, TabState,
 };
 use crate::model::undo::{
     MAX_UNDO_FILE_CONTENT_BYTES, PendingUndoTransition, UndoOp, UndoStack, check_undo_new_file,
@@ -686,17 +687,6 @@ struct PendingChildLayout {
     buttons_for_tips: Vec<(RECT, &'static str)>,
 }
 
-/// What a projection was made for. If the tab no longer matches, it must be made again.
-#[derive(Clone, PartialEq)]
-struct ProjectionInputs {
-    sort: SortSpec,
-    filter_text: String,
-    use_regex: bool,
-    show_hidden: bool,
-    show_protected: bool,
-    known_folder_sizes: usize,
-}
-
 /// A new listing of the active tab's folder, read and sorted while the old list stays usable.
 struct OffScreenRefresh {
     tab_id: u64,
@@ -704,9 +694,9 @@ struct OffScreenRefresh {
     started: Instant,
     snapshot: Arc<DirSnapshot>,
     projected_for: Option<ProjectionInputs>,
-    /// The selection when an item to reveal was requested. If the user selects something else
-    /// before the swap, their selection wins.
-    selection_before: Option<HashSet<EntryKey>>,
+    /// Counts the projection requests. Only the answer to the last one is used.
+    projection: u64,
+    reveal: Option<PendingReveal>,
     by_user: bool,
     show_status: bool,
     changed_again: bool,
@@ -2653,7 +2643,9 @@ impl WindowInner {
             return;
         }
         if self.can_refresh_off_screen(tab_idx) {
-            self.start_off_screen_refresh(!silent);
+            let parked = self.tabs[tab_idx].parked_reveal.take();
+            let reveal = self.refresh.take().and_then(|r| r.reveal).or(parked);
+            self.start_off_screen_refresh(!silent, reveal);
             return;
         }
         let existing_pending_refresh = self.tabs[tab_idx].pending_refresh.clone();
@@ -2733,32 +2725,10 @@ impl WindowInner {
             && tab.committed.as_ref().is_some_and(|v| !v.is_streaming)
     }
 
-    /// Read the active tab's folder again off screen. A `pending_refresh` on the tab names an item
-    /// to select and show after the swap; otherwise selection, focus and position are kept.
-    fn start_off_screen_refresh(&mut self, by_user: bool) {
+    /// Read the active tab's folder again off screen. Selection, focus and position are kept,
+    /// unless there is an item to reveal.
+    fn start_off_screen_refresh(&mut self, by_user: bool, reveal: Option<PendingReveal>) {
         let idx = self.active_tab;
-        let reveal_filter = self.tabs[idx]
-            .pending_refresh
-            .as_ref()
-            .map(|r| r.filter_text.clone());
-        let mut selection_before = self.refresh.take().and_then(|r| r.selection_before);
-        if let Some(filter_text) = reveal_filter {
-            if let Some(ref mut view) = self.tabs[idx].committed
-                && view.filter_text != filter_text
-            {
-                view.filter_text = filter_text;
-                self.request_tab_projection(idx);
-            }
-            if selection_before.is_none() {
-                self.read_active_list_state();
-                selection_before = self.tabs[idx]
-                    .committed
-                    .as_ref()
-                    .map(|v| v.selected_keys.clone());
-            }
-        } else {
-            selection_before = None;
-        }
         let tab = &mut self.tabs[idx];
         tab.last_dirty = false;
         tab.needs_reconcile = false;
@@ -2772,7 +2742,8 @@ impl WindowInner {
             started: Instant::now(),
             snapshot: Arc::new(new_snapshot_for(&target)),
             projected_for: None,
-            selection_before,
+            projection: 0,
+            reveal,
             by_user,
             show_status: false,
             changed_again: false,
@@ -2873,17 +2844,35 @@ impl WindowInner {
         self.refresh_not_before = Some((tab_id, Instant::now() + wait));
     }
 
-    fn active_projection_inputs(&self) -> Option<ProjectionInputs> {
+    /// The filter of the active tab's list, and what its rows have to be made for.
+    fn active_projection_inputs(&self) -> Option<(CompiledQuery, ProjectionInputs)> {
         let tab = self.active_tab();
         let view = tab.committed.as_ref()?;
-        Some(ProjectionInputs {
-            sort: view.sort,
-            filter_text: view.filter_text.clone(),
-            use_regex: tab.search_regex,
-            show_hidden: view.show_hidden,
-            show_protected: self.settings.show_protected_system,
-            known_folder_sizes: self.folder_sizes.get(&tab.tab_id).map_or(0, HashMap::len),
-        })
+        let query = CompiledQuery::compile(&view.filter_text, tab.search_regex)
+            .unwrap_or_else(|_| CompiledQuery::empty());
+        let show_protected = self.settings.show_protected_system;
+        let inputs = ProjectionInputs::new(&query, view.show_hidden, show_protected, view.sort);
+        Some((query, inputs))
+    }
+
+    /// Whether the active tab's rows match its sort, filter and visibility settings. They do not
+    /// if a projection got lost, failed, or was not requested in the background.
+    fn active_rows_are_current(&self) -> bool {
+        let tab = self.active_tab();
+        let Some((_, wanted)) = self.active_projection_inputs() else {
+            return false;
+        };
+        // Folder sizes may have become known after the rows were sorted by size.
+        let sizes_matter = wanted.sort.column == SortColumn::Size
+            && self
+                .folder_sizes
+                .get(&tab.tab_id)
+                .is_some_and(|sizes| !sizes.is_empty());
+        !sizes_matter
+            && tab
+                .committed
+                .as_ref()
+                .is_some_and(|v| v.stats.made_for.as_ref() == Some(&wanted))
     }
 
     fn handle_refresh_read_event(&mut self, ev: ReadEvent) {
@@ -2913,7 +2902,7 @@ impl WindowInner {
                     .committed
                     .as_ref()
                     .is_some_and(|v| same_listing(&v.snapshot, &snapshot));
-                if unchanged {
+                if unchanged && self.active_rows_are_current() {
                     self.finish_refresh(None);
                 } else {
                     self.request_refresh_projection();
@@ -2960,19 +2949,18 @@ impl WindowInner {
     }
 
     fn request_refresh_projection(&mut self) {
-        let Some(inputs) = self.active_projection_inputs() else {
+        let Some((query, inputs)) = self.active_projection_inputs() else {
             self.refresh = None;
             return;
         };
         let Some(ref mut refresh) = self.refresh else {
             return;
         };
-        let query = CompiledQuery::compile(&inputs.filter_text, inputs.use_regex)
-            .unwrap_or_else(|_| CompiledQuery::empty());
+        refresh.projection += 1;
         self.jobs.request_projection_with_context(
             refresh.tab_id | REFRESH_JOB_BIT,
             refresh.generation,
-            0,
+            refresh.projection,
             Arc::clone(&refresh.snapshot),
             query,
             inputs.show_hidden,
@@ -2988,11 +2976,11 @@ impl WindowInner {
     }
 
     fn handle_refresh_projection(&mut self, pres: crate::jobs::ProjectionResult) {
-        let current = self.active_projection_inputs();
+        let current = self.active_projection_inputs().map(|(_, inputs)| inputs);
         let Some(refresh) = self
             .refresh
             .as_ref()
-            .filter(|r| r.generation == pres.nav_gen)
+            .filter(|r| r.generation == pres.nav_gen && r.projection == pres.view_rev)
         else {
             return;
         };
@@ -3017,16 +3005,13 @@ impl WindowInner {
         };
         let idx = self.active_tab;
         let tab = &mut self.tabs[idx];
-        let reveal = tab.pending_refresh.take();
         let Some(ref mut view) = tab.committed else {
             return;
         };
-        let reveal = reveal.filter(|_| {
-            refresh
-                .selection_before
-                .as_ref()
-                .is_none_or(|before| *before == view.selected_keys)
-        });
+        let reveal = refresh
+            .reveal
+            .filter(|r| r.selection_before == view.selected_keys)
+            .map(|r| r.state);
         let swapped = projected.is_some();
         let revealed = reveal.is_some();
         let count = refresh.snapshot.len();
@@ -3086,8 +3071,22 @@ impl WindowInner {
     fn start_reveal_refresh(&mut self, refresh: InPlaceRefreshState, arm_overlay: bool) {
         let idx = self.active_tab;
         if self.can_refresh_off_screen(idx) {
-            self.tabs[idx].pending_refresh = Some(refresh);
-            self.start_off_screen_refresh(false);
+            self.read_active_list_state();
+            let Some(ref mut view) = self.tabs[idx].committed else {
+                return;
+            };
+            let selection_before = view.selected_keys.clone();
+            // The filter is set here, once: the user may type another one before the swap.
+            if view.filter_text != refresh.filter_text {
+                view.filter_text = refresh.filter_text.clone();
+                self.request_tab_projection(idx);
+            }
+            let reveal = PendingReveal {
+                state: refresh,
+                selection_before,
+            };
+            self.tabs[idx].parked_reveal = None;
+            self.start_off_screen_refresh(false, Some(reveal));
         } else {
             let target = self.tabs[idx].visible_location().clone();
             self.start_navigation_inner(idx, target, None, None, Some(refresh), arm_overlay);
@@ -3151,6 +3150,7 @@ impl WindowInner {
         tab.error = None;
         tab.dirty_during_pending = false;
         tab.pending_refresh = pending_refresh;
+        tab.parked_reveal = None;
         if tab.pending_refresh.is_none() {
             tab.clear_search_runtime_state();
         }
@@ -3436,6 +3436,9 @@ impl WindowInner {
                     if should_resort {
                         let tab_idx = self.active_tab;
                         self.request_tab_projection(tab_idx);
+                        if self.refresh.as_ref().is_some_and(|r| r.projection > 0) {
+                            self.request_refresh_projection();
+                        }
                     }
                     self.pending_sync.repaint_lv = true;
                     self.pending_sync.repaint_main = true;
@@ -4201,6 +4204,7 @@ impl WindowInner {
                         view.stats.total_visible += extra_stats.total_visible;
                         view.stats.hidden_only_count += extra_stats.hidden_only_count;
                         view.stats.matched_count = view.ordered_indices.len();
+                        view.stats.made_for = None;
 
                         if cap_res.is_err() {
                             view.is_streaming = false;
@@ -4476,12 +4480,11 @@ impl WindowInner {
             let listing_changed = complete && view.base_sorted.is_none();
             view.ordered_indices = pres.ordered_indices;
             view.stats = pres.stats;
-            if view.filter_text.is_empty() && view.snapshot.is_complete {
-                view.base_sorted = Some((
-                    view.sort,
-                    view.show_hidden,
-                    Arc::new(view.ordered_indices.clone()),
-                ));
+            if view.filter_text.is_empty()
+                && view.snapshot.is_complete
+                && let Some(made_for) = view.stats.made_for.clone()
+            {
+                view.base_sorted = Some((made_for, Arc::new(view.ordered_indices.clone())));
             }
             prune_selected_keys_to_visible(
                 &view.snapshot,
@@ -4520,10 +4523,13 @@ impl WindowInner {
     }
 
     /// Sorting the staged listing ended without a result. The old list stays in use.
-    fn handle_refresh_projection_failed(&mut self, generation: u64) {
-        // The generation is enough: a refresh has one request at a time.
-        let current = self.active_projection_inputs();
-        let Some(refresh) = self.refresh.as_ref().filter(|r| r.generation == generation) else {
+    fn handle_refresh_projection_failed(&mut self, generation: u64, projection: u64) {
+        let current = self.active_projection_inputs().map(|(_, inputs)| inputs);
+        let Some(refresh) = self
+            .refresh
+            .as_ref()
+            .filter(|r| r.generation == generation && r.projection == projection)
+        else {
             return;
         };
         let up_to_date = refresh.projected_for == current;
@@ -4535,6 +4541,7 @@ impl WindowInner {
             self.request_refresh_projection();
             return;
         }
+        // An item to reveal is given up too: the user may select another before the next refresh.
         let Some(refresh) = self.refresh.take() else {
             return;
         };
@@ -4542,10 +4549,7 @@ impl WindowInner {
             let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
         }
         let idx = self.active_tab;
-        let tab = &mut self.tabs[idx];
-        tab.last_dirty = true;
-        // Too late to select a new item: the user may select another one before the next refresh.
-        tab.pending_refresh = None;
+        self.tabs[idx].last_dirty = true;
         self.note_load_finished(refresh.tab_id, refresh.started);
         self.status_banner_notice =
             Some("This list could not be refreshed. Press F5 to try again.".to_string());
@@ -4558,7 +4562,7 @@ impl WindowInner {
     /// Sorting or filtering ended without a result, so the rows stay as they were.
     fn handle_projection_failed(&mut self, tab_id: u64, nav_gen: u64, view_rev: u64) {
         if tab_id & REFRESH_JOB_BIT != 0 {
-            self.handle_refresh_projection_failed(nav_gen);
+            self.handle_refresh_projection_failed(nav_gen, view_rev);
             return;
         }
         let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == tab_id) else {
@@ -5327,6 +5331,9 @@ impl WindowInner {
             FocusRegion::List
         };
         self.tabs[old_idx].needs_reconcile = true;
+        if let Some(ref mut refresh) = self.refresh {
+            self.tabs[old_idx].parked_reveal = refresh.reveal.take();
+        }
         self.drop_off_screen_refresh(old_idx);
         self.read_active_list_state();
         let tab = &mut self.tabs[old_idx];
@@ -5674,9 +5681,20 @@ impl WindowInner {
                 let tab_id = self.tabs[self.active_tab].tab_id;
                 self.cancel_tab_address_probe(tab_id);
                 let tab = &mut self.tabs[self.active_tab];
-                if tab.pending.is_none() && self.refresh.as_ref().is_some_and(|r| r.by_user) {
-                    tab.pending_refresh = None;
+                if tab.pending.is_none()
+                    && let Some(refresh) = self.refresh.as_ref().filter(|r| r.by_user)
+                {
+                    let started = refresh.started;
+                    let changed = refresh.changed_again || refresh.rerun_now;
                     self.drop_off_screen_refresh(self.active_tab);
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), IDT_PENDING_OVERLAY);
+                    }
+                    if changed {
+                        // Nothing else would show the change that came in meanwhile.
+                        self.note_load_finished(tab_id, started);
+                        self.refresh_when_due(self.active_tab);
+                    }
                     self.pending_sync.repaint_main = true;
                     return;
                 }
@@ -10049,13 +10067,22 @@ impl WindowInner {
                 .committed
                 .as_ref()
                 .is_some_and(|v| keys.iter().all(|k| v.snapshot.find_by_key(k).is_some()));
-            if all_present && let Some(ref mut view) = self.tabs[tab_idx].committed {
+            let tab = &mut self.tabs[tab_idx];
+            if all_present && let Some(ref mut view) = tab.committed {
                 if !view.filter_text.is_empty() {
-                    let (ordered_indices, stats) =
-                        build_projection(&view.snapshot, "", view.show_hidden, view.sort);
+                    let (ordered_indices, stats) = build_projection_query(
+                        &view.snapshot,
+                        &CompiledQuery::empty(),
+                        view.show_hidden,
+                        self.settings.show_protected_system,
+                        view.sort,
+                    );
                     view.filter_text.clear();
                     view.ordered_indices = ordered_indices;
                     view.stats = stats;
+                    // A projection still running is for the old filter.
+                    tab.view_rev += 1;
+                    self.proj_pending = false;
                 }
                 view.selected_keys = key_set;
                 view.focused_key = focus_key;
@@ -12855,6 +12882,7 @@ impl WindowInner {
             let tab = &mut tabs[active_tab];
             tab.saved_filter = text.clone();
             tab.search_error = None;
+            let show_protected = self.settings.show_protected_system;
             if let Some(ref mut view) = tab.committed {
                 if !text.is_empty() {
                     view.top_anchor_key = None;
@@ -12868,16 +12896,27 @@ impl WindowInner {
                 if let Some(m) = metrics {
                     m.record("filter_start", Some(tid), Some(nav_gen), None, None);
                 }
-                if let Some((cached_sort, cached_hidden, ref base_idx)) = view.base_sorted
-                    && cached_sort == view.sort
-                    && cached_hidden == view.show_hidden
+                let (sh, sort) = (view.show_hidden, view.sort);
+                // The counts of visible items must be for the same settings as the cached rows.
+                let counts_fit = view
+                    .stats
+                    .made_for
+                    .as_ref()
+                    .is_some_and(|m| m.show_hidden == sh && m.show_protected == show_protected);
+                let unfiltered =
+                    ProjectionInputs::new(&CompiledQuery::empty(), sh, show_protected, sort);
+                if let Some((ref cached_for, ref base_idx)) = view.base_sorted
+                    && *cached_for == unfiltered
+                    && counts_fit
                 {
+                    let made_for = ProjectionInputs::new(&query, sh, show_protected, sort);
                     if should_filter_cached_inline(base_idx.len(), &query, view.selected_keys.len())
                     {
                         let new_indices =
                             filter_sorted_indices_query(&view.snapshot, base_idx, &query);
                         view.ordered_indices = new_indices;
                         view.stats.matched_count = view.ordered_indices.len();
+                        view.stats.made_for = Some(made_for);
                         prune_selected_keys_to_visible(
                             &view.snapshot,
                             &view.ordered_indices,
@@ -12893,11 +12932,11 @@ impl WindowInner {
                     } else {
                         let snap = Arc::clone(&view.snapshot);
                         let base_arc = Arc::clone(base_idx);
-                        let base_stats = view.stats.clone();
-                        let sh = view.show_hidden;
-                        let sort = view.sort;
+                        let base_stats = ProjectionStats {
+                            made_for: Some(made_for),
+                            ..view.stats.clone()
+                        };
                         *proj_pending = true;
-                        let show_protected = self.settings.show_protected_system;
                         jobs.request_cached_filter_projection(
                             tid,
                             nav_gen,
@@ -12913,10 +12952,7 @@ impl WindowInner {
                     }
                 } else {
                     let snap = Arc::clone(&view.snapshot);
-                    let sh = view.show_hidden;
-                    let sort = view.sort;
                     *proj_pending = true;
-                    let show_protected = self.settings.show_protected_system;
                     let fsizes = self.folder_sizes.get(&tid).cloned().map(Arc::new);
                     jobs.request_projection_with_context(
                         tid,
@@ -18392,13 +18428,11 @@ fn swap_listing(
     let was_empty = view.ordered_indices.is_empty();
     let old_rows = [&view.focused_key, &view.top_anchor_key]
         .map(|key| key.as_ref().and_then(|k| row_of(view, k)));
-    view.base_sorted = (view.filter_text.is_empty() && snapshot.is_complete).then(|| {
-        (
-            view.sort,
-            view.show_hidden,
-            Arc::new(ordered_indices.clone()),
-        )
-    });
+    view.base_sorted = stats
+        .made_for
+        .clone()
+        .filter(|_| view.filter_text.is_empty() && snapshot.is_complete)
+        .map(|made_for| (made_for, Arc::new(ordered_indices.clone())));
     view.snapshot = snapshot;
     view.ordered_indices = ordered_indices;
     view.stats = stats;
@@ -18573,6 +18607,7 @@ fn should_route_empty_folder_paste(
 mod window_helper_tests {
     use super::*;
     use crate::model::entry::{DirSnapshot, EntryRecord, compute_ext_offset};
+    use crate::model::filter::build_projection;
     use crate::model::location::WidePath;
     use crate::model::tab::HistoryEntry;
 
@@ -19123,6 +19158,11 @@ mod window_helper_tests {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.app.hwnd());
             }
+            // Settings that are still being written would bring the folder back.
+            let saver = self.app.state.borrow().settings_saver.clone();
+            if let Some(saver) = saver {
+                let _ = saver.flush(Duration::from_secs(5));
+            }
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
@@ -19277,19 +19317,20 @@ mod window_helper_tests {
             let refresh = inner.refresh.as_ref().unwrap();
             (refresh.tab_id | REFRESH_JOB_BIT, refresh.generation)
         };
-        let failed = |tab_id, nav_gen| JobEvent::ProjectionFailed {
+        // `view_rev` counts the requests of one refresh.
+        let failed = |tab_id, nav_gen, view_rev| JobEvent::ProjectionFailed {
             tab_id,
             nav_gen,
-            view_rev: 0,
+            view_rev,
         };
         {
             let mut inner = t.app.state.borrow_mut();
             let view_rev = inner.active_tab().view_rev;
             let (job, generation) = start(&mut inner);
-            inner.handle_job_event(failed(job, generation - 1));
+            inner.handle_job_event(failed(job, generation - 1, 1));
             assert!(inner.refresh.is_some(), "an older refresh failed");
 
-            inner.handle_job_event(failed(job, generation));
+            inner.handle_job_event(failed(job, generation, 1));
             assert!(inner.refresh.is_none());
             assert!(inner.status_banner_notice.is_some());
             assert!(inner.active_tab().error.is_none());
@@ -19301,15 +19342,17 @@ mod window_helper_tests {
             // Sorted differently in the meantime: tried again that way instead.
             let (job, generation) = start(&mut inner);
             inner.execute_command(Command::SortBy(SortColumn::Size));
-            inner.handle_job_event(failed(job, generation));
+            inner.handle_job_event(failed(job, generation, 1));
             assert!(inner.refresh.is_some());
-            inner.handle_job_event(failed(job, generation));
+            inner.handle_job_event(failed(job, generation, 1));
+            assert!(inner.refresh.is_some(), "an older request failed");
+            inner.handle_job_event(failed(job, generation, 2));
             assert!(inner.refresh.is_none());
 
             // A change that came in during the failed refresh starts the next one by itself.
             let (job, generation) = start(&mut inner);
             inner.handle_watcher_dirty(&t.work_path());
-            inner.handle_job_event(failed(job, generation));
+            inner.handle_job_event(failed(job, generation, 1));
         }
         t.pump_until("the new file", |inner| {
             shown(inner).ordered_indices.len() == 101 && refresh_is_over(inner)
@@ -19458,6 +19501,281 @@ mod window_helper_tests {
         t.app.cancel_inline_edit();
         t.pump_until("the new file", |inner| {
             shown(inner).ordered_indices.len() == 101
+        });
+    }
+
+    fn rows(inner: &WindowInner) -> usize {
+        shown(inner).ordered_indices.len()
+    }
+
+    /// Opens another folder with `files` items in a new tab and waits until it is shown.
+    fn open_other_tab(t: &RefreshTestApp, files: usize) {
+        let dir = t.root.join("other");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..files {
+            std::fs::write(dir.join(format!("other_{i:02}.txt")), b"x").unwrap();
+        }
+        let loc = Location::FsPath(WidePath::from_os_str(dir.as_os_str()));
+        t.app.state.borrow_mut().open_tab(loc, true);
+        t.pump_until("the other tab", |inner| {
+            inner.active_tab().committed.is_some() && rows(inner) == files && refresh_is_over(inner)
+        });
+    }
+
+    fn set_test_attributes(path: &std::path::Path, attributes: u32) {
+        use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+        let wide = WidePath::from_os_str(path.as_os_str());
+        let text: Vec<u16> = wide.as_slice().iter().copied().chain(Some(0)).collect();
+        unsafe { SetFileAttributesW(PCWSTR(text.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attributes)) }
+            .unwrap();
+    }
+
+    #[test]
+    fn a_refresh_of_an_unchanged_folder_updates_rows_made_for_other_settings() {
+        let t = RefreshTestApp::new("refresh-stale", 20);
+        let by_size = SortSpec {
+            column: SortColumn::Size,
+            direction: SortDirection::Descending,
+        };
+        std::fs::write(t.work.join("item_big.txt"), vec![b'x'; 5000]).unwrap();
+        std::fs::write(t.work.join("hidden.txt"), b"x").unwrap();
+        set_test_attributes(&t.work.join("hidden.txt"), 0x2);
+        t.app.state.borrow_mut().settings.show_hidden = true;
+        t.app.state.borrow_mut().apply_visibility_to_all_tabs();
+        t.app.state.borrow_mut().start_in_place_refresh(0, true);
+        t.pump_until("all files", |inner| {
+            rows(inner) == 22 && refresh_is_over(inner)
+        });
+
+        // Each change is left without its projection, as if that got lost or failed.
+        for what in ["sort", "visibility", "filter"] {
+            let want = {
+                let mut inner = t.app.state.borrow_mut();
+                let view = inner.tabs[0].committed.as_mut().unwrap();
+                match what {
+                    "sort" => view.sort = by_size,
+                    "visibility" => view.show_hidden = false,
+                    _ => view.filter_text = "item_0001".into(),
+                }
+                inner.execute_command(Command::Refresh);
+                let view = shown(&inner);
+                let filter = view.filter_text.clone();
+                build_projection(&view.snapshot, &filter, view.show_hidden, view.sort).0
+            };
+            t.pump_until("the refresh", |inner| refresh_is_over(inner));
+            assert!(
+                shown(&t.app.state.borrow()).ordered_indices == want,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn hiding_protected_files_reaches_a_tab_in_the_background() {
+        let t = RefreshTestApp::new("refresh-protected", 100);
+        set_test_attributes(&t.work.join("item_0001.txt"), 0x2 | 0x4);
+        let show = |protected: bool| {
+            let mut inner = t.app.state.borrow_mut();
+            inner.settings.show_protected_system = protected;
+            inner.apply_visibility_to_all_tabs();
+        };
+        show(true);
+        t.app.state.borrow_mut().start_in_place_refresh(0, true);
+        t.pump_until("the protected file", |inner| {
+            let view = shown(inner);
+            refresh_is_over(inner)
+                && rows(inner) == 100
+                && view
+                    .snapshot
+                    .entries
+                    .iter()
+                    .any(|e| e.is_protected_system())
+        });
+        open_other_tab(&t, 1);
+        show(false);
+        t.app.state.borrow_mut().switch_to_tab(0);
+        t.pump_until("the refresh", |inner| refresh_is_over(inner));
+        assert_eq!(rows(&t.app.state.borrow()), 99);
+
+        // The sorted rows kept for quick filtering must follow as well.
+        show(true);
+        t.pump_until("the protected file again", |inner| rows(inner) == 100);
+        t.app.state.borrow_mut().apply_filter_text("item".into());
+        show(false);
+        t.pump_until("the filtered rows", |inner| rows(inner) == 99);
+        t.app.state.borrow_mut().apply_filter_text(String::new());
+        t.pump_until("the unfiltered rows", |inner| !inner.proj_pending);
+        assert_eq!(rows(&t.app.state.borrow()), 99);
+    }
+
+    #[test]
+    fn a_sort_lost_by_a_tab_switch_is_made_up_for() {
+        let t = RefreshTestApp::new("refresh-lost-sort", 300);
+        std::fs::write(t.work.join("zz_big.txt"), vec![b'x'; 5000]).unwrap();
+        t.app.state.borrow_mut().start_in_place_refresh(0, true);
+        t.pump_until("the big file", |inner| {
+            rows(inner) == 301 && refresh_is_over(inner)
+        });
+        t.app
+            .state
+            .borrow_mut()
+            .execute_command(Command::SortBy(SortColumn::Size));
+        open_other_tab(&t, 1);
+        t.app.state.borrow_mut().switch_to_tab(0);
+        t.pump_until("the refresh", |inner| refresh_is_over(inner));
+        let inner = t.app.state.borrow();
+        let view = shown(&inner);
+        assert_eq!(view.sort.column, SortColumn::Size);
+        let (want, _) = build_projection(&view.snapshot, "", view.show_hidden, view.sort);
+        assert!(view.ordered_indices == want);
+    }
+
+    #[test]
+    fn refreshing_after_a_failed_filter_applies_it() {
+        let t = RefreshTestApp::new("refresh-failed-filter", 100);
+        {
+            let mut inner = t.app.state.borrow_mut();
+            let tab = &mut inner.tabs[0];
+            tab.saved_filter = "item_0001".into();
+            tab.committed.as_mut().unwrap().filter_text = "item_0001".into();
+            let (tab_id, nav_gen, view_rev) = (tab.tab_id, tab.nav_gen, tab.view_rev);
+            inner.handle_projection_failed(tab_id, nav_gen, view_rev);
+            inner.execute_command(Command::Refresh);
+        }
+        t.pump_until("the refresh", |inner| refresh_is_over(inner));
+        assert_eq!(rows(&t.app.state.borrow()), 1);
+    }
+
+    #[test]
+    fn a_filter_typed_while_a_new_item_is_awaited_stays() {
+        let t = RefreshTestApp::new("refresh-reveal-filter", 100);
+        std::fs::write(t.work.join("zz_new.txt"), b"x").unwrap();
+        let name: Vec<u16> = "zz_new.txt".encode_utf16().collect();
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.reveal_created_or_renamed(&t.work_path(), &name, "Created text file");
+            inner.suppress_edit_change = true;
+            set_window_text_str(inner.edit_filter, "item_0001");
+            inner.suppress_edit_change = false;
+            inner.apply_filter_text("item_0001".into());
+            inner.execute_command(Command::Refresh);
+        }
+        t.pump_until("the refresh", |inner| refresh_is_over(inner));
+        let inner = t.app.state.borrow();
+        assert_eq!(get_window_text_string(inner.edit_filter), "item_0001");
+        assert_eq!(inner.active_tab().saved_filter, "item_0001");
+        assert_eq!(shown(&inner).filter_text, "item_0001");
+        assert_eq!(rows(&inner), 1);
+    }
+
+    #[test]
+    fn a_dropped_refresh_does_not_select_its_new_item_later() {
+        let t = RefreshTestApp::new("refresh-reveal-late", 100);
+        std::fs::write(t.work.join("zz_new.txt"), b"x").unwrap();
+        let name: Vec<u16> = "zz_new.txt".encode_utf16().collect();
+        t.app.state.borrow_mut().reveal_created_or_renamed(
+            &t.work_path(),
+            &name,
+            "Created text file",
+        );
+        t.select(&["item_0007.txt"]);
+        t.app.state.borrow_mut().begin_inline_rename();
+        t.pump_until("the refresh to end", |inner| inner.refresh.is_none());
+        t.app.cancel_inline_edit();
+        t.pump_until("the new file", |inner| {
+            rows(inner) == 101 && refresh_is_over(inner)
+        });
+        assert_eq!(
+            shown(&t.app.state.borrow()).selected_keys,
+            HashSet::from([key("item_0007.txt")])
+        );
+    }
+
+    #[test]
+    fn arriving_folder_sizes_do_not_hold_up_a_refresh() {
+        let t = RefreshTestApp::new("refresh-sizes", 3000);
+        std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+        let tab_id = t.app.state.borrow().active_tab().tab_id;
+        t.app.state.borrow_mut().start_in_place_refresh(0, true);
+        let start = Instant::now();
+        let mut sizes = 0;
+        t.pump_until("the new file", |inner| {
+            sizes += 1;
+            let known = inner.folder_sizes.entry(tab_id).or_default();
+            known.insert(key(&format!("folder_{sizes}")), 1);
+            rows(inner) == 3001 || start.elapsed() > Duration::from_secs(5)
+        });
+        assert_eq!(rows(&t.app.state.borrow()), 3001);
+    }
+
+    #[test]
+    fn folder_sizes_that_become_known_during_a_refresh_are_sorted_by() {
+        let t = RefreshTestApp::new("refresh-size-sort", 100);
+        std::fs::create_dir(t.work.join("folder_a")).unwrap();
+        std::fs::create_dir(t.work.join("folder_b")).unwrap();
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.execute_command(Command::SortBy(SortColumn::Size));
+            assert_eq!(shown(&inner).sort.direction, SortDirection::Descending);
+            inner.start_in_place_refresh(0, true);
+        }
+        t.pump_until("the folders", |inner| {
+            rows(inner) == 102 && refresh_is_over(inner)
+        });
+        std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+        // The calculation ends while the refreshed list is being sorted.
+        t.app.state.borrow_mut().start_in_place_refresh(0, true);
+        t.pump_until("the projection request", |inner| {
+            let refresh = inner.refresh.as_ref().expect("still sorting");
+            if !refresh.snapshot.is_complete {
+                return false;
+            }
+            let tab = inner.active_tab();
+            let (tab_id, nav_gen) = (tab.tab_id, tab.nav_gen);
+            inner
+                .jobs
+                .request_folder_sizes(tab_id, nav_gen, t.work_path(), Vec::new());
+            let known = inner.folder_sizes.entry(tab_id).or_default();
+            known.insert(key("folder_a"), 10);
+            known.insert(key("folder_b"), 20);
+            inner.handle_job_event(JobEvent::FolderSizesDone { tab_id, nav_gen });
+            true
+        });
+        t.pump_until("the new file", |inner| {
+            rows(inner) == 103 && refresh_is_over(inner)
+        });
+        let first = |inner: &WindowInner| {
+            let view = shown(inner);
+            view.snapshot.entry_key(view.entry_index_at_row(0).unwrap())
+        };
+        assert_eq!(first(&t.app.state.borrow()), key("folder_b"));
+
+        // Sizes known since the rows were made count as well.
+        {
+            let mut inner = t.app.state.borrow_mut();
+            let tab_id = inner.active_tab().tab_id;
+            let known = inner.folder_sizes.get_mut(&tab_id).unwrap();
+            known.insert(key("folder_a"), 30);
+            inner.execute_command(Command::Refresh);
+        }
+        t.pump_until("the refresh", |inner| refresh_is_over(inner));
+        assert_eq!(first(&t.app.state.borrow()), key("folder_a"));
+    }
+
+    #[test]
+    fn cancelling_a_refresh_keeps_a_change_that_came_in_meanwhile() {
+        let t = RefreshTestApp::new("refresh-cancel", 100);
+        std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.start_in_place_refresh(0, false);
+            inner.handle_watcher_dirty(&t.work_path());
+            inner.execute_command(Command::CancelPending);
+            // The change notice itself is used up, so nothing else would start the refresh.
+            inner.watcher = None;
+        }
+        t.pump_until("the new file", |inner| {
+            rows(inner) == 101 && refresh_is_over(inner)
         });
     }
 
