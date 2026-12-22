@@ -9,6 +9,9 @@ use crate::shell::ops_sta::{
     ChildProblems, ItemOutcome, ItemStatus, WriteRequest, WriteResult, WriteVerb,
 };
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -39,12 +42,12 @@ use windows::Win32::Storage::FileSystem::{
     FILE_STREAM_INFO, FILE_WRITE_ATTRIBUTES, FIND_FIRST_EX_LARGE_FETCH, FileBasicInfo,
     FileDispositionInfo, FileDispositionInfoEx, FileStreamInfo, FindClose, FindExInfoBasic,
     FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FlushFileBuffers,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileAttributesW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFileSizeEx, GetFileTime, GetFinalPathNameByHandleW,
-    INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW, OPEN_EXISTING, ReadFile, RemoveDirectoryW, SetEndOfFile, SetFileAttributesW,
-    SetFileInformationByHandle, SetFilePointerEx, SetFileTime, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
-    WIN32_FIND_DATAW, WriteFile,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetDiskFreeSpaceExW, GetFileAttributesW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileSizeEx, GetFileTime,
+    GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, ReadFile, RemoveDirectoryW, SetEndOfFile,
+    SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, SetFileTime, VOLUME_NAME_DOS,
+    VOLUME_NAME_GUID, WIN32_FIND_DATAW, WriteFile,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::PCWSTR;
@@ -129,6 +132,57 @@ pub struct LockedFilePrompt {
     pub path: String,
     pub error_message: String,
     pub locking_processes: Vec<String>,
+    /// Set if this is not about a file at all, but about a destination (`path`) that is too full.
+    /// `Retry` then looks again, and `Skip` goes on anyway.
+    pub shortage: Option<SpaceShortage>,
+}
+
+/// Bytes, as far as they are known. Compression and the like can make files smaller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpaceShortage {
+    pub needed: u64,
+    pub free: u64,
+}
+
+/// How much more space the destination volume needs while files are copied one after the other.
+#[derive(Default)]
+struct SpaceNeed {
+    now: i64,
+    most: i64,
+}
+
+impl SpaceNeed {
+    /// `replaced` is the size of the file that the new one takes the place of. It is deleted only
+    /// after the new one is complete, so for a moment both need space.
+    fn add_file(&mut self, size: u64, replaced: u64) {
+        let signed = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+        self.now = self.now.saturating_add(signed(size));
+        self.most = self.most.max(self.now);
+        self.now = self.now.saturating_sub(signed(replaced));
+    }
+}
+
+/// What the user may still write to the volume of `dir`, or `None` if that cannot be found out.
+fn free_space_for(dir: &WidePath) -> Option<u64> {
+    let mut path = dir.to_extended_wide_z();
+    path.pop();
+    // Required for a network share.
+    if path.last() != Some(&(b'\\' as u16)) {
+        path.push(b'\\' as u16);
+    }
+    path.push(0);
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(path.as_ptr()),
+            Some(&mut free),
+            Some(&mut total),
+            None,
+        )
+        .ok()?;
+    }
+    // Some network drives report nothing but zeros.
+    (total > 0).then_some(free)
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +247,9 @@ pub struct TransferControl {
     /// Runs once, after `CopyFile2` copied the first block.
     #[cfg(test)]
     during_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// As if the destination had only this much free space.
+    #[cfg(test)]
+    free_space: Mutex<Option<u64>>,
     pause_mu: Mutex<bool>,
     pause_cv: Condvar,
     conflict_mu: Mutex<ConflictSlot>,
@@ -227,6 +284,8 @@ impl TransferControl {
             no_modern_delete: AtomicBool::new(false),
             #[cfg(test)]
             during_copy: Mutex::new(None),
+            #[cfg(test)]
+            free_space: Mutex::new(None),
             pause_mu: Mutex::new(false),
             pause_cv: Condvar::new(),
             conflict_mu: Mutex::new(ConflictSlot::default()),
@@ -593,6 +652,11 @@ fn query_file_meta(path: &WidePath) -> (u64, u64) {
         return (size, ft);
     }
     (0, 0)
+}
+
+fn path_buf(path: &WidePath) -> PathBuf {
+    let ext = path.to_extended_wide_z();
+    PathBuf::from(OsString::from_wide(&ext[..ext.len() - 1]))
 }
 
 fn query_reparse_tag(path: &WidePath) -> u32 {
@@ -1600,6 +1664,7 @@ impl<'a> TransferCtx<'a> {
             path: path.to_string_lossy(),
             error_message: format_win32_error(code as u32),
             locking_processes: find_locking_processes(path),
+            shortage: None,
         };
         let res = self.control.ask_locked_file(prompt, self.owner_hwnd);
         match res {
@@ -1612,6 +1677,82 @@ impl<'a> TransferCtx<'a> {
                 Some(LockedFileResolution::Cancel)
             }
             other => Some(other),
+        }
+    }
+
+    fn free_space(&self, dest_dir: &WidePath) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(free) = *self.control.free_space.lock().unwrap() {
+            return Some(free);
+        }
+        free_space_for(dest_dir)
+    }
+
+    /// Asks the user what to do if the scanned items do not fit in `dest_dir`. Nothing is asked if
+    /// the free space is unknown. `items` are the sources that need space there, each with the
+    /// folder or file of the same name that it goes into or replaces, if it may do that.
+    fn check_space(
+        &mut self,
+        dest_dir: &WidePath,
+        scanned_bytes: u64,
+        items: &[(&WidePath, Option<WidePath>)],
+    ) {
+        if self.owner_hwnd.0.is_null() {
+            return;
+        }
+        while let Some(free) = self.free_space(dest_dir) {
+            if scanned_bytes <= free {
+                return;
+            }
+            // Only now is it worth the time to look for files that are replaced.
+            let mut need = SpaceNeed::default();
+            for (src, target) in items {
+                self.add_space_need(&mut need, &path_buf(src), target.as_ref().map(path_buf));
+            }
+            let needed = need.most.unsigned_abs();
+            if needed <= free || self.control.is_cancelled() {
+                return;
+            }
+            let asked = Instant::now();
+            let prompt = LockedFilePrompt {
+                file_name: dest_dir.display_name(),
+                path: dest_dir.to_string_lossy(),
+                error_message: String::new(),
+                locking_processes: Vec::new(),
+                shortage: Some(SpaceShortage { needed, free }),
+            };
+            let answer = self.control.ask_locked_file(prompt, self.owner_hwnd);
+            self.paused_accum += asked.elapsed();
+            match answer {
+                LockedFileResolution::Retry => {}
+                LockedFileResolution::Skip | LockedFileResolution::SkipAll => return,
+                LockedFileResolution::Cancel => return self.control.request_cancel(),
+            }
+        }
+    }
+
+    /// Adds a file or folder in the order in which it will be copied. What cannot be read counts
+    /// as nothing. Links are not followed.
+    fn add_space_need(&mut self, need: &mut SpaceNeed, src: &Path, target: Option<PathBuf>) {
+        let Ok(meta) = std::fs::symlink_metadata(src) else {
+            return;
+        };
+        let existing = target.and_then(|t| Some((std::fs::symlink_metadata(&t).ok()?, t)));
+        if !meta.is_dir() {
+            let replaced = existing.filter(|(m, _)| m.is_file()).map(|(m, _)| m.len());
+            need.add_file(meta.len(), replaced.unwrap_or(0));
+            return;
+        }
+        let merged = existing.filter(|(m, _)| m.is_dir()).map(|(_, t)| t);
+        let Ok(children) = std::fs::read_dir(src) else {
+            return;
+        };
+        for child in children.flatten() {
+            if self.wait_pause_or_cancel() {
+                return;
+            }
+            let target = merged.as_ref().map(|t| t.join(child.file_name()));
+            self.add_space_need(need, &child.path(), target);
         }
     }
 
@@ -3467,7 +3608,12 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         }
         let mut contains_dest = vec![false; cross_or_copy_sources.len()];
         let mut depth_limits = vec![None; cross_or_copy_sources.len()];
-        for (i, (src, attrs, top_level_replace, ..)) in cross_or_copy_sources.iter().enumerate() {
+        let mut need_space = Vec::new();
+        let mut space_bytes = 0u64;
+        for (i, (src, attrs, top_level_replace, auto_rename, _)) in
+            cross_or_copy_sources.iter().enumerate()
+        {
+            let bytes_before = ctx.bytes_total;
             ctx.max_depth = 0;
             ctx.can_rename = is_move && *top_level_replace;
             let scanned = ctx.scan_entry(src, *attrs);
@@ -3490,6 +3636,16 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                     ));
                 }
             }
+            // Within one volume a move only renames.
+            if !is_move || other_volume[i] {
+                let may_replace = !auto_rename && req.targets.is_empty();
+                let target = may_replace.then(|| dest_dir.join_child(src.file_name_u16()));
+                need_space.push((src, target));
+                space_bytes = space_bytes.saturating_add(ctx.bytes_total - bytes_before);
+            }
+        }
+        if !control.is_cancelled() {
+            ctx.check_space(dest_dir, space_bytes, &need_space);
         }
         ctx.publish_progress(TransferPhase::Transferring, "", 0, 0, true);
 
@@ -4371,6 +4527,7 @@ impl<'a> EmptyRecycleShared<'a> {
             path: path.to_string_lossy(),
             error_message: format_win32_error(code as u32),
             locking_processes: find_locking_processes(path),
+            shortage: None,
         };
         let res = self
             .control
@@ -6458,6 +6615,148 @@ mod tests {
             assert_eq!(std::fs::read_dir(dest.join("F")).unwrap().count(), 1);
             assert!(!res.merged_into_existing && res.completed_pairs.is_empty());
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Runs a transfer into `dest` with that much free space there, and answers every question
+    /// about it. Returns what was asked.
+    fn transfer_with_space(
+        req: WriteRequest,
+        prepare: impl FnOnce(&TransferControl),
+        free: u64,
+        answers: &[(LockedFileResolution, u64)],
+    ) -> (WriteResult, Vec<SpaceShortage>) {
+        let ctrl = TransferControl::new(req.verb, String::new(), String::new());
+        prepare(&ctrl);
+        *ctrl.free_space.lock().unwrap() = Some(free);
+        let worker = {
+            let ctrl = Arc::clone(&ctrl);
+            std::thread::spawn(move || execute_native_transfer(&req, &ctrl))
+        };
+        let (mut asked, mut answers) = (Vec::new(), answers.iter());
+        while !worker.is_finished() {
+            if let Some(p) = ctrl.take_pending_locked_file() {
+                asked.push(p.shortage.expect("a question about space"));
+                let (answer, free) = answers.next().expect("one question too many");
+                *ctrl.free_space.lock().unwrap() = Some(*free);
+                ctrl.resolve_locked_file(*answer);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (worker.join().unwrap(), asked)
+    }
+
+    #[test]
+    fn bl088_a_copy_that_does_not_fit_asks_first() {
+        let root = std::env::temp_dir().join(format!("lc-bl088-space-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("dest");
+        std::fs::create_dir_all(root.join("F/sub")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(root.join("F/a.bin"), vec![1u8; 600]).unwrap();
+        std::fs::write(root.join("F/sub/b.bin"), vec![1u8; 400]).unwrap();
+        let sources = || vec![wp(&root.join("F"))];
+        let request = |verb, dest: &std::path::Path| {
+            let mut req = make_req(verb, sources(), dest, false);
+            req.owner_hwnd = 1;
+            req
+        };
+        let short = |needed, free| SpaceShortage { needed, free };
+        let copied = |dest: &std::path::Path| dest.join("F/sub/b.bin").exists();
+        use LockedFileResolution::{Cancel, Retry, Skip};
+
+        // Cancel leaves nothing behind.
+        let copy = || request(WriteVerb::Copy, &dest);
+        let (res, asked) = transfer_with_space(copy(), |_| {}, 999, &[(Cancel, 999)]);
+        assert_eq!(asked, [short(1000, 999)]);
+        assert!(res.aborted && res.outcomes[0].status == ItemStatus::Cancelled);
+        assert!(!dest.join("F").exists());
+
+        // Try again looks again, and the user can go on anyway.
+        let answers = [(Retry, 500), (Skip, 500)];
+        let (res, asked) = transfer_with_space(copy(), |_| {}, 100, &answers);
+        assert_eq!(asked, [short(1000, 100), short(1000, 500)]);
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
+        assert!(copied(&dest));
+
+        // Enough space, and a check that nobody could answer.
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let (_, asked) = transfer_with_space(request(WriteVerb::Copy, &other), |_| {}, 1000, &[]);
+        assert!(asked.is_empty() && copied(&other));
+        std::fs::remove_dir_all(other.join("F")).unwrap();
+        let mut req = request(WriteVerb::Copy, &other);
+        req.owner_hwnd = 0;
+        let (_, asked) = transfer_with_space(req, |_| {}, 0, &[]);
+        assert!(asked.is_empty() && copied(&other));
+
+        // A move within a volume needs no space, one to another volume does.
+        let moved = root.join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        let other_volume = |ctrl: &TransferControl| {
+            ctrl.no_native_move.store(true, Ordering::Release);
+            ctrl.other_volume.store(true, Ordering::Release);
+        };
+        let to_moved = || request(WriteVerb::Move, &moved);
+        let (_, asked) = transfer_with_space(to_moved(), other_volume, 10, &[(Cancel, 10)]);
+        assert_eq!(asked, [short(1000, 10)]);
+        assert!(copied(&root), "the source is still there");
+        let same_volume = |ctrl: &TransferControl| {
+            ctrl.no_native_move.store(true, Ordering::Release);
+        };
+        let (_, asked) = transfer_with_space(to_moved(), same_volume, 0, &[]);
+        assert!(asked.is_empty() && copied(&moved) && !copied(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bl088_replaced_files_count_as_space_that_comes_back() {
+        let mut need = SpaceNeed::default();
+        need.add_file(100, 100);
+        need.add_file(50, 200);
+        assert_eq!(
+            (need.now, need.most),
+            (-150, 100),
+            "both exist for a moment"
+        );
+        need.add_file(300, 0);
+        assert_eq!((need.now, need.most), (150, 150));
+        let mut huge = SpaceNeed::default();
+        huge.add_file(u64::MAX, 0);
+        huge.add_file(u64::MAX, u64::MAX);
+        assert_eq!(huge.most, i64::MAX);
+
+        let root = std::env::temp_dir().join(format!("lc-bl088-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (file, size) in [
+            ("F/a.bin", 600),
+            ("F/b.bin", 500),
+            ("F/new/c.bin", 50),
+            ("dest/F/a.bin", 600),
+            ("dest/F/b.bin", 500),
+            ("dest/F/unrelated.bin", 900),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![1u8; size]).unwrap();
+        }
+        let ctrl = TransferControl::new(WriteVerb::Copy, String::new(), String::new());
+        let mut ctx = TransferCtx::new_without_buffer(&ctrl, HWND::default());
+        let mut most = |target: Option<PathBuf>| {
+            let mut need = SpaceNeed::default();
+            ctx.add_space_need(&mut need, &root.join("F"), target);
+            need.most
+        };
+        assert_eq!(most(None), 1150);
+        assert_eq!(
+            most(Some(root.join("dest/F"))),
+            600,
+            "1150 with nothing given back"
+        );
+        assert_eq!(most(Some(root.join("dest/G"))), 1150);
+
+        assert!(free_space_for(&wp(&root)).is_some_and(|free| free > 0));
+        assert_eq!(free_space_for(&wp(&root.join("missing"))), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -97,6 +97,7 @@ use crate::shell::ops_sta::{
     TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb,
     execute_elevated_file_op, normalize_conflict_path, should_acknowledge_ole_move,
 };
+use crate::shell::transfer::format_transfer_bytes;
 use crate::ui::accessibility::announce;
 use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, StatusBarContext, filter_cue_for_location,
@@ -15111,6 +15112,32 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             DeferredUiAction::ResolveLockedFile(ctrl, prompt) => {
                 let _guard = ModalPromptGuard::enter(state);
                 let palette = state.borrow().theme.palette;
+                if let Some(shortage) = prompt.shortage {
+                    let body = format!(
+                        "The files need about {}, but only {} is free there.\nFree up some space and choose Try Again, or continue until the space runs out.",
+                        format_transfer_bytes(shortage.needed),
+                        format_transfer_bytes(shortage.free)
+                    );
+                    let details = format!("Destination: {}", prompt.path);
+                    let opts = MessageDialogOptions {
+                        title: "Not Enough Space",
+                        heading: Some("The files may not fit at the destination"),
+                        body: &body,
+                        details: Some(&details),
+                        icon: MessageIcon::Warning,
+                        buttons: MessageButtons::RetryContinueCancel,
+                        default_button: MessageResult::Retry,
+                        copy_text: None,
+                    };
+                    let res = show_message_dialog_palette(hwnd, &palette, &opts);
+                    drop(_guard);
+                    ctrl.resolve_locked_file(match res {
+                        MessageResult::Retry => LockedFileResolution::Retry,
+                        MessageResult::Skip => LockedFileResolution::Skip,
+                        _ => LockedFileResolution::Cancel,
+                    });
+                    continue;
+                }
                 let heading = if prompt.locking_processes.is_empty() {
                     "This file is currently in use"
                 } else {
