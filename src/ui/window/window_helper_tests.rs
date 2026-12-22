@@ -1,6 +1,11 @@
 //! Tests of the helpers in the main window module.
 
 use super::inline_edit::{compute_inline_rename_rect, measure_font_height};
+use super::menus::{
+    IDM_CMD_OPEN, IDM_CMD_OPEN_TAB, IDM_CMD_OPEN_WIN, IDM_CMD_RUN, IDM_CMD_RUN_AS_ADMIN,
+    IDM_TREE_COPY_PATH, IDM_TREE_EVERYTHING, IDM_TREE_LIGHTFRAME, IDM_TREE_OPEN_TERMINAL,
+    IDM_TREE_PROPS, IDM_TREE_SHOW_EXPLORER, append_run_actions, append_tree_folder_actions,
+};
 use super::undo::{MAX_RECENT_OP_DETAIL_CHARS, MAX_RECENT_OP_REVEAL_KEYS};
 use super::*;
 use crate::model::entry::{DirSnapshot, EntryRecord, compute_ext_offset};
