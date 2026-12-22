@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod archive_temp;
 pub mod drives;
 pub mod eject;
 pub mod enum_dir;

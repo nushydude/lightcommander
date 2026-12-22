@@ -1,7 +1,11 @@
 mod path_probes;
 
 use crate::crash;
-use crate::fs::archive::{ArchiveError, extract_archive_entry_to_temp_with_password};
+use crate::fs::archive::{
+    ArchiveError, extract_archive_entries_for_clipboard, extract_archive_entry_for_open,
+    extract_archive_entry_for_preview,
+};
+use crate::fs::archive_temp::ArchiveTemp;
 use crate::fs::drives::{
     DriveInfo, KnownFolderSeed, drives_to_raw_batch, enumerate_drives, is_likely_local_fixed,
     probe_drive_details, query_default_pinned_folders, should_probe_media,
@@ -29,6 +33,7 @@ use crate::model::location::{
 use crate::model::sort::{SortContext, SortSpec};
 use crate::model::tab::SearchBackend;
 use crate::settings::EverythingMode;
+use crate::shell::clipboard::{has_clipboard_files, read_clipboard_files};
 use crate::shell::columns::{
     ColumnDescriptor, enumerate_os_column_descriptors, read_shell_properties_for_file,
 };
@@ -219,8 +224,9 @@ pub enum JobEvent {
         path: WidePath,
     },
     ArchiveTempExtracted {
-        #[allow(dead_code)]
         tab_id: u64,
+        /// The Quick Look request this answers, or 0 for the other intents.
+        request: u64,
         archive: WidePath,
         inner_paths: Vec<String>,
         intent: ArchiveTempIntent,
@@ -477,8 +483,151 @@ impl<T> LatestSlot<T> {
         }
     }
     fn wake_all(&self) {
+        // With the lock held, no worker can be between its check for shutdown and its wait.
+        let _state = self.state.lock();
         self.cv.notify_all();
     }
+}
+
+struct PreviewTask {
+    request: u64,
+    tab_id: u64,
+    archive: WidePath,
+    inner_path: String,
+    password: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// The newest Quick Look request for an item in an archive.
+struct PreviewRequest {
+    request: u64,
+    tab_id: u64,
+    archive: WidePath,
+    inner_path: String,
+    password: Option<String>,
+    cancel: Arc<AtomicBool>,
+    answered: bool,
+}
+
+#[derive(Default)]
+struct PreviewRequests {
+    last: u64,
+    current: Option<PreviewRequest>,
+}
+
+/// Leftovers of processes that have ended can wait until the start is over.
+const TEMP_SWEEP_DELAY: Duration = Duration::from_secs(30);
+
+struct PreviewWorker {
+    slot: Arc<LatestSlot<PreviewTask>>,
+    temp: Arc<ArchiveTemp>,
+    current: Arc<CurrentRead>,
+    tx: SyncSender<JobEvent>,
+    ui_hwnd: Arc<AtomicU64>,
+    wake_pending: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl PreviewWorker {
+    fn run(&self) {
+        let mut sweep_at = Some(Instant::now() + TEMP_SWEEP_DELAY);
+        while let Some(task) = self.next_task(&mut sweep_at) {
+            self.read_item(&task);
+        }
+        let _ = crash::catch(|| self.temp.close());
+    }
+
+    /// Waits for a request, and cleans up once in the meantime. Returns `None` on shutdown.
+    fn next_task(&self, sweep_at: &mut Option<Instant>) -> Option<PreviewTask> {
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(task) = state.take() {
+                return Some(task);
+            }
+            let wait = sweep_at.map(|at| at.saturating_duration_since(Instant::now()));
+            state = match wait {
+                None => self.slot.cv.wait(state).unwrap_or_else(|e| e.into_inner()),
+                Some(wait) if !wait.is_zero() => {
+                    self.slot
+                        .cv
+                        .wait_timeout(state, wait)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                Some(_) => {
+                    drop(state);
+                    let done = crash::catch(|| self.sweep_temp()).unwrap_or(true);
+                    *sweep_at = (!done).then(|| Instant::now() + TEMP_SWEEP_DELAY);
+                    self.slot.state.lock().unwrap_or_else(|e| e.into_inner())
+                }
+            };
+        }
+    }
+
+    fn sweep_temp(&self) -> bool {
+        let clipboard = || {
+            if !has_clipboard_files() {
+                return Some(Vec::new());
+            }
+            read_clipboard_files(HWND::default()).map(|files| files.paths)
+        };
+        let has_work = || {
+            self.shutdown.load(Ordering::Acquire)
+                || self.slot.state.lock().is_ok_and(|task| task.is_some())
+        };
+        self.temp.sweep(&clipboard, &has_work)
+    }
+
+    fn read_item(&self, task: &PreviewTask) {
+        let mut stage = None;
+        let result = {
+            // Between two reads the flag is enough. Only a read that can hang is aborted, since
+            // some drivers do not cope well with that.
+            let _current =
+                (!is_likely_local_fixed(&task.archive)).then(|| self.current.begin(&task.cancel));
+            crash::catch(|| {
+                extract_archive_entry_for_preview(
+                    &self.temp,
+                    &task.archive,
+                    &task.inner_path,
+                    task.password.as_deref(),
+                    &task.cancel,
+                    &mut stage,
+                )
+            })
+            .unwrap_or_else(|| Err(archive_panic_error()))
+        };
+        // Deleted only now, because the I/O of a cancelled read above can be aborted.
+        drop(stage);
+        if let Ok(path) = &result {
+            let path = std::path::PathBuf::from(path.to_os_string());
+            if let (Some(dir), Ok(meta)) = (path.parent(), std::fs::metadata(&path)) {
+                self.temp.used_view(dir, meta.len());
+            }
+        }
+        if send_cancellable(
+            &self.tx,
+            JobEvent::ArchiveTempExtracted {
+                tab_id: task.tab_id,
+                request: task.request,
+                archive: task.archive.clone(),
+                inner_paths: vec![task.inner_path.clone()],
+                intent: ArchiveTempIntent::QuickLook,
+                result: result.map(|path| vec![path]),
+            },
+            &task.cancel,
+            &self.shutdown,
+        ) {
+            wake_ui(&self.ui_hwnd, &self.wake_pending);
+        }
+    }
+}
+
+fn archive_panic_error() -> ArchiveError {
+    ArchiveError::Other("An unexpected error occurred while reading the archive.".to_string())
 }
 
 struct BlockingQueue<T> {
@@ -828,6 +977,9 @@ pub struct JobRuntime {
     active_workers: Arc<(Mutex<usize>, Condvar)>,
     pending_icon_keys: Mutex<HashMap<(String, u32), bool>>,
     drives_probe_state: Arc<Mutex<DrivesProbeState>>,
+    archive_temp: Arc<ArchiveTemp>,
+    preview_slot: Arc<LatestSlot<PreviewTask>>,
+    preview_requests: Mutex<PreviewRequests>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -900,6 +1052,38 @@ impl JobRuntime {
                     .as_handle()
                     .try_clone_to_owned()
                     .expect("duplicate reader thread handle"),
+                current,
+            });
+            threads.push(handle);
+        }
+
+        // Reads items out of archives for Quick Look, newest request only (1 thread)
+        let archive_temp = Arc::new(ArchiveTemp::new(ArchiveTemp::default_base()));
+        let preview_slot = Arc::new(LatestSlot::<PreviewTask>::new());
+        {
+            let current = Arc::new(CurrentRead::default());
+            let worker = PreviewWorker {
+                slot: Arc::clone(&preview_slot),
+                temp: Arc::clone(&archive_temp),
+                current: Arc::clone(&current),
+                tx: ui_tx.clone(),
+                ui_hwnd: Arc::clone(&ui_hwnd),
+                wake_pending: Arc::clone(&wake_pending),
+                shutdown: Arc::clone(&shutdown),
+            };
+            let wg = WorkerGuard::enter(&active_workers);
+            let handle = thread::Builder::new()
+                .name("lc-arch-preview".into())
+                .spawn(move || {
+                    let _wg = wg;
+                    worker.run();
+                })
+                .expect("spawn archive preview worker");
+            readers.push(ReaderThread {
+                thread: handle
+                    .as_handle()
+                    .try_clone_to_owned()
+                    .expect("duplicate preview thread handle"),
                 current,
             });
             threads.push(handle);
@@ -1200,6 +1384,9 @@ impl JobRuntime {
             active_workers,
             pending_icon_keys: Mutex::new(HashMap::new()),
             drives_probe_state: Arc::new(Mutex::new(DrivesProbeState::default())),
+            archive_temp,
+            preview_slot,
+            preview_requests: Mutex::new(PreviewRequests::default()),
             threads: Mutex::new(threads),
         })
     }
@@ -1483,6 +1670,97 @@ impl JobRuntime {
             });
     }
 
+    fn preview_requests(&self) -> std::sync::MutexGuard<'_, PreviewRequests> {
+        self.preview_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reads an item out of an archive for Quick Look, in place of the item asked for before.
+    /// Returns false if just this item is being read already.
+    pub fn request_archive_preview(
+        &self,
+        tab_id: u64,
+        archive: WidePath,
+        inner_path: String,
+        password: Option<String>,
+    ) -> bool {
+        let mut requests = self.preview_requests();
+        if requests.current.as_ref().is_some_and(|c| {
+            !c.answered
+                && c.tab_id == tab_id
+                && c.archive == archive
+                && c.inner_path == inner_path
+                && c.password == password
+        }) {
+            return false;
+        }
+        self.drop_preview_request(&mut requests);
+        requests.last += 1;
+        let request = requests.last;
+        let cancel = Arc::new(AtomicBool::new(false));
+        requests.current = Some(PreviewRequest {
+            request,
+            tab_id,
+            archive: archive.clone(),
+            inner_path: inner_path.clone(),
+            password: password.clone(),
+            cancel: Arc::clone(&cancel),
+            answered: false,
+        });
+        self.preview_slot.replace(PreviewTask {
+            request,
+            tab_id,
+            archive,
+            inner_path,
+            password,
+            cancel,
+        });
+        true
+    }
+
+    fn drop_preview_request(&self, requests: &mut PreviewRequests) {
+        if let Some(old) = requests.current.take() {
+            old.cancel.store(true, Ordering::Release);
+            self.read_abort.notify();
+        }
+    }
+
+    /// Nothing may be shown any more for the last `request_archive_preview`. Returns whether it
+    /// was still waiting for its answer.
+    pub fn cancel_archive_preview(&self) -> bool {
+        let mut requests = self.preview_requests();
+        let waiting = requests.current.as_ref().is_some_and(|c| !c.answered);
+        self.drop_preview_request(&mut requests);
+        waiting
+    }
+
+    pub fn archive_preview_pending(&self) -> bool {
+        let requests = self.preview_requests();
+        requests.current.as_ref().is_some_and(|c| !c.answered)
+    }
+
+    /// Whether `request` is the last one and was not cancelled.
+    pub fn is_current_archive_preview(&self, request: u64) -> bool {
+        let requests = self.preview_requests();
+        requests
+            .current
+            .as_ref()
+            .is_some_and(|c| c.request == request)
+    }
+
+    /// Call this when the answer to `request` arrives. It may only be used if this returns true.
+    pub fn accept_archive_preview(&self, request: u64) -> bool {
+        let mut requests = self.preview_requests();
+        match &mut requests.current {
+            Some(c) if c.request == request => {
+                c.answered = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Extract archive entry/entries into temp files off the UI thread so Open, Copy,
     /// and Quick Look inside `.zip`/`.7z`/`.tar` archives never stall the UI message pump
     /// and remain distinct across password retries (BL-005).
@@ -1494,10 +1772,17 @@ impl JobRuntime {
         password: Option<String>,
         intent: ArchiveTempIntent,
     ) {
+        if intent == ArchiveTempIntent::QuickLook {
+            if let Some(first) = inner_paths.into_iter().next() {
+                self.request_archive_preview(tab_id, archive, first, password);
+            }
+            return;
+        }
         let tx = self.ui_tx.clone();
         let hw = Arc::clone(&self.ui_hwnd);
         let wp = Arc::clone(&self.wake_pending);
         let sd = Arc::clone(&self.shutdown);
+        let temp = Arc::clone(&self.archive_temp);
         let wg = WorkerGuard::enter(&self.active_workers);
         let _ = thread::Builder::new()
             .name("lc-arch-temp".into())
@@ -1506,38 +1791,29 @@ impl JobRuntime {
                 if sd.load(Ordering::Acquire) {
                     return;
                 }
-                let result = crash::catch(|| match intent {
-                    ArchiveTempIntent::Copy => {
-                        crate::fs::archive::extract_archive_entries_for_clipboard(
+                let result = crash::catch(|| {
+                    if intent == ArchiveTempIntent::Copy {
+                        return extract_archive_entries_for_clipboard(
+                            &temp,
                             &archive,
                             &inner_paths,
                             password.as_deref(),
-                        )
+                            &sd,
+                        );
                     }
-                    ArchiveTempIntent::Open | ArchiveTempIntent::QuickLook => {
-                        match inner_paths.first() {
-                            Some(first) => extract_archive_entry_to_temp_with_password(
-                                &archive,
-                                first,
-                                password.as_deref(),
-                            )
-                            .map(|p| vec![p]),
-                            None => {
-                                Err(ArchiveError::Other("No archive item selected.".to_string()))
-                            }
-                        }
-                    }
+                    let Some(first) = inner_paths.first() else {
+                        return Err(ArchiveError::Other("No archive item selected.".to_string()));
+                    };
+                    extract_archive_entry_for_open(&temp, &archive, first, password.as_deref(), &sd)
+                        .map(|p| vec![p])
                 })
-                .unwrap_or_else(|| {
-                    Err(ArchiveError::Other(
-                        "An unexpected error occurred while reading the archive.".to_string(),
-                    ))
-                });
+                .unwrap_or_else(|| Err(archive_panic_error()));
                 let never_cancel = AtomicBool::new(false);
                 if send_cancellable(
                     &tx,
                     JobEvent::ArchiveTempExtracted {
                         tab_id,
+                        request: 0,
                         archive,
                         inner_paths,
                         intent,
@@ -2226,6 +2502,8 @@ impl JobRuntime {
         {
             f.store(true, Ordering::Release);
         }
+        self.cancel_archive_preview();
+        self.preview_slot.wake_all();
         self.read_abort.notify();
         self.local_slot.wake_all();
         self.virtual_queue.wake_all();
@@ -3566,6 +3844,84 @@ mod tests {
         assert!(started.elapsed() < SHUTDOWN_WAIT);
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_newer_archive_preview_stops_the_older_one_and_is_the_only_answer() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!(
+            "lc-job-preview-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("a.zip");
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("big.bin", opts).unwrap();
+        for _ in 0..200 {
+            zw.write_all(&[0u8; 1024 * 1024]).unwrap();
+        }
+        for i in 0..30 {
+            zw.start_file(format!("{i}.txt"), opts).unwrap();
+            zw.write_all(i.to_string().as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        let archive = WidePath::from_os_str(archive.as_os_str());
+
+        let base = ArchiveTemp::default_base();
+        let _ = std::fs::remove_dir_all(&base);
+        let stage_files = || {
+            let owners = std::fs::read_dir(&base).into_iter().flatten().flatten();
+            owners
+                .filter_map(|owner| std::fs::read_dir(owner.path().join("stage")).ok())
+                .map(Iterator::count)
+                .sum::<usize>()
+        };
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        let ask = |name: &str| rt.request_archive_preview(1, archive.clone(), name.into(), None);
+        assert!(ask("big.bin"));
+        assert!(!ask("big.bin"), "it is being read already");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while stage_files() == 0 {
+            assert!(Instant::now() < deadline, "the big item was not started");
+            thread::sleep(Duration::from_millis(1));
+        }
+        for i in 0..30 {
+            assert!(ask(&format!("{i}.txt")));
+        }
+        let mut answers = Vec::new();
+        while answers.last().is_none_or(|name| name != "29.txt") {
+            assert!(Instant::now() < deadline, "no answer: {answers:?}");
+            if let Some(JobEvent::ArchiveTempExtracted {
+                request,
+                inner_paths,
+                result,
+                ..
+            }) = rt.try_recv()
+            {
+                let is_last = inner_paths[0] == "29.txt";
+                assert_eq!(rt.accept_archive_preview(request), is_last);
+                if is_last {
+                    let path = result.unwrap().remove(0);
+                    assert_eq!(std::fs::read(path.to_os_string()).unwrap(), b"29");
+                }
+                answers.extend(inner_paths);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!answers.contains(&"big.bin".to_string()));
+        assert_eq!(stage_files(), 0, "the unfinished file is gone");
+
+        // Nothing is left of an unfinished preview when the app closes.
+        assert!(ask("big.bin"));
+        while stage_files() == 0 {
+            assert!(Instant::now() < deadline, "the big item was not started");
+            thread::sleep(Duration::from_millis(1));
+        }
+        rt.shutdown();
+        assert!(!base.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

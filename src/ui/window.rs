@@ -1,6 +1,6 @@
 use crate::fs::archive::{
-    ArchiveError, ArchiveFormat, archive_stem, cleanup_archive_preview_temp, is_archive_path,
-    join_inner_path, unique_archive_destination, unique_extract_subfolder,
+    ArchiveError, ArchiveFormat, archive_stem, is_archive_path, join_inner_path,
+    unique_archive_destination, unique_extract_subfolder,
 };
 use crate::fs::drives::{
     DRIVE_REMOTE, DRIVE_SPACE_CACHE_TTL, DriveInfo, KnownFolderSeed, default_startup_downloads,
@@ -892,6 +892,8 @@ enum DeferredUiAction {
         archive: WidePath,
         inner_paths: Vec<String>,
         intent: ArchiveTempIntent,
+        /// The Quick Look request that needs the password.
+        request: u64,
         wrong_prev: bool,
     },
     ArchiveExtractPasswordPrompt {
@@ -2278,7 +2280,6 @@ impl AppWindow {
         if let Some(ops) = ops_sta {
             ops.shutdown();
         }
-        cleanup_archive_preview_temp();
     }
 }
 
@@ -3502,7 +3503,15 @@ impl WindowInner {
                 self.handle_watcher_unavailable(&path);
             }
             JobEvent::ArchiveTempExtracted {
+                tab_id,
+                request,
+                intent: ArchiveTempIntent::QuickLook,
+                ..
+            } if !self.jobs.accept_archive_preview(request)
+                || self.active_tab().tab_id != tab_id => {}
+            JobEvent::ArchiveTempExtracted {
                 tab_id: _,
+                request,
                 archive,
                 inner_paths,
                 intent,
@@ -3548,24 +3557,30 @@ impl WindowInner {
                     }
                 },
                 Err(ArchiveError::PasswordRequired) => {
+                    self.quicklook_message(intent, &inner_paths, "This archive needs a password");
                     self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
                         archive,
                         inner_paths,
                         intent,
+                        request,
                         wrong_prev: false,
                     });
                 }
                 Err(ArchiveError::WrongPassword) => {
                     self.archive_passwords
                         .remove(&archive.to_string_lossy().to_lowercase());
+                    self.quicklook_message(intent, &inner_paths, "Incorrect archive password");
                     self.deferred_ui = Some(DeferredUiAction::ArchivePasswordPrompt {
                         archive,
                         inner_paths,
                         intent,
+                        request,
                         wrong_prev: true,
                     });
                 }
                 Err(ArchiveError::Cancelled) => {}
+                Err(ArchiveError::Other(msg))
+                    if self.quicklook_message(intent, &inner_paths, &msg) => {}
                 Err(ArchiveError::Other(msg)) => {
                     let title = match intent {
                         ArchiveTempIntent::Open => "Open Archive Item",
@@ -5802,6 +5817,7 @@ impl WindowInner {
         }
         self.drop_off_screen_refresh(idx);
         if idx == self.active_tab {
+            self.close_quicklook();
             self.read_active_list_state();
             self.proj_pending = false;
         }
@@ -8858,22 +8874,24 @@ impl WindowInner {
         }
     }
 
+    /// The model comes first: the control follows it only when the pending changes are applied.
+    fn focused_entry_index(&self, view: &CommittedView) -> Option<usize> {
+        let at_row = self
+            .listview
+            .focused_row()
+            .and_then(|row| view.entry_index_at_row(row));
+        match &view.focused_key {
+            Some(key) => at_row
+                .filter(|&ei| view.snapshot.entry_key_matches(ei, key))
+                .or_else(|| view.snapshot.find_by_key(key)),
+            None => at_row,
+        }
+    }
+
     fn focused_row_target(&self) -> Option<(bool, WidePath)> {
         let tab = self.active_tab();
         let view = tab.committed.as_ref()?;
-        let ei = if let Some(ref fk) = view.focused_key {
-            if let Some(r) = self.listview.focused_row()
-                && let Some(idx) = view.entry_index_at_row(r)
-                && view.snapshot.entry_key_matches(idx, fk)
-            {
-                idx
-            } else {
-                view.snapshot.find_by_key(fk)?
-            }
-        } else {
-            let row = self.listview.focused_row()?;
-            view.entry_index_at_row(row)?
-        };
+        let ei = self.focused_entry_index(view)?;
         let rec = &view.snapshot.entries[ei];
         let name_u16 = view.snapshot.name_slice(ei);
         match &view.location {
@@ -8895,8 +8913,7 @@ impl WindowInner {
         else {
             return None;
         };
-        let row = self.listview.focused_row()?;
-        let ei = view.entry_index_at_row(row)?;
+        let ei = self.focused_entry_index(view)?;
         let rec = &view.snapshot.entries[ei];
         let name = String::from_utf16_lossy(view.snapshot.name_slice(ei));
         Some((rec.is_dir(), archive.clone(), join_inner_path(inner, &name)))
@@ -9326,7 +9343,7 @@ impl WindowInner {
     }
 
     fn toggle_quicklook(&mut self) {
-        if self.quicklook.is_some() {
+        if self.quicklook_is_wanted() {
             self.close_quicklook();
             return;
         }
@@ -9367,8 +9384,34 @@ impl WindowInner {
         });
     }
 
+    /// Whether Quick Look is open or about to open.
+    fn quicklook_is_wanted(&self) -> bool {
+        self.quicklook.is_some()
+            || self.jobs.archive_preview_pending()
+            || matches!(
+                self.deferred_ui,
+                Some(DeferredUiAction::OpenQuickLook { .. })
+            )
+    }
+
+    /// Shows why an item of an archive has no preview. Returns false if Quick Look is not open.
+    fn quicklook_message(
+        &self,
+        intent: ArchiveTempIntent,
+        inner_paths: &[String],
+        msg: &str,
+    ) -> bool {
+        match (&self.quicklook, inner_paths) {
+            (Some(ql), [inner]) if intent == ArchiveTempIntent::QuickLook => {
+                ql.show_message(inner_leaf(inner), "No preview available", msg);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn update_quicklook_for_focused(&mut self) {
-        if self.quicklook.is_none() {
+        if !self.quicklook_is_wanted() {
             return;
         }
         if matches!(
@@ -9388,13 +9431,15 @@ impl WindowInner {
                 .get(&archive.to_string_lossy().to_lowercase())
                 .cloned();
             let tab_id = self.active_tab().tab_id;
-            self.jobs.spawn_extract_archive_temp(
-                tab_id,
-                archive,
-                vec![inner],
-                pw,
-                ArchiveTempIntent::QuickLook,
-            );
+            self.drop_queued_quicklook();
+            let name = inner_leaf(&inner).to_string();
+            if self
+                .jobs
+                .request_archive_preview(tab_id, archive, inner, pw)
+                && let Some(ref ql) = self.quicklook
+            {
+                ql.show_loading(&name);
+            }
             return;
         }
         let Some((is_dir, target)) = self.focused_row_target() else {
@@ -9446,7 +9491,22 @@ impl WindowInner {
         self.update_quicklook_for_focused();
     }
 
+    fn drop_queued_quicklook(&mut self) {
+        if matches!(
+            self.deferred_ui,
+            Some(DeferredUiAction::OpenQuickLook { .. })
+        ) {
+            self.deferred_ui = None;
+        }
+    }
+
     fn close_quicklook(&mut self) {
+        // Also what has not opened yet must stay closed.
+        self.drop_queued_quicklook();
+        if self.jobs.cancel_archive_preview() {
+            self.status_banner_notice = None;
+            self.pending_sync.repaint_main = true;
+        }
         if let Some(ql) = self.quicklook.take() {
             self.pending_sync.close_quicklook = Some(ql);
             self.pending_sync.focus_target = Some(self.listview.hwnd);
@@ -15066,8 +15126,17 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 archive,
                 inner_paths,
                 intent,
+                request,
                 wrong_prev,
             } => {
+                let jobs = Rc::clone(&state.borrow().jobs);
+                let is_wanted = || {
+                    intent != ArchiveTempIntent::QuickLook
+                        || jobs.is_current_archive_preview(request)
+                };
+                if !is_wanted() {
+                    continue;
+                }
                 let _guard = ModalPromptGuard::enter(state);
                 let palette = state.borrow().theme.palette;
                 let prompt = if wrong_prev {
@@ -15085,6 +15154,14 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                     let mut inner = state.borrow_mut();
                     let key = archive.to_string_lossy().to_lowercase();
                     inner.archive_passwords.insert(key, password.clone());
+                    if !is_wanted() {
+                        continue;
+                    }
+                    if let (Some(ql), [first]) = (&inner.quicklook, inner_paths.as_slice())
+                        && intent == ArchiveTempIntent::QuickLook
+                    {
+                        ql.show_loading(inner_leaf(first));
+                    }
                     let tab_id = inner.active_tab().tab_id;
                     inner.jobs.spawn_extract_archive_temp(
                         tab_id,
@@ -17580,9 +17657,7 @@ unsafe fn handle_listview_notify(
                 inner.cancel_pending_click_rename();
             }
             inner.refresh_chrome_only();
-            if inner.quicklook.is_some() {
-                inner.update_quicklook_for_focused();
-            }
+            inner.update_quicklook_for_focused();
             LRESULT(0)
         }
         LVN_COLUMNCLICK => {
@@ -18558,6 +18633,11 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
     if let Some(tw) = sync.close_transfer_win {
         tw.close();
     }
+}
+
+/// The name of an archive member without its folders.
+fn inner_leaf(inner: &str) -> &str {
+    inner.rsplit('/').next().unwrap_or(inner)
 }
 
 fn push_unique_wide_path_ci(list: &mut Vec<WidePath>, path: WidePath) {
@@ -19561,6 +19641,194 @@ mod window_helper_tests {
             view.ordered_indices.len() == 4 && inner.refresh.is_none() && !inner.proj_pending
         });
         (t, to_folder, to_file)
+    }
+
+    /// Shows an archive with three text files, each of which contains its own name.
+    fn app_with_archive(tag: &str) -> RefreshTestApp {
+        use std::io::Write;
+        let t = RefreshTestApp::new(tag, 1);
+        let path = t.root.join("a.zip");
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            zw.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(name.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        t.app.state.borrow_mut().start_navigation(
+            0,
+            Location::Archive {
+                archive: WidePath::from_os_str(path.as_os_str()),
+                inner: String::new(),
+            },
+            None,
+            None,
+        );
+        flush_win_sync(&t.app.state);
+        t.pump_until("the archive", |inner| {
+            let view = inner.active_tab().committed.as_ref();
+            view.is_some_and(|v| !v.is_streaming && v.ordered_indices.len() == 3)
+                && !inner.proj_pending
+                && inner.pending_sync.lv_sync.is_none()
+        });
+        t.select(&["a.txt"]);
+        t
+    }
+
+    fn pump_until_shown(t: &RefreshTestApp, text: &str) {
+        t.pump_until(text, |inner| {
+            let shown = inner.quicklook.as_ref().and_then(|ql| ql.shown_text());
+            shown.is_some_and(|shown| shown.contains(text))
+        });
+    }
+
+    /// Takes the next answer of the archive preview worker without handling it.
+    fn take_preview(inner: &mut WindowInner) -> JobEvent {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match inner.jobs.try_recv() {
+                Some(ev @ JobEvent::ArchiveTempExtracted { .. }) => return ev,
+                Some(ev) => inner.handle_job_event(ev),
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+            assert!(Instant::now() < deadline, "no preview arrived");
+        }
+    }
+
+    fn queued_preview(inner: &WindowInner) -> Option<String> {
+        match &inner.deferred_ui {
+            Some(DeferredUiAction::OpenQuickLook { target, .. }) => Some(target.display_name()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn stepping_through_an_archive_previews_the_focused_item() {
+        let t = app_with_archive("ql-step");
+        t.app.state.borrow_mut().toggle_quicklook();
+        pump_until_shown(&t, "a.txt");
+        send(&t, WM_APP_QUICKLOOK_STEP, 1);
+        pump_until_shown(&t, "b.txt");
+
+        // Two steps before any result is handled: only the last one is shown.
+        send(&t, WM_APP_QUICKLOOK_STEP, 1);
+        send(&t, WM_APP_QUICKLOOK_STEP, 0);
+        assert!(
+            !t.app
+                .state
+                .borrow()
+                .quicklook
+                .as_ref()
+                .unwrap()
+                .shown_text()
+                .is_some()
+        );
+        pump_until_shown(&t, "b.txt");
+
+        let mut inner = t.app.state.borrow_mut();
+        inner.step_quicklook(1);
+        let late = take_preview(&mut inner);
+        inner.step_quicklook(-1);
+        inner.handle_job_event(late);
+        assert_eq!(inner.quicklook.as_ref().unwrap().shown_text(), None);
+
+        // An error is shown in the open preview, not in a dialog for every step.
+        let mut error = take_preview(&mut inner);
+        if let JobEvent::ArchiveTempExtracted { result, .. } = &mut error {
+            *result = Err(ArchiveError::Other("too large".to_string()));
+        }
+        inner.handle_job_event(error);
+        assert!(inner.deferred_ui.is_none());
+        let shown = inner.quicklook.as_ref().unwrap().shown_text();
+        assert!(shown.is_some_and(|s| s.contains("too large")));
+        inner.close_quicklook();
+        drop(inner);
+        flush_win_sync(&t.app.state);
+    }
+
+    #[test]
+    fn a_late_archive_preview_neither_opens_nor_asks_for_anything() {
+        type Leave = fn(&mut WindowInner, Location);
+        let ways: [(&str, Leave); 4] = [
+            ("closed", |inner, _| inner.toggle_quicklook()),
+            ("other tab", |inner, folder| {
+                inner.open_tab(folder, true);
+            }),
+            ("tab closed", |inner, folder| {
+                inner.open_tab(folder, false);
+                inner.close_tab(0);
+            }),
+            ("left the archive", |inner, folder| {
+                inner.start_navigation(0, folder, None, None);
+            }),
+        ];
+        for (way, leave) in ways {
+            for answered_first in [false, true] {
+                let t = app_with_archive("ql-late");
+                // Not This PC: a read of it that is cut short here can hang in a drive's driver.
+                let folder = Location::FsPath(t.work_path());
+                let mut inner = t.app.state.borrow_mut();
+                inner.toggle_quicklook();
+                let answer = take_preview(&mut inner);
+                if answered_first {
+                    inner.handle_job_event(answer);
+                    assert_eq!(queued_preview(&inner).as_deref(), Some("a.txt"));
+                    leave(&mut inner, folder);
+                } else {
+                    leave(&mut inner, folder);
+                    inner.handle_job_event(answer);
+                }
+                assert_eq!(queued_preview(&inner), None, "{way}, {answered_first}");
+                assert!(inner.quicklook.is_none(), "{way}");
+                assert!(!inner.jobs.archive_preview_pending(), "{way}");
+            }
+        }
+
+        // A question for a password that nobody needs any more is not asked. If it were, this
+        // test would wait in the dialog.
+        let t = app_with_archive("ql-late-pw");
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.toggle_quicklook();
+            let mut answer = take_preview(&mut inner);
+            if let JobEvent::ArchiveTempExtracted { result, .. } = &mut answer {
+                *result = Err(ArchiveError::PasswordRequired);
+            }
+            inner.handle_job_event(answer);
+            assert!(matches!(
+                inner.deferred_ui,
+                Some(DeferredUiAction::ArchivePasswordPrompt { .. })
+            ));
+            inner.close_quicklook();
+        }
+        drain_deferred_ui(&t.app.state);
+    }
+
+    #[test]
+    fn a_preview_that_is_on_its_way_follows_the_selection() {
+        let t = app_with_archive("ql-follow");
+        for handled_first in [false, true] {
+            t.select(&["a.txt"]);
+            let mut inner = t.app.state.borrow_mut();
+            inner.toggle_quicklook();
+            let mut answer = Some(take_preview(&mut inner));
+            if handled_first && let Some(answer) = answer.take() {
+                inner.handle_job_event(answer);
+                assert_eq!(queued_preview(&inner).as_deref(), Some("a.txt"));
+            }
+            let view = inner.tabs[0].committed.as_mut().unwrap();
+            view.focused_key = Some(key("c.txt"));
+            inner.update_quicklook_for_focused();
+            if let Some(late) = answer {
+                inner.handle_job_event(late);
+            }
+            assert_eq!(queued_preview(&inner), None);
+            let next = take_preview(&mut inner);
+            inner.handle_job_event(next);
+            assert_eq!(queued_preview(&inner).as_deref(), Some("c.txt"));
+            inner.close_quicklook();
+            assert_eq!(queued_preview(&inner), None);
+        }
     }
 
     fn no_lookup(inner: &WindowInner) -> bool {

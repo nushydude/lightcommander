@@ -1455,11 +1455,38 @@ impl QuickLookWindow {
         }
     }
 
-    pub fn show_item(&self, path: &WidePath, is_dir: bool, open_label: &str) {
-        let title_w = wide_z(&format!("{} — Quick Look", path.display_name()));
+    /// What is shown now: nothing yet, or the text, the headline and the detail.
+    #[cfg(test)]
+    pub fn shown_text(&self) -> Option<String> {
+        let st = self.inner.borrow();
+        (!st.loading).then(|| format!("{}{} {}", st.text_raw, st.headline, st.subline))
+    }
+
+    /// Shows that `name` is on its way. What was shown before is gone, and so are its late results.
+    pub fn show_loading(&self, name: &str) {
+        self.begin_item(name, String::new(), "Open", None);
+    }
+
+    /// Shows a message in place of a preview of `name`.
+    pub fn show_message(&self, name: &str, headline: &str, detail: &str) {
+        self.begin_item(name, String::new(), "Open", None);
+        let mut st = self.inner.borrow_mut();
+        st.loading = false;
+        st.headline = headline.to_string();
+        st.subline = detail.to_string();
+    }
+
+    /// Clears the window for another item and returns the generation that its results need.
+    fn begin_item(
+        &self,
+        name: &str,
+        footer: String,
+        open_label: &str,
+        pdf_path: Option<WidePath>,
+    ) -> u64 {
+        let title_w = wide_z(&format!("{name} — Quick Look"));
         let open_w = wide_z(open_label);
-        let kind = classify_quicklook_kind(path, is_dir);
-        let (btn_open, generation, gen_arc, pending_arc, hwnd_raw) = {
+        let (btn_open, generation) = {
             let mut st = self.inner.borrow_mut();
             let next_gen = st.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
             st.loading = true;
@@ -1475,29 +1502,35 @@ impl QuickLookWindow {
             st.text_rtf.clear();
             st.text_format = TextFormatKind::Plain;
             st.text_rendered_mode = false;
-            st.pdf_path = if kind == QuickLookKind::Pdf {
-                Some(path.clone())
-            } else {
-                None
-            };
+            st.pdf_path = pdf_path;
             st.pdf_page_index = 0;
             st.pdf_page_count = 0;
             st.headline.clear();
             st.subline.clear();
-            st.footer_text = strip_extended_prefix_string(path);
-            (
-                st.btn_open,
-                next_gen,
-                Arc::clone(&st.gen_counter),
-                Arc::clone(&st.pending_payload),
-                self.hwnd.0 as isize,
-            )
+            st.footer_text = footer;
+            (st.btn_open, next_gen)
         };
         unsafe {
             let _ = SetWindowTextW(self.hwnd, PCWSTR(title_w.as_ptr()));
             let _ = SetWindowTextW(btn_open, PCWSTR(open_w.as_ptr()));
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
+        generation
+    }
+
+    pub fn show_item(&self, path: &WidePath, is_dir: bool, open_label: &str) {
+        let kind = classify_quicklook_kind(path, is_dir);
+        let generation = self.begin_item(
+            &path.display_name(),
+            strip_extended_prefix_string(path),
+            open_label,
+            (kind == QuickLookKind::Pdf).then(|| path.clone()),
+        );
+        let (gen_arc, pending_arc) = {
+            let st = self.inner.borrow();
+            (Arc::clone(&st.gen_counter), Arc::clone(&st.pending_payload))
+        };
+        let hwnd_raw = self.hwnd.0 as isize;
 
         if kind == QuickLookKind::Pdf {
             let (probes, slot) = {
@@ -3104,12 +3137,15 @@ unsafe fn quicklook_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     st.footer_text.clone()
                 };
                 let mut fw: Vec<u16> = footer_display.encode_utf16().collect();
-                DrawTextW(
-                    hdc,
-                    &mut fw,
-                    &mut frc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+                // DrawTextW reads the first character even if there is none.
+                if !fw.is_empty() {
+                    DrawTextW(
+                        hdc,
+                        &mut fw,
+                        &mut frc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
                 let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             }
             LRESULT(0)
@@ -3487,6 +3523,22 @@ mod tests {
         assert!(ql.inner.borrow().pdf_session.is_none());
         ql.close();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_preview_without_a_file_yet_is_painted() {
+        let ql =
+            QuickLookWindow::create(HWND::default(), Palette::light(), Arc::default()).unwrap();
+        let paint = || unsafe {
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(ql.hwnd());
+        };
+        ql.show_loading("a.txt");
+        paint();
+        assert_eq!(ql.shown_text(), None);
+        ql.show_message("a.txt", "No preview available", "Too large");
+        paint();
+        assert!(ql.shown_text().unwrap().contains("Too large"));
+        ql.close();
     }
 
     #[test]

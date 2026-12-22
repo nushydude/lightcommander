@@ -1,3 +1,4 @@
+use super::archive_temp::{ArchiveTemp, Stage};
 use crate::model::entry::{
     EntryRecord, FILE_ATTR_DIRECTORY, FILE_ATTR_HIDDEN, FILE_ATTR_SYSTEM, RawBatch, StorageLimits,
     compute_ext_offset, is_name_surrogate_reparse,
@@ -45,7 +46,6 @@ const IO_CHUNK_BYTES: usize = 256 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(30);
 const WIN_TICKS_PER_SEC: u64 = 10_000_000;
 const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
-const PREVIEW_TEMP_SUBDIR: &str = "LightCommander-ArchivePreview";
 const MAX_TAR_META_BYTES: u64 = 64 * 1024;
 /// Left-out items that keep their name in the result. Later ones are still counted.
 const MAX_NAMED_OMISSIONS: usize = 1000;
@@ -126,7 +126,7 @@ fn wide_to_extended_path_buf(wp: &WidePath) -> PathBuf {
     PathBuf::from(OsString::from_wide(&ext))
 }
 
-fn path_to_extended(p: &Path) -> PathBuf {
+pub(super) fn path_to_extended(p: &Path) -> PathBuf {
     wide_to_extended_path_buf(&WidePath::from_os_str(p.as_os_str()))
 }
 
@@ -1088,121 +1088,290 @@ fn record_direct_child<S: AsRef<str>>(
     }
 }
 
-#[cfg(test)]
-pub fn extract_archive_entry_to_temp(
-    archive_path: &WidePath,
-    inner_path: &str,
-) -> Result<WidePath, String> {
-    extract_archive_entry_to_temp_with_password(archive_path, inner_path, None)
-        .map_err(|e| e.to_string())
+/// Stops with `ArchiveError::Cancelled` between two reads once `cancel` is set.
+struct CancelRead<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
 }
 
-pub fn extract_archive_entry_to_temp_with_password(
+impl<'a, R> CancelRead<'a, R> {
+    fn new(inner: R, cancel: &'a AtomicBool) -> Self {
+        Self { inner, cancel }
+    }
+}
+
+impl<R: Read> Read for CancelRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::other(ArchiveError::Cancelled));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for CancelRead<'_, R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+/// Copies a member to `out`. What counts for `max_bytes` is the data that really comes out,
+/// because the size in the archive can be wrong.
+fn copy_member(
+    reader: &mut dyn Read,
+    out: &mut File,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+) -> io::Result<u64> {
+    let mut reader = CancelRead::new(reader, cancel);
+    let mut buf = vec![0u8; IO_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        total += n as u64;
+        if total > max_bytes {
+            return Err(too_large_for_preview(max_bytes));
+        }
+        // Not an error of the archive, so it must not be taken for a wrong password.
+        out.write_all(&buf[..n]).map_err(|e| {
+            io::Error::other(ArchiveError::Other(format!(
+                "Failed to write the temp file: {e}"
+            )))
+        })?;
+    }
+}
+
+fn too_large_for_preview(max_bytes: u64) -> io::Error {
+    io::Error::other(ArchiveError::Other(format!(
+        "This item is larger than {} MB, too large to preview from an archive. Open or extract it instead.",
+        max_bytes / (1024 * 1024)
+    )))
+}
+
+fn temp_error(e: io::Error) -> ArchiveError {
+    member_error(e, "Failed to prepare a temp file")
+}
+
+/// The `ArchiveError` inside `e`, or else a new one that starts with `context`.
+fn member_error(e: io::Error, context: &str) -> ArchiveError {
+    match e.downcast::<ArchiveError>() {
+        Ok(inner) => inner,
+        Err(e) => ArchiveError::Other(format!("{context}: {e}")),
+    }
+}
+
+fn zip_read_error(e: io::Error, password: Option<&str>) -> ArchiveError {
+    if password.is_some_and(|p| !p.is_empty()) && e.kind() == io::ErrorKind::InvalidData {
+        ArchiveError::WrongPassword
+    } else {
+        member_error(e, "Failed to extract ZIP entry")
+    }
+}
+
+/// An error that was only caused by the cancellation is reported as such.
+fn or_cancelled<T>(
+    result: Result<T, ArchiveError>,
+    cancel: &AtomicBool,
+) -> Result<T, ArchiveError> {
+    result.map_err(|e| {
+        if cancel.load(Ordering::Acquire) {
+            ArchiveError::Cancelled
+        } else {
+            e
+        }
+    })
+}
+
+/// Largest item that Quick Look reads out of an archive.
+const MAX_PREVIEW_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Reads one member into a temp file for Quick Look. `stage` holds the unfinished file, so that
+/// the caller decides when it is deleted.
+pub fn extract_archive_entry_for_preview(
+    temp: &ArchiveTemp,
     archive_path: &WidePath,
     inner_path: &str,
     password: Option<&str>,
+    cancel: &AtomicBool,
+    stage: &mut Option<Stage>,
 ) -> Result<WidePath, ArchiveError> {
-    let format = is_archive_path(archive_path)
-        .ok_or_else(|| ArchiveError::Other("Unsupported archive format.".to_string()))?;
-    let target_segs = sanitize_archive_member_path(inner_path)
-        .ok_or_else(|| ArchiveError::Other("Invalid archive entry path.".to_string()))?;
+    let item = TempItem::new(archive_path, inner_path)?;
+    let result = item
+        .dir(temp, true)
+        .and_then(|dir| item.extract_into(temp, &dir, password, MAX_PREVIEW_BYTES, cancel, stage));
+    or_cancelled(result, cancel)
+}
 
-    let archive_pb = wide_to_extended_path_buf(archive_path);
-    let meta = fs::metadata(&archive_pb)
-        .map_err(|e| ArchiveError::Other(format!("Cannot read archive metadata: {e}")))?;
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // The member path is part of the key because different members can get the same disk name.
-    let hash = fnv1a_64(&format!(
-        "{}|{}|{}|{}",
-        archive_path.to_string_lossy().to_ascii_lowercase(),
-        meta.len(),
-        mtime_ns,
-        target_segs.join("/").to_ascii_lowercase()
-    ));
+/// Reads one member into a temp file that is then opened in another program.
+pub fn extract_archive_entry_for_open(
+    temp: &ArchiveTemp,
+    archive_path: &WidePath,
+    inner_path: &str,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<WidePath, ArchiveError> {
+    let item = TempItem::new(archive_path, inner_path)?;
+    let result = item
+        .dir(temp, false)
+        .and_then(|dir| item.extract_into(temp, &dir, password, u64::MAX, cancel, &mut None));
+    or_cancelled(result, cancel)
+}
 
-    let mut out_pb = std::env::temp_dir()
-        .join(PREVIEW_TEMP_SUBDIR)
-        .join(format!("{hash:016x}"));
-    for seg in &target_segs {
-        out_pb.push(sanitize_windows_fs_segment(seg));
+/// A member of an archive in its present state, for which a temp file is reused.
+struct TempItem {
+    format: ArchiveFormat,
+    archive_pb: PathBuf,
+    segs: Vec<String>,
+    key: u64,
+}
+
+impl TempItem {
+    fn new(archive_path: &WidePath, inner_path: &str) -> Result<Self, ArchiveError> {
+        let format = is_archive_path(archive_path)
+            .ok_or_else(|| ArchiveError::Other("Unsupported archive format.".to_string()))?;
+        let segs = sanitize_archive_member_path(inner_path)
+            .ok_or_else(|| ArchiveError::Other("Invalid archive entry path.".to_string()))?;
+        let archive_pb = wide_to_extended_path_buf(archive_path);
+        let meta = fs::metadata(&archive_pb)
+            .map_err(|e| ArchiveError::Other(format!("Cannot read archive metadata: {e}")))?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        // The member path is part of the key because different members can get the same disk name.
+        let key = fnv1a_64(&format!(
+            "{}|{}|{}|{}",
+            archive_path.to_string_lossy().to_ascii_lowercase(),
+            meta.len(),
+            mtime_ns,
+            segs.join("/").to_ascii_lowercase()
+        ));
+        Ok(Self {
+            format,
+            archive_pb,
+            segs,
+            key,
+        })
     }
-    let out_ext = path_to_extended(&out_pb);
-    if out_ext.is_file() {
-        return Ok(WidePath::from_os_str(out_pb.as_os_str()));
-    }
-    if let Some(parent) = out_ext.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            ArchiveError::Other(format!("Failed to prepare preview directory: {e}"))
-        })?;
-    }
 
-    let parent = out_ext.parent().unwrap_or_else(|| Path::new("."));
-    let stage_base = out_pb
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "preview".to_string());
-    let (tmp_ext, stage_file) = create_exclusive_stage_file(parent, &stage_base)?;
-    let mut stage_guard = StageGuard::new(tmp_ext.clone());
-    drop(stage_file);
-    extract_single_entry_into_path(format, &archive_pb, &target_segs, password, &tmp_ext)?;
-
-    match move_stage_without_overwrite(&tmp_ext, &out_ext) {
-        Ok(()) => {
-            stage_guard.disarm();
+    fn dir(&self, temp: &ArchiveTemp, preview: bool) -> Result<PathBuf, ArchiveError> {
+        if preview {
+            temp.view_dir(self.key)
+        } else {
+            temp.open_dir(self.key)
         }
-        Err(_) if out_ext.is_file() => {
-            // Another window/thread finished extracting the exact same cached member first.
-        }
-        Err(e) => {
-            return Err(ArchiveError::Other(format!(
-                "Failed to finalize preview file: {e}"
-            )));
-        }
+        .map_err(temp_error)
     }
-    Ok(WidePath::from_os_str(out_pb.as_os_str()))
+
+    fn extract_into(
+        &self,
+        temp: &ArchiveTemp,
+        dir: &Path,
+        password: Option<&str>,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        stage: &mut Option<Stage>,
+    ) -> Result<WidePath, ArchiveError> {
+        let target = dir.join(disk_name(&self.segs));
+        if !path_to_extended(&target).is_file() {
+            let staged = stage.insert(temp.stage().map_err(temp_error)?);
+            extract_single_entry(
+                self.format,
+                &self.archive_pb,
+                &self.segs,
+                password,
+                cancel,
+                &mut |size, reader| {
+                    if size > max_bytes {
+                        return Err(too_large_for_preview(max_bytes));
+                    }
+                    copy_member(reader, staged.file()?, max_bytes, cancel).map(|_| ())
+                },
+            )?;
+            if let Some(staged) = stage.take() {
+                temp.publish(staged, &target).map_err(temp_error)?;
+            }
+        }
+        Ok(WidePath::from_os_str(target.as_os_str()))
+    }
+}
+
+fn disk_name(segs: &[String]) -> String {
+    sanitize_windows_fs_segment(segs.last().map_or("", String::as_str))
 }
 
 /// Extract one or more archive members into a unique, isolated per-copy temp directory
 /// so clipboard copies never collide across windows or same-stem archive members.
 pub fn extract_archive_entries_for_clipboard(
+    temp: &ArchiveTemp,
     archive_path: &WidePath,
     inner_paths: &[String],
     password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Vec<WidePath>, ArchiveError> {
+    let clip_root = temp.new_clip_dir().map_err(temp_error)?;
+    let result = extract_entries_into(
+        temp,
+        &clip_root,
+        archive_path,
+        inner_paths,
+        password,
+        cancel,
+    );
+    if result.is_err() {
+        temp.discard(&clip_root);
+    }
+    or_cancelled(result, cancel)
+}
+
+fn extract_entries_into(
+    temp: &ArchiveTemp,
+    clip_root: &Path,
+    archive_path: &WidePath,
+    inner_paths: &[String],
+    password: Option<&str>,
+    cancel: &AtomicBool,
 ) -> Result<Vec<WidePath>, ArchiveError> {
     let format = is_archive_path(archive_path)
         .ok_or_else(|| ArchiveError::Other("Unsupported archive format.".to_string()))?;
     let archive_pb = wide_to_extended_path_buf(archive_path);
-    let seq = ARCHIVE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let clip_root = std::env::temp_dir()
-        .join(PREVIEW_TEMP_SUBDIR)
-        .join(format!("clip-{}-{seq}", std::process::id()));
-    let mut planned: Vec<(Vec<String>, PathBuf, PathBuf)> = Vec::with_capacity(inner_paths.len());
+    let mut planned: Vec<(Vec<String>, PathBuf)> = Vec::with_capacity(inner_paths.len());
     let mut used_paths: HashSet<String> = HashSet::with_capacity(inner_paths.len());
-    for inner_path in inner_paths {
+    for (i, inner_path) in inner_paths.iter().enumerate() {
         let target_segs = sanitize_archive_member_path(inner_path)
             .ok_or_else(|| ArchiveError::Other("Invalid archive entry path.".to_string()))?;
-        let mut out_pb = clip_root.clone();
-        for seg in &target_segs {
-            out_pb.push(sanitize_windows_fs_segment(seg));
-        }
-        let wanted_pb = out_pb.clone();
+        // Members of one folder that get the same disk name are numbered, since they are pasted
+        // into one folder.
+        let wanted: PathBuf = target_segs
+            .iter()
+            .map(|seg| sanitize_windows_fs_segment(seg))
+            .collect();
+        let mut unique = wanted.clone();
         let mut n = 2u32;
-        while !used_paths.insert(ExtractRun::path_key(&out_pb)) {
-            out_pb = numbered_sibling(&wanted_pb, n);
+        while !used_paths.insert(ExtractRun::path_key(&unique)) {
+            unique = numbered_sibling(&wanted, n);
             n += 1;
         }
-        let out_ext = path_to_extended(&out_pb);
-        let parent = out_ext.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| {
-            ArchiveError::Other(format!("Failed to prepare clipboard directory: {e}"))
-        })?;
-        planned.push((target_segs, out_pb, out_ext));
+        // A folder for each file, so the depth in the archive does not matter.
+        let dir = clip_root.join(i.to_string());
+        fs::create_dir(path_to_extended(&dir)).map_err(temp_error)?;
+        planned.push((
+            target_segs,
+            dir.join(unique.file_name().unwrap_or_default()),
+        ));
     }
+    let save = |target: &Path, reader: &mut dyn Read| -> io::Result<()> {
+        let mut stage = temp.stage()?;
+        copy_member(reader, stage.file()?, u64::MAX, cancel)?;
+        temp.publish(stage, target)
+    };
 
     // Single-pass batch extraction for ZIP, TAR, and TAR.GZ so copying K files never re-parses
     // or re-decompresses the archive K times.
@@ -1213,7 +1382,7 @@ pub fn extract_archive_entries_for_clipboard(
         )
     {
         let mut wanted: HashMap<String, usize> = HashMap::with_capacity(planned.len());
-        for (idx, (segs, _, _)) in planned.iter().enumerate() {
+        for (idx, (segs, _)) in planned.iter().enumerate() {
             let key = segs
                 .iter()
                 .map(|s| s.to_ascii_lowercase())
@@ -1226,7 +1395,7 @@ pub fn extract_archive_entries_for_clipboard(
             ArchiveFormat::Zip => {
                 let file = File::open(&archive_pb)
                     .map_err(|e| ArchiveError::Other(format!("Failed to open ZIP archive: {e}")))?;
-                let mut zip = ZipArchive::new(BufReader::new(file))
+                let mut zip = ZipArchive::new(BufReader::new(CancelRead::new(file, cancel)))
                     .map_err(|e| map_zip_error(e, "Invalid ZIP archive"))?;
                 let mut matched_indices: Vec<(usize, usize)> = Vec::with_capacity(planned.len());
                 for i in 0..zip.len() {
@@ -1246,15 +1415,7 @@ pub fn extract_archive_entries_for_clipboard(
                     }
                 }
                 for (zip_idx, slot) in matched_indices {
-                    let (_, ref out_pb, ref out_ext) = planned[slot];
-                    let parent = out_ext.parent().unwrap_or_else(|| Path::new("."));
-                    let stage_base = out_pb
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "clip".to_string());
-                    let (tmp_ext, stage_file) = create_exclusive_stage_file(parent, &stage_base)?;
-                    let mut stage_guard = StageGuard::new(tmp_ext.clone());
-                    let mut out = BufWriter::new(stage_file);
+                    let target = &planned[slot].1;
                     let mut entry = match password {
                         Some(pw) if !pw.is_empty() => zip
                             .by_index_decrypt(zip_idx, pw.as_bytes())
@@ -1263,28 +1424,14 @@ pub fn extract_archive_entries_for_clipboard(
                             .by_index(zip_idx)
                             .map_err(|e| map_zip_error(e, "Failed to open ZIP entry"))?,
                     };
-                    io::copy(&mut entry, &mut out).map_err(|e| {
-                        ArchiveError::Other(format!("Failed to extract ZIP entry: {e}"))
-                    })?;
-                    out.flush().map_err(|e| {
-                        ArchiveError::Other(format!("Failed to flush clipboard file: {e}"))
-                    })?;
-                    drop(out);
-                    move_stage_without_overwrite(&tmp_ext, out_ext).map_err(|e| {
-                        ArchiveError::Other(format!("Failed to finalize clipboard file: {e}"))
-                    })?;
-                    stage_guard.disarm();
-                    extracted_slots[slot] = Some(WidePath::from_os_str(out_pb.as_os_str()));
+                    save(target, &mut entry).map_err(|e| zip_read_error(e, password))?;
+                    extracted_slots[slot] = Some(WidePath::from_os_str(target.as_os_str()));
                 }
             }
             ArchiveFormat::Tar | ArchiveFormat::TarGz => {
                 let f = File::open(&archive_pb)
                     .map_err(|e| ArchiveError::Other(format!("Failed to open TAR archive: {e}")))?;
-                let mut reader: Box<dyn Read> = if format == ArchiveFormat::TarGz {
-                    Box::new(GzDecoder::new(BufReader::new(f)))
-                } else {
-                    Box::new(BufReader::new(f))
-                };
+                let mut reader = tar_reader(f, format, cancel);
                 let mut remaining = wanted.len();
                 while remaining > 0
                     && let Some(hdr) = next_tar_entry(&mut reader)?
@@ -1304,35 +1451,16 @@ pub fn extract_archive_entries_for_clipboard(
                     if let Some(slot) = slot_opt
                         && extracted_slots[slot].is_none()
                     {
-                        let (_, ref out_pb, ref out_ext) = planned[slot];
-                        let parent = out_ext.parent().unwrap_or_else(|| Path::new("."));
-                        let stage_base = out_pb
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "clip".to_string());
-                        let (tmp_ext, stage_file) =
-                            create_exclusive_stage_file(parent, &stage_base)?;
-                        let mut stage_guard = StageGuard::new(tmp_ext.clone());
-                        let mut out = BufWriter::new(stage_file);
-                        let mut limited = reader.by_ref().take(hdr.size);
-                        io::copy(&mut limited, &mut out).map_err(|e| {
-                            ArchiveError::Other(format!("Failed to extract TAR entry: {e}"))
-                        })?;
-                        out.flush().map_err(|e| {
-                            ArchiveError::Other(format!("Failed to flush clipboard file: {e}"))
-                        })?;
-                        drop(out);
+                        let target = &planned[slot].1;
+                        save(target, &mut reader.by_ref().take(hdr.size))
+                            .map_err(|e| member_error(e, "Failed to extract TAR entry"))?;
                         let pad = tar_padding(hdr.size);
                         if pad > 0 {
                             skip_exact_bytes(&mut reader, pad).map_err(|e| {
                                 ArchiveError::Other(format!("Failed reading TAR padding: {e}"))
                             })?;
                         }
-                        move_stage_without_overwrite(&tmp_ext, out_ext).map_err(|e| {
-                            ArchiveError::Other(format!("Failed to finalize clipboard file: {e}"))
-                        })?;
-                        stage_guard.disarm();
-                        extracted_slots[slot] = Some(WidePath::from_os_str(out_pb.as_os_str()));
+                        extracted_slots[slot] = Some(WidePath::from_os_str(target.as_os_str()));
                         remaining = remaining.saturating_sub(1);
                     } else if hdr.size > 0 {
                         skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?).map_err(|e| {
@@ -1347,7 +1475,7 @@ pub fn extract_archive_entries_for_clipboard(
             .iter()
             .zip(&extracted_slots)
             .filter(|(_, slot)| slot.is_none())
-            .map(|((segs, _, _), _)| member_label(&segs.join("/")))
+            .map(|((segs, _), _)| member_label(&segs.join("/")))
             .collect();
         if missing.is_empty() {
             return Ok(extracted_slots.into_iter().flatten().collect());
@@ -1367,43 +1495,60 @@ pub fn extract_archive_entries_for_clipboard(
     }
 
     let mut extracted = Vec::with_capacity(planned.len());
-    for (target_segs, out_pb, out_ext) in planned {
-        let parent = out_ext.parent().unwrap_or_else(|| Path::new("."));
-        let stage_base = out_pb
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "clip".to_string());
-        let (tmp_ext, stage_file) = create_exclusive_stage_file(parent, &stage_base)?;
-        let mut stage_guard = StageGuard::new(tmp_ext.clone());
-        drop(stage_file);
-        extract_single_entry_into_path(format, &archive_pb, &target_segs, password, &tmp_ext)
-            .map_err(|e| match e {
-                ArchiveError::Other(msg) => ArchiveError::Other(format!(
-                    "Nothing was copied, because of '{}': {msg}",
-                    member_label(&target_segs.join("/"))
-                )),
-                other => other,
-            })?;
-        move_stage_without_overwrite(&tmp_ext, &out_ext)
-            .map_err(|e| ArchiveError::Other(format!("Failed to finalize clipboard file: {e}")))?;
-        stage_guard.disarm();
-        extracted.push(WidePath::from_os_str(out_pb.as_os_str()));
+    for (target_segs, target) in planned {
+        extract_single_entry(
+            format,
+            &archive_pb,
+            &target_segs,
+            password,
+            cancel,
+            &mut |_, reader| save(&target, reader),
+        )
+        .map_err(|e| match e {
+            ArchiveError::Other(msg) => ArchiveError::Other(format!(
+                "Nothing was copied, because of '{}': {msg}",
+                member_label(&target_segs.join("/"))
+            )),
+            other => other,
+        })?;
+        extracted.push(WidePath::from_os_str(target.as_os_str()));
     }
     Ok(extracted)
 }
 
-fn extract_single_entry_into_path(
+fn tar_reader<'a>(
+    file: File,
+    format: ArchiveFormat,
+    cancel: &'a AtomicBool,
+) -> CancelRead<'a, Box<dyn Read + 'a>> {
+    let file = BufReader::new(CancelRead::new(file, cancel));
+    let reader: Box<dyn Read> = if format == ArchiveFormat::TarGz {
+        Box::new(GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    // Outside the decoder as well: a little input can stand for a lot of data to skip.
+    CancelRead::new(reader, cancel)
+}
+
+/// Receives the size of the member according to the archive, and its data.
+type MemberSink<'a> = &'a mut dyn FnMut(u64, &mut dyn Read) -> io::Result<()>;
+
+/// Finds one member and passes it to `sink`.
+fn extract_single_entry(
     format: ArchiveFormat,
     archive_pb: &Path,
     target_segs: &[String],
     password: Option<&str>,
-    tmp_ext: &Path,
+    cancel: &AtomicBool,
+    sink: MemberSink<'_>,
 ) -> Result<(), ArchiveError> {
+    let not_found = || ArchiveError::Other("Archive entry not found.".to_string());
+    let file = File::open(archive_pb)
+        .map_err(|e| ArchiveError::Other(format!("Failed to open the archive: {e}")))?;
     match format {
         ArchiveFormat::Zip => {
-            let file = File::open(archive_pb)
-                .map_err(|e| ArchiveError::Other(format!("Failed to open ZIP archive: {e}")))?;
-            let mut zip = ZipArchive::new(BufReader::new(file))
+            let mut zip = ZipArchive::new(BufReader::new(CancelRead::new(file, cancel)))
                 .map_err(|e| map_zip_error(e, "Invalid ZIP archive"))?;
             let mut found_idx = None;
             for i in 0..zip.len() {
@@ -1417,8 +1562,7 @@ fn extract_single_entry_into_path(
                     break;
                 }
             }
-            let idx = found_idx
-                .ok_or_else(|| ArchiveError::Other("Archive entry not found.".to_string()))?;
+            let idx = found_idx.ok_or_else(not_found)?;
             let mut entry = match password {
                 Some(pw) if !pw.is_empty() => zip
                     .by_index_decrypt(idx, pw.as_bytes())
@@ -1427,88 +1571,58 @@ fn extract_single_entry_into_path(
                     .by_index(idx)
                     .map_err(|e| map_zip_error(e, "Failed to open ZIP entry"))?,
             };
-            let mut out = File::create(tmp_ext).map_err(|e| {
-                ArchiveError::Other(format!("Failed to create preview temp file: {e}"))
-            })?;
-            io::copy(&mut entry, &mut out).map_err(|e| {
-                if password.is_some_and(|p| !p.is_empty())
-                    && e.kind() == std::io::ErrorKind::InvalidData
-                {
-                    ArchiveError::WrongPassword
-                } else {
-                    ArchiveError::Other(format!("Failed to extract ZIP entry: {e}"))
-                }
-            })?;
-            out.flush()
-                .map_err(|e| ArchiveError::Other(format!("Failed to flush preview file: {e}")))?;
+            sink(entry.size(), &mut entry).map_err(|e| zip_read_error(e, password))
         }
         ArchiveFormat::SevenZ => {
             let has_pw = password.is_some_and(|p| !p.is_empty());
-            let mut sz = ArchiveReader::open(archive_pb, sevenz_password(password))
-                .map_err(|e| map_sevenz_error(e, has_pw, "Failed to open 7z archive"))?;
-            let mut extracted = false;
-            let mut copy_err: Option<ArchiveError> = None;
+            let mut sz =
+                ArchiveReader::new(CancelRead::new(file, cancel), sevenz_password(password))
+                    .map_err(|e| map_sevenz_error(e, has_pw, "Failed to open 7z archive"))?;
+            let mut outcome = None;
             sz.for_each_entries(|entry, reader| {
                 // Returning false only ends the current block, so later blocks still get here.
-                if extracted || copy_err.is_some() {
+                if outcome.is_some() {
                     return Ok(false);
                 }
-                if entry.is_directory() || entry.is_anti_item {
+                let wanted = !entry.is_directory()
+                    && !entry.is_anti_item
+                    && sanitize_archive_member_path(entry.name())
+                        .is_some_and(|segs| segs_eq_ci(&segs, target_segs));
+                if !wanted {
+                    // The library would do this itself, but could not be cancelled meanwhile.
+                    io::copy(&mut CancelRead::new(reader, cancel), &mut io::sink())?;
                     return Ok(true);
                 }
-                let Some(segs) = sanitize_archive_member_path(entry.name()) else {
-                    return Ok(true);
-                };
-                if !segs_eq_ci(&segs, target_segs) {
-                    return Ok(true);
-                }
-                match File::create(tmp_ext) {
-                    Ok(mut out) => {
-                        if let Err(e) = io::copy(reader, &mut out).and_then(|_| out.flush()) {
-                            copy_err = Some(ArchiveError::Other(format!(
-                                "Failed to extract 7z entry: {e}"
-                            )));
-                        } else {
-                            extracted = true;
-                        }
-                    }
-                    Err(e) => {
-                        copy_err = Some(ArchiveError::Other(format!(
-                            "Failed to create preview temp file: {e}"
-                        )));
-                    }
+                match sink(entry.size(), reader).map_err(|e| e.downcast::<ArchiveError>()) {
+                    Ok(()) => outcome = Some(Ok(())),
+                    Err(Ok(ours)) => outcome = Some(Err(ours)),
+                    // The library knows whether this can come from a wrong password.
+                    Err(Err(e)) => return Err(e.into()),
                 }
                 Ok(false)
             })
             .map_err(|e| map_sevenz_error(e, has_pw, "Failed reading 7z archive"))?;
-            if let Some(err) = copy_err {
-                return Err(err);
-            }
-            if !extracted {
-                return Err(ArchiveError::Other("Archive entry not found.".to_string()));
-            }
+            outcome.unwrap_or_else(|| Err(not_found()))
         }
-        ArchiveFormat::Tar => {
-            let file = File::open(archive_pb)
-                .map_err(|e| ArchiveError::Other(format!("Failed to open TAR archive: {e}")))?;
-            extract_tar_entry_from_stream(BufReader::new(file), target_segs, tmp_ext)?;
-        }
-        ArchiveFormat::TarGz => {
-            let file = File::open(archive_pb)
-                .map_err(|e| ArchiveError::Other(format!("Failed to open TAR.GZ archive: {e}")))?;
-            extract_tar_entry_from_stream(
-                GzDecoder::new(BufReader::new(file)),
-                target_segs,
-                tmp_ext,
-            )?;
+        ArchiveFormat::Tar | ArchiveFormat::TarGz => {
+            let mut reader = tar_reader(file, format, cancel);
+            while let Some(hdr) = next_tar_entry(&mut reader)? {
+                let matched = hdr.is_regular
+                    && sanitize_archive_member_path(&hdr.name)
+                        .is_some_and(|segs| segs_eq_ci(&segs, target_segs));
+                if matched {
+                    return sink(hdr.size, &mut reader.take(hdr.size))
+                        .map_err(|e| member_error(e, "Failed to extract TAR entry"));
+                }
+                if hdr.size > 0 {
+                    skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?).map_err(|e| {
+                        ArchiveError::Other(format!("Failed reading TAR archive: {e}"))
+                    })?;
+                }
+            }
+            Err(not_found())
         }
     }
-    Ok(())
-}
-
-pub fn cleanup_archive_preview_temp() {
-    let dir = std::env::temp_dir().join(PREVIEW_TEMP_SUBDIR);
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[derive(Clone)]
@@ -2951,34 +3065,6 @@ fn enumerate_tar_stream<R: Read>(
     Ok(())
 }
 
-fn extract_tar_entry_from_stream<R: Read>(
-    mut reader: R,
-    target_segs: &[String],
-    tmp_ext: &Path,
-) -> Result<(), ArchiveError> {
-    while let Some(hdr) = next_tar_entry(&mut reader)? {
-        let matched = hdr.is_regular
-            && sanitize_archive_member_path(&hdr.name)
-                .is_some_and(|segs| segs_eq_ci(&segs, target_segs));
-        if matched {
-            let mut out = File::create(tmp_ext).map_err(|e| {
-                ArchiveError::Other(format!("Failed to create preview temp file: {e}"))
-            })?;
-            let mut limited = reader.by_ref().take(hdr.size);
-            io::copy(&mut limited, &mut out)
-                .map_err(|e| ArchiveError::Other(format!("Failed to extract TAR entry: {e}")))?;
-            out.flush()
-                .map_err(|e| ArchiveError::Other(format!("Failed to flush preview file: {e}")))?;
-            return Ok(());
-        }
-        if hdr.size > 0 {
-            skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?)
-                .map_err(|e| ArchiveError::Other(format!("Failed reading TAR archive: {e}")))?;
-        }
-    }
-    Err(ArchiveError::Other("Archive entry not found.".to_string()))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn extract_tar_sta(
     archive_pb: &Path,
@@ -3471,7 +3557,10 @@ fn is_already_exists_win32(err: &windows::core::Error) -> bool {
     we == ERROR_ALREADY_EXISTS || we == ERROR_FILE_EXISTS
 }
 
-fn move_stage_without_overwrite(stage_pb: &Path, final_pb: &Path) -> windows::core::Result<()> {
+pub(super) fn move_stage_without_overwrite(
+    stage_pb: &Path,
+    final_pb: &Path,
+) -> windows::core::Result<()> {
     let stage_ext = path_to_extended_wide_z(stage_pb);
     let final_ext = path_to_extended_wide_z(final_pb);
     unsafe {
@@ -4083,8 +4172,8 @@ mod tests {
         assert_eq!(deep_name, "deep.bin");
         assert_eq!(rec.size, 17);
 
-        let preview_wp = extract_archive_entry_to_temp(&arch_wp, "bundle/nested/deep.bin")
-            .expect("preview extract");
+        let preview_wp =
+            read_out(&root, &arch_wp, "bundle/nested/deep.bin").expect("preview extract");
         let preview_bytes = fs::read(preview_wp.to_os_string()).expect("read preview");
         assert_eq!(preview_bytes, b"deep-binary-12345");
 
@@ -4146,9 +4235,8 @@ mod tests {
             .expect("enum nested");
         assert_eq!(nested_batch.entries.len(), 1);
 
-        let preview_wp =
-            extract_archive_entry_to_temp(&arch_wp, "Point Ormond Look out /sub. /photo?.jpg")
-                .expect("preview extract");
+        let preview_wp = read_out(&root, &arch_wp, "Point Ormond Look out /sub. /photo?.jpg")
+            .expect("preview extract");
         assert_eq!(
             fs::read(preview_wp.to_os_string()).expect("read preview"),
             b"photo-bytes-ok"
@@ -4254,7 +4342,7 @@ mod tests {
             names.sort();
             assert_eq!(names, vec!["pkg", "top.md"]);
 
-            let preview = extract_archive_entry_to_temp(&arch_wp, "pkg/hello.txt").expect(label);
+            let preview = read_out(&root, &arch_wp, "pkg/hello.txt").expect(label);
             assert_eq!(
                 fs::read(preview.to_os_string()).unwrap(),
                 b"hello-tar-world"
@@ -4652,23 +4740,21 @@ mod tests {
             zw.finish().unwrap();
         }
         let arch_wp = WidePath::from_os_str(arch_path.as_os_str());
-        let p_md =
-            extract_archive_entry_to_temp_with_password(&arch_wp, "readme.md", None).unwrap();
-        let p_txt =
-            extract_archive_entry_to_temp_with_password(&arch_wp, "readme.txt", None).unwrap();
+        let p_md = read_out(&root, &arch_wp, "readme.md").unwrap();
+        let p_txt = read_out(&root, &arch_wp, "readme.txt").unwrap();
         assert_eq!(fs::read(p_md.to_os_string()).unwrap(), b"# markdown");
         assert_eq!(fs::read(p_txt.to_os_string()).unwrap(), b"plain text");
 
-        let batch1 = extract_archive_entries_for_clipboard(
+        let batch1 = read_out_to_copy(
+            &root,
             &arch_wp,
             &["readme.md".to_string(), "readme.txt".to_string()],
-            None,
         )
         .unwrap();
-        let batch2 = extract_archive_entries_for_clipboard(
+        let batch2 = read_out_to_copy(
+            &root,
             &arch_wp,
             &["readme.md".to_string(), "readme.txt".to_string()],
-            None,
         )
         .unwrap();
         assert_eq!(batch1.len(), 2);
@@ -4845,6 +4931,23 @@ mod tests {
 
     fn wp(p: &Path) -> WidePath {
         WidePath::from_os_str(p.as_os_str())
+    }
+
+    static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+    /// Reads a member as for opening it, below the test folder `root`.
+    fn read_out(root: &Path, archive: &WidePath, inner: &str) -> Result<WidePath, ArchiveError> {
+        let temp = ArchiveTemp::new(root.join("lc-temp"));
+        extract_archive_entry_for_open(&temp, archive, inner, None, &NOT_CANCELLED)
+    }
+
+    fn read_out_to_copy(
+        root: &Path,
+        archive: &WidePath,
+        inner: &[String],
+    ) -> Result<Vec<WidePath>, ArchiveError> {
+        let temp = ArchiveTemp::new(root.join("lc-temp"));
+        extract_archive_entries_for_clipboard(&temp, archive, inner, None, &NOT_CANCELLED)
     }
 
     fn compress_for_test(
@@ -5174,22 +5277,18 @@ mod tests {
         for arch in write_all_formats(&root, &[("q_.txt", b"first"), ("q?.txt", b"second")]) {
             let a = wp(&arch);
             let names = ["q_.txt".to_string(), "q?.txt".to_string()];
-            let one = extract_archive_entry_to_temp(&a, &names[0]).unwrap();
-            let two = extract_archive_entry_to_temp(&a, &names[1]).unwrap();
+            let one = read_out(&root, &a, &names[0]).unwrap();
+            let two = read_out(&root, &a, &names[1]).unwrap();
             assert_eq!(fs::read(one.to_os_string()).unwrap(), b"first");
             assert_eq!(fs::read(two.to_os_string()).unwrap(), b"second");
 
-            let clip = extract_archive_entries_for_clipboard(&a, &names, None).unwrap();
+            let clip = read_out_to_copy(&root, &a, &names).unwrap();
             assert_eq!(fs::read(clip[0].to_os_string()).unwrap(), b"first");
             assert_eq!(fs::read(clip[1].to_os_string()).unwrap(), b"second");
 
-            let err = extract_archive_entries_for_clipboard(
-                &a,
-                &[names[0].clone(), "gone.txt".to_string()],
-                None,
-            )
-            .unwrap_err()
-            .to_string();
+            let err = read_out_to_copy(&root, &a, &[names[0].clone(), "gone.txt".to_string()])
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("gone.txt"), "{err}");
         }
         let _ = fs::remove_dir_all(&root);
@@ -5666,5 +5765,217 @@ mod tests {
             assert_eq!(got, want);
             assert_eq!(near.stream_position().unwrap(), plain.position());
         }
+    }
+
+    fn files_below(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(files_below(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    fn preview(
+        temp: &ArchiveTemp,
+        archive: &Path,
+        inner: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+    ) -> Result<WidePath, ArchiveError> {
+        let item = TempItem::new(&wp(archive), inner)?;
+        let dir = item.dir(temp, true)?;
+        let result = item.extract_into(temp, &dir, None, max_bytes, cancel, &mut None);
+        or_cancelled(result, cancel)
+    }
+
+    #[test]
+    fn a_preview_stops_at_the_limit_even_if_the_archive_lies_about_the_size() {
+        let root = make_temp_test_dir("lc_preview_limit");
+        let big = vec![0u8; 3 * 1024 * 1024];
+        let mut archives = write_all_formats(&root, &[("big.bin", &big), ("small.txt", b"s")]);
+
+        let lying = root.join("lying.zip");
+        let mut bytes = fs::read(&archives[0]).unwrap();
+        let size = (big.len() as u32).to_le_bytes();
+        let mut patched = 0;
+        for i in 0..bytes.len() - 4 {
+            if bytes[i..i + 4] == size {
+                bytes[i..i + 4].copy_from_slice(&10u32.to_le_bytes());
+                patched += 1;
+            }
+        }
+        assert!(patched >= 2, "the local and the central header");
+        fs::write(&lying, bytes).unwrap();
+        archives.push(lying.clone());
+
+        // Whatever the archive says, what counts is what comes out.
+        let mut out = File::create(root.join("out")).unwrap();
+        let mut data = io::repeat(0).take(8 * 1024 * 1024);
+        let err = copy_member(&mut data, &mut out, 1024 * 1024, &NOT_CANCELLED).unwrap_err();
+        assert!(err.to_string().contains("larger than 1 MB"), "{err}");
+        assert!(out.metadata().unwrap().len() <= 1024 * 1024);
+
+        let base = root.join("lc-temp");
+        let temp = ArchiveTemp::new(base.clone());
+        for archive in &archives {
+            let err = preview(&temp, archive, "big.bin", 1024 * 1024, &NOT_CANCELLED)
+                .unwrap_err()
+                .to_string();
+            // The ZIP library itself stops where the size in the header is exceeded.
+            let expected = if *archive == lying {
+                "larger than its declared"
+            } else {
+                "larger than 1 MB"
+            };
+            assert!(err.contains(expected), "{archive:?}: {err}");
+            let left: Vec<_> = files_below(&base)
+                .into_iter()
+                .filter(|p| p.extension().is_none_or(|e| e != "lock"))
+                .collect();
+            assert!(left.is_empty(), "{archive:?}: {left:?}");
+        }
+        for archive in &archives[..4] {
+            let small = preview(&temp, archive, "small.txt", 1, &NOT_CANCELLED).unwrap();
+            assert_eq!(fs::read(small.to_os_string()).unwrap(), b"s");
+            fs::remove_file(small.to_os_string()).unwrap();
+        }
+        drop(temp);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cancelled_preview_stops_inside_a_member_and_while_skipping_one() {
+        let root = make_temp_test_dir("lc_preview_cancel");
+        let big = vec![0u8; 8 * 1024 * 1024];
+        let mut archives = write_all_formats(&root, &[("big.bin", &big), ("last.txt", b"s")]);
+        let solid = root.join("solid.7z");
+        let mut sw = ArchiveWriter::create(&solid).unwrap();
+        sw.push_archive_entries(
+            vec![
+                ArchiveEntry::new_file("big.bin"),
+                ArchiveEntry::new_file("last.txt"),
+            ],
+            vec![
+                sevenz_rust2::SourceReader::new(&big[..]),
+                sevenz_rust2::SourceReader::new(&b"s"[..]),
+            ],
+        )
+        .unwrap();
+        sw.finish().unwrap();
+        archives.push(solid);
+
+        // Cancelled at the first data of the member that is wanted.
+        for archive in &archives {
+            let format = is_archive_path(&wp(archive)).unwrap();
+            let segs = ["big.bin".to_string()];
+            let cancel = AtomicBool::new(false);
+            let mut out = File::create(root.join("out")).unwrap();
+            let err = extract_single_entry(format, archive, &segs, None, &cancel, &mut |_, r| {
+                r.read_exact(&mut [0u8; 1])?;
+                cancel.store(true, Ordering::Release);
+                copy_member(r, &mut out, u64::MAX, &cancel).map(|_| ())
+            })
+            .unwrap_err();
+            assert_eq!(err, ArchiveError::Cancelled, "{archive:?}");
+            assert_eq!(out.metadata().unwrap().len(), 0, "{archive:?}");
+        }
+
+        // Cancelled while the data before the wanted member is decompressed.
+        for archive in [&archives[3], &archives[4]] {
+            let base = root.join("lc-temp");
+            let temp = ArchiveTemp::new(base.clone());
+            let cancel = AtomicBool::new(false);
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while files_below(&base).len() < 2 && Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    cancel.store(true, Ordering::Release);
+                });
+                preview(&temp, archive, "last.txt", u64::MAX, &cancel)
+            });
+            assert_eq!(result, Err(ArchiveError::Cancelled), "{archive:?}");
+            drop(temp);
+            fs::remove_dir_all(&base).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_password_is_asked_for_again_and_is_written_nowhere() {
+        let root = make_temp_test_dir("lc_preview_password");
+        let zip_path = root.join("secret.zip");
+        let mut zw = ZipWriter::new(File::create(&zip_path).unwrap());
+        let opts =
+            SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "hunter2");
+        for name in ["a/key.txt", "b/key.txt"] {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(b"the contents of the key").unwrap();
+        }
+        zw.finish().unwrap();
+        let sz_path = root.join("secret.7z");
+        let mut sw = ArchiveWriter::create(&sz_path).unwrap();
+        sw.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new("hunter2".into()).into(),
+            sevenz_rust2::EncoderMethod::LZMA2.into(),
+        ]);
+        sw.set_encrypt_header(false);
+        for name in ["a/key.txt", "b/key.txt"] {
+            sw.push_archive_entry(
+                ArchiveEntry::new_file(name),
+                Some(&b"the contents of the key"[..]),
+            )
+            .unwrap();
+        }
+        sw.finish().unwrap();
+
+        let base = root.join("lc-temp");
+        for archive in [zip_path, sz_path] {
+            let temp = ArchiveTemp::new(base.clone());
+            let a = wp(&archive);
+            let names = ["a/key.txt".to_string(), "b/key.txt".to_string()];
+            let view = |pw| {
+                extract_archive_entry_for_preview(
+                    &temp,
+                    &a,
+                    &names[0],
+                    pw,
+                    &NOT_CANCELLED,
+                    &mut None,
+                )
+            };
+            let copy =
+                |pw| extract_archive_entries_for_clipboard(&temp, &a, &names, pw, &NOT_CANCELLED);
+            assert_eq!(view(None), Err(ArchiveError::PasswordRequired));
+            assert_eq!(view(Some("wrong")), Err(ArchiveError::WrongPassword));
+            assert_eq!(copy(None), Err(ArchiveError::PasswordRequired));
+            assert_eq!(copy(Some("wrong")), Err(ArchiveError::WrongPassword));
+            assert!(
+                files_below(&base)
+                    .iter()
+                    .all(|p| p.extension().is_some_and(|e| e == "lock"))
+            );
+            let mut read = copy(Some("hunter2")).unwrap();
+            read.push(view(Some("hunter2")).unwrap());
+            for path in read {
+                assert_eq!(
+                    fs::read(path.to_os_string()).unwrap(),
+                    b"the contents of the key"
+                );
+            }
+            drop(temp);
+            for path in files_below(&base) {
+                assert!(!path.to_string_lossy().contains("hunter2"));
+                assert!(!String::from_utf8_lossy(&fs::read(&path).unwrap()).contains("hunter2"));
+            }
+            fs::remove_dir_all(&base).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
