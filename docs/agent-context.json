@@ -223,6 +223,13 @@
     "ui": {
       "entryPoints": [
         "src/ui/window.rs",
+        "src/ui/window/wndproc.rs",
+        "src/ui/window/deferred.rs",
+        "src/ui/window/menus.rs",
+        "src/ui/window/inline_edit.rs",
+        "src/ui/window/refresh.rs",
+        "src/ui/window/win_sync.rs",
+        "src/ui/window/undo.rs",
         "src/ui/accessibility.rs",
         "src/ui/chrome.rs",
         "src/ui/listview.rs",
@@ -245,7 +252,8 @@
         "README.md"
       ],
       "tests": [
-        "src/ui/*.rs"
+        "src/ui/*.rs",
+        "src/ui/window/window_helper_tests.rs"
       ],
       "generated": [
         "target/"
