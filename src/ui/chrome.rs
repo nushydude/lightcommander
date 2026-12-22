@@ -1828,7 +1828,7 @@ pub fn format_status_bar_with_context(
     if sel_count > 0 {
         let mut size_sum: u64 = 0;
         let mut any_file = false;
-        if sel_count.saturating_mul(4) < c.ordered_indices.len() {
+        if sel_count.saturating_mul(4) < c.ordered_indices.len() && c.snapshot.finds_keys_fast() {
             for k in &c.selected_keys {
                 if let Some(ei) = c.snapshot.find_by_key(k) {
                     let rec = &c.snapshot.entries[ei];

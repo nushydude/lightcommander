@@ -10423,7 +10423,7 @@ impl WindowInner {
                 .committed
                 .as_ref()
                 .filter(|v| !v.snapshot.is_recursive_search())
-                .is_some_and(|v| keys.iter().all(|k| v.snapshot.find_by_key(k).is_some()));
+                .is_some_and(|v| v.snapshot.contains_all(&key_set));
             let tab = &mut self.tabs[tab_idx];
             if all_present && let Some(ref mut view) = tab.committed {
                 if !view.filter_text.is_empty() {
@@ -20389,6 +20389,28 @@ mod window_helper_tests {
         assert_eq!(
             unsafe { SendMessageW(inner.listview.hwnd, LVM_GETSELECTEDCOUNT, None, None) }.0,
             3
+        );
+    }
+
+    #[test]
+    fn a_worker_makes_the_key_index_and_the_window_does_without_it_until_then() {
+        let t = RefreshTestApp::new("key-index", 300);
+        t.pump_until("the index", |inner| shown(inner).snapshot.finds_keys_fast());
+        let mut inner = t.app.state.borrow_mut();
+        let idx = inner.active_tab;
+        let mut view = make_test_view(&t.work_path().to_string_lossy(), 5_000, 3);
+        view.focused_key = Some(key("item_4999.txt"));
+        inner.tabs[idx].committed = Some(view);
+        inner.sync_active_view_to_listview(true, false);
+        inner.refresh_chrome_only();
+        assert!(inner.active_eligibility(false).can_open);
+        let status = crate::ui::chrome::format_status_bar(inner.active_tab());
+        assert!(status.contains("3 selected (303 B)"), "{status}");
+        assert!(!shown(&inner).snapshot.finds_keys_fast());
+        shown(&inner).snapshot.build_key_index();
+        assert_eq!(
+            crate::ui::chrome::format_status_bar(inner.active_tab()),
+            status
         );
     }
 

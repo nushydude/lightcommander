@@ -1196,6 +1196,8 @@ impl JobRuntime {
                                     &sd,
                                 ) {
                                     wake_ui(&hw, &wp);
+                                    // The rows are on their way, and the UI thread never does this.
+                                    crash::catch(|| t.snapshot.build_key_index());
                                 }
                             }
                         }
