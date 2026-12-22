@@ -290,9 +290,10 @@ struct ReadTask {
 /// reads that should always be quick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadLane {
-    /// Folders on fixed drives, and This PC.
+    /// Folders on fixed drives.
     Local,
-    /// The Recycle Bin and archives on fixed drives: never hung by a network, but can take seconds.
+    /// This PC, the Recycle Bin and archives on fixed drives: can take seconds, and a drive that
+    /// does not answer can hold up This PC.
     Virtual,
     /// Network, removable and test paths, including archives stored there.
     Remote,
@@ -312,8 +313,7 @@ fn read_lane(location: &Location, fake_mode: Option<&FakeMode>) -> ReadLane {
         return ReadLane::Remote;
     }
     match location {
-        Location::ThisPc => ReadLane::Local,
-        Location::RecycleBin => ReadLane::Virtual,
+        Location::ThisPc | Location::RecycleBin => ReadLane::Virtual,
         Location::Archive { archive, .. } if is_likely_local_fixed(archive) => ReadLane::Virtual,
         Location::FsPath(path) if is_likely_local_fixed(path) => ReadLane::Local,
         Location::Archive { .. } | Location::FsPath(_) => ReadLane::Remote,
@@ -1023,7 +1023,8 @@ impl JobRuntime {
         let mut threads = Vec::new();
 
         // Directory readers, each serving its newest request first: 1 local thread, 2 for slow
-        // local views (Recycle Bin, archives), 2 for paths that may hang (network, removable).
+        // local views (This PC, Recycle Bin, archives), 2 for paths that may hang (network,
+        // removable).
         // `abortable` gets the threads whose blocked I/O `lc-read-abort` may abort.
         let mut abortable = Vec::new();
         for (name, lane, queue) in [
@@ -4490,7 +4491,7 @@ mod tests {
         let folder = |path: &str| Location::FsPath(WidePath::from_str_lossless(path));
         let lane = |loc: Location| read_lane(&loc, None);
 
-        assert_eq!(lane(Location::ThisPc), ReadLane::Local);
+        assert_eq!(lane(Location::ThisPc), ReadLane::Virtual);
         assert_eq!(lane(folder(&format!(r"{system}\Windows"))), ReadLane::Local);
         assert_eq!(lane(Location::RecycleBin), ReadLane::Virtual);
         assert_eq!(
@@ -4637,6 +4638,33 @@ mod tests {
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(done, vec![(3, 1), (4, 1)]);
+    }
+
+    #[test]
+    fn stalled_virtual_views_do_not_block_local_folders() {
+        let dir = unique_test_dir("stalled");
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        // Hold both virtual readers by leaving them no room to deliver their results.
+        fill_ui_channel(&rt);
+        for tab_id in [1, 2] {
+            let archive = Location::Archive {
+                archive: WidePath::from_os_str(dir.join("missing.zip").as_os_str()),
+                inner: String::new(),
+            };
+            rt.request_read(tab_id, 1, archive, None);
+        }
+        wait_until_taken(&rt.virtual_queue);
+        rt.request_read(3, 1, Location::ThisPc, None);
+        let folder = Location::FsPath(WidePath::from_os_str(dir.as_os_str()));
+        rt.request_read(4, 1, folder, None);
+        wait_until_taken(&rt.local_slot);
+        let waiting: Vec<u64> = {
+            let queue = rt.virtual_queue.queue.lock().unwrap();
+            queue.iter().map(|t| t.tab_id).collect()
+        };
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(waiting, [3], "This PC waits for a virtual reader");
     }
 
     #[test]
