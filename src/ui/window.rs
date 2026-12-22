@@ -90,10 +90,10 @@ use crate::shell::file_ops::{
     show_in_file_explorer, suggest_unique_folder_name, validate_entry_name,
 };
 use crate::shell::ops_sta::{
-    ConflictPrompt, ElevatedVerb, InFlightOpsSnapshot, ItemStatus, LockedFilePrompt,
+    ConflictPrompt, ElevatedVerb, InFlightOpsSnapshot, ItemOutcome, ItemStatus, LockedFilePrompt,
     LockedFileResolution, OpsStaHost, RecycleVetoPrompt, TransferControl, WM_APP_OPS_CONFLICT,
     WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb, execute_elevated_file_op,
-    should_acknowledge_ole_move,
+    normalize_conflict_path, should_acknowledge_ole_move,
 };
 use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, StatusBarContext, filter_cue_for_location,
@@ -8493,14 +8493,6 @@ impl WindowInner {
                     });
                     continue;
                 }
-                let is_access_denied = fail > 0
-                    && res.error_message.as_deref().is_some_and(|em| {
-                        let low = em.to_ascii_lowercase();
-                        low.contains("access is denied")
-                            || low.contains("0x80070005")
-                            || low.contains("error 5")
-                            || low.contains("permission")
-                    });
                 let elev_verb = match res.verb {
                     WriteVerb::Copy => Some(ElevatedVerb::Copy),
                     WriteVerb::Move => Some(ElevatedVerb::Move),
@@ -8508,32 +8500,24 @@ impl WindowInner {
                     WriteVerb::Recycle => Some(ElevatedVerb::Recycle),
                     _ => None,
                 };
-                if is_access_denied
-                    && let Some(ev) = elev_verb
-                    && let Some(mut meta) = op_meta
-                    && !meta.sources.is_empty()
+                if let Some(ev) = elev_verb
+                    && let Some(meta) = op_meta
                 {
-                    // Items that were skipped were kept on purpose, so do not retry those.
-                    if res.verb == WriteVerb::PermanentDelete
-                        && res.outcomes.len() == meta.sources.len()
-                    {
-                        let mut outcomes = res.outcomes.iter();
-                        meta.sources.retain(|_| {
-                            outcomes
-                                .next()
-                                .is_some_and(|o| matches!(o.status, ItemStatus::Failed(_)))
+                    let sources = access_denied_sources(&meta.sources, &res.outcomes);
+                    if !sources.is_empty() {
+                        let others = res.outcomes.len().saturating_sub(ok + sources.len());
+                        self.deferred_ui = Some(DeferredUiAction::ConfirmElevatedRetry {
+                            verb: ev,
+                            detail: elevated_retry_detail(
+                                sources.len(),
+                                others,
+                                res.error_message.as_deref(),
+                            ),
+                            sources,
+                            dest: meta.dest,
                         });
+                        continue;
                     }
-                    self.deferred_ui = Some(DeferredUiAction::ConfirmElevatedRetry {
-                        verb: ev,
-                        sources: meta.sources,
-                        dest: meta.dest,
-                        detail: res
-                            .error_message
-                            .clone()
-                            .unwrap_or_else(|| "Access is denied.".to_string()),
-                    });
-                    continue;
                 }
                 let summary = format_operation_summary(&res);
                 self.deferred_ui = Some(DeferredUiAction::OperationSummary {
@@ -13418,6 +13402,65 @@ fn split_parent_and_leaf(path: &str) -> (Option<String>, &str) {
         parent_raw.to_string()
     };
     (Some(parent), leaf)
+}
+
+/// Whether an item failed because Windows denied access, whatever the system language. Transfers
+/// report a plain Win32 code or an HRESULT, and the shell has codes of its own.
+fn is_access_denied(status: ItemStatus) -> bool {
+    use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_ACCESS_DENIED};
+    use windows::Win32::UI::Shell::{
+        COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
+        COPYENGINE_E_REQUIRES_ELEVATION,
+    };
+    let ItemStatus::Failed(code) = status else {
+        return false;
+    };
+    code == ERROR_ACCESS_DENIED.0 as i32
+        || [
+            E_ACCESSDENIED,
+            COPYENGINE_E_ACCESS_DENIED_DEST,
+            COPYENGINE_E_ACCESS_DENIED_SRC,
+            COPYENGINE_E_REQUIRES_ELEVATION,
+        ]
+        .iter()
+        .any(|hr| hr.0 == code)
+}
+
+/// The sources to try again as administrator. Matched by path, because outcomes can be in another
+/// order than the sources. Items that are done, were skipped or cancelled, or failed for another
+/// reason are left out, and so is a path that also has any such outcome.
+fn access_denied_sources(sources: &[WidePath], outcomes: &[ItemOutcome]) -> Vec<WidePath> {
+    if !outcomes.iter().any(|o| is_access_denied(o.status)) {
+        return Vec::new();
+    }
+    let mut denied: HashMap<String, bool> = HashMap::new();
+    for o in outcomes {
+        let path = normalize_conflict_path(&WidePath::from_str_lossless(&o.source));
+        *denied.entry(path).or_insert(true) &= is_access_denied(o.status);
+    }
+    sources
+        .iter()
+        .filter(|s| denied.get(&normalize_conflict_path(s)) == Some(&true))
+        .cloned()
+        .collect()
+}
+
+/// `error` is the first error of the operation, so with other problems it may be about an item that
+/// is not retried.
+fn elevated_retry_detail(denied: usize, others: usize, error: Option<&str>) -> String {
+    match error {
+        Some(error) if others == 0 => error.to_string(),
+        _ => {
+            let mut detail = format!("Access was denied for {denied} item(s).");
+            if others > 0 {
+                detail.push_str(&format!(
+                    " {others} other item(s) were not completed and will not be retried; see \
+                     Recent operations."
+                ));
+            }
+            detail
+        }
+    }
 }
 
 fn format_operation_summary(
@@ -19552,6 +19595,97 @@ mod window_helper_tests {
         assert!(inner.inline_mode.is_none());
         assert!(!is_hwnd_visible(inner.edit_inline));
         assert_eq!(unsafe { GetFocus() }, inner.treeview.hwnd);
+    }
+
+    #[test]
+    fn an_elevated_move_retries_only_the_denied_items() {
+        let t = RefreshTestApp::new("elevated-move", 1);
+        let dest = t.root.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::create_dir(t.work.join("busy")).unwrap();
+        // Windows denies access when a folder that holds an open file is moved.
+        let _open = std::fs::File::create(t.work.join("busy").join("open.txt")).unwrap();
+        let sources: Vec<WidePath> = ["item_0000.txt", "missing.txt", "busy"]
+            .iter()
+            .map(|n| WidePath::from_os_str(t.work.join(n).as_os_str()))
+            .collect();
+        let dest = WidePath::from_os_str(dest.as_os_str());
+        let mut inner = t.app.state.borrow_mut();
+        let ops = inner.ensure_ops_sta();
+        let op_id = ops
+            .submit(
+                WriteVerb::Move,
+                sources.clone(),
+                Some(dest.clone()),
+                false,
+                HWND::default(),
+            )
+            .unwrap();
+        inner.pending_op_meta.insert(
+            op_id,
+            PendingOpMeta {
+                sources: sources.clone(),
+                dest: Some(dest),
+                suppress_undo: false,
+                undo_transition: None,
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while ops.is_busy() {
+            assert!(Instant::now() < deadline, "the move did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        inner.handle_ops_done();
+        // Taken here, so that no dialog opens.
+        let Some(DeferredUiAction::ConfirmElevatedRetry { sources: retry, .. }) =
+            inner.deferred_ui.take()
+        else {
+            panic!("no elevated retry was offered");
+        };
+        assert_eq!(retry, sources[2..]);
+    }
+
+    #[test]
+    fn only_items_that_were_denied_access_are_retried() {
+        let outcome = |source: &str, status| ItemOutcome {
+            source: source.to_string(),
+            destination: None,
+            status,
+        };
+        let sources: Vec<WidePath> = ["plain", "skipped", "hresult", "done", "shell", "twice"]
+            .iter()
+            .chain(&["cancelled", "missing", "refused", "unknown", "unreported"])
+            .map(|n| WidePath::from_str_lossless(&format!(r"C:\A\{n}")))
+            .collect();
+        // Not in the order of the sources, and spelled as the shell may spell them.
+        let outcomes = [
+            outcome(r"C:\A\done", ItemStatus::Completed),
+            outcome(r"c:\a\SHELL", ItemStatus::Failed(0x8027_0021u32 as i32)),
+            outcome(r"C:\A\refused", ItemStatus::Failed(50)),
+            outcome(r"C:\A\missing", ItemStatus::Failed(2)),
+            outcome(r"C:\A\hresult", ItemStatus::Failed(0x8007_0005u32 as i32)),
+            outcome(r"C:\A\twice", ItemStatus::Failed(5)),
+            outcome(r"C:\A\twice", ItemStatus::Skipped),
+            outcome(r"C:\A\cancelled", ItemStatus::Cancelled),
+            // Every item of an operation that panicked.
+            outcome(r"C:\A\unknown", ItemStatus::Unknown),
+            outcome(r"C:\A\plain", ItemStatus::Failed(5)),
+            outcome(r"C:\A\skipped", ItemStatus::Skipped),
+        ];
+        let retried: Vec<String> = access_denied_sources(&sources, &outcomes)
+            .iter()
+            .map(|p| p.display_name())
+            .collect();
+        assert_eq!(retried, ["plain", "hresult", "shell"]);
+
+        // The first error is shown only when it is about the denied items.
+        assert_eq!(
+            elevated_retry_detail(1, 0, Some("Zugriff verweigert")),
+            "Zugriff verweigert"
+        );
+        let detail = elevated_retry_detail(1, 2, Some("Source item not found: x"));
+        assert!(!detail.contains("not found"));
+        assert!(detail.contains("2 other item(s)"));
     }
 
     #[test]

@@ -55,6 +55,9 @@ const COPY_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB sequential buffer
 const ERROR_NOT_SAME_DEVICE_CODE: u32 = 17;
 /// Outcome shown for a folder that was about to go into itself.
 const INTO_ITSELF: ItemStatus = ItemStatus::Failed(ERROR_INVALID_PARAMETER.0 as i32);
+/// Outcome for something LightCommander itself refuses to do, such as following a reparse point.
+/// Must not look like "access denied": administrator rights do not make it safe.
+const REFUSED: ItemStatus = ItemStatus::Failed(ERROR_NOT_SUPPORTED.0 as i32);
 const ERROR_SHARING_VIOLATION_CODE: u32 = 32;
 const ERROR_LOCK_VIOLATION_CODE: u32 = 33;
 const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(25);
@@ -1138,7 +1141,7 @@ fn commit_replace_file(
     let tgt_attrs = unsafe { GetFileAttributesW(PCWSTR(target_ext.as_ptr())) };
     if tgt_attrs != INVALID_FILE_ATTRIBUTES && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
         return Err((
-            ItemStatus::Failed(5),
+            REFUSED,
             Some(format!(
                 "Cannot replace directory '{}' with a file.",
                 target.display_name()
@@ -2064,7 +2067,7 @@ impl<'a> TransferCtx<'a> {
         }
         if is_name_surrogate_path(src, src_attrs) || (src_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
             return (
-                ItemStatus::Failed(5),
+                REFUSED,
                 None,
                 Some(format!(
                     "Cannot copy reparse point or directory '{}' as a file.",
@@ -2172,7 +2175,7 @@ impl<'a> TransferCtx<'a> {
                 ConflictResolution::Replace => {
                     if tgt_is_dir {
                         return (
-                            ItemStatus::Failed(5),
+                            REFUSED,
                             None,
                             Some(format!(
                                 "Cannot replace directory '{}' with a file.",
@@ -2182,7 +2185,7 @@ impl<'a> TransferCtx<'a> {
                     }
                     if dst_id_at_prompt.is_none() {
                         return (
-                            ItemStatus::Failed(5),
+                            REFUSED,
                             None,
                             Some(format!(
                                 "Could not capture destination identity for '{}'.",
@@ -2530,7 +2533,7 @@ impl<'a> TransferCtx<'a> {
 
         if is_surrogate {
             return (
-                ItemStatus::Failed(5),
+                REFUSED,
                 None,
                 Some(format!(
                     "Refused to {} reparse point '{}' without native move.",
@@ -2615,7 +2618,7 @@ impl<'a> TransferCtx<'a> {
             }
             if tgt_is_dir && tgt_is_surrogate {
                 return (
-                    ItemStatus::Failed(5),
+                    REFUSED,
                     None,
                     Some(format!(
                         "Destination '{}' is a reparse point.",
@@ -3124,7 +3127,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                                     outcomes.push(ItemOutcome {
                                         source: src.to_string_lossy(),
                                         destination: None,
-                                        status: ItemStatus::Failed(5),
+                                        status: REFUSED,
                                     });
                                     continue;
                                 }
@@ -3140,7 +3143,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                                         outcomes.push(ItemOutcome {
                                             source: src.to_string_lossy(),
                                             destination: None,
-                                            status: ItemStatus::Failed(5),
+                                            status: REFUSED,
                                         });
                                         continue;
                                     }
@@ -3233,7 +3236,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                                     outcomes.push(ItemOutcome {
                                         source: src.to_string_lossy(),
                                         destination: None,
-                                        status: ItemStatus::Failed(5),
+                                        status: REFUSED,
                                     });
                                     continue;
                                 }
@@ -5397,7 +5400,8 @@ mod tests {
             ),
             &ctrl_rep,
         );
-        assert!(matches!(res_rep.outcomes[0].status, ItemStatus::Failed(_)));
+        // Not "access denied", which would offer to try again as administrator.
+        assert_eq!(res_rep.outcomes[0].status, REFUSED);
         assert!(!dst_dir.join("link_to_sentinel").exists());
         assert_eq!(
             std::fs::read(sentinel_dir.join("keep.txt")).unwrap(),
@@ -7208,7 +7212,7 @@ mod tests {
             [
                 (path("sub/deep/exists.txt"), ItemStatus::Skipped),
                 (path("sub/deep/locked.txt"), ItemStatus::Skipped),
-                (path("sub/link"), ItemStatus::Failed(5)),
+                (path("sub/link"), REFUSED),
             ]
         );
         assert_eq!((problems.failed, problems.skipped), (1, 2));

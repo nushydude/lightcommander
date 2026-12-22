@@ -687,7 +687,7 @@ pub struct InFlightOpsSnapshot {
     ops: Vec<InFlightOp>,
 }
 
-fn normalize_conflict_path(path: &WidePath) -> String {
+pub(crate) fn normalize_conflict_path(path: &WidePath) -> String {
     let raw = path.to_string_lossy();
     let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
