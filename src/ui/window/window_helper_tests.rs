@@ -3419,6 +3419,120 @@ fn an_elevated_move_retries_only_the_denied_items() {
     assert_eq!(retry, sources[2..]);
 }
 
+/// The administrator retry deletes whole folders, so also what the user kept in them.
+#[test]
+fn bl116_folders_with_kept_items_are_not_retried_as_administrator() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = RefreshTestApp::new("elevated-kept", 0);
+    for f in ["mixed/a", "denied/a"] {
+        std::fs::create_dir_all(t.work.join(f)).unwrap();
+    }
+    let used = t.work.join("mixed/used.txt");
+    std::fs::write(&used, "keep").unwrap();
+    let options = std::fs::File::options().read(true).share_mode(1).clone();
+    let lock = options.open(&used).unwrap();
+    let denied = ["mixed/a", "denied/a"]
+        .map(|f| crate::shell::ops_sta::UnreadableItem::new(&t.work.join(f)));
+    let (mixed, plain) = (t.wide(r"work\mixed"), t.wide(r"work\denied"));
+    let mut inner = t.app.state.borrow_mut();
+    let mut delete = |sources: Vec<WidePath>| {
+        let ops = inner.ensure_ops_sta();
+        let verb = WriteVerb::PermanentDelete;
+        let id = ops
+            .submit(verb, sources.clone(), None, false, HWND::default())
+            .unwrap();
+        inner.pending_op_meta.insert(
+            id,
+            PendingOpMeta {
+                sources,
+                dest: None,
+                suppress_undo: false,
+                undo_transition: None,
+                kept_selection: None,
+            },
+        );
+        finish_file_worker(&mut inner);
+        // Taken here, so that no dialog opens.
+        inner.deferred_ui.take()
+    };
+    let both = delete(vec![mixed.clone(), plain.clone()]);
+    let only_mixed = delete(vec![mixed]);
+    let only_plain = delete(vec![plain.clone()]);
+    drop((lock, denied));
+
+    let note = left_out_of_retry_note(1);
+    let Some(DeferredUiAction::ConfirmElevatedRetry {
+        sources, detail, ..
+    }) = both
+    else {
+        panic!("the other folder must still be offered");
+    };
+    assert_eq!(sources, std::slice::from_ref(&plain));
+    assert!(detail.contains(&note), "{detail}");
+    let Some(DeferredUiAction::OperationSummary { body, .. }) = only_mixed else {
+        panic!("a folder with a kept file was offered");
+    };
+    assert!(body.contains(&note), "{body}");
+    let Some(DeferredUiAction::ConfirmElevatedRetry {
+        sources, detail, ..
+    }) = only_plain
+    else {
+        panic!("a folder with only denied items must be offered");
+    };
+    assert_eq!(sources, [plain]);
+    assert!(!detail.contains(&note), "{detail}");
+}
+
+#[test]
+fn bl116_a_folder_is_not_retried_when_an_item_inside_was_also_selected_and_kept() {
+    let outcome = |source: &str, status| ItemOutcome {
+        source: source.to_string(),
+        destination: None,
+        status,
+    };
+    let denied = ItemStatus::Failed(5);
+    let sources: Vec<WidePath> = ["top", "topping", "both", "done", r"both\sub", "list2"]
+        .iter()
+        .chain(&[
+            r"list\in",
+            "list",
+            r"list\in\deep",
+            r"gone\x",
+            r"up\list",
+            "up",
+        ])
+        .map(|n| WidePath::from_str_lossless(&format!(r"C:\A\{n}")))
+        .collect();
+    let mut res = crate::shell::ops_sta::WriteResult {
+        operation_id: 1,
+        verb: WriteVerb::Recycle,
+        outcomes: vec![
+            outcome(r"c:\a\TOP\sub\kept.txt", ItemStatus::Skipped),
+            outcome(r"C:\A\both\x.txt", denied),
+            outcome(r"C:\A\done\x.txt", ItemStatus::Completed),
+            outcome(r"C:\A\gone", ItemStatus::Skipped),
+        ],
+        aborted: false,
+        affected_locations: Vec::new(),
+        error_message: None,
+        completed_pairs: Vec::new(),
+        identities: Vec::new(),
+        archive_password_needed: None,
+        recycle_vetoed: Vec::new(),
+        merged_into_existing: false,
+        child_problems: Default::default(),
+        refusal: None,
+    };
+    let of_sources = sources
+        .iter()
+        .map(|s| outcome(&s.to_string_lossy(), denied));
+    res.outcomes.extend(of_sources);
+    res.child_problems.not_for_retry = vec![sources[7].clone(), sources[10].clone()];
+    let (retry, left_out) = elevated_retry_sources(&sources, &res);
+    assert_eq!(retry, sources[1..6]);
+    assert_eq!(left_out, 7);
+}
+
 #[test]
 fn only_items_that_were_denied_access_are_retried() {
     let outcome = |source: &str, status| ItemOutcome {

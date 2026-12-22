@@ -1435,6 +1435,9 @@ struct TransferCtx<'a> {
     /// Set when the current top-level folder went into a folder that already existed.
     merged_into_existing: bool,
     child_problems: ChildProblems,
+    /// Index of the current top-level source, and those for `ChildProblems::not_for_retry`.
+    source_index: usize,
+    not_for_retry: Vec<usize>,
     /// Destination folder to look for inside source trees; see `DestinationChain::is_incomplete`.
     dest_to_find: Option<ResolvedEntry>,
     /// Folder levels below the current top-level source, and the most seen while scanning it.
@@ -1498,6 +1501,8 @@ impl<'a> TransferCtx<'a> {
             skip_all_locked: false,
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            source_index: 0,
+            not_for_retry: Vec::new(),
             dest_to_find: None,
             depth: 0,
             max_depth: 0,
@@ -1594,6 +1599,25 @@ impl<'a> TransferCtx<'a> {
         });
     }
 
+    /// The current top-level folder must not be tried again as a whole.
+    fn exclude_from_retry(&mut self) {
+        if self.not_for_retry.last() != Some(&self.source_index) {
+            self.not_for_retry.push(self.source_index);
+        }
+    }
+
+    /// To be called for everything inside a top-level folder.
+    fn note_child_status(&mut self, status: ItemStatus) {
+        if status != ItemStatus::Completed && !status.is_access_denied() {
+            self.exclude_from_retry();
+        }
+    }
+
+    fn excluded_sources(&self, sources: &[WidePath]) -> Vec<WidePath> {
+        let of = |&i: &usize| sources[i].clone();
+        self.not_for_retry.iter().map(of).collect()
+    }
+
     fn resolve_conflict(
         &mut self,
         src: &WidePath,
@@ -1609,6 +1633,22 @@ impl<'a> TransferCtx<'a> {
     }
 
     fn resolve_conflict_with_meta(
+        &mut self,
+        src: &WidePath,
+        dst: &WidePath,
+        src_size: u64,
+        src_ft: u64,
+        is_folder_merge: bool,
+    ) -> ConflictResolution {
+        let choice = self.choose_resolution(src, dst, src_size, src_ft, is_folder_merge);
+        // A retry would not know of the other name, and would go into the existing folder.
+        if choice == ConflictResolution::KeepBoth && (is_folder_merge || self.depth > 0) {
+            self.exclude_from_retry();
+        }
+        choice
+    }
+
+    fn choose_resolution(
         &mut self,
         src: &WidePath,
         dst: &WidePath,
@@ -2950,6 +2990,7 @@ impl<'a> TransferCtx<'a> {
                         false,
                     );
                     self.depth -= 1;
+                    self.note_child_status(st);
                     // A folder only repeats what is already listed for its content.
                     if self.child_problems.total() == known_problems {
                         self.child_problems
@@ -2980,6 +3021,7 @@ impl<'a> TransferCtx<'a> {
                     let err = unsafe { GetLastError() };
                     if err != ERROR_NO_MORE_FILES {
                         all_children_completed = false;
+                        self.note_child_status(ItemStatus::Failed(err.0 as i32));
                         self.child_problems
                             .add(src, ItemStatus::Failed(err.0 as i32), None);
                         if first_failure.is_none() {
@@ -3202,6 +3244,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
     let mut first_error: Option<String> = None;
 
     for (index, src) in req.sources.iter().enumerate() {
+        ctx.source_index = index;
         if ctx.wait_pause_or_cancel() {
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
@@ -3677,6 +3720,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 });
                 continue;
             }
+            ctx.source_index = *index;
             ctx.exact_target = req.targets.get(*index).cloned();
             ctx.expected_source = expected_source(req, *index).map(|id| (src.clone(), id));
             ctx.rename_on_collision = *auto_rename;
@@ -3773,6 +3817,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         first_error = Some("Operation cancelled.".to_string());
     }
     ctx.publish_progress(TransferPhase::Done, "", 0, 0, true);
+    ctx.child_problems.not_for_retry = ctx.excluded_sources(&req.sources);
 
     WriteResult {
         operation_id: req.operation_id,
@@ -3934,6 +3979,9 @@ pub fn execute_exact_moves(req: &WriteRequest, control: &Arc<TransferControl>) -
         child_problems.skipped += res.child_problems.skipped;
         child_problems.items.extend(res.child_problems.items);
         child_problems.items.truncate(ChildProblems::MAX_ITEMS);
+        child_problems
+            .not_for_retry
+            .extend(res.child_problems.not_for_retry);
     }
     control.update_state(|s| s.phase = TransferPhase::Done);
     let moved = |i: &usize| statuses[*i] == ItemStatus::Completed;
@@ -4136,21 +4184,24 @@ fn delete_entry_no_follow_inner(
                     if st == ItemStatus::Cancelled {
                         return (ItemStatus::Cancelled, None);
                     }
+                    ctx.note_child_status(st);
                     if st != ItemStatus::Completed && first_failure.is_none() {
                         first_failure = Some((st, detail));
                     }
                 }
                 if unsafe { FindNextFileW(handle, &mut find) }.is_err() {
                     let err = unsafe { GetLastError() };
-                    if err != ERROR_NO_MORE_FILES && first_failure.is_none() {
-                        first_failure = Some((
-                            ItemStatus::Failed(err.0 as i32),
-                            Some(format!(
+                    if err != ERROR_NO_MORE_FILES {
+                        let failed = ItemStatus::Failed(err.0 as i32);
+                        ctx.note_child_status(failed);
+                        first_failure.get_or_insert_with(|| {
+                            let why = format!(
                                 "Could not finish enumerating '{}': {}",
                                 path.display_name(),
                                 format_win32_error(err.0)
-                            )),
-                        ));
+                            );
+                            (failed, Some(why))
+                        });
                     }
                     break;
                 }
@@ -4320,6 +4371,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
 
     let mut outcomes = Vec::with_capacity(req.sources.len());
     for (i, src) in req.sources.iter().enumerate() {
+        ctx.source_index = i;
         if ctx.wait_pause_or_cancel() {
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
@@ -4377,7 +4429,10 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
         archive_password_needed: None,
         recycle_vetoed: Vec::new(),
         merged_into_existing: false,
-        child_problems: ChildProblems::default(),
+        child_problems: ChildProblems {
+            not_for_retry: ctx.excluded_sources(&req.sources),
+            ..Default::default()
+        },
         identities: Vec::new(),
         refusal: None,
     }
@@ -8288,6 +8343,119 @@ mod tests {
         );
         assert_eq!((problems.failed, problems.skipped), (1, 2));
         assert_eq!(res.outcomes.len(), 1);
+    }
+
+    /// Runs `req` and gives these answers to its questions.
+    fn run_answering(
+        mut req: WriteRequest,
+        folder: ConflictResolution,
+        file: ConflictResolution,
+        locked: LockedFileResolution,
+    ) -> WriteResult {
+        req.owner_hwnd = 1;
+        let ctrl = new_control(req.verb);
+        let worker = {
+            let ctrl = Arc::clone(&ctrl);
+            std::thread::spawn(move || match req.verb {
+                WriteVerb::PermanentDelete => execute_permanent_delete(&req, &ctrl),
+                _ => execute_native_transfer(&req, &ctrl),
+            })
+        };
+        while !worker.is_finished() {
+            if let Some(p) = ctrl.take_pending_conflict() {
+                ctrl.resolve_conflict(ConflictDecision {
+                    resolution: if p.is_folder_merge { folder } else { file },
+                    apply_all: false,
+                });
+            }
+            if ctrl.take_pending_locked_file().is_some() {
+                ctrl.resolve_locked_file(locked);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn bl116_a_delete_reports_folders_with_files_the_user_skipped() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = fresh_root("bl116-delete");
+        // The denied item comes first, so it decides the outcome of its folder.
+        for f in ["mixed/a", "deep/a", "deep/b", "denied/a", "unread"] {
+            std::fs::create_dir_all(root.join(f)).unwrap();
+        }
+        let in_use = ["mixed/used.txt", "deep/b/used.txt"].map(|f| root.join(f));
+        let locks = in_use.each_ref().map(|f| {
+            std::fs::write(f, "keep").unwrap();
+            let options = std::fs::File::options().read(true).share_mode(1).clone();
+            options.open(f).unwrap()
+        });
+        std::fs::write(root.join("denied/free.txt"), "x").unwrap();
+        let denied = ["mixed/a", "deep/a", "denied/a", "unread"]
+            .map(|f| crate::shell::ops_sta::UnreadableItem::new(&root.join(f)));
+        let sources = ["mixed", "denied", "deep", "unread"].map(|f| wp(&root.join(f)));
+        let results = [LockedFileResolution::Skip, LockedFileResolution::SkipAll].map(|locked| {
+            let req = make_req(WriteVerb::PermanentDelete, sources.to_vec(), &root, false);
+            let replace = ConflictResolution::Replace;
+            run_answering(req, replace, replace, locked)
+        });
+        let kept = in_use.each_ref().map(|f| f.is_file());
+        drop((locks, denied));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(kept, [true, true]);
+        for res in results {
+            // Nothing in the outcomes tells them apart.
+            assert!(res.outcomes.iter().all(|o| o.status.is_access_denied()));
+            assert_eq!(
+                res.child_problems.not_for_retry,
+                [sources[0].clone(), sources[2].clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn bl116_a_transfer_reports_folders_with_items_that_were_skipped_or_kept() {
+        use ConflictResolution::{KeepBoth, Replace, Skip};
+        let root = fresh_root("bl116-transfer");
+        let dest = root.join("d");
+        let locked = LockedFileResolution::Skip;
+        // Folder answer, file answer, whether there is a conflict, whether it is left out.
+        for (i, (verb, folder, file, conflict, left_out)) in [
+            (WriteVerb::Copy, Replace, Skip, true, true),
+            (WriteVerb::Copy, Replace, KeepBoth, true, true),
+            (WriteVerb::Copy, KeepBoth, Replace, true, true),
+            (WriteVerb::Copy, Replace, Replace, true, false),
+            (WriteVerb::Copy, Replace, Skip, false, false),
+            (WriteVerb::Move, Replace, Skip, true, true),
+            (WriteVerb::Move, Replace, Replace, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("dir{i}");
+            let (src, plain) = (root.join("s").join(&name), root.join("s/plain"));
+            std::fs::create_dir_all(src.join("a")).unwrap();
+            std::fs::create_dir_all(&plain).unwrap();
+            std::fs::write(src.join("z.txt"), "new").unwrap();
+            // Merged one by one, because a folder of that name is there too.
+            std::fs::create_dir_all(dest.join(&name).join("a")).unwrap();
+            if conflict {
+                std::fs::write(dest.join(&name).join("z.txt"), "old").unwrap();
+            }
+            let denied = crate::shell::ops_sta::UnreadableItem::new(&src.join("a"));
+            let req = make_req(verb, vec![wp(&plain), wp(&src)], &dest, false);
+            let res = run_answering(req, folder, file, locked);
+            drop(denied);
+
+            assert!(res.outcomes.iter().any(|o| {
+                o.source == wp(&src).to_string_lossy() && o.status.is_access_denied()
+            }));
+            let want = if left_out { vec![wp(&src)] } else { Vec::new() };
+            assert_eq!(res.child_problems.not_for_retry, want, "case {i}");
+            std::fs::remove_dir_all(dest.join("plain")).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn make_test_recycle_i_v2(orig: &str) -> Vec<u8> {

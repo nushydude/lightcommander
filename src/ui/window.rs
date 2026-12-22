@@ -6742,20 +6742,27 @@ impl WindowInner {
                 };
                 // The elevated operation goes by path only. It knows neither the exact targets of a
                 // step nor what its items are, and would not update the history.
+                let mut left_out = 0;
                 if !is_history_step
                     && let Some(ev) = elev_verb
                     && let Some(meta) = op_meta
                 {
-                    let sources = access_denied_sources(&meta.sources, &res.outcomes);
+                    let sources;
+                    (sources, left_out) = elevated_retry_sources(&meta.sources, &res);
                     if !sources.is_empty() {
                         let others = res.outcomes.len().saturating_sub(ok + sources.len());
+                        let mut detail = elevated_retry_detail(
+                            sources.len(),
+                            others,
+                            res.error_message.as_deref(),
+                        );
+                        if left_out > 0 {
+                            detail.push_str("\n\n");
+                            detail.push_str(&left_out_of_retry_note(left_out));
+                        }
                         self.deferred_ui = Some(DeferredUiAction::ConfirmElevatedRetry {
                             verb: ev,
-                            detail: elevated_retry_detail(
-                                sources.len(),
-                                others,
-                                res.error_message.as_deref(),
-                            ),
+                            detail,
                             sources,
                             dest: meta.dest,
                         });
@@ -6771,7 +6778,11 @@ impl WindowInner {
                     }
                     continue;
                 }
-                let summary = format_operation_summary(&res);
+                let mut summary = format_operation_summary(&res);
+                if left_out > 0 {
+                    summary.2.push_str("\n\n");
+                    summary.2.push_str(&left_out_of_retry_note(left_out));
+                }
                 self.deferred_ui = Some(DeferredUiAction::OperationSummary {
                     title: summary.0,
                     heading: summary.1,
@@ -9147,45 +9158,73 @@ fn split_parent_and_leaf(path: &str) -> (Option<String>, &str) {
     (Some(parent), leaf)
 }
 
-/// Whether an item failed because Windows denied access, whatever the system language. Transfers
-/// report a plain Win32 code or an HRESULT, and the shell has codes of its own.
-fn is_access_denied(status: ItemStatus) -> bool {
-    use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_ACCESS_DENIED};
-    use windows::Win32::UI::Shell::{
-        COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
-        COPYENGINE_E_REQUIRES_ELEVATION,
-    };
-    let ItemStatus::Failed(code) = status else {
-        return false;
-    };
-    code == ERROR_ACCESS_DENIED.0 as i32
-        || [
-            E_ACCESSDENIED,
-            COPYENGINE_E_ACCESS_DENIED_DEST,
-            COPYENGINE_E_ACCESS_DENIED_SRC,
-            COPYENGINE_E_REQUIRES_ELEVATION,
-        ]
-        .iter()
-        .any(|hr| hr.0 == code)
-}
-
 /// The sources to try again as administrator. Matched by path, because outcomes can be in another
 /// order than the sources. Items that are done, were skipped or cancelled, or failed for another
 /// reason are left out, and so is a path that also has any such outcome.
 fn access_denied_sources(sources: &[WidePath], outcomes: &[ItemOutcome]) -> Vec<WidePath> {
-    if !outcomes.iter().any(|o| is_access_denied(o.status)) {
+    if !outcomes.iter().any(|o| o.status.is_access_denied()) {
         return Vec::new();
     }
     let mut denied: HashMap<String, bool> = HashMap::new();
     for o in outcomes {
         let path = normalize_conflict_path(&WidePath::from_str_lossless(&o.source));
-        *denied.entry(path).or_insert(true) &= is_access_denied(o.status);
+        *denied.entry(path).or_insert(true) &= o.status.is_access_denied();
     }
     sources
         .iter()
         .filter(|s| denied.get(&normalize_conflict_path(s)) == Some(&true))
         .cloned()
         .collect()
+}
+
+/// `access_denied_sources` without those that hold, or are inside, something that was skipped, kept,
+/// or failed for another reason, and how many those are. The administrator retry works on whole folders, so it
+/// would also delete, move or overwrite what the user wanted to keep.
+fn elevated_retry_sources(
+    sources: &[WidePath],
+    res: &crate::shell::ops_sta::WriteResult,
+) -> (Vec<WidePath>, usize) {
+    let mut retry = access_denied_sources(sources, &res.outcomes);
+    if retry.is_empty() {
+        return (retry, 0);
+    }
+    let not_done = res
+        .outcomes
+        .iter()
+        .filter(|o| o.status != ItemStatus::Completed && !o.status.is_access_denied())
+        .map(|o| WidePath::from_str_lossless(&o.source));
+    let kept: Vec<WidePath> = not_done
+        .chain(res.child_problems.not_for_retry.iter().cloned())
+        .collect();
+    // Search results can hold a folder and also items inside it, so a source above or below a kept
+    // item is left out too.
+    let mut above: HashSet<String> = HashSet::new();
+    for path in &kept {
+        let mut folder = path.parent();
+        while let Some(path) = folder {
+            if !above.insert(normalize_conflict_path(&path)) {
+                break;
+            }
+            folder = path.parent();
+        }
+    }
+    let kept: HashSet<String> = kept.iter().map(normalize_conflict_path).collect();
+    let is_in_kept = |source: &WidePath| {
+        std::iter::successors(Some(source.clone()), WidePath::parent)
+            .any(|p| kept.contains(&normalize_conflict_path(&p)))
+    };
+    let denied = retry.len();
+    retry.retain(|s| !above.contains(&normalize_conflict_path(s)) && !is_in_kept(s));
+    let left_out = denied - retry.len();
+    (retry, left_out)
+}
+
+/// Why items that were denied access are not offered to the administrator.
+fn left_out_of_retry_note(items: usize) -> String {
+    format!(
+        "{items} item(s) cannot be retried as administrator, because something inside them, or the \
+         folder they are in, was skipped, kept or had another problem."
+    )
 }
 
 /// `error` is the first error of the operation, so with other problems it may be about an item that

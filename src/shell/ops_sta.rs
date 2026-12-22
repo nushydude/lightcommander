@@ -74,6 +74,30 @@ pub enum ItemStatus {
     Unknown,
 }
 
+impl ItemStatus {
+    /// Whether an item failed because Windows denied access, whatever the system language.
+    /// Transfers report a plain Win32 code or an HRESULT, and the shell has codes of its own.
+    pub fn is_access_denied(self) -> bool {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_ACCESS_DENIED};
+        use windows::Win32::UI::Shell::{
+            COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
+            COPYENGINE_E_REQUIRES_ELEVATION,
+        };
+        let Self::Failed(code) = self else {
+            return false;
+        };
+        code == ERROR_ACCESS_DENIED.0 as i32
+            || [
+                E_ACCESSDENIED,
+                COPYENGINE_E_ACCESS_DENIED_DEST,
+                COPYENGINE_E_ACCESS_DENIED_SRC,
+                COPYENGINE_E_REQUIRES_ELEVATION,
+            ]
+            .iter()
+            .any(|hr| hr.0 == code)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ItemOutcome {
     pub source: String,
@@ -229,6 +253,11 @@ pub struct ChildProblems {
     pub items: Vec<ChildProblem>,
     pub failed: usize,
     pub skipped: usize,
+    /// The selected folders in which something was skipped, kept, or failed for another reason than
+    /// denied access. An administrator retry works on whole folders, so it must leave these out.
+    /// Complete for native transfers and permanent deletes, also when `items` is not. Never filled
+    /// for Recycle, where the outcomes from the shell are all there is.
+    pub not_for_retry: Vec<WidePath>,
 }
 
 impl ChildProblems {
@@ -2688,6 +2717,32 @@ pub fn execute_elevated_file_op(
         }
     }
     Ok(())
+}
+
+/// Denies everyone to read a file or list a folder of a test, until dropped.
+#[cfg(test)]
+pub(crate) struct UnreadableItem(std::path::PathBuf);
+
+#[cfg(test)]
+impl UnreadableItem {
+    pub(crate) fn new(path: &std::path::Path) -> Self {
+        let item = Self(path.to_path_buf());
+        assert!(item.icacls(&["/deny", "*S-1-1-0:(RD)"]), "icacls failed");
+        item
+    }
+
+    fn icacls(&self, args: &[&str]) -> bool {
+        let mut cmd = std::process::Command::new("icacls");
+        cmd.arg(&self.0).args(args);
+        cmd.output().is_ok_and(|out| out.status.success())
+    }
+}
+
+#[cfg(test)]
+impl Drop for UnreadableItem {
+    fn drop(&mut self) {
+        self.icacls(&["/remove:d", "*S-1-1-0"]);
+    }
 }
 
 /// Removes the Recycle Bin entries one test operation created when dropped, so also after a failed
