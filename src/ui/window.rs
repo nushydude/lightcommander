@@ -5506,7 +5506,7 @@ impl WindowInner {
     }
 
     fn switch_to_tab(&mut self, new_idx: usize) {
-        if new_idx >= self.tabs.len() || new_idx == self.active_tab {
+        if new_idx >= self.tabs.len() || new_idx == self.active_tab || !self.finish_inline_edit() {
             return;
         }
         self.cancel_drag_tab_hover();
@@ -5549,7 +5549,7 @@ impl WindowInner {
     }
 
     fn close_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
+        if idx >= self.tabs.len() || (idx == self.active_tab && !self.finish_inline_edit()) {
             return;
         }
         self.cancel_drag_tab_hover();
@@ -5591,6 +5591,9 @@ impl WindowInner {
 
     fn execute_command(&mut self, cmd: Command) {
         self.cancel_pending_click_rename();
+        if !self.finish_inline_edit() {
+            return;
+        }
         match cmd {
             Command::NewTab => {
                 self.open_tab(new_tab_default_location(), true);
@@ -6309,7 +6312,7 @@ impl WindowInner {
     }
 
     fn close_other_tabs(&mut self, keep_idx: usize) {
-        if keep_idx >= self.tabs.len() || self.tabs.len() <= 1 {
+        if keep_idx >= self.tabs.len() || self.tabs.len() <= 1 || !self.finish_inline_edit() {
             return;
         }
         if keep_idx != self.active_tab {
@@ -7461,6 +7464,16 @@ impl WindowInner {
             sel_cycle: 0,
         });
         self.pending_sync.inline_show = Some((edit_rect, old_str, sel_start, sel_end));
+    }
+
+    /// Commit a name being edited before something else takes over the list or the focus, as the
+    /// editor does when it loses the focus. Returns `false` if the name cannot be used or needs an
+    /// answer first: the editor then stays open and the caller must not go on.
+    fn finish_inline_edit(&mut self) -> bool {
+        if self.inline_mode.is_some() {
+            self.commit_inline_edit_inner();
+        }
+        self.inline_mode.is_none()
     }
 
     fn commit_inline_edit_inner(&mut self) {
@@ -8787,6 +8800,12 @@ impl WindowInner {
         }
         order.push(self.active_list_hwnd());
 
+        // The name editor belongs to the list.
+        let cur = if cur == self.edit_inline {
+            self.active_list_hwnd()
+        } else {
+            cur
+        };
         let pos = order.iter().position(|&h| h == cur);
         let next_idx = match pos {
             Some(i) if forward => (i + 1) % order.len(),
@@ -8805,8 +8824,8 @@ impl WindowInner {
         } else {
             self.focused_chrome_idx = None;
         }
-        // Not SetFocus here: it notifies this window at once, and the address box must be able to
-        // close itself when it loses the focus.
+        // Not SetFocus here: it notifies this window at once, and the address box and the rename
+        // editor must be able to close themselves when they lose the focus.
         self.pending_sync.focus_target = Some(target);
     }
 
@@ -10009,6 +10028,9 @@ impl WindowInner {
     }
 
     fn reveal_transfer_targets(&mut self, dest_dir: WidePath, keys: Vec<EntryKey>) {
+        if !self.finish_inline_edit() {
+            return;
+        }
         let target_loc = Location::FsPath(dest_dir.clone());
         let key_set: HashSet<EntryKey> = keys.iter().cloned().collect();
         let focus_key = keys.first().cloned();
@@ -10193,6 +10215,9 @@ impl WindowInner {
     }
 
     fn activate_chrome_target(&mut self, target: &ChromeTarget) {
+        if !self.finish_inline_edit() {
+            return;
+        }
         match target {
             ChromeTarget::Tab(idx) => self.switch_to_tab(*idx),
             ChromeTarget::TabClose(idx) => self.close_tab(*idx),
@@ -19466,6 +19491,78 @@ mod window_helper_tests {
         let inner = t.app.state.borrow();
         assert_eq!(inner.listview.top_visible_row(), 0);
         assert_eq!(shown(&inner).focused_key, Some(key("2.txt")));
+    }
+
+    /// Starts a rename of `old` and types `new`, without leaving the editor.
+    fn type_rename(t: &RefreshTestApp, old: &str, new: &str) {
+        t.select(&[old]);
+        t.app.state.borrow_mut().begin_inline_rename();
+        flush_win_sync(&t.app.state);
+        let inner = t.app.state.borrow();
+        assert!(inner.inline_mode.is_some());
+        set_window_text_str(inner.edit_inline, new);
+    }
+
+    #[test]
+    fn switching_tabs_finishes_a_rename_in_its_own_tab() {
+        let t = RefreshTestApp::new("rename-tab", 3);
+        let other = t.root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other_loc = Location::FsPath(WidePath::from_os_str(other.as_os_str()));
+        t.app.state.borrow_mut().open_tab(other_loc.clone(), false);
+
+        type_rename(&t, "item_0001.txt", "renamed.txt");
+        t.app
+            .state
+            .borrow_mut()
+            .execute_command(Command::SelectTabIndex(1));
+        flush_win_sync(&t.app.state);
+        assert!(t.work.join("renamed.txt").is_file());
+        t.pump_until("the other tab", |inner| {
+            assert_eq!(inner.active_tab, 1);
+            assert_eq!(*inner.active_tab().visible_location(), other_loc);
+            assert!(inner.inline_mode.is_none());
+            inner.active_tab().committed.is_some() && refresh_is_over(inner)
+        });
+        t.app.state.borrow_mut().switch_to_tab(0);
+        t.pump_until("the renamed item", |inner| {
+            refresh_is_over(inner)
+                && shown(inner).selected_keys == HashSet::from([key("renamed.txt")])
+        });
+
+        // A name that cannot be used keeps the tab and the editor, and says why.
+        type_rename(&t, "renamed.txt", "bad|name.txt");
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.execute_command(Command::SelectTabIndex(1));
+            assert_eq!(inner.active_tab, 0);
+            assert!(inner.inline_mode.is_some());
+            assert!(matches!(
+                inner.deferred_ui.take(),
+                Some(DeferredUiAction::MessageError { .. })
+            ));
+            inner.close_other_tabs(1);
+            inner.deferred_ui = None;
+            assert_eq!(inner.tabs.len(), 2);
+        }
+        t.app.cancel_inline_edit();
+        assert!(t.work.join("renamed.txt").is_file());
+    }
+
+    #[test]
+    fn cycling_regions_finishes_a_rename() {
+        let t = RefreshTestApp::new("rename-region", 3);
+        type_rename(&t, "item_0001.txt", "renamed.txt");
+        t.app
+            .state
+            .borrow_mut()
+            .execute_command(Command::CycleRegion(false));
+        flush_win_sync(&t.app.state);
+        assert!(t.work.join("renamed.txt").is_file());
+        let inner = t.app.state.borrow();
+        assert!(inner.inline_mode.is_none());
+        assert!(!is_hwnd_visible(inner.edit_inline));
+        assert_eq!(unsafe { GetFocus() }, inner.treeview.hwnd);
     }
 
     #[test]
