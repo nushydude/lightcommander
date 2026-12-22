@@ -88,6 +88,8 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 | BL-141 | P3 | bug | shell | S | open | Open the terminal in folders with a percent name such as %TEMP% | src/shell/file_ops.rs windows_terminal_command. Windows Terminal is said to expand %NAME% in the start folder, so it may open elsewhere. Not tested. Found during BL-087. |
 | BL-142 | P3 | ux | shell | M | open | Check free space before extracting or compressing archives | src/shell/transfer.rs check_space covers only copy and move. Left over from BL-088. |
 | BL-143 | P3 | cleanup | bench | S | open | Remove the unused regex-lite dependency from lc-bench | crates/lc-bench/Cargo.toml. Cargo warns about it. Found during BL-088. |
+| BL-144 | P3 | cleanup | ui | M | open | Share one modal loop between the dialogs and handle DPI changes in it | Nine copied modal loops in src/ui/*_dialog.rs and src/ui/window/deferred.rs. Left out of BL-086, which was pure moves only. |
+| BL-145 | P3 | cleanup | ui | S | open | Submit file operations through one helper | Repeated submit code in src/ui/window.rs and src/ui/window/. Left out of BL-086, which was pure moves only. |
 
 ## Completed
 
