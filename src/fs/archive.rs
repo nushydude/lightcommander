@@ -12,24 +12,25 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, FILETIME, HANDLE, HWND, SYSTEMTIME, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_READ_ATTRIBUTES, FileAttributeTagInfo, FileTimeToLocalFileTime, GetFileAttributesW,
-    GetFileInformationByHandleEx, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
-    MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW, SetFileTime,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES,
+    FileAttributeTagInfo, FileBasicInfo, FileTimeToLocalFileTime, GetFileAttributesW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, INVALID_FILE_ATTRIBUTES,
+    MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW, SetFileTime,
 };
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime,
@@ -50,6 +51,15 @@ const MAX_TAR_META_BYTES: u64 = 64 * 1024;
 const MAX_NAMED_OMISSIONS: usize = 1000;
 const MAX_MEMBER_LABEL_CHARS: usize = 260;
 const HR_E_FAIL: i32 = 0x8000_4005_u32 as i32;
+/// A larger member index is not kept, so such an archive is read again on each folder click.
+const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
+/// A file that changed more recently than this could change again without its times moving on
+/// (FAT counts in steps of two seconds), so its index is not kept yet.
+const MIN_INDEXED_FILE_AGE: Duration = Duration::from_secs(3);
+/// TAR data shorter than this is read, not skipped: many short seeks defeat the read-ahead of
+/// Windows and are slower than reading straight through.
+const MIN_TAR_SEEK_BYTES: u64 = 256 * 1024;
+static ARCHIVE_INDEX: ArchiveIndexCache = ArchiveIndexCache::new(MIN_INDEXED_FILE_AGE);
 static ARCHIVE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,6 +516,255 @@ pub struct ArchiveListing {
     pub truncated: bool,
     #[allow(dead_code)]
     pub peak_intermediate_bytes: usize,
+    #[allow(dead_code)]
+    pub from_index: bool,
+}
+
+/// Identifies one state of an archive file. All values except the path come from one handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArchiveStamp {
+    path: WidePath,
+    identity: FileIdentity,
+    size: u64,
+    last_write_ft: u64,
+    /// Moves on even when a tool sets the last-write time back. Zero where it is not supported.
+    change_ft: u64,
+}
+
+impl ArchiveStamp {
+    fn of(file: &File, path: &WidePath) -> Option<Self> {
+        let handle = HANDLE(file.as_raw_handle());
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut basic = FILE_BASIC_INFO::default();
+        unsafe {
+            GetFileInformationByHandle(handle, &mut info).ok()?;
+            GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                &mut basic as *mut _ as *mut _,
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+            .ok()?;
+        }
+        Some(Self {
+            path: path.clone(),
+            identity: FileIdentity {
+                volume_serial: info.dwVolumeSerialNumber,
+                index_high: info.nFileIndexHigh,
+                index_low: info.nFileIndexLow,
+            },
+            size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+            last_write_ft: basic.LastWriteTime as u64,
+            change_ft: basic.ChangeTime as u64,
+        })
+    }
+
+    fn is_older_than(&self, min_age: Duration) -> bool {
+        let changed_ft = if self.change_ft != 0 {
+            self.change_ft
+        } else {
+            self.last_write_ft
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let now_ft = (now.as_nanos() / 100) as u64 + EPOCH_DIFF_SECS * WIN_TICKS_PER_SEC;
+        now_ft
+            .checked_sub(changed_ft)
+            .is_some_and(|age| u128::from(age) * 100 >= min_age.as_nanos())
+    }
+}
+
+struct IndexedMember {
+    /// End of this member's path in `ArchiveIndex::paths`. It starts where the previous one ends.
+    path_end: usize,
+    is_dir: bool,
+    size: u64,
+    modified_ft: u64,
+}
+
+/// Every listable member of one archive, in archive order.
+struct ArchiveIndex {
+    stamp: ArchiveStamp,
+    /// Checked member paths, joined with `/`.
+    paths: String,
+    members: Vec<IndexedMember>,
+}
+
+impl ArchiveIndex {
+    fn new(stamp: ArchiveStamp) -> Self {
+        Self {
+            stamp,
+            paths: String::new(),
+            members: Vec::new(),
+        }
+    }
+
+    /// Returns false when the index has outgrown `MAX_INDEX_BYTES`.
+    fn push(&mut self, segs: &[String], is_dir: bool, size: u64, modified_ft: u64) -> bool {
+        for (i, seg) in segs.iter().enumerate() {
+            if i > 0 {
+                self.paths.push('/');
+            }
+            self.paths.push_str(seg);
+        }
+        self.members.push(IndexedMember {
+            path_end: self.paths.len(),
+            is_dir,
+            size,
+            modified_ft,
+        });
+        self.paths.len() + self.members.len() * std::mem::size_of::<IndexedMember>()
+            <= MAX_INDEX_BYTES
+    }
+}
+
+/// Keeps the index of the archive that was read last. The lock is only held to copy or swap the
+/// pointer, never while an archive is read.
+struct ArchiveIndexCache {
+    last: Mutex<Option<Arc<ArchiveIndex>>>,
+    min_file_age: Duration,
+}
+
+impl ArchiveIndexCache {
+    const fn new(min_file_age: Duration) -> Self {
+        Self {
+            last: Mutex::new(None),
+            min_file_age,
+        }
+    }
+
+    fn get(&self, stamp: &ArchiveStamp) -> Option<Arc<ArchiveIndex>> {
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        last.as_ref().filter(|i| i.stamp == *stamp).cloned()
+    }
+
+    fn put(&self, mut index: ArchiveIndex) {
+        index.paths.shrink_to_fit();
+        index.members.shrink_to_fit();
+        let index = Some(Arc::new(index));
+        let replaced = std::mem::replace(
+            &mut *self.last.lock().unwrap_or_else(PoisonError::into_inner),
+            index,
+        );
+        drop(replaced);
+    }
+}
+
+/// Collects the direct children of one folder, and the index of the whole archive if wanted.
+struct ListingPass<'a> {
+    target_segs: &'a [String],
+    limits: StorageLimits,
+    children: HashMap<String, DirChildItem>,
+    approx_bytes: usize,
+    truncated: bool,
+    index: Option<ArchiveIndex>,
+}
+
+impl ListingPass<'_> {
+    fn add(
+        &mut self,
+        segs: &[String],
+        is_dir: bool,
+        extra_attrs: u32,
+        size: u64,
+        modified_ft: u64,
+    ) {
+        if let Some(index) = &mut self.index
+            && !index.push(segs, is_dir, size, modified_ft)
+        {
+            self.index = None;
+        }
+        self.record(segs, is_dir, extra_attrs, size, modified_ft);
+    }
+
+    fn record<S: AsRef<str>>(
+        &mut self,
+        segs: &[S],
+        is_dir: bool,
+        extra_attrs: u32,
+        size: u64,
+        modified_ft: u64,
+    ) {
+        record_direct_child(
+            &mut self.children,
+            &mut self.approx_bytes,
+            &mut self.truncated,
+            self.limits,
+            self.target_segs,
+            segs,
+            is_dir,
+            extra_attrs,
+            size,
+            modified_ft,
+        );
+    }
+
+    fn list_from_index(
+        &mut self,
+        index: &ArchiveIndex,
+        cancel: &AtomicBool,
+    ) -> Result<(), ArchiveError> {
+        let mut start = 0;
+        let mut segs: Vec<&str> = Vec::new();
+        for (i, member) in index.members.iter().enumerate() {
+            if (i & 127) == 0 && cancel.load(Ordering::Acquire) {
+                return Err(ArchiveError::Cancelled);
+            }
+            segs.clear();
+            segs.extend(index.paths[start..member.path_end].split('/'));
+            start = member.path_end;
+            self.record(&segs, member.is_dir, 0, member.size, member.modified_ft);
+        }
+        Ok(())
+    }
+}
+
+/// A buffered reader whose `seek` keeps the buffer when the target is inside it. `BufReader::seek`
+/// always drops it, which costs a disk read for each local header of a ZIP.
+struct NearSeekReader<R> {
+    inner: BufReader<R>,
+    pos: u64,
+}
+
+impl<R: Read> NearSeekReader<R> {
+    /// `inner` must be at its start.
+    fn new(inner: R) -> Self {
+        Self {
+            inner: BufReader::new(inner),
+            pos: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for NearSeekReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for NearSeekReader<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let near = match to {
+            SeekFrom::Start(target) => i64::try_from(i128::from(target) - i128::from(self.pos))
+                .ok()
+                .map(|offset| (offset, target)),
+            _ => None,
+        };
+        if let Some((offset, target)) = near {
+            self.inner.seek_relative(offset)?;
+            self.pos = target;
+        } else {
+            self.pos = self.inner.seek(to)?;
+        }
+        Ok(self.pos)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.pos)
+    }
 }
 
 pub fn enumerate_archive_dir(
@@ -540,6 +799,24 @@ pub fn enumerate_archive_dir_with_limits(
     limits: StorageLimits,
     cancel: &Arc<AtomicBool>,
 ) -> Result<ArchiveListing, ArchiveError> {
+    enumerate_archive_dir_with_cache(
+        archive_path,
+        inner_dir,
+        password,
+        limits,
+        &ARCHIVE_INDEX,
+        cancel,
+    )
+}
+
+fn enumerate_archive_dir_with_cache(
+    archive_path: &WidePath,
+    inner_dir: &str,
+    password: Option<&str>,
+    limits: StorageLimits,
+    cache: &ArchiveIndexCache,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ArchiveListing, ArchiveError> {
     let format = is_archive_path(archive_path)
         .ok_or_else(|| ArchiveError::Other("Unsupported archive format.".to_string()))?;
     let target_segs: Vec<String> = normalize_inner_dir(inner_dir)
@@ -548,112 +825,70 @@ pub fn enumerate_archive_dir_with_limits(
         .map(str::to_string)
         .collect();
 
-    let mut children: HashMap<String, DirChildItem> = HashMap::new();
-    let mut approx_bytes = 0usize;
-    let mut truncated = false;
+    let mut pass = ListingPass {
+        target_segs: &target_segs,
+        limits,
+        children: HashMap::new(),
+        approx_bytes: 0,
+        truncated: false,
+        index: None,
+    };
     let archive_pb = wide_to_extended_path_buf(archive_path);
+    let mut from_index = false;
 
-    match format {
-        ArchiveFormat::Zip => {
-            let file = File::open(&archive_pb)
-                .map_err(|e| ArchiveError::Other(format!("Failed to open ZIP archive: {e}")))?;
-            let mut zip = ZipArchive::new(BufReader::new(file))
-                .map_err(|e| map_zip_error(e, "Invalid ZIP archive"))?;
-            let total = zip.len();
-            for i in 0..total {
-                if (i & 127) == 0 && cancel.load(Ordering::Acquire) {
-                    return Err(ArchiveError::Cancelled);
-                }
-                let entry = zip
-                    .by_index_raw(i)
-                    .map_err(|e| map_zip_error(e, "Failed to read ZIP entry"))?;
-                let is_dir_entry = entry.is_dir();
-                let size = entry.size();
-                let mtime_ft = entry.last_modified().map(zip_datetime_to_ft).unwrap_or(0);
-                if let Ok(name) = entry.name()
-                    && let Some(segs) = sanitize_archive_member_path(&name)
-                {
-                    record_direct_child(
-                        &mut children,
-                        &mut approx_bytes,
-                        &mut truncated,
-                        limits,
-                        &target_segs,
-                        &segs,
-                        is_dir_entry,
-                        0,
-                        size,
-                        mtime_ft,
-                    );
-                }
-            }
-        }
-        ArchiveFormat::SevenZ => {
-            let has_pw = password.is_some_and(|p| !p.is_empty());
-            let pw = sevenz_password(password);
-            let archive = Archive::open_with_password(&archive_pb, &pw)
-                .map_err(|e| map_sevenz_error(e, has_pw, "Failed to open 7z archive"))?;
-            for (i, entry) in archive.files.iter().enumerate() {
-                if (i & 127) == 0 && cancel.load(Ordering::Acquire) {
-                    return Err(ArchiveError::Cancelled);
-                }
-                if entry.is_anti_item {
-                    continue;
-                }
-                let mtime_ft = if entry.has_last_modified_date {
-                    u64::from(entry.last_modified_date)
-                } else {
-                    0
-                };
-                let extra_attrs = if entry.has_windows_attributes {
-                    entry.windows_attributes & (FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)
-                } else {
-                    0
-                };
-                if let Some(segs) = sanitize_archive_member_path(entry.name()) {
-                    record_direct_child(
-                        &mut children,
-                        &mut approx_bytes,
-                        &mut truncated,
-                        limits,
-                        &target_segs,
-                        &segs,
-                        entry.is_directory(),
-                        extra_attrs,
-                        entry.size(),
-                        mtime_ft,
-                    );
+    if format == ArchiveFormat::SevenZ {
+        // Not indexed: only its header is read, and what that shows depends on the password.
+        list_sevenz(&archive_pb, password, cancel, &mut pass)?;
+    } else {
+        let label = match format {
+            ArchiveFormat::Zip => "ZIP",
+            ArchiveFormat::TarGz => "TAR.GZ",
+            _ => "TAR",
+        };
+        let file = File::open(&archive_pb)
+            .map_err(|e| ArchiveError::Other(format!("Failed to open {label} archive: {e}")))?;
+        let stamp = ArchiveStamp::of(&file, archive_path);
+        if let Some(index) = stamp.as_ref().and_then(|s| cache.get(s)) {
+            drop(file);
+            from_index = true;
+            pass.list_from_index(&index, cancel)?;
+        } else {
+            pass.index = stamp
+                .filter(|s| s.is_older_than(cache.min_file_age))
+                .map(ArchiveIndex::new);
+            match format {
+                ArchiveFormat::Zip => list_zip(&file, cancel, &mut pass)?,
+                ArchiveFormat::TarGz => enumerate_tar_stream(
+                    GzDecoder::new(BufReader::new(&file)),
+                    skip_exact_bytes,
+                    cancel,
+                    &mut pass,
+                )?,
+                _ => {
+                    let len = file.metadata().map_or(0, |m| m.len());
+                    enumerate_tar_stream(
+                        BufReader::new(&file),
+                        |reader, count| seek_past_bytes(reader, len, count),
+                        cancel,
+                        &mut pass,
+                    )?;
                 }
             }
-        }
-        ArchiveFormat::Tar => {
-            let file = File::open(&archive_pb)
-                .map_err(|e| ArchiveError::Other(format!("Failed to open TAR archive: {e}")))?;
-            enumerate_tar_stream(
-                BufReader::new(file),
-                &target_segs,
-                cancel,
-                &mut children,
-                &mut approx_bytes,
-                &mut truncated,
-                limits,
-            )?;
-        }
-        ArchiveFormat::TarGz => {
-            let file = File::open(&archive_pb)
-                .map_err(|e| ArchiveError::Other(format!("Failed to open TAR.GZ archive: {e}")))?;
-            enumerate_tar_stream(
-                GzDecoder::new(BufReader::new(file)),
-                &target_segs,
-                cancel,
-                &mut children,
-                &mut approx_bytes,
-                &mut truncated,
-                limits,
-            )?;
+            // Only a complete read of a file that did not change meanwhile gets here and is kept.
+            if let Some(index) = pass.index.take()
+                && ArchiveStamp::of(&file, archive_path).as_ref() == Some(&index.stamp)
+            {
+                cache.put(index);
+            }
         }
     }
 
+    let ListingPass {
+        children,
+        approx_bytes,
+        mut truncated,
+        ..
+    } = pass;
     let peak_intermediate_bytes = approx_bytes;
     let cap = children.len().min(limits.max_entries);
     let mut name_arena = Vec::with_capacity(cap.saturating_mul(16).min(limits.max_bytes / 4));
@@ -713,17 +948,83 @@ pub fn enumerate_archive_dir_with_limits(
         },
         truncated,
         peak_intermediate_bytes,
+        from_index,
     })
 }
 
+fn list_zip(
+    file: &File,
+    cancel: &AtomicBool,
+    pass: &mut ListingPass<'_>,
+) -> Result<(), ArchiveError> {
+    let mut zip = ZipArchive::new(NearSeekReader::new(file))
+        .map_err(|e| map_zip_error(e, "Invalid ZIP archive"))?;
+    for i in 0..zip.len() {
+        if (i & 127) == 0 && cancel.load(Ordering::Acquire) {
+            return Err(ArchiveError::Cancelled);
+        }
+        // `by_index_data` would skip the local header, and with it the error for a damaged one.
+        let entry = zip
+            .by_index_raw(i)
+            .map_err(|e| map_zip_error(e, "Failed to read ZIP entry"))?;
+        if let Ok(name) = entry.name()
+            && let Some(segs) = sanitize_archive_member_path(&name)
+        {
+            let mtime_ft = entry.last_modified().map(zip_datetime_to_ft).unwrap_or(0);
+            pass.add(&segs, entry.is_dir(), 0, entry.size(), mtime_ft);
+        }
+    }
+    Ok(())
+}
+
+fn list_sevenz(
+    archive_pb: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+    pass: &mut ListingPass<'_>,
+) -> Result<(), ArchiveError> {
+    let has_pw = password.is_some_and(|p| !p.is_empty());
+    let pw = sevenz_password(password);
+    let archive = Archive::open_with_password(archive_pb, &pw)
+        .map_err(|e| map_sevenz_error(e, has_pw, "Failed to open 7z archive"))?;
+    for (i, entry) in archive.files.iter().enumerate() {
+        if (i & 127) == 0 && cancel.load(Ordering::Acquire) {
+            return Err(ArchiveError::Cancelled);
+        }
+        if entry.is_anti_item {
+            continue;
+        }
+        let mtime_ft = if entry.has_last_modified_date {
+            u64::from(entry.last_modified_date)
+        } else {
+            0
+        };
+        let extra_attrs = if entry.has_windows_attributes {
+            entry.windows_attributes & (FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)
+        } else {
+            0
+        };
+        if let Some(segs) = sanitize_archive_member_path(entry.name()) {
+            pass.add(
+                &segs,
+                entry.is_directory(),
+                extra_attrs,
+                entry.size(),
+                mtime_ft,
+            );
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn record_direct_child(
+fn record_direct_child<S: AsRef<str>>(
     children: &mut HashMap<String, DirChildItem>,
     approx_bytes: &mut usize,
     truncated: &mut bool,
     limits: StorageLimits,
     prefix: &[String],
-    member_segs: &[String],
+    member_segs: &[S],
     member_is_dir: bool,
     member_extra_attrs: u32,
     size: u64,
@@ -733,11 +1034,11 @@ fn record_direct_child(
         return;
     }
     for (p, m) in prefix.iter().zip(member_segs.iter()) {
-        if !p.eq_ignore_ascii_case(m) {
+        if !p.eq_ignore_ascii_case(m.as_ref()) {
             return;
         }
     }
-    let child_name = &member_segs[prefix.len()];
+    let child_name = member_segs[prefix.len()].as_ref();
     let is_direct_leaf = member_segs.len() == prefix.len() + 1;
     let is_dir = !is_direct_leaf || member_is_dir;
     let key = child_name.to_ascii_lowercase();
@@ -776,7 +1077,7 @@ fn record_direct_child(
             children.insert(
                 key,
                 DirChildItem {
-                    name: child_name.clone(),
+                    name: child_name.to_string(),
                     is_dir,
                     attrs_extra,
                     size: if is_dir { 0 } else { size },
@@ -2608,14 +2909,28 @@ fn next_tar_entry<R: Read>(reader: &mut R) -> Result<Option<TarEntryHeader>, Arc
     }
 }
 
+/// Like `skip_exact_bytes`, but seeks past large data. `len` is the file length: a seek may pass
+/// the end without an error, so a skip that would is read instead, which reports the missing data.
+fn seek_past_bytes<R: Read + Seek>(
+    reader: &mut BufReader<R>,
+    len: u64,
+    count: u64,
+) -> io::Result<()> {
+    if count < MIN_TAR_SEEK_BYTES {
+        return skip_exact_bytes(reader, count);
+    }
+    let end = reader.stream_position()?.checked_add(count);
+    match i64::try_from(count) {
+        Ok(offset) if end.is_some_and(|end| end <= len) => reader.seek_relative(offset),
+        _ => skip_exact_bytes(reader, count),
+    }
+}
+
 fn enumerate_tar_stream<R: Read>(
     mut reader: R,
-    target_segs: &[String],
-    cancel: &Arc<AtomicBool>,
-    children: &mut HashMap<String, DirChildItem>,
-    approx_bytes: &mut usize,
-    truncated: &mut bool,
-    limits: StorageLimits,
+    mut skip_data: impl FnMut(&mut R, u64) -> io::Result<()>,
+    cancel: &AtomicBool,
+    pass: &mut ListingPass<'_>,
 ) -> Result<(), ArchiveError> {
     let mut i = 0usize;
     while let Some(hdr) = next_tar_entry(&mut reader)? {
@@ -2626,21 +2941,10 @@ fn enumerate_tar_stream<R: Read>(
         if (hdr.is_dir || hdr.is_regular)
             && let Some(segs) = sanitize_archive_member_path(&hdr.name)
         {
-            record_direct_child(
-                children,
-                approx_bytes,
-                truncated,
-                limits,
-                target_segs,
-                &segs,
-                hdr.is_dir,
-                0,
-                hdr.size,
-                hdr.mtime_ft,
-            );
+            pass.add(&segs, hdr.is_dir, 0, hdr.size, hdr.mtime_ft);
         }
         if hdr.size > 0 {
-            skip_exact_bytes(&mut reader, tar_padded_size(hdr.size)?)
+            skip_data(&mut reader, tar_padded_size(hdr.size)?)
                 .map_err(|e| ArchiveError::Other(format!("Failed reading TAR archive: {e}")))?;
         }
     }
@@ -5070,5 +5374,297 @@ mod tests {
         }
         drop(locker);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rows as `(name, attributes, size, time)`, sorted because a listing has no fixed order.
+    fn listing_rows(listing: &ArchiveListing) -> Vec<(String, u32, u64, u64)> {
+        let batch = &listing.batch;
+        let mut rows: Vec<_> = batch
+            .entries
+            .iter()
+            .map(|r| {
+                let start = r.name_offset as usize;
+                let name = &batch.name_arena[start..start + r.name_len as usize];
+                let name = String::from_utf16_lossy(name);
+                (name, r.attrs, r.size, r.modified_ft)
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn list_with(
+        cache: &ArchiveIndexCache,
+        archive: &Path,
+        inner: &str,
+    ) -> Result<ArchiveListing, ArchiveError> {
+        enumerate_archive_dir_with_cache(
+            &wp(archive),
+            inner,
+            None,
+            StorageLimits::default(),
+            cache,
+            &Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn any_age_cache() -> ArchiveIndexCache {
+        ArchiveIndexCache::new(Duration::ZERO)
+    }
+
+    fn is_empty(cache: &ArchiveIndexCache) -> bool {
+        cache.last.lock().unwrap().is_none()
+    }
+
+    #[test]
+    fn a_second_folder_is_listed_from_the_index_with_the_same_rows() {
+        let root = make_temp_test_dir("lc_index_same");
+        let archives = write_all_formats(
+            &root,
+            &[
+                ("top.txt", b"1"),
+                ("Docs/a.txt", b"22"),
+                ("docs/B.txt", b"333"),
+                ("docs/deep/er/c.txt", b"4444"),
+                ("back\\slash\\d.txt", b"55555"),
+                ("./dot//e.txt", b"666666"),
+                ("../unsafe.txt", b"7"),
+                ("docs", b"file and folder"),
+                ("dir only/", b""),
+            ],
+        );
+        for archive in &archives {
+            let cache = any_age_cache();
+            assert!(!list_with(&cache, archive, "").unwrap().from_index);
+            let indexed = is_archive_path(&wp(archive)) != Some(ArchiveFormat::SevenZ);
+            for inner in [
+                "",
+                "docs",
+                "DOCS/deep",
+                "back/slash",
+                "dot",
+                "dir only",
+                "no",
+            ] {
+                let again = list_with(&cache, archive, inner).unwrap();
+                let fresh = list_with(&any_age_cache(), archive, inner).unwrap();
+                assert_eq!(again.from_index, indexed, "{archive:?} {inner}");
+                assert!(!fresh.from_index);
+                assert_eq!(
+                    listing_rows(&again),
+                    listing_rows(&fresh),
+                    "{archive:?} {inner}"
+                );
+                assert_eq!(again.peak_intermediate_bytes, fresh.peak_intermediate_bytes);
+            }
+        }
+        // Only the archive read last is kept.
+        let cache = any_age_cache();
+        list_with(&cache, &archives[0], "").unwrap();
+        list_with(&cache, &archives[2], "").unwrap();
+        assert!(!list_with(&cache, &archives[0], "").unwrap().from_index);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_changed_archive_is_never_listed_from_the_old_index() {
+        let root = make_temp_test_dir("lc_index_stale");
+        let archive = root.join("a.tar");
+        let tar = |name: &str| build_ustar_bytes(&[(name, false, b"data", 5)]);
+        let names = |listing: ArchiveListing| -> Vec<String> {
+            assert!(!listing.from_index);
+            listing_rows(&listing).into_iter().map(|r| r.0).collect()
+        };
+        let set_mtime = |at: SystemTime| {
+            let file = OpenOptions::new().write(true).open(&archive).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let cache = any_age_cache();
+        fs::write(&archive, tar("one")).unwrap();
+        set_mtime(old);
+        assert_eq!(names(list_with(&cache, &archive, "").unwrap()), ["one"]);
+        assert!(list_with(&cache, &archive, "").unwrap().from_index);
+
+        // Same size and same last-write time.
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(&archive, tar("two")).unwrap();
+        set_mtime(old);
+        assert_eq!(names(list_with(&cache, &archive, "").unwrap()), ["two"]);
+
+        // Replaced by another file while browsing.
+        std::thread::sleep(Duration::from_millis(50));
+        let other = root.join("other");
+        fs::write(&other, tar("six")).unwrap();
+        fs::rename(&other, &archive).unwrap();
+        set_mtime(old);
+        assert_eq!(names(list_with(&cache, &archive, "").unwrap()), ["six"]);
+
+        // Overwritten by a program that still has it open.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut writer = OpenOptions::new().write(true).open(&archive).unwrap();
+        writer.write_all(&tar("ten")).unwrap();
+        assert_eq!(names(list_with(&cache, &archive, "").unwrap()), ["ten"]);
+        std::thread::sleep(Duration::from_millis(50));
+        writer.rewind().unwrap();
+        writer.write_all(&tar("red")).unwrap();
+        assert_eq!(names(list_with(&cache, &archive, "").unwrap()), ["red"]);
+        drop(writer);
+
+        // Deleted: the index must not hide that, and must not keep the file in use.
+        fs::remove_file(&archive).unwrap();
+        assert!(list_with(&cache, &archive, "").is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_partial_or_uncertain_index_is_not_kept() {
+        let root = make_temp_test_dir("lc_index_partial");
+        let archives = write_all_formats(&root, &[("a.txt", b"aaaa"), ("d/b.txt", b"bbbb")]);
+
+        for archive in &archives {
+            let cache = any_age_cache();
+            let cancelled = enumerate_archive_dir_with_cache(
+                &wp(archive),
+                "",
+                None,
+                StorageLimits::default(),
+                &cache,
+                &Arc::new(AtomicBool::new(true)),
+            );
+            assert_eq!(cancelled.unwrap_err(), ArchiveError::Cancelled);
+            assert!(is_empty(&cache));
+
+            // Just written, so it may change again within the same time step.
+            let cache = ArchiveIndexCache::new(MIN_INDEXED_FILE_AGE);
+            list_with(&cache, archive, "").unwrap();
+            assert!(is_empty(&cache));
+        }
+
+        let tar = build_ustar_bytes(&[
+            ("a.txt", false, b"aaaa", 0),
+            ("big.bin", false, &[7u8; 400_000], 0),
+        ]);
+        let cut = root.join("cut.tar");
+        fs::write(&cut, &tar[..60_000]).unwrap();
+        let cache = any_age_cache();
+        assert_eq!(
+            list_with(&cache, &cut, "").unwrap_err().to_string(),
+            "Failed reading TAR archive: Truncated TAR payload"
+        );
+        assert!(is_empty(&cache));
+
+        let mut bytes = fs::read(&archives[0]).unwrap();
+        let second = bytes[4..]
+            .windows(4)
+            .position(|w| w == b"PK\x03\x04")
+            .unwrap()
+            + 4;
+        bytes[second] = b'X';
+        let bad = root.join("bad-header.zip");
+        fs::write(&bad, &bytes).unwrap();
+        let err = list_with(&cache, &bad, "").unwrap_err().to_string();
+        assert!(err.starts_with("Failed to read ZIP entry: "), "{err}");
+        assert!(is_empty(&cache));
+
+        let mut index = ArchiveIndex::new(ArchiveStamp {
+            path: wp(&cut),
+            identity: capture_file_identity(&wp(&cut)).unwrap(),
+            size: 0,
+            last_write_ft: 0,
+            change_ft: 0,
+        });
+        let long = ["x".repeat(1 << 20)];
+        let kept = (0..100).take_while(|_| index.push(&long, false, 0, 0));
+        assert_eq!(kept.count(), 15);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        read: Arc<AtomicU64>,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl<R: Seek> Seek for CountingReader<R> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    #[test]
+    fn listing_seeks_past_tar_data_and_reads_near_zip_headers_once() {
+        let data = vec![1u8; 3_000_000];
+        let tar = build_ustar_bytes(&[("a", false, &data, 0), ("b", false, &data, 0)]);
+        let read = Arc::new(AtomicU64::new(0));
+        let counting = |bytes: Vec<u8>| CountingReader {
+            inner: io::Cursor::new(bytes),
+            read: read.clone(),
+        };
+        let mut reader = BufReader::new(counting(tar.clone()));
+        let mut names = Vec::new();
+        while let Some(hdr) = next_tar_entry(&mut reader).unwrap() {
+            names.push(hdr.name);
+            let skip = tar_padded_size(hdr.size).unwrap();
+            seek_past_bytes(&mut reader, tar.len() as u64, skip).unwrap();
+        }
+        assert_eq!(names, ["a", "b"]);
+        assert!(read.load(Ordering::Relaxed) < 64 * 1024);
+
+        let mut zw = ZipWriter::new(io::Cursor::new(Vec::new()));
+        for i in 0..500 {
+            zw.start_file(format!("f{i}"), SimpleFileOptions::default())
+                .unwrap();
+        }
+        let bytes = zw.finish().unwrap().into_inner();
+        let size = bytes.len() as u64;
+        read.store(0, Ordering::Relaxed);
+        let mut zip = ZipArchive::new(NearSeekReader::new(counting(bytes))).unwrap();
+        for i in 0..500 {
+            assert_eq!(
+                zip.by_index_raw(i).unwrap().name().unwrap(),
+                format!("f{i}")
+            );
+        }
+        assert!(read.load(Ordering::Relaxed) < size * 3);
+    }
+
+    #[test]
+    fn near_seek_reader_reads_the_same_bytes_as_a_plain_seek() {
+        let bytes: Vec<u8> = (0..60_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mut plain = io::Cursor::new(bytes.clone());
+        let mut near = NearSeekReader::new(io::Cursor::new(bytes));
+        let mut seed = 1u64;
+        let mut next = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % below
+        };
+        for _ in 0..5_000 {
+            let to = match next(6) {
+                0 => SeekFrom::End(-(next(60_000) as i64)),
+                1 => SeekFrom::Current(next(300) as i64),
+                2 => SeekFrom::Start(next(70_000)),
+                _ => SeekFrom::Start(plain.position().saturating_sub(100) + next(400)),
+            };
+            assert_eq!(near.seek(to).unwrap(), plain.seek(to).unwrap());
+            let mut want = vec![0u8; next(200) as usize];
+            let mut got = want.clone();
+            let n = plain.read(&mut want).unwrap();
+            let mut filled = 0;
+            while filled < n {
+                let more = near.read(&mut got[filled..n]).unwrap();
+                assert!(more > 0);
+                filled += more;
+            }
+            assert_eq!(got, want);
+            assert_eq!(near.stream_position().unwrap(), plain.position());
+        }
     }
 }
