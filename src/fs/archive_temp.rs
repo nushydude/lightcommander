@@ -582,6 +582,23 @@ mod tests {
         target
     }
 
+    /// Waits until a write gets a later change time than `path` has. The clock behind it moves in
+    /// steps of up to 16 ms, and an edit within the same step cannot be told from none.
+    fn wait_for_later_change_time(path: &Path, root: &Path) {
+        let changed = |p: &Path| file_state(&File::open(p).unwrap()).unwrap().changed;
+        let (before, probe) = (changed(path), root.join("clock"));
+        let started = std::time::Instant::now();
+        loop {
+            fs::write(&probe, b"x").unwrap();
+            if changed(&probe) > before {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "no later time");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        fs::remove_file(&probe).unwrap();
+    }
+
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
     /// Cleans up as a process that runs `days` later, on a Windows that started then or long ago.
@@ -722,6 +739,7 @@ mod tests {
         assert_eq!(fs::read(&same).unwrap(), b"before");
 
         // The same size, and the write time set back, as some editors and sync tools do.
+        wait_for_later_change_time(&edited, &root);
         let written = fs::metadata(&edited).unwrap().modified().unwrap();
         let mut file = OpenOptions::new().write(true).open(&edited).unwrap();
         file.write_all(b"after!").unwrap();
