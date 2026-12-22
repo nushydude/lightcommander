@@ -104,7 +104,8 @@ use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{
     ActiveColumn, ActiveColumnKind, IDC_LISTVIEW, ListViewController, SelectionSyncPlan,
     apply_column_widths, apply_sort_header, apply_virtual_count_and_selection,
-    build_selection_only_plan, build_selection_sync_plan, format_total_size_human, thumb_cache_key,
+    build_selection_only_plan, build_selection_sync_plan, format_total_size_human,
+    shell_prop_batch_is_current, thumb_cache_key,
 };
 use crate::ui::message_dialog::{
     MessageButtons, MessageDialogOptions, MessageIcon, MessageResult, show_message_dialog_palette,
@@ -2744,6 +2745,11 @@ impl WindowInner {
         };
         self.proj_pending = false;
         self.jobs.request_read(tab_id, nav_gen, target, fake);
+        if !is_active {
+            // Any read cancels the running property batch, also one for the active tab.
+            self.shell_prop_pending.clear();
+            self.request_visible_shell_props();
+        }
     }
 
     fn attach_watcher_for_active_tab(&mut self) {
@@ -3097,6 +3103,7 @@ impl WindowInner {
         }
         let range = self.listview.visible_row_end(total);
         let ext_end = (range.end + 8).min(total);
+        let mut missing = HashSet::new();
         let mut want = Vec::new();
         {
             let Some(view) = self.active_tab().committed.as_ref() else {
@@ -3111,8 +3118,9 @@ impl WindowInner {
                 };
                 let rec = &view.snapshot.entries[ei];
                 let key = thumb_cache_key(view, ei);
-                if self.shell_prop_pending.contains(&key)
-                    || self.listview.has_shell_props_for_key(&key, &needed_names)
+                if self.listview.has_shell_props_for_key(&key, &needed_names)
+                    || !missing.insert(key.clone())
+                    || want.len() >= 48
                 {
                     continue;
                 }
@@ -3122,17 +3130,13 @@ impl WindowInner {
                     path,
                     crate::model::entry::is_cloud_placeholder(rec.attrs),
                 ));
-                if want.len() >= 48 {
-                    break;
-                }
             }
         }
-        if want.is_empty() {
+        if want.is_empty() || shell_prop_batch_is_current(&self.shell_prop_pending, &missing) {
             return;
         }
-        for (k, _, _) in &want {
-            self.shell_prop_pending.insert(k.clone());
-        }
+        // This request cancels the previous batch, so only its own rows are pending now.
+        self.shell_prop_pending = want.iter().map(|(key, _, _)| key.clone()).collect();
         let tab_id = self.active_tab().tab_id;
         let nav_gen = self.active_tab().nav_gen;
         self.jobs

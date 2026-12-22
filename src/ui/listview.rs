@@ -382,6 +382,8 @@ impl ListViewController {
                     }
                 }
                 std::collections::hash_map::Entry::Vacant(e) => {
+                    // The row was drawn blank until now, so a first value is a change too.
+                    changed |= !v.is_empty();
                     e.insert(v);
                 }
             }
@@ -541,6 +543,22 @@ impl ListViewController {
         if let Some(&idx) = self.icon_indices.get(ext_key) {
             return Some(idx);
         }
+        let idx = self.add_icon(ext_key, icon)?;
+        self.cell_cache.clear();
+        Some(idx)
+    }
+
+    /// Image list index for an icon the icon cache already holds. `rebuild_image_list`
+    /// drops every index while the cache keeps the icons, and nothing requests a cached
+    /// icon again, so it has to be added back here.
+    fn cached_icon_index(&mut self, key: &str, icon: HICON, fallback: i32) -> i32 {
+        if let Some(&idx) = self.icon_indices.get(key) {
+            return idx;
+        }
+        self.add_icon(key, icon).unwrap_or(fallback)
+    }
+
+    fn add_icon(&mut self, key: &str, icon: HICON) -> Option<i32> {
         if self.icon_indices.len() >= 1024 {
             return None;
         }
@@ -551,13 +569,11 @@ impl ListViewController {
             self.row_height,
             self.icon_size,
         );
-        if idx >= 0 {
-            self.icon_indices.insert(ext_key.to_string(), idx);
-            self.cell_cache.clear();
-            Some(idx)
-        } else {
-            None
+        if idx < 0 {
+            return None;
         }
+        self.icon_indices.insert(key.to_string(), idx);
+        Some(idx)
     }
 
     pub fn apply_theme(&self, theme: &ThemeResources) {
@@ -1633,12 +1649,8 @@ impl ListViewController {
                 format!("{drive_str}\\")
             };
             let cache_key = format!("path:{}", drive_root.to_ascii_lowercase());
-            if let Some((tname, _)) = icon_cache.get(&cache_key, dpi) {
-                let icon_i = self
-                    .icon_indices
-                    .get(&cache_key)
-                    .copied()
-                    .unwrap_or(self.folder_icon_idx);
+            if let Some((tname, hicon)) = icon_cache.get(&cache_key, dpi) {
+                let icon_i = self.cached_icon_index(&cache_key, hicon, self.folder_icon_idx);
                 let t = if tname.is_empty() {
                     "Local Disk"
                 } else {
@@ -1661,12 +1673,8 @@ impl ListViewController {
             if is_custom_dir && matches!(view.location, Location::FsPath(_)) {
                 let full_path = view.snapshot.entry_full_path(ei).to_string_lossy();
                 let cache_key = format!("path:{}", full_path.to_ascii_lowercase());
-                if let Some((tname, _)) = icon_cache.get(&cache_key, dpi) {
-                    let icon_i = self
-                        .icon_indices
-                        .get(&cache_key)
-                        .copied()
-                        .unwrap_or(self.folder_icon_idx);
+                if let Some((tname, hicon)) = icon_cache.get(&cache_key, dpi) {
+                    let icon_i = self.cached_icon_index(&cache_key, hicon, self.folder_icon_idx);
                     (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
                 } else {
                     jobs.request_icon_path(&cache_key, &full_path, true, dpi);
@@ -1675,12 +1683,8 @@ impl ListViewController {
                         self.folder_icon_idx,
                     )
                 }
-            } else if let Some((tname, _)) = icon_cache.get("<DIR>", dpi) {
-                let icon_i = self
-                    .icon_indices
-                    .get("<DIR>")
-                    .copied()
-                    .unwrap_or(self.folder_icon_idx);
+            } else if let Some((tname, hicon)) = icon_cache.get("<DIR>", dpi) {
+                let icon_i = self.cached_icon_index("<DIR>", hicon, self.folder_icon_idx);
                 (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
             } else {
                 jobs.request_icon_type("<DIR>", true, dpi);
@@ -1703,12 +1707,8 @@ impl ListViewController {
             } else {
                 (ext_lower.clone(), None)
             };
-            if let Some((tname, _)) = icon_cache.get(&lookup_key, dpi) {
-                let icon_i = self
-                    .icon_indices
-                    .get(&lookup_key)
-                    .copied()
-                    .unwrap_or(self.file_icon_idx);
+            if let Some((tname, hicon)) = icon_cache.get(&lookup_key, dpi) {
+                let icon_i = self.cached_icon_index(&lookup_key, hicon, self.file_icon_idx);
                 (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
             } else {
                 if let Some(full_path) = real_path {
@@ -1906,6 +1906,12 @@ impl Drop for ListViewController {
             }
         }
     }
+}
+
+/// Whether the running shell property batch still serves the visible rows. A new batch
+/// cancels it, so it is left to finish unless rows it was asked for were scrolled away.
+pub fn shell_prop_batch_is_current(pending: &HashSet<String>, missing: &HashSet<String>) -> bool {
+    !pending.is_empty() && pending.is_subset(missing)
 }
 
 pub fn thumb_cache_key(view: &CommittedView, entry_index: usize) -> String {
@@ -3176,5 +3182,62 @@ mod tests {
         assert_eq!(host.ctrl.column_sort_at(0), Some(SortColumn::Name));
         assert_eq!(host.ctrl.column_sort_at(1), Some(SortColumn::DateCreated));
         assert_eq!(host.ctrl.column_sort_at(2), Some(SortColumn::Attributes));
+    }
+
+    #[test]
+    fn first_shell_property_values_refresh_cached_rows() {
+        let mut host = LiveListViewHarness::new(800, 320);
+        let blank_row = || CachedRowDisplay {
+            cells: vec![vec![0]],
+            icon_idx: 0,
+        };
+        let vals = |v: &str| vec![("System.Author".to_string(), v.to_string())];
+
+        host.ctrl.cell_cache.insert(0, blank_row());
+        assert!(host.ctrl.install_shell_props("k1", vals("Ann")));
+        assert!(host.ctrl.cell_cache.is_empty());
+
+        // Values that leave the cells as they are drawn do not cost a repaint.
+        host.ctrl.cell_cache.insert(0, blank_row());
+        assert!(!host.ctrl.install_shell_props("k1", vals("Ann")));
+        assert!(!host.ctrl.install_shell_props("k2", vals("")));
+        assert_eq!(host.ctrl.cell_cache.len(), 1);
+    }
+
+    #[test]
+    fn shell_prop_batch_is_replaced_once_its_rows_leave_the_view() {
+        let set = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<HashSet<_>>();
+        // Nothing running: rows left over from a cancelled batch must be asked for again.
+        assert!(!shell_prop_batch_is_current(&set(&[]), &set(&["a"])));
+        assert!(shell_prop_batch_is_current(
+            &set(&["a", "b"]),
+            &set(&["a", "b", "c"])
+        ));
+        assert!(!shell_prop_batch_is_current(
+            &set(&["a", "b"]),
+            &set(&["b", "c"])
+        ));
+    }
+
+    #[test]
+    fn rebuilt_image_list_keeps_resolved_icons() {
+        use windows::Win32::UI::WindowsAndMessaging::{CopyIcon, IDI_APPLICATION, LoadIconW};
+        let mut host = LiveListViewHarness::new(800, 320);
+        let jobs = JobRuntime::start(HWND::default(), None);
+        let view = make_numbered_view(2);
+        let icon = unsafe { CopyIcon(LoadIconW(None, IDI_APPLICATION).unwrap()).unwrap() };
+        let mut icons = IconCache::new();
+        host.ctrl.register_resolved_icon("<DIR>", icon);
+        icons.insert("<DIR>".to_string(), 96, "File folder".to_string(), icon);
+        host.ctrl.ensure_row_cached(0, &view, &icons, &jobs, 96);
+        assert_ne!(host.ctrl.cell_cache[&0].icon_idx, host.ctrl.folder_icon_idx);
+
+        host.ctrl.rebuild_image_list(24, 96);
+        host.ctrl.ensure_row_cached(0, &view, &icons, &jobs, 96);
+        host.ctrl.ensure_row_cached(1, &view, &icons, &jobs, 96);
+        let idx = host.ctrl.cell_cache[&0].icon_idx;
+        assert_ne!(idx, host.ctrl.folder_icon_idx);
+        assert_eq!(host.ctrl.cell_cache[&1].icon_idx, idx);
+        assert_eq!(host.ctrl.icon_indices.len(), 1);
     }
 }
