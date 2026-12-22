@@ -727,6 +727,14 @@ struct PendingWinSync {
 }
 
 impl PendingWinSync {
+    /// Whether the list control is about to get the model's selection. Until then its rows may be
+    /// those of another list, so its selection events say nothing about the model.
+    fn replaces_selection(&self) -> bool {
+        self.lv_sync
+            .as_ref()
+            .is_some_and(|sync| sync.selection.is_some())
+    }
+
     fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.address_edit_text.is_none()
@@ -2702,9 +2710,13 @@ impl WindowInner {
 
     /// Copy the list control's selection, focus and scroll position into the active tab's view.
     /// Does nothing while the control does not show that whole view yet (rows are still arriving,
-    /// or a sync is queued), because its rows would then name other files or miss some.
+    /// or a sync is on its way), because its rows would then name other files or miss some. This
+    /// relies on `lv_sync` being queued as soon as the active view or its rows are replaced.
     fn read_active_list_state(&mut self) {
-        if self.proj_pending || self.pending_sync.lv_sync.is_some() {
+        if self.proj_pending
+            || self.pending_sync.lv_sync.is_some()
+            || self.listview.suppressing_sel_events
+        {
             return;
         }
         if let Some(ref mut view) = self.tabs[self.active_tab].committed
@@ -5406,6 +5418,8 @@ impl WindowInner {
             hidden_diverged = true;
         }
         if hidden_diverged {
+            // The list control still shows the previous tab, and its selection must not be read.
+            self.sync_active_view_to_listview(true, false);
             self.request_tab_projection(new_idx);
         }
         if self.settings.sync_tree_to_folder
@@ -5821,10 +5835,8 @@ impl WindowInner {
                     set_window_text_str(self.edit_filter, "");
                     self.suppress_edit_change = false;
                     let idx = self.active_tab;
-                    if let Some(ref mut view) = self.tabs[idx].committed
-                        && !view.snapshot.is_recursive_search()
-                    {
-                        self.listview.read_selected_rows_into_model(view);
+                    if !self.tabs[idx].is_showing_search_results() {
+                        self.read_active_list_state();
                     }
                     {
                         let tab = self.active_tab_mut();
@@ -6250,20 +6262,18 @@ impl WindowInner {
         if tab_idx >= self.tabs.len() {
             return;
         }
+        if tab_idx == self.active_tab {
+            self.read_active_list_state();
+        }
         let show_protected = self.settings.show_protected_system;
         let WindowInner {
-            ref listview,
             ref mut tabs,
             ref jobs,
             ref folder_sizes,
-            active_tab,
             ..
         } = *self;
         let tab = &mut tabs[tab_idx];
         if let Some(ref mut view) = tab.committed {
-            if tab_idx == active_tab {
-                listview.read_selected_rows_into_model(view);
-            }
             tab.view_rev += 1;
             let rev = tab.view_rev;
             let nav_gen = tab.nav_gen;
@@ -7210,9 +7220,9 @@ impl WindowInner {
     }
 
     fn perform_invert_selection(&mut self) {
+        self.read_active_list_state();
         let idx = self.active_tab;
         if let Some(ref mut view) = self.tabs[idx].committed {
-            self.listview.read_selected_rows_into_model(view);
             let mut next = HashSet::with_capacity(view.ordered_indices.len());
             for &ei in &view.ordered_indices {
                 let key = view.snapshot.entry_key(ei as usize);
@@ -7233,9 +7243,9 @@ impl WindowInner {
         if query.is_empty() {
             return;
         }
+        self.read_active_list_state();
         let idx = self.active_tab;
         if let Some(ref mut view) = self.tabs[idx].committed {
-            self.listview.read_selected_rows_into_model(view);
             let mut matched = 0usize;
             for &ei_u32 in &view.ordered_indices {
                 let ei = ei_u32 as usize;
@@ -9664,9 +9674,7 @@ impl WindowInner {
     }
 
     fn duplicate_active_tab(&mut self) {
-        if let Some(ref mut view) = self.tabs[self.active_tab].committed {
-            self.listview.read_selected_rows_into_model(view);
-        }
+        self.read_active_list_state();
         let (loc, sort, filter_txt, show_hidden, focused_key, top_anchor_key, keep_focused_visible) = {
             let t = self.active_tab();
             if let Some(ref v) = t.committed {
@@ -12765,10 +12773,9 @@ impl WindowInner {
             {
                 let idx = self.active_tab;
                 if self.tabs[idx].saved_base_view.is_none()
-                    && let Some(ref mut view) = self.tabs[idx].committed
-                    && !view.snapshot.is_recursive_search()
+                    && !self.tabs[idx].is_showing_search_results()
                 {
-                    self.listview.read_selected_rows_into_model(view);
+                    self.read_active_list_state();
                 }
                 let (search_gen, show_hidden) = {
                     let tab = self.active_tab_mut();
@@ -12824,6 +12831,8 @@ impl WindowInner {
                     tab.saved_sort
                 };
                 tab.committed = Some(base);
+                // The list control still shows the search results.
+                self.sync_active_view_to_listview(true, false);
             } else if tab.is_showing_search_results() {
                 // Base view was evicted from InactiveViewCache under memory pressure: reload base folder.
                 let loc = tab.logical_location.clone();
@@ -12853,6 +12862,8 @@ impl WindowInner {
                     tab.saved_sort
                 };
                 tab.committed = Some(base);
+                // The list control still shows the search results.
+                self.sync_active_view_to_listview(true, false);
             } else if tab.is_showing_search_results() {
                 let loc = tab.logical_location.clone();
                 let cur_h = tab.history_cursor;
@@ -17230,7 +17241,7 @@ unsafe fn handle_listview_notify(
             let Ok(mut inner) = state.try_borrow_mut() else {
                 return LRESULT(0);
             };
-            if inner.listview.suppressing_sel_events {
+            if inner.listview.suppressing_sel_events || inner.pending_sync.replaces_selection() {
                 return LRESULT(0);
             }
             let idx = inner.active_tab;
@@ -17259,7 +17270,7 @@ unsafe fn handle_listview_notify(
             let Ok(mut inner) = state.try_borrow_mut() else {
                 return LRESULT(0);
             };
-            if inner.listview.suppressing_sel_events {
+            if inner.listview.suppressing_sel_events || inner.pending_sync.replaces_selection() {
                 return LRESULT(0);
             }
             let idx = inner.active_tab;
@@ -17969,6 +17980,10 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
             return;
         }
         let sync = std::mem::take(&mut inner.pending_sync);
+        if sync.lv_sync.is_some() {
+            // Until it is applied below, the control's rows may not be those of the model.
+            inner.listview.suppressing_sel_events = true;
+        }
         (
             inner.hwnd,
             inner.listview.hwnd,
@@ -18171,7 +18186,6 @@ fn flush_win_sync(state: &Rc<RefCell<WindowInner>>) {
             let active_cols = state.borrow().listview.active_columns.clone();
             apply_sort_header(hwnd_lv, sort, &active_cols);
         }
-        state.borrow_mut().listview.suppressing_sel_events = true;
         apply_virtual_count_and_selection(
             hwnd_lv,
             lv_sync.count,
@@ -19777,6 +19791,65 @@ mod window_helper_tests {
         t.pump_until("the new file", |inner| {
             rows(inner) == 101 && refresh_is_over(inner)
         });
+    }
+
+    #[test]
+    fn toggling_hidden_files_in_one_tab_keeps_the_selection_of_another() {
+        let t = RefreshTestApp::new("select-tabs", 100);
+        t.select(&["item_0050.txt"]);
+        open_other_tab(&t, 20);
+        t.select(&["other_03.txt"]);
+        t.app
+            .state
+            .borrow_mut()
+            .execute_command(Command::ToggleHidden);
+        flush_win_sync(&t.app.state);
+        t.app.state.borrow_mut().switch_to_tab(0);
+        flush_win_sync(&t.app.state);
+        t.pump_until("the refresh", |inner| refresh_is_over(inner));
+        let inner = t.app.state.borrow();
+        assert_eq!(
+            shown(&inner).selected_keys,
+            HashSet::from([key("item_0050.txt")])
+        );
+        assert_eq!(shown(&inner).focused_key, Some(key("item_0050.txt")));
+    }
+
+    #[test]
+    fn leaving_search_results_brings_back_the_selection_of_the_folder() {
+        let t = RefreshTestApp::new("select-search", 100);
+        t.select(&["item_0050.txt"]);
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.settings.search_use_everything_index = false;
+            inner.active_tab_mut().search_subfolders = true;
+            inner.apply_filter_text("item_002".into());
+        }
+        t.pump_until("the search results", |inner| {
+            let tab = inner.active_tab();
+            tab.is_showing_search_results() && !tab.search_in_progress && rows(inner) == 10
+        });
+        flush_win_sync(&t.app.state);
+        t.select(&["item_0023.txt"]);
+        {
+            let mut inner = t.app.state.borrow_mut();
+            // With another sort, the folder's rows have to be made again.
+            inner.execute_command(Command::SortBy(SortColumn::Size));
+            inner.apply_filter_text(String::new());
+            assert!(
+                inner.pending_sync.lv_sync.is_some(),
+                "the list control still shows the search results"
+            );
+            inner.execute_command(Command::ToggleHidden);
+        }
+        flush_win_sync(&t.app.state);
+        t.pump_until("the folder", |inner| {
+            rows(inner) == 100 && refresh_is_over(inner)
+        });
+        assert_eq!(
+            shown(&t.app.state.borrow()).selected_keys,
+            HashSet::from([key("item_0050.txt")])
+        );
     }
 
     #[test]
