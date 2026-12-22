@@ -190,17 +190,21 @@ pub struct FileStamp {
     pub last_write: u64,
 }
 
-fn query_file_stamp(path: &WidePath) -> windows::core::Result<FileStamp> {
-    let (info, _) = query_file_info(path)?;
+pub fn stamp_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> FileStamp {
     let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
-    Ok(FileStamp {
-        identity: identity_from_info(&info),
+    FileStamp {
+        identity: identity_from_info(info),
         size: join(info.nFileSizeHigh, info.nFileSizeLow),
         last_write: join(
             info.ftLastWriteTime.dwHighDateTime,
             info.ftLastWriteTime.dwLowDateTime,
         ),
-    })
+    }
+}
+
+fn query_file_stamp(path: &WidePath) -> windows::core::Result<FileStamp> {
+    let (info, _) = query_file_info(path)?;
+    Ok(stamp_from_info(&info))
 }
 
 pub fn capture_file_stamp(path: &WidePath) -> Option<FileStamp> {

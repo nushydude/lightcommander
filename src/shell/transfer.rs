@@ -1,6 +1,7 @@
 use crate::model::location::{WidePath, eq_ordinal_ignore_case};
 use crate::shell::file_ops::{
-    FileIdentity, capture_file_identity, find_locking_processes, format_win32_error,
+    FileIdentity, FileStamp, capture_file_identity, find_locking_processes, format_win32_error,
+    stamp_from_info,
 };
 use crate::shell::ops_sta::{ItemOutcome, ItemStatus, WriteRequest, WriteResult, WriteVerb};
 use std::collections::HashMap;
@@ -8,10 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_FILE_INVALID,
-    ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
-    ERROR_NOT_SUPPORTED, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_EXISTS,
+    ERROR_FILE_INVALID, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+    ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, FILETIME, GetLastError, HANDLE,
+    HWND, LPARAM, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
@@ -19,20 +21,26 @@ use windows::Win32::Storage::FileSystem::{
     COPYFILE2_CALLBACK_STREAM_FINISHED, COPYFILE2_CALLBACK_STREAM_STARTED,
     COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE, COPYFILE2_MESSAGE_ACTION,
     COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CREATE_NEW, CopyFile2,
-    CreateDirectoryW, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
-    FILE_ATTRIBUTE_SYSTEM, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    CreateDirectoryW, CreateFileW, DELETE, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM,
+    FILE_BASIC_INFO, FILE_BEGIN, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_INFO_BY_HANDLE_CLASS,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_STREAM_INFO, FIND_FIRST_EX_LARGE_FETCH, FileStreamInfo, FindClose, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GETFINALPATHNAMEBYHANDLE_FLAGS,
-    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileSizeEx,
-    GetFileTime, GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
-    MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, ReadFile, RemoveDirectoryW,
-    SetEndOfFile, SetFileAttributesW, SetFilePointerEx, SetFileTime, VOLUME_NAME_DOS,
-    VOLUME_NAME_GUID, WIN32_FIND_DATAW, WriteFile,
+    FILE_STREAM_INFO, FILE_WRITE_ATTRIBUTES, FIND_FIRST_EX_LARGE_FETCH, FileBasicInfo,
+    FileDispositionInfo, FileDispositionInfoEx, FileStreamInfo, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FlushFileBuffers,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileAttributesW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFileSizeEx, GetFileTime, GetFinalPathNameByHandleW,
+    INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW, OPEN_EXISTING, ReadFile, RemoveDirectoryW, SetEndOfFile, SetFileAttributesW,
+    SetFileInformationByHandle, SetFilePointerEx, SetFileTime, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    WIN32_FIND_DATAW, WriteFile,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::PCWSTR;
@@ -156,6 +164,16 @@ pub struct TransferControl {
     /// Treat the destination as another volume.
     #[cfg(test)]
     other_volume: AtomicBool,
+    #[cfg(test)]
+    flushes: AtomicUsize,
+    #[cfg(test)]
+    fail_flush: AtomicBool,
+    /// Runs once, between the last check of a copied source and its delete.
+    #[cfg(test)]
+    before_delete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Delete as if the file system knew only the older request.
+    #[cfg(test)]
+    no_modern_delete: AtomicBool,
     /// Runs once, after `CopyFile2` copied the first block.
     #[cfg(test)]
     during_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -181,6 +199,14 @@ impl TransferControl {
             drop_streams: AtomicBool::new(false),
             #[cfg(test)]
             other_volume: AtomicBool::new(false),
+            #[cfg(test)]
+            flushes: AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_flush: AtomicBool::new(false),
+            #[cfg(test)]
+            before_delete: Mutex::new(None),
+            #[cfg(test)]
+            no_modern_delete: AtomicBool::new(false),
             #[cfg(test)]
             during_copy: Mutex::new(None),
             pause_mu: Mutex::new(false),
@@ -612,9 +638,14 @@ pub fn usable_identity_no_follow(path: &WidePath) -> Option<FileIdentity> {
 }
 
 fn handle_identity(h: HANDLE) -> Option<FileIdentity> {
+    handle_stamp(h).map(|stamp| stamp.identity)
+}
+
+/// `None` when the file has no usable identity.
+fn handle_stamp(h: HANDLE) -> Option<FileStamp> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(h, &mut info) }.ok()?;
-    usable_identity(&info)
+    Some(stamp_from_info(&info)).filter(|stamp| is_usable(&stamp.identity))
 }
 
 /// What a path really refers to once junctions, `subst` drives and shares are resolved.
@@ -703,6 +734,17 @@ impl ResolvedEntry {
                 && self.created != 0
                 && self.created == other.created,
         )
+    }
+
+    /// Whether both are known to be on one volume.
+    fn is_same_volume(&self, other: &Self) -> bool {
+        match (&self.volume, &other.volume) {
+            (Some(a), Some(b)) => a == b,
+            _ => self
+                .id
+                .zip(other.id)
+                .is_some_and(|(a, b)| a.volume_serial == b.volume_serial),
+        }
     }
 
     fn is_same_object(&self, other: &Self) -> bool {
@@ -879,7 +921,7 @@ impl CopyWatch<'_, '_> {
                 let m = unsafe { message.Info.StreamStarted };
                 self.created_stage = true;
                 // CopyFile2 opens the source by path, so it may have been replaced since.
-                if handle_identity(m.hSourceFile) != self.ctx.copied_src_id {
+                if handle_identity(m.hSourceFile) != self.ctx.copied_src.map(|s| s.identity) {
                     self.stop = Some(CopyStop::Untrusted);
                 } else if m.dwStreamNumber == MAIN_STREAM
                     && let Some([created, accessed, _]) = &self.source.times
@@ -917,6 +959,8 @@ impl CopyWatch<'_, '_> {
                     || size as u64 != m.uliStreamSize
                 {
                     self.stop = Some(CopyStop::Untrusted);
+                } else {
+                    self.ctx.flush_copy(m.hDestinationFile);
                 }
             }
             _ => {}
@@ -1061,11 +1105,33 @@ fn create_staging_file(dest_dir: &WidePath) -> std::result::Result<(WidePath, Ha
     Err(last_err)
 }
 
+fn win32_error(e: &windows::core::Error) -> WIN32_ERROR {
+    WIN32_ERROR((e.code().0 as u32) & 0xFFFF)
+}
+
+fn set_file_info<T>(
+    h: HANDLE,
+    class: FILE_INFO_BY_HANDLE_CLASS,
+    info: &T,
+) -> windows::core::Result<()> {
+    let size = std::mem::size_of::<T>() as u32;
+    unsafe { SetFileInformationByHandle(h, class, std::ptr::from_ref(info).cast(), size) }
+}
+
+/// Why a copied source is still there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteRefused {
+    /// Deleting it could lose data.
+    Keep(&'static str),
+    Os(i32),
+}
+
 fn commit_replace_file(
     src_or_stage_ext: &[u16],
     target: &WidePath,
     target_ext: &[u16],
     expected_dst_id: Option<FileIdentity>,
+    flags: MOVE_FILE_FLAGS,
 ) -> std::result::Result<(), (ItemStatus, Option<String>)> {
     let tgt_attrs = unsafe { GetFileAttributesW(PCWSTR(target_ext.as_ptr())) };
     if tgt_attrs != INVALID_FILE_ATTRIBUTES && (tgt_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
@@ -1101,7 +1167,7 @@ fn commit_replace_file(
         MoveFileExW(
             PCWSTR(src_or_stage_ext.as_ptr()),
             PCWSTR(target_ext.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_REPLACE_EXISTING | flags,
         )
     } {
         if cleared {
@@ -1123,6 +1189,7 @@ fn move_unique_keep_both(
     name: &str,
     is_dir: bool,
     initial_target: Option<WidePath>,
+    flags: MOVE_FILE_FLAGS,
 ) -> std::result::Result<WidePath, i32> {
     let mut last_err = ERROR_ALREADY_EXISTS.0 as i32;
     let mut candidate =
@@ -1136,7 +1203,7 @@ fn move_unique_keep_both(
             MoveFileExW(
                 PCWSTR(src_or_stage_ext.as_ptr()),
                 PCWSTR(cand_ext.as_ptr()),
-                MOVE_FILE_FLAGS(0),
+                flags,
             )
         } {
             Ok(()) => return Ok(candidate),
@@ -1293,10 +1360,13 @@ struct TransferCtx<'a> {
     /// Ends the copy of a folder into itself when the destination could not be identified: such a
     /// copy goes deeper than the source was when scanned.
     depth_limit: Option<usize>,
-    /// The file that `copy_single_file` read last.
-    copied_src_id: Option<FileIdentity>,
-    /// Set when a move must keep that file because its copy lacks named streams.
-    streams_left_behind: bool,
+    /// The file that `copy_single_file` read last, as it was before reading started.
+    copied_src: Option<FileStamp>,
+    /// Why a move must not delete that file although it was copied.
+    keep_source: Option<&'static str>,
+    /// Set for a move to another volume: the copy must be on the disk before its source is
+    /// deleted, or a power failure could lose both.
+    flush_copies: bool,
     /// Set for a folder that is merged into another one on the same volume: what does not exist
     /// there yet is renamed instead of copied and deleted.
     can_rename: bool,
@@ -1342,8 +1412,9 @@ impl<'a> TransferCtx<'a> {
             depth: 0,
             max_depth: 0,
             depth_limit: None,
-            copied_src_id: None,
-            streams_left_behind: false,
+            copied_src: None,
+            keep_source: None,
+            flush_copies: false,
             can_rename: false,
             scanned_folders: HashMap::new(),
             buf: vec![0u8; buf_cap],
@@ -1523,7 +1594,7 @@ impl<'a> TransferCtx<'a> {
 
     /// Refuses a Replace that would lose data because `src` is `target` under another name.
     /// `refuse_unknown` is for a source that is deleted afterwards and has no identity of its own.
-    /// With one, `still_copied_file` catches a source that the Replace overwrote.
+    /// With one, `delete_copied_source` catches a source that the Replace overwrote.
     fn refuse_self_replace(
         src: &WidePath,
         target: &WidePath,
@@ -1543,10 +1614,138 @@ impl<'a> TransferCtx<'a> {
         Some((ItemStatus::Failed(ERROR_ALREADY_EXISTS.0 as i32), message))
     }
 
-    /// Whether `src` still names the file whose bytes were just copied, so that it may be deleted.
-    /// It does not if the commit replaced it under another name that was not recognized.
-    fn still_copied_file(&self, src: &WidePath) -> bool {
-        self.copied_src_id.is_some() && capture_file_identity(src) == self.copied_src_id
+    /// Deletes a source that was copied, unless it is no longer what was copied: the path may name
+    /// another file by now, for example if the commit replaced it under another name that was not
+    /// recognized, or the file may have been written to since. The check and the delete use one
+    /// handle that keeps writers out, so nothing can change in between.
+    fn delete_copied_source(&self, src: &WidePath) -> std::result::Result<(), DeleteRefused> {
+        const UNVERIFIED: &str = "could not verify that it is still the file that was copied";
+        if let Some(why) = self.keep_source {
+            return Err(DeleteRefused::Keep(why));
+        }
+        let ext = src.to_extended_wide_z();
+        let open = |access: u32| unsafe {
+            CreateFileW(
+                PCWSTR(ext.as_ptr()),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        };
+        let access = DELETE.0 | FILE_READ_ATTRIBUTES.0;
+        // Clearing the read-only attribute may be needed, but may also be forbidden.
+        let opened = open(access | FILE_WRITE_ATTRIBUTES.0).or_else(|e| {
+            if win32_error(&e) == ERROR_ACCESS_DENIED {
+                open(access)
+            } else {
+                Err(e)
+            }
+        });
+        let source = match opened {
+            Ok(h) => HandleGuard(h),
+            Err(e) if matches!(win32_error(&e), ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => {
+                return Err(DeleteRefused::Keep(UNVERIFIED));
+            }
+            Err(e) => return Err(DeleteRefused::Os(e.code().0)),
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let known = unsafe { GetFileInformationByHandle(source.0, &mut info) }.is_ok();
+        let now = stamp_from_info(&info);
+        match self.copied_src {
+            Some(copied) if known && copied == now => {}
+            Some(copied) if known && copied.identity == now.identity => {
+                return Err(DeleteRefused::Keep(
+                    "it was changed while it was being moved",
+                ));
+            }
+            _ => return Err(DeleteRefused::Keep(UNVERIFIED)),
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.control.before_delete.lock().unwrap().take() {
+            hook();
+        }
+        self.delete_open_file(source.0, info.dwFileAttributes)
+            .map_err(|e| DeleteRefused::Os(e.code().0))
+    }
+
+    /// The read-only attribute is only gone afterwards if the file is.
+    fn delete_open_file(&self, h: HANDLE, attrs: u32) -> windows::core::Result<()> {
+        #[cfg(test)]
+        let modern = !self.control.no_modern_delete.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        let modern = true;
+        if modern {
+            let how = FILE_DISPOSITION_INFO_EX {
+                Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+                    FILE_DISPOSITION_FLAG_DELETE.0
+                        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                        | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+                ),
+            };
+            if set_file_info(h, FileDispositionInfoEx, &how).is_ok() {
+                return Ok(());
+            }
+        }
+        // FAT and many shares know only the older request, which DeleteFileW falls back to as well.
+        // It refuses read-only files.
+        let set_attrs = |attrs: u32| {
+            let info = FILE_BASIC_INFO {
+                FileAttributes: if attrs == 0 {
+                    FILE_ATTRIBUTE_NORMAL.0
+                } else {
+                    attrs
+                },
+                ..Default::default()
+            };
+            set_file_info(h, FileBasicInfo, &info)
+        };
+        let read_only = (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
+        if read_only {
+            set_attrs(attrs & !FILE_ATTRIBUTE_READONLY.0)?;
+        }
+        let deleted = set_file_info(
+            h,
+            FileDispositionInfo,
+            &FILE_DISPOSITION_INFO { DeleteFile: true },
+        );
+        if deleted.is_err() && read_only {
+            let _ = set_attrs(attrs);
+        }
+        deleted
+    }
+
+    /// Writes a finished copy to the disk when its source is on another volume and gets deleted.
+    fn flush_copy(&mut self, copy: HANDLE) {
+        if !self.flush_copies {
+            return;
+        }
+        #[cfg(test)]
+        self.control.flushes.fetch_add(1, Ordering::AcqRel);
+        let result = unsafe { FlushFileBuffers(copy) };
+        #[cfg(test)]
+        let result = if self.control.fail_flush.load(Ordering::Acquire) {
+            Err(windows::Win32::Foundation::ERROR_WRITE_FAULT.into())
+        } else {
+            result
+        };
+        if let Err(e) = result {
+            let error = WIN32_ERROR((e.code().0 as u32) & 0xFFFF);
+            // Some network file systems have no flush.
+            if error != ERROR_INVALID_FUNCTION && error != ERROR_NOT_SUPPORTED {
+                self.keep_source = Some("the copy could not be written to the disk completely");
+            }
+        }
+    }
+
+    fn commit_flags(&self) -> MOVE_FILE_FLAGS {
+        if self.flush_copies {
+            MOVEFILE_WRITE_THROUGH
+        } else {
+            MOVE_FILE_FLAGS(0)
+        }
     }
 
     fn scan_entry(&mut self, path: &WidePath, attrs: u32) -> std::result::Result<(), ScanError> {
@@ -1829,6 +2028,9 @@ impl<'a> TransferCtx<'a> {
                     SetFileTime(dst_guard.0, Some(created), Some(accessed), Some(written))
                 };
             }
+            if aborted_or_err.is_none() {
+                self.flush_copy(dst_guard.0);
+            }
         }
         if let Some(status) = aborted_or_err {
             discard_staging_file(&staging_ext);
@@ -1911,8 +2113,8 @@ impl<'a> TransferCtx<'a> {
             }
         };
 
-        self.copied_src_id = handle_identity(src_h.0);
-        let refuse_unknown = move_cleanup && self.copied_src_id.is_none();
+        self.copied_src = handle_stamp(src_h.0);
+        let refuse_unknown = move_cleanup && self.copied_src.is_none();
         let mut file_size_i64 = 0i64;
         if unsafe { GetFileSizeEx(src_h.0, &mut file_size_i64) }.is_err() {
             return (
@@ -2017,14 +2219,20 @@ impl<'a> TransferCtx<'a> {
             attrs: src_attrs,
             times: has_times.then_some([ft_create, ft_access, ft_write]),
         };
-        self.streams_left_behind = false;
+        // A conflict question may have been open for long.
+        self.copied_src = handle_stamp(src_h.0);
+        self.keep_source = None;
         let mut staged = self.stage_with_copyfile2(&src_ext, dest_dir, &name, &source);
         let plain_copy = matches!(staged, Staged::Unsupported);
         if plain_copy {
+            self.keep_source = None;
             staged = self.stage_plain(src_h.0, dest_dir, &name, &source);
         }
-        if move_cleanup && let Staged::Done(stage) = &staged {
-            self.streams_left_behind = streams_are_missing(src_h.0, &stage.to_extended_wide_z());
+        if move_cleanup
+            && let Staged::Done(stage) = &staged
+            && streams_are_missing(src_h.0, &stage.to_extended_wide_z())
+        {
+            self.keep_source = Some("its additional data streams could not be copied");
         }
         drop(src_h);
         let staging_ext = match staged {
@@ -2043,6 +2251,7 @@ impl<'a> TransferCtx<'a> {
             return (ItemStatus::Cancelled, None, None);
         }
 
+        let commit_flags = self.commit_flags();
         let mut final_target = target;
         let mut final_target_ext = final_target.to_extended_wide_z();
 
@@ -2053,6 +2262,7 @@ impl<'a> TransferCtx<'a> {
                     &final_target,
                     &final_target_ext,
                     expected_dst_id,
+                    commit_flags,
                 ) {
                     Ok(()) => break,
                     Err((st, detail)) => {
@@ -2078,7 +2288,14 @@ impl<'a> TransferCtx<'a> {
                 }
             }
         } else if keep_both_mode {
-            match move_unique_keep_both(&staging_ext, dest_dir, &name, false, Some(final_target)) {
+            match move_unique_keep_both(
+                &staging_ext,
+                dest_dir,
+                &name,
+                false,
+                Some(final_target),
+                commit_flags,
+            ) {
                 Ok(committed) => {
                     final_target = committed;
                     final_target_ext = final_target.to_extended_wide_z();
@@ -2093,7 +2310,7 @@ impl<'a> TransferCtx<'a> {
                 MoveFileExW(
                     PCWSTR(staging_ext.as_ptr()),
                     PCWSTR(final_target_ext.as_ptr()),
-                    MOVE_FILE_FLAGS(0),
+                    commit_flags,
                 )
             } {
                 Ok(()) => {}
@@ -2139,6 +2356,7 @@ impl<'a> TransferCtx<'a> {
                                     &name,
                                     false,
                                     None,
+                                    commit_flags,
                                 ) {
                                     Ok(committed) => {
                                         final_target = committed;
@@ -2162,6 +2380,7 @@ impl<'a> TransferCtx<'a> {
                                     &final_target,
                                     &final_target_ext,
                                     dst_id_at_prompt,
+                                    commit_flags,
                                 ) {
                                     discard_staging_file(&staging_ext);
                                     return (st, None, detail);
@@ -2323,34 +2542,20 @@ impl<'a> TransferCtx<'a> {
             let (status, dst_opt, detail) =
                 self.copy_single_file(src, dest_dir, &default_dst, move_cleanup, rename);
             if move_cleanup && status == ItemStatus::Completed {
-                if self.streams_left_behind {
-                    return (
-                        ItemStatus::Failed(ERROR_NOT_SUPPORTED.0 as i32),
-                        None,
-                        Some(format!(
-                            "Copied '{}', but kept the source: its additional data streams could \
-                             not be copied.",
-                            src.display_name()
-                        )),
-                    );
-                }
                 loop {
-                    if !self.still_copied_file(src) {
-                        return (
-                            ItemStatus::Failed(ERROR_FILE_INVALID.0 as i32),
-                            None,
-                            Some(format!(
-                                "Copied '{}', but kept the source: could not verify that it is \
-                                 still the file that was copied.",
-                                src.display_name()
-                            )),
-                        );
-                    }
-                    strip_readonly(src);
-                    match unsafe { DeleteFileW(PCWSTR(src_ext.as_ptr())) } {
+                    match self.delete_copied_source(src) {
                         Ok(()) => break,
-                        Err(e) => {
-                            let code = e.code().0;
+                        Err(DeleteRefused::Keep(why)) => {
+                            return (
+                                ItemStatus::Failed(ERROR_FILE_INVALID.0 as i32),
+                                None,
+                                Some(format!(
+                                    "Copied '{}', but kept the source: {why}.",
+                                    src.display_name()
+                                )),
+                            );
+                        }
+                        Err(DeleteRefused::Os(code)) => {
                             if let Some(choice) = self.ask_retry_if_locked(src, code) {
                                 match choice {
                                     LockedFileResolution::Retry => continue,
@@ -2943,6 +3148,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                                             &dst_path,
                                             &dst_ext,
                                             expected_dst_id,
+                                            MOVE_FILE_FLAGS(0),
                                         ) {
                                             Ok(()) => {
                                                 if completed_pairs.len() < MAX_UNDO_PAIRS {
@@ -3023,8 +3229,14 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                             }
                             ConflictResolution::KeepBoth => {
                                 let name = src.display_name();
-                                match move_unique_keep_both(&src_ext, dest_dir, &name, is_dir, None)
-                                {
+                                match move_unique_keep_both(
+                                    &src_ext,
+                                    dest_dir,
+                                    &name,
+                                    is_dir,
+                                    None,
+                                    MOVE_FILE_FLAGS(0),
+                                ) {
                                     Ok(committed) => {
                                         if completed_pairs.len() < MAX_UNDO_PAIRS {
                                             completed_pairs.push((src.clone(), committed.clone()));
@@ -3092,12 +3304,28 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
 
     if !cross_or_copy_sources.is_empty() && !control.is_cancelled() {
         let dest_identified = dest_chain.is_identified();
+        let is_move = req.verb == WriteVerb::Move;
+        let other_volume: Vec<bool> = cross_or_copy_sources
+            .iter()
+            .map(|(src, ..)| {
+                is_move
+                    && !dest_chain
+                        .dir
+                        .as_ref()
+                        .zip(ResolvedEntry::open(src).as_ref())
+                        .is_some_and(|(d, s)| d.is_same_volume(s))
+            })
+            .collect();
+        #[cfg(test)]
+        let other_volume: Vec<bool> = other_volume
+            .iter()
+            .map(|&other| other || (is_move && control.other_volume.load(Ordering::Acquire)))
+            .collect();
         if dest_chain.is_incomplete() {
             ctx.dest_to_find = dest_chain.dir.take();
         }
         let mut contains_dest = vec![false; cross_or_copy_sources.len()];
         let mut depth_limits = vec![None; cross_or_copy_sources.len()];
-        let is_move = req.verb == WriteVerb::Move;
         for (i, (src, attrs, top_level_replace, _)) in cross_or_copy_sources.iter().enumerate() {
             ctx.max_depth = 0;
             ctx.can_rename = is_move && *top_level_replace;
@@ -3149,6 +3377,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             ctx.merged_into_existing = false;
             // Only a folder on the destination volume gets here with its merge already approved.
             ctx.can_rename = is_move && *top_level_replace;
+            ctx.flush_copies = other_volume[i];
             let (st, dst_opt, detail) =
                 ctx.copy_entry_recursive(src, dest_dir, true, is_move, *top_level_replace);
             if ctx.merged_into_existing {
@@ -6646,6 +6875,252 @@ mod tests {
         assert_eq!(arrived.0, ["conflict.txt", "free.txt", "sub"]);
         assert_eq!(arrived.1, ["free.txt"]);
         assert_eq!(existing, "existing");
+    }
+
+    #[test]
+    fn bl063_move_keeps_a_source_that_was_written_to_meanwhile() {
+        use std::io::Write;
+        const LEN: usize = 6 << 20;
+        // A longer file during the copy, and the same length with another time before the delete.
+        for during_copy in [true, false] {
+            let root = fresh_root("bl063-changed");
+            let (file, dest) = (root.join("file.bin"), root.join("dest"));
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(&file, vec![1u8; LEN]).unwrap();
+            let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            let f = std::fs::File::options().write(true).open(&file).unwrap();
+            f.set_modified(old).unwrap();
+            drop(f);
+
+            let ctrl = new_control(WriteVerb::Move);
+            if during_copy {
+                let mut writer = std::fs::File::options().append(true).open(&file).unwrap();
+                *ctrl.during_copy.lock().unwrap() =
+                    Some(Box::new(move || writer.write_all(b"more").unwrap()));
+            } else {
+                ctrl.pause_before_commit.store(true, Ordering::Release);
+            }
+            let worker = {
+                let (ctrl, file, dest) = (Arc::clone(&ctrl), file.clone(), dest.clone());
+                std::thread::spawn(move || copy_entry(&ctrl, &file, &dest, true))
+            };
+            if !during_copy {
+                while !ctrl.is_paused() && !worker.is_finished() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let mut f = std::fs::File::options().write(true).open(&file).unwrap();
+                f.write_all(b"edited").unwrap();
+                drop(f);
+                ctrl.set_paused(false);
+            }
+            let (st, detail, _) = worker.join().unwrap();
+            let kept = std::fs::read(&file).ok();
+            let copied = std::fs::read(dest.join("file.bin")).ok();
+            let _ = std::fs::remove_dir_all(&root);
+
+            assert!(matches!(st, ItemStatus::Failed(_)), "{st:?}");
+            let detail = detail.unwrap();
+            assert!(
+                detail.contains("kept the source: it was changed"),
+                "{detail}"
+            );
+            let kept = kept.expect("the edited source was deleted");
+            if during_copy {
+                assert!(kept.ends_with(b"more"));
+            } else {
+                assert!(kept.starts_with(b"edited"));
+            }
+            assert!(copied.is_some_and(|c| c.len() >= LEN));
+        }
+    }
+
+    #[test]
+    fn bl063_only_moves_to_another_volume_flush_their_copies() {
+        for (verb, other_volume, plain, fail, flushes) in [
+            (WriteVerb::Move, true, false, false, 2),
+            (WriteVerb::Move, true, true, false, 2),
+            (WriteVerb::Move, true, false, true, 2),
+            (WriteVerb::Move, false, false, false, 0),
+            (WriteVerb::Copy, true, false, false, 0),
+        ] {
+            let root = fresh_root("bl063-flush");
+            let (src, dest) = (root.join("a").join("dir"), root.join("d"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::create_dir_all(dest.join("dir")).unwrap();
+            for name in ["one.txt", "two.txt"] {
+                std::fs::write(src.join(name), "new").unwrap();
+                // Existing files make a move on one volume copy as well.
+                std::fs::write(dest.join("dir").join(name), "old").unwrap();
+            }
+            let ctrl = new_control(verb);
+            ctrl.other_volume.store(other_volume, Ordering::Release);
+            ctrl.force_plain_copy.store(plain, Ordering::Release);
+            ctrl.fail_flush.store(fail, Ordering::Release);
+            let res = execute_native_transfer(&make_req(verb, vec![wp(&src)], &dest, false), &ctrl);
+            let source_left = src.join("one.txt").exists() && src.join("two.txt").exists();
+            let copied = std::fs::read_to_string(dest.join("dir").join("two.txt")).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+
+            let tag = format!("{verb:?} other {other_volume} plain {plain} fail {fail}");
+            assert_eq!(ctrl.flushes.load(Ordering::Acquire), flushes, "{tag}");
+            assert_eq!(copied, "new", "{tag}");
+            assert_eq!(source_left, fail || verb == WriteVerb::Copy, "{tag}");
+            let completed = res.outcomes[0].status == ItemStatus::Completed;
+            assert_eq!(completed, !fail, "{tag}: {res:?}");
+        }
+    }
+
+    #[test]
+    fn bl063_volumes_are_told_apart() {
+        let root = fresh_root("bl063-volume");
+        let a = ResolvedEntry::open(&wp(&root)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let with = |serial: u32, guid: Option<&str>| ResolvedEntry {
+            id: Some(FileIdentity {
+                volume_serial: serial,
+                index_high: 1,
+                index_low: 1,
+            }),
+            is_dir: true,
+            created: 1,
+            links: 1,
+            volume: guid.map(|g| g.encode_utf16().collect()),
+            final_path: None,
+        };
+        assert!(a.is_same_volume(&a));
+        // Cloned disks share their serial number.
+        assert!(!with(7, Some("{a}")).is_same_volume(&with(7, Some("{b}"))));
+        assert!(with(7, None).is_same_volume(&with(7, None)));
+        assert!(!with(7, None).is_same_volume(&with(8, None)));
+        let unknown = ResolvedEntry {
+            id: None,
+            ..with(7, None)
+        };
+        assert!(!unknown.is_same_volume(&with(7, None)));
+    }
+
+    #[test]
+    fn bl063_nothing_saved_right_before_the_delete_is_lost() {
+        use std::sync::mpsc;
+        let root = fresh_root("bl063-gap");
+        let (file, dest) = (root.join("file.txt"), root.join("dest"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(&file, b"copied").unwrap();
+        let ctrl = new_control(WriteVerb::Move);
+        let (tx, rx) = mpsc::channel();
+        let (path, moved) = (file.clone(), root.join("moved.txt"));
+        *ctrl.before_delete.lock().unwrap() = Some(Box::new(move || {
+            // Editing in place is refused; saving by replacing the file works.
+            let edit = std::fs::File::options().write(true).open(&path);
+            tx.send(edit.err().and_then(|e| e.raw_os_error())).unwrap();
+            std::fs::rename(&path, moved).unwrap();
+            std::fs::write(&path, b"new version").unwrap();
+        }));
+        let (st, detail, _) = copy_entry(&ctrl, &file, &dest, true);
+        let kept = std::fs::read(&file).ok();
+        let old_left = root.join("moved.txt").exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(rx.recv().unwrap(), Some(32));
+        assert_eq!(kept.as_deref(), Some(&b"new version"[..]));
+        assert!(!old_left, "the copied file itself was not deleted");
+        assert_eq!(st, ItemStatus::Completed, "{detail:?}");
+    }
+
+    #[test]
+    fn bl063_source_is_checked_again_after_a_writer_closed_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for edited in [false, true] {
+            let root = fresh_root("bl063-writer");
+            let (file, dest) = (root.join("file.txt"), root.join("dest"));
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(&file, b"copied").unwrap();
+            let mut writer = std::fs::File::options()
+                .write(true)
+                .share_mode(7)
+                .open(&file)
+                .unwrap();
+            set_attrs(&file, FILE_ATTRIBUTE_READONLY);
+            let ctrl = new_control(WriteVerb::Move);
+            let worker = {
+                let (ctrl, src, dest) = (Arc::clone(&ctrl), wp(&file), wp(&dest));
+                std::thread::spawn(move || {
+                    let mut ctx = TransferCtx::new(&ctrl, HWND(1 as _), false);
+                    ctx.copy_entry_recursive(&src, &dest, true, true, false)
+                })
+            };
+            while ctrl.take_pending_locked_file().is_none() {
+                assert!(!worker.is_finished(), "expected locked-file prompt");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if edited {
+                std::io::Write::write_all(&mut writer, b"edited later").unwrap();
+            }
+            drop(writer);
+            ctrl.resolve_locked_file(LockedFileResolution::Retry);
+            let (st, _, detail) = worker.join().unwrap();
+            let kept = std::fs::read(&file).ok();
+            let read_only = kept.is_some() && attrs_of(&file) & FILE_ATTRIBUTE_READONLY.0 != 0;
+            for p in [&file, &dest.join("file.txt")] {
+                if p.exists() {
+                    set_attrs(p, FILE_ATTRIBUTE_NORMAL);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+            if edited {
+                assert!(matches!(st, ItemStatus::Failed(_)), "{st:?}");
+                assert!(detail.is_some_and(|d| d.contains("it was changed")));
+                assert_eq!(kept.as_deref(), Some(&b"edited later"[..]));
+                assert!(read_only, "the kept source lost its attribute");
+            } else {
+                assert_eq!(st, ItemStatus::Completed, "{detail:?}");
+                assert_eq!(kept, None);
+            }
+        }
+    }
+
+    #[test]
+    fn bl063_read_only_sources_are_deleted_or_stay_read_only() {
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW,
+        };
+        for (old_delete, in_use) in [(false, false), (true, false), (true, true)] {
+            let root = fresh_root("bl063-readonly");
+            let (file, dest) = (root.join("file.dll"), root.join("dest"));
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::copy(r"C:\Windows\System32\version.dll", &file).unwrap();
+            set_attrs(&file, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+            // A mapped program image can be opened for deleting, but not deleted.
+            let ext = wp(&file).to_extended_wide_z();
+            let image = in_use.then(|| {
+                unsafe {
+                    LoadLibraryExW(PCWSTR(ext.as_ptr()), None, LOAD_LIBRARY_AS_IMAGE_RESOURCE)
+                }
+                .unwrap()
+            });
+            let ctrl = new_control(WriteVerb::Move);
+            ctrl.no_modern_delete.store(old_delete, Ordering::Release);
+            let (st, detail, _) = copy_entry(&ctrl, &file, &dest, true);
+            if let Some(image) = image {
+                unsafe { FreeLibrary(image) }.unwrap();
+            }
+            let left = file.exists();
+            let attrs = if left { attrs_of(&file) } else { 0 };
+            for p in [&file, &dest.join("file.dll")] {
+                if p.exists() {
+                    set_attrs(p, FILE_ATTRIBUTE_NORMAL);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+
+            let tag = format!("old {old_delete} in use {in_use}: {st:?} {detail:?}");
+            assert_eq!(left, in_use, "{tag}");
+            assert_eq!(st == ItemStatus::Completed, !in_use, "{tag}");
+            if in_use {
+                let both = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN;
+                assert_eq!(attrs & both.0, both.0, "{tag}");
+            }
+        }
     }
 
     fn make_test_recycle_i_v2(orig: &str) -> Vec<u8> {
