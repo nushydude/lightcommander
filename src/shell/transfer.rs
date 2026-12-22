@@ -8,19 +8,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_INVALID, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE, HWND, LPARAM,
-    WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_FILE_INVALID,
+    ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
+    ERROR_NOT_SUPPORTED, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DeleteFileW,
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_BEGIN,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
-    FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileAttributesW, GetFileInformationByHandle, GetFileSizeEx,
+    BY_HANDLE_FILE_INFORMATION, COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
+    COPY_FILE_ENABLE_SPARSE_COPY, COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_CALLBACK_CHUNK_FINISHED,
+    COPYFILE2_CALLBACK_STREAM_FINISHED, COPYFILE2_CALLBACK_STREAM_STARTED,
+    COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE, COPYFILE2_MESSAGE_ACTION,
+    COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CREATE_NEW, CopyFile2,
+    CreateDirectoryW, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
+    FILE_ATTRIBUTE_SYSTEM, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_STREAM_INFO, FIND_FIRST_EX_LARGE_FETCH, FileStreamInfo, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileSizeEx,
     GetFileTime, GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
     MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, ReadFile, RemoveDirectoryW,
     SetEndOfFile, SetFileAttributesW, SetFilePointerEx, SetFileTime, VOLUME_NAME_DOS,
@@ -139,6 +147,15 @@ pub struct TransferControl {
     paused: AtomicBool,
     #[cfg(test)]
     pause_before_commit: AtomicBool,
+    /// Copy as if `CopyFile2` did not support the source or destination.
+    #[cfg(test)]
+    force_plain_copy: AtomicBool,
+    /// Copy as if the destination had no named streams.
+    #[cfg(test)]
+    drop_streams: AtomicBool,
+    /// Runs once, after `CopyFile2` copied the first block.
+    #[cfg(test)]
+    during_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pause_mu: Mutex<bool>,
     pause_cv: Condvar,
     conflict_mu: Mutex<ConflictSlot>,
@@ -155,6 +172,12 @@ impl TransferControl {
             paused: AtomicBool::new(false),
             #[cfg(test)]
             pause_before_commit: AtomicBool::new(false),
+            #[cfg(test)]
+            force_plain_copy: AtomicBool::new(false),
+            #[cfg(test)]
+            drop_streams: AtomicBool::new(false),
+            #[cfg(test)]
+            during_copy: Mutex::new(None),
             pause_mu: Mutex::new(false),
             pause_cv: Condvar::new(),
             conflict_mu: Mutex::new(ConflictSlot::default()),
@@ -793,14 +816,219 @@ fn into_itself_message(src: &WidePath) -> String {
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn create_staging_file(dest_dir: &WidePath) -> std::result::Result<(WidePath, HandleGuard), i32> {
+fn next_staging_path(dest_dir: &WidePath) -> WidePath {
     let pid = std::process::id();
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name: Vec<u16> = format!(".lc-stage-{pid}-{seq}.tmp")
+        .encode_utf16()
+        .collect();
+    dest_dir.join_child(&name)
+}
+
+/// `CopyFile2` gives the staging file the attributes of the source, and a read-only file cannot be
+/// deleted.
+fn discard_staging_file(stage_ext: &[u16]) {
+    let stage = PCWSTR(stage_ext.as_ptr());
+    unsafe {
+        if DeleteFileW(stage).is_err() {
+            let _ = SetFileAttributesW(stage, FILE_ATTRIBUTE_NORMAL);
+            let _ = DeleteFileW(stage);
+        }
+    }
+}
+
+struct SourceInfo {
+    size: u64,
+    attrs: u32,
+    /// Creation, last access and last write.
+    times: Option<[FILETIME; 3]>,
+}
+
+enum Staged {
+    Done(WidePath),
+    Stopped(ItemStatus),
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyStop {
+    Cancelled,
+    /// `CopyFile2` opened another file than the one that was checked, or the file changed length
+    /// while it was read. For a file that shrank it would keep the old length, padded with zeros.
+    Untrusted,
+}
+
+struct CopyWatch<'w, 'a> {
+    ctx: &'w mut TransferCtx<'a>,
+    name: &'w str,
+    source: &'w SourceInfo,
+    created_stage: bool,
+    stop: Option<CopyStop>,
+}
+
+impl CopyWatch<'_, '_> {
+    fn on_message(&mut self, message: &COPYFILE2_MESSAGE) {
+        const MAIN_STREAM: u32 = 1;
+        match message.Type {
+            COPYFILE2_CALLBACK_STREAM_STARTED => {
+                let m = unsafe { message.Info.StreamStarted };
+                self.created_stage = true;
+                // CopyFile2 opens the source by path, so it may have been replaced since.
+                if handle_identity(m.hSourceFile) != self.ctx.copied_src_id {
+                    self.stop = Some(CopyStop::Untrusted);
+                } else if m.dwStreamNumber == MAIN_STREAM
+                    && let Some([created, accessed, _]) = &self.source.times
+                {
+                    // CopyFile2 itself keeps only the last write time.
+                    let _ = unsafe {
+                        SetFileTime(m.hDestinationFile, Some(created), Some(accessed), None)
+                    };
+                }
+            }
+            COPYFILE2_CALLBACK_CHUNK_FINISHED => {
+                #[cfg(test)]
+                if let Some(hook) = self.ctx.control.during_copy.lock().unwrap().take() {
+                    hook();
+                }
+                let m = unsafe { message.Info.ChunkFinished };
+                // Totals count main streams only.
+                if m.dwStreamNumber == MAIN_STREAM {
+                    self.ctx.bytes_done += m.uliChunkSize;
+                    self.ctx.publish_progress(
+                        TransferPhase::Transferring,
+                        self.name,
+                        m.uliStreamBytesTransferred,
+                        self.source.size,
+                        false,
+                    );
+                }
+            }
+            COPYFILE2_CALLBACK_STREAM_FINISHED => {
+                let m = unsafe { message.Info.StreamFinished };
+                let mut size = 0i64;
+                let known = unsafe { GetFileSizeEx(m.hSourceFile, &mut size) }.is_ok();
+                if m.uliStreamBytesTransferred != m.uliStreamSize
+                    || !known
+                    || size as u64 != m.uliStreamSize
+                {
+                    self.stop = Some(CopyStop::Untrusted);
+                }
+            }
+            _ => {}
+        }
+        if self.stop.is_none() && self.ctx.wait_pause_or_cancel() {
+            self.stop = Some(CopyStop::Cancelled);
+        }
+    }
+}
+
+/// `CopyFile2` calls this on the thread that called it, before it returns.
+unsafe extern "system" fn copyfile2_progress(
+    message: *const COPYFILE2_MESSAGE,
+    watch: *const std::ffi::c_void,
+) -> COPYFILE2_MESSAGE_ACTION {
+    let watch = unsafe { &mut *watch.cast_mut().cast::<CopyWatch<'_, '_>>() };
+    watch.on_message(unsafe { &*message });
+    if watch.stop.is_some() {
+        COPYFILE2_PROGRESS_CANCEL
+    } else {
+        COPYFILE2_PROGRESS_CONTINUE
+    }
+}
+
+/// Whether to ask `CopyFile2` to skip the holes of a sparse file. Online-only cloud files are sparse
+/// too, and their holes stand for content that is not on the disk yet, not for zeros.
+fn wants_sparse_copy(attrs: u32) -> bool {
+    let not_local = FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+    (attrs & FILE_ATTRIBUTE_SPARSE_FILE.0) != 0 && (attrs & not_local.0) == 0
+}
+
+/// Name and size of each named stream whose loss matters. The Mark of the Web does not: nearly every
+/// download has one, and keeping the source for it would make moves to a USB stick useless. `None`
+/// when the streams cannot be listed.
+fn important_streams(h: HANDLE) -> Option<Vec<(Vec<u16>, i64)>> {
+    let mut buf = vec![0u64; 512];
+    loop {
+        let res = unsafe {
+            GetFileInformationByHandleEx(
+                h,
+                FileStreamInfo,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+            )
+        };
+        let Err(e) = res else { break };
+        match WIN32_ERROR((e.code().0 as u32) & 0xFFFF) {
+            ERROR_MORE_DATA | ERROR_INSUFFICIENT_BUFFER if buf.len() < (1 << 20) => {
+                buf = vec![0u64; buf.len() * 4];
+            }
+            // No streams at all, or a file system that has none.
+            ERROR_HANDLE_EOF
+            | ERROR_INVALID_PARAMETER
+            | ERROR_INVALID_FUNCTION
+            | ERROR_NOT_SUPPORTED => return Some(Vec::new()),
+            _ => return None,
+        }
+    }
+    let ignored =
+        ["::$DATA", ":Zone.Identifier:$DATA"].map(|n| n.encode_utf16().collect::<Vec<_>>());
+    let mut streams = Vec::new();
+    let mut entry = buf.as_ptr().cast::<u8>();
+    loop {
+        // The system returns entries that are aligned and lie completely within the buffer.
+        let (next, name, size) = unsafe {
+            let info = entry.cast::<FILE_STREAM_INFO>();
+            let len = (*info).StreamNameLength as usize / 2;
+            let name = std::slice::from_raw_parts((&raw const (*info).StreamName).cast(), len);
+            ((*info).NextEntryOffset, name, (*info).StreamSize)
+        };
+        if !ignored.iter().any(|i| eq_ordinal_ignore_case(i, name)) {
+            streams.push((name.to_vec(), size));
+        }
+        if next == 0 {
+            return Some(streams);
+        }
+        entry = unsafe { entry.add(next as usize) };
+    }
+}
+
+/// Whether deleting the open source would lose streams that its copy does not have. True as well when
+/// that cannot be determined. The destination may have dropped them without an error.
+fn streams_are_missing(src: HANDLE, copy_ext: &[u16]) -> bool {
+    let Some(wanted) = important_streams(src) else {
+        return true;
+    };
+    if wanted.is_empty() {
+        return false;
+    }
+    let copy = unsafe {
+        CreateFileW(
+            PCWSTR(copy_ext.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    let arrived = copy.ok().and_then(|h| important_streams(HandleGuard(h).0));
+    arrived.is_none_or(|arrived| {
+        !wanted.iter().all(|(name, size)| {
+            arrived
+                .iter()
+                .any(|(n, s)| s == size && eq_ordinal_ignore_case(n, name))
+        })
+    })
+}
+
+fn create_staging_file(dest_dir: &WidePath) -> std::result::Result<(WidePath, HandleGuard), i32> {
     let mut last_err = ERROR_FILE_EXISTS.0 as i32;
     for _ in 0..64 {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_name = format!(".lc-stage-{pid}-{seq}.tmp");
-        let stage_u16: Vec<u16> = stage_name.encode_utf16().collect();
-        let stage_path = dest_dir.join_child(&stage_u16);
+        let stage_path = next_staging_path(dest_dir);
         let stage_ext = stage_path.to_extended_wide_z();
         match unsafe {
             CreateFileW(
@@ -925,7 +1153,8 @@ fn apply_preserved_attrs(target_ext: &[u16], src_attrs: u32) {
         let preserve_mask = FILE_ATTRIBUTE_READONLY.0
             | FILE_ATTRIBUTE_HIDDEN.0
             | FILE_ATTRIBUTE_SYSTEM.0
-            | FILE_ATTRIBUTE_ARCHIVE.0;
+            | FILE_ATTRIBUTE_ARCHIVE.0
+            | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0;
         let safe_attrs = src_attrs & preserve_mask;
         if safe_attrs != 0 {
             unsafe {
@@ -1061,6 +1290,8 @@ struct TransferCtx<'a> {
     depth_limit: Option<usize>,
     /// The file that `copy_single_file` read last.
     copied_src_id: Option<FileIdentity>,
+    /// Set when a move must keep that file because its copy lacks named streams.
+    streams_left_behind: bool,
     buf: Vec<u8>,
     active_started: Instant,
     paused_accum: Duration,
@@ -1101,6 +1332,7 @@ impl<'a> TransferCtx<'a> {
             max_depth: 0,
             depth_limit: None,
             copied_src_id: None,
+            streams_left_behind: false,
             buf: vec![0u8; buf_cap],
             active_started: now,
             paused_accum: Duration::ZERO,
@@ -1379,6 +1611,214 @@ impl<'a> TransferCtx<'a> {
         }
     }
 
+    /// Copies with `CopyFile2`, which keeps named streams, attributes, encryption and sparseness.
+    /// `Unsupported` leaves nothing behind and asks for `stage_plain` instead.
+    fn stage_with_copyfile2(
+        &mut self,
+        src_ext: &[u16],
+        dest_dir: &WidePath,
+        name: &str,
+        source: &SourceInfo,
+    ) -> Staged {
+        #[cfg(test)]
+        if self.control.force_plain_copy.load(Ordering::Acquire) {
+            return Staged::Unsupported;
+        }
+        self.publish_progress(TransferPhase::Transferring, name, 0, source.size, true);
+        let bytes_before = self.bytes_done;
+        // Asked again because a cloud file can go online-only while a conflict question is open.
+        let mut sparse = wants_sparse_copy(source.attrs)
+            && wants_sparse_copy(unsafe { GetFileAttributesW(PCWSTR(src_ext.as_ptr())) });
+        for _ in 0..64 {
+            let stage = next_staging_path(dest_dir);
+            let stage_ext = stage.to_extended_wide_z();
+            // The destination may be unable to encrypt; the copy is then readable, as it always was
+            // before CopyFile2 was used.
+            let mut flags = COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_ALLOW_DECRYPTED_DESTINATION;
+            if sparse {
+                flags |= COPY_FILE_ENABLE_SPARSE_COPY;
+            }
+            #[cfg(test)]
+            if self.control.drop_streams.load(Ordering::Acquire) {
+                flags |= windows::Win32::Storage::FileSystem::COPY_FILE_SKIP_ALTERNATE_STREAMS;
+            }
+            let mut watch = CopyWatch {
+                ctx: self,
+                name,
+                source,
+                created_stage: false,
+                stop: None,
+            };
+            let params = COPYFILE2_EXTENDED_PARAMETERS {
+                dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
+                dwCopyFlags: flags,
+                pfCancel: std::ptr::null_mut(),
+                pProgressRoutine: Some(copyfile2_progress),
+                pvCallbackContext: (&raw mut watch).cast(),
+            };
+            let copied = unsafe {
+                CopyFile2(
+                    PCWSTR(src_ext.as_ptr()),
+                    PCWSTR(stage_ext.as_ptr()),
+                    Some(&params),
+                )
+            };
+            let CopyWatch {
+                created_stage,
+                stop,
+                ..
+            } = watch;
+            // Without a callback nothing proves which file was read.
+            if copied.is_ok() && created_stage && stop.is_none() {
+                self.bytes_done = bytes_before + source.size;
+                return Staged::Done(stage);
+            }
+            if created_stage || copied.is_ok() {
+                discard_staging_file(&stage_ext);
+            }
+            if stop == Some(CopyStop::Cancelled) {
+                return Staged::Stopped(ItemStatus::Cancelled);
+            }
+            self.bytes_done = bytes_before;
+            let code = copied.err().map_or(0, |e| e.code().0);
+            match WIN32_ERROR((code as u32) & 0xFFFF) {
+                _ if stop.is_some() => return Staged::Unsupported,
+                ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => {}
+                ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL => {
+                    return Staged::Stopped(ItemStatus::Failed(code));
+                }
+                // Older Windows versions and some destinations reject sparse copies.
+                _ if sparse => sparse = false,
+                _ => return Staged::Unsupported,
+            }
+        }
+        Staged::Unsupported
+    }
+
+    /// Copies only the main stream, from the handle that was opened first. For sources and
+    /// destinations that `CopyFile2` cannot handle.
+    fn stage_plain(
+        &mut self,
+        src_h: HANDLE,
+        dest_dir: &WidePath,
+        name: &str,
+        source: &SourceInfo,
+    ) -> Staged {
+        let file_size = source.size;
+        // Stage bytes into an exclusively created temp file beside the destination.
+        let (staging_path, staging_guard) = match create_staging_file(dest_dir) {
+            Ok(pair) => pair,
+            Err(code) => return Staged::Stopped(ItemStatus::Failed(code)),
+        };
+        let staging_ext = staging_path.to_extended_wide_z();
+
+        let mut aborted_or_err: Option<ItemStatus> = None;
+        let mut cur_written = 0u64;
+
+        {
+            let dst_guard = staging_guard;
+
+            if file_size > 0
+                && unsafe { SetFilePointerEx(dst_guard.0, file_size as i64, None, FILE_BEGIN) }
+                    .is_ok()
+            {
+                if let Err(e) = unsafe { SetEndOfFile(dst_guard.0) } {
+                    let we = (e.code().0 as u32) & 0xFFFF;
+                    if we == 112 || we == 39 {
+                        aborted_or_err = Some(ItemStatus::Failed(e.code().0));
+                    }
+                }
+                let _ = unsafe { SetFilePointerEx(dst_guard.0, 0, None, FILE_BEGIN) };
+            }
+
+            if aborted_or_err.is_none() {
+                self.publish_progress(TransferPhase::Transferring, name, 0, file_size, true);
+
+                loop {
+                    if self.wait_pause_or_cancel() {
+                        aborted_or_err = Some(ItemStatus::Cancelled);
+                        break;
+                    }
+                    let mut n_read = 0u32;
+                    let read_res =
+                        unsafe { ReadFile(src_h, Some(&mut self.buf), Some(&mut n_read), None) };
+                    if let Err(e) = read_res {
+                        aborted_or_err = Some(ItemStatus::Failed(e.code().0));
+                        break;
+                    }
+                    if n_read == 0 {
+                        break;
+                    }
+
+                    let mut off = 0usize;
+                    let total_chunk = n_read as usize;
+                    while off < total_chunk {
+                        if self.wait_pause_or_cancel() {
+                            aborted_or_err = Some(ItemStatus::Cancelled);
+                            break;
+                        }
+                        let mut n_written = 0u32;
+                        let write_res = unsafe {
+                            WriteFile(
+                                dst_guard.0,
+                                Some(&self.buf[off..total_chunk]),
+                                Some(&mut n_written),
+                                None,
+                            )
+                        };
+                        if let Err(e) = write_res {
+                            aborted_or_err = Some(ItemStatus::Failed(e.code().0));
+                            break;
+                        }
+                        if n_written == 0 {
+                            aborted_or_err = Some(ItemStatus::Failed(29));
+                            break;
+                        }
+                        off += n_written as usize;
+                        cur_written += n_written as u64;
+                        self.bytes_done += n_written as u64;
+                        self.publish_progress(
+                            TransferPhase::Transferring,
+                            name,
+                            cur_written,
+                            file_size,
+                            false,
+                        );
+                    }
+                    if aborted_or_err.is_some() {
+                        break;
+                    }
+                }
+            }
+
+            // If the source shrank while copying, truncate the pre-allocated staging file so we
+            // never commit trailing zero-filled garbage.
+            if aborted_or_err.is_none() && cur_written < file_size {
+                let trunc_ok = unsafe {
+                    SetFilePointerEx(dst_guard.0, cur_written as i64, None, FILE_BEGIN).is_ok()
+                        && SetEndOfFile(dst_guard.0).is_ok()
+                };
+                if !trunc_ok {
+                    let code = unsafe { GetLastError() }.0.max(29) as i32;
+                    aborted_or_err = Some(ItemStatus::Failed(code));
+                }
+            }
+
+            if aborted_or_err.is_none()
+                && let Some([created, accessed, written]) = &source.times
+            {
+                let _ = unsafe {
+                    SetFileTime(dst_guard.0, Some(created), Some(accessed), Some(written))
+                };
+            }
+        }
+        if let Some(status) = aborted_or_err {
+            discard_staging_file(&staging_ext);
+            return Staged::Stopped(status);
+        }
+        Staged::Done(staging_path)
+    }
+
     fn copy_single_file(
         &mut self,
         src: &WidePath,
@@ -1553,124 +1993,29 @@ impl<'a> TransferCtx<'a> {
             }
         }
 
-        // Stage bytes into an exclusively created temp file beside the destination.
-        let (staging_path, staging_guard) = match create_staging_file(dest_dir) {
-            Ok(pair) => pair,
-            Err(code) => return (ItemStatus::Failed(code), None, None),
+        // Stage the copy in a temp file beside the destination.
+        let source = SourceInfo {
+            size: file_size,
+            attrs: src_attrs,
+            times: has_times.then_some([ft_create, ft_access, ft_write]),
         };
-        let staging_ext = staging_path.to_extended_wide_z();
-
-        let mut aborted_or_err: Option<ItemStatus> = None;
-        let mut cur_written = 0u64;
-
-        {
-            let dst_guard = staging_guard;
-
-            if file_size > 0
-                && unsafe { SetFilePointerEx(dst_guard.0, file_size as i64, None, FILE_BEGIN) }
-                    .is_ok()
-            {
-                if let Err(e) = unsafe { SetEndOfFile(dst_guard.0) } {
-                    let we = (e.code().0 as u32) & 0xFFFF;
-                    if we == 112 || we == 39 {
-                        aborted_or_err = Some(ItemStatus::Failed(e.code().0));
-                    }
-                }
-                let _ = unsafe { SetFilePointerEx(dst_guard.0, 0, None, FILE_BEGIN) };
-            }
-
-            if aborted_or_err.is_none() {
-                self.publish_progress(TransferPhase::Transferring, &name, 0, file_size, true);
-
-                loop {
-                    if self.wait_pause_or_cancel() {
-                        aborted_or_err = Some(ItemStatus::Cancelled);
-                        break;
-                    }
-                    let mut n_read = 0u32;
-                    let read_res =
-                        unsafe { ReadFile(src_h.0, Some(&mut self.buf), Some(&mut n_read), None) };
-                    if let Err(e) = read_res {
-                        aborted_or_err = Some(ItemStatus::Failed(e.code().0));
-                        break;
-                    }
-                    if n_read == 0 {
-                        break;
-                    }
-
-                    let mut off = 0usize;
-                    let total_chunk = n_read as usize;
-                    while off < total_chunk {
-                        if self.wait_pause_or_cancel() {
-                            aborted_or_err = Some(ItemStatus::Cancelled);
-                            break;
-                        }
-                        let mut n_written = 0u32;
-                        let write_res = unsafe {
-                            WriteFile(
-                                dst_guard.0,
-                                Some(&self.buf[off..total_chunk]),
-                                Some(&mut n_written),
-                                None,
-                            )
-                        };
-                        if let Err(e) = write_res {
-                            aborted_or_err = Some(ItemStatus::Failed(e.code().0));
-                            break;
-                        }
-                        if n_written == 0 {
-                            aborted_or_err = Some(ItemStatus::Failed(29));
-                            break;
-                        }
-                        off += n_written as usize;
-                        cur_written += n_written as u64;
-                        self.bytes_done += n_written as u64;
-                        self.publish_progress(
-                            TransferPhase::Transferring,
-                            &name,
-                            cur_written,
-                            file_size,
-                            false,
-                        );
-                    }
-                    if aborted_or_err.is_some() {
-                        break;
-                    }
-                }
-            }
-
-            // If the source shrank while copying, truncate the pre-allocated staging file so we
-            // never commit trailing zero-filled garbage.
-            if aborted_or_err.is_none() && cur_written < file_size {
-                let trunc_ok = unsafe {
-                    SetFilePointerEx(dst_guard.0, cur_written as i64, None, FILE_BEGIN).is_ok()
-                        && SetEndOfFile(dst_guard.0).is_ok()
-                };
-                if !trunc_ok {
-                    let code = unsafe { GetLastError() }.0.max(29) as i32;
-                    aborted_or_err = Some(ItemStatus::Failed(code));
-                }
-            }
-
-            if aborted_or_err.is_none() && has_times {
-                let _ = unsafe {
-                    SetFileTime(
-                        dst_guard.0,
-                        Some(&ft_create),
-                        Some(&ft_access),
-                        Some(&ft_write),
-                    )
-                };
-            }
+        self.streams_left_behind = false;
+        let mut staged = self.stage_with_copyfile2(&src_ext, dest_dir, &name, &source);
+        let plain_copy = matches!(staged, Staged::Unsupported);
+        if plain_copy {
+            staged = self.stage_plain(src_h.0, dest_dir, &name, &source);
+        }
+        if move_cleanup && let Staged::Done(stage) = &staged {
+            self.streams_left_behind = streams_are_missing(src_h.0, &stage.to_extended_wide_z());
         }
         drop(src_h);
-
-        if let Some(status) = aborted_or_err {
-            unsafe {
-                let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
+        let staging_ext = match staged {
+            Staged::Done(path) => path.to_extended_wide_z(),
+            Staged::Stopped(status) => return (status, None, None),
+            Staged::Unsupported => {
+                return (ItemStatus::Failed(ERROR_NOT_SUPPORTED.0 as i32), None, None);
             }
-            return (status, None, None);
-        }
+        };
 
         #[cfg(test)]
         if self
@@ -1682,9 +2027,7 @@ impl<'a> TransferCtx<'a> {
         }
 
         if self.wait_pause_or_cancel() {
-            unsafe {
-                let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-            }
+            discard_staging_file(&staging_ext);
             return (ItemStatus::Cancelled, None, None);
         }
 
@@ -1707,23 +2050,17 @@ impl<'a> TransferCtx<'a> {
                             match choice {
                                 LockedFileResolution::Retry => continue,
                                 LockedFileResolution::Skip | LockedFileResolution::SkipAll => {
-                                    unsafe {
-                                        let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                                    }
+                                    discard_staging_file(&staging_ext);
                                     self.files_done += 1;
                                     return (ItemStatus::Skipped, None, None);
                                 }
                                 LockedFileResolution::Cancel => {
-                                    unsafe {
-                                        let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                                    }
+                                    discard_staging_file(&staging_ext);
                                     return (ItemStatus::Cancelled, None, None);
                                 }
                             }
                         }
-                        unsafe {
-                            let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                        }
+                        discard_staging_file(&staging_ext);
                         return (st, None, detail);
                     }
                 }
@@ -1735,9 +2072,7 @@ impl<'a> TransferCtx<'a> {
                     final_target_ext = final_target.to_extended_wide_z();
                 }
                 Err(code) => {
-                    unsafe {
-                        let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                    }
+                    discard_staging_file(&staging_ext);
                     return (ItemStatus::Failed(code), None, None);
                 }
             }
@@ -1770,9 +2105,7 @@ impl<'a> TransferCtx<'a> {
                             false,
                         ) {
                             ConflictResolution::Skip => {
-                                unsafe {
-                                    let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                                }
+                                discard_staging_file(&staging_ext);
                                 self.files_done += 1;
                                 self.publish_progress(
                                     TransferPhase::Transferring,
@@ -1784,9 +2117,7 @@ impl<'a> TransferCtx<'a> {
                                 return (ItemStatus::Skipped, None, None);
                             }
                             ConflictResolution::Cancel => {
-                                unsafe {
-                                    let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                                }
+                                discard_staging_file(&staging_ext);
                                 return (ItemStatus::Cancelled, None, None);
                             }
                             ConflictResolution::KeepBoth => {
@@ -1802,9 +2133,7 @@ impl<'a> TransferCtx<'a> {
                                         final_target_ext = final_target.to_extended_wide_z();
                                     }
                                     Err(code) => {
-                                        unsafe {
-                                            let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                                        }
+                                        discard_staging_file(&staging_ext);
                                         return (ItemStatus::Failed(code), None, None);
                                     }
                                 }
@@ -1813,9 +2142,7 @@ impl<'a> TransferCtx<'a> {
                                 if let Some((st, why)) =
                                     Self::refuse_self_replace(src, &final_target, refuse_unknown)
                                 {
-                                    unsafe {
-                                        let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                                    }
+                                    discard_staging_file(&staging_ext);
                                     return (st, None, Some(why));
                                 }
                                 if let Err((st, detail)) = commit_replace_file(
@@ -1824,24 +2151,22 @@ impl<'a> TransferCtx<'a> {
                                     &final_target_ext,
                                     dst_id_at_prompt,
                                 ) {
-                                    unsafe {
-                                        let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                                    }
+                                    discard_staging_file(&staging_ext);
                                     return (st, None, detail);
                                 }
                             }
                         }
                     } else {
-                        unsafe {
-                            let _ = DeleteFileW(PCWSTR(staging_ext.as_ptr()));
-                        }
+                        discard_staging_file(&staging_ext);
                         return (ItemStatus::Failed(e.code().0), None, None);
                     }
                 }
             }
         }
 
-        apply_preserved_attrs(&final_target_ext, src_attrs);
+        if plain_copy {
+            apply_preserved_attrs(&final_target_ext, src_attrs);
+        }
 
         self.files_done += 1;
         self.publish_progress(
@@ -1901,6 +2226,17 @@ impl<'a> TransferCtx<'a> {
             let (status, dst_opt, detail) =
                 self.copy_single_file(src, dest_dir, &default_dst, move_cleanup, rename);
             if move_cleanup && status == ItemStatus::Completed {
+                if self.streams_left_behind {
+                    return (
+                        ItemStatus::Failed(ERROR_NOT_SUPPORTED.0 as i32),
+                        None,
+                        Some(format!(
+                            "Copied '{}', but kept the source: its additional data streams could \
+                             not be copied.",
+                            src.display_name()
+                        )),
+                    );
+                }
                 loop {
                     if !self.still_copied_file(src) {
                         return (
@@ -1952,6 +2288,7 @@ impl<'a> TransferCtx<'a> {
             default_dst
         };
         let mut target_ext = target_dir.to_extended_wide_z();
+        let mut merging = false;
         let mut created_ok = unsafe { CreateDirectoryW(PCWSTR(target_ext.as_ptr()), None) }.is_ok();
         if !created_ok {
             let code = unsafe { GetLastError() }.0 as i32;
@@ -2008,6 +2345,7 @@ impl<'a> TransferCtx<'a> {
                     ConflictResolution::Replace => {
                         // Merge children with per-file conflict handling without deleting existing dir.
                         created_ok = true;
+                        merging = true;
                         self.merged_into_existing = true;
                     }
                     ConflictResolution::KeepBoth => {
@@ -2033,6 +2371,7 @@ impl<'a> TransferCtx<'a> {
                 }
             } else if tgt_is_dir {
                 created_ok = true;
+                merging = true;
                 self.merged_into_existing |= is_top_level;
             }
 
@@ -2173,6 +2512,11 @@ impl<'a> TransferCtx<'a> {
                 let _dg = HandleGuard(dst_dir_h);
                 let _ = unsafe { SetFileTime(dst_dir_h, Some(&c), Some(&a), Some(&w)) };
             }
+        }
+
+        // A folder that was already there keeps its own attributes.
+        if !merging {
+            apply_preserved_attrs(&target_ext, attrs);
         }
 
         self.files_done += 1;
@@ -5726,6 +6070,355 @@ mod tests {
         assert!(names_in(&root).contains(&"A".to_string()));
         std::fs::remove_dir(root.join("alias")).unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Copies one entry the way a copy, or a move to another volume, does it. Also returns the
+    /// copied and expected number of bytes.
+    fn copy_entry(
+        ctrl: &Arc<TransferControl>,
+        src: &Path,
+        dest: &Path,
+        is_move: bool,
+    ) -> (ItemStatus, Option<String>, (u64, u64)) {
+        let mut ctx = TransferCtx::new(ctrl, HWND::default(), false);
+        let src = wp(src);
+        let ext = src.to_extended_wide_z();
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+        ctx.scan_entry(&src, attrs).unwrap();
+        let (st, _, detail) = ctx.copy_entry_recursive(&src, &wp(dest), true, is_move, false);
+        (st, detail, (ctx.bytes_done, ctx.bytes_total))
+    }
+
+    fn new_control(verb: WriteVerb) -> Arc<TransferControl> {
+        TransferControl::new(verb, String::new(), String::new())
+    }
+
+    fn stream(file: &Path, name: &str) -> std::path::PathBuf {
+        format!("{}:{name}", file.display()).into()
+    }
+
+    fn attrs_of(p: &Path) -> u32 {
+        use std::os::windows::fs::MetadataExt;
+        std::fs::symlink_metadata(p).unwrap().file_attributes()
+    }
+
+    fn set_attrs(p: &Path, attrs: FILE_FLAGS_AND_ATTRIBUTES) {
+        let ext = wp(p).to_extended_wide_z();
+        unsafe { SetFileAttributesW(PCWSTR(ext.as_ptr()), attrs) }.unwrap();
+    }
+
+    #[test]
+    fn bl055_copy_and_move_keep_streams_attributes_and_times() {
+        use std::os::windows::fs::MetadataExt;
+        let system = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+        for is_move in [false, true] {
+            let root = fresh_root("bl055-keep");
+            let (dir, dest) = (root.join("dir"), root.join("dest"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(&dest).unwrap();
+            let file = dir.join("setup.exe");
+            let big = vec![3u8; 3 << 20];
+            std::fs::write(&file, b"content").unwrap();
+            std::fs::write(stream(&file, "Zone.Identifier"), b"[ZoneTransfer]").unwrap();
+            std::fs::write(stream(&file, "big"), &big).unwrap();
+            std::fs::write(dir.join("empty"), b"").unwrap();
+            let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            let f = std::fs::File::options().write(true).open(&file).unwrap();
+            f.set_modified(old).unwrap();
+            let created = f.metadata().unwrap().creation_time();
+            drop(f);
+            set_attrs(&file, system);
+            set_attrs(&dir, system);
+            std::thread::sleep(Duration::from_millis(20));
+
+            let verb = if is_move {
+                WriteVerb::Move
+            } else {
+                WriteVerb::Copy
+            };
+            let (st, detail, bytes) = copy_entry(&new_control(verb), &dir, &dest, is_move);
+            let copied = dest.join("dir").join("setup.exe");
+            assert_eq!(st, ItemStatus::Completed, "{detail:?}");
+            assert_eq!(dir.exists(), !is_move);
+            assert_eq!(bytes, (7, 7));
+            assert_eq!(std::fs::read(&copied).unwrap(), b"content");
+            let zone = std::fs::read(stream(&copied, "Zone.Identifier")).unwrap();
+            assert_eq!(zone, b"[ZoneTransfer]");
+            assert!(std::fs::read(stream(&copied, "big")).unwrap() == big);
+            assert_eq!(attrs_of(&copied) & system.0, system.0);
+            assert_eq!(attrs_of(&dest.join("dir")) & system.0, system.0);
+            let meta = std::fs::metadata(&copied).unwrap();
+            assert_eq!(meta.modified().unwrap(), old);
+            assert_eq!(meta.creation_time(), created);
+            assert_eq!(names_in(&dest.join("dir")), ["empty", "setup.exe"]);
+
+            for p in [&file, &dir, &copied, &dest.join("dir")] {
+                if p.exists() {
+                    set_attrs(p, FILE_ATTRIBUTE_NORMAL);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn bl055_merging_leaves_the_attributes_of_the_existing_folder() {
+        let root = fresh_root("bl055-merge");
+        let (dir, dest) = (root.join("dir"), root.join("dest"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dest.join("dir")).unwrap();
+        set_attrs(&dir, FILE_ATTRIBUTE_HIDDEN);
+        let (st, _, _) = copy_entry(&new_control(WriteVerb::Copy), &dir, &dest, false);
+        let hidden = attrs_of(&dest.join("dir")) & FILE_ATTRIBUTE_HIDDEN.0;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(st, ItemStatus::Completed);
+        assert_eq!(hidden, 0);
+    }
+
+    #[test]
+    fn bl055_cancel_leaves_no_staging_file_even_for_read_only_sources() {
+        for during in [true, false] {
+            let root = fresh_root("bl055-cancel");
+            let (file, dest) = (root.join("file.bin"), root.join("dest"));
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(&file, vec![1u8; 20 << 20]).unwrap();
+            std::fs::write(stream(&file, "Zone.Identifier"), b"zone").unwrap();
+            set_attrs(&file, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+
+            let ctrl = new_control(WriteVerb::Move);
+            if during {
+                let c = Arc::clone(&ctrl);
+                *ctrl.during_copy.lock().unwrap() = Some(Box::new(move || c.request_cancel()));
+            } else {
+                ctrl.pause_before_commit.store(true, Ordering::Release);
+            }
+            let worker = {
+                let (ctrl, file, dest) = (Arc::clone(&ctrl), file.clone(), dest.clone());
+                std::thread::spawn(move || copy_entry(&ctrl, &file, &dest, true))
+            };
+            while !during && !ctrl.is_paused() && !worker.is_finished() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if !during {
+                assert_eq!(names_in(&dest).len(), 1);
+                ctrl.request_cancel();
+            }
+            let (st, _, _) = worker.join().unwrap();
+            let left = names_in(&dest);
+            let kept = file.exists();
+            set_attrs(&file, FILE_ATTRIBUTE_NORMAL);
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(st, ItemStatus::Cancelled, "during {during}");
+            assert!(left.is_empty(), "during {during}: {left:?}");
+            assert!(kept);
+        }
+    }
+
+    #[test]
+    fn bl055_source_that_changes_length_while_copied_is_copied_as_it_ends_up() {
+        const MB: usize = 1 << 20;
+        for new_len in [5 * MB + 17, 30 * MB] {
+            let root = fresh_root("bl055-length");
+            let (file, dest) = (root.join("file.bin"), root.join("dest"));
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(&file, vec![1u8; 20 * MB]).unwrap();
+            let writer = std::fs::File::options().write(true).open(&file).unwrap();
+            let ctrl = new_control(WriteVerb::Copy);
+            *ctrl.during_copy.lock().unwrap() = Some(Box::new(move || {
+                use std::io::{Seek, SeekFrom, Write};
+                if new_len < 20 * MB {
+                    writer.set_len(new_len as u64).unwrap();
+                } else {
+                    (&writer).seek(SeekFrom::End(0)).unwrap();
+                    (&writer).write_all(&vec![1u8; new_len - 20 * MB]).unwrap();
+                }
+            }));
+            let (st, detail, _) = copy_entry(&ctrl, &file, &dest, false);
+            let copied = std::fs::read(dest.join("file.bin")).unwrap();
+            let names = names_in(&dest);
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(st, ItemStatus::Completed, "{detail:?}");
+            assert_eq!(copied.len(), new_len);
+            assert!(copied.iter().all(|&b| b == 1), "padding was committed");
+            assert_eq!(names, ["file.bin"]);
+        }
+    }
+
+    /// The conflict question can stay open for long, so the source may be another file by then.
+    #[test]
+    fn bl055_source_replaced_before_copyfile2_opens_it_is_detected() {
+        let root = fresh_root("bl055-swap");
+        let (file, dest) = (root.join("file.txt"), root.join("dest"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(&file, b"checked").unwrap();
+        std::fs::write(dest.join("file.txt"), b"existing").unwrap();
+        let ctrl = new_control(WriteVerb::Move);
+        let worker = {
+            let (ctrl, src, dest) = (Arc::clone(&ctrl), wp(&file), wp(&dest));
+            std::thread::spawn(move || {
+                let mut ctx = TransferCtx::new(&ctrl, HWND(1 as _), false);
+                ctx.copy_entry_recursive(&src, &dest, true, true, false)
+            })
+        };
+        while ctrl.take_pending_conflict().is_none() && !worker.is_finished() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::fs::rename(&file, root.join("old.txt")).unwrap();
+        std::fs::write(&file, b"another file").unwrap();
+        ctrl.resolve_conflict(ConflictDecision {
+            resolution: ConflictResolution::Replace,
+            apply_all: false,
+        });
+        let (st, _, detail) = worker.join().unwrap();
+        let kept = std::fs::read(&file).ok();
+        let copied = std::fs::read(dest.join("file.txt")).ok();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(matches!(st, ItemStatus::Failed(_)), "{st:?}");
+        assert!(detail.is_some_and(|d| d.contains("kept the source")));
+        assert_eq!(kept.as_deref(), Some(&b"another file"[..]));
+        assert_eq!(copied.as_deref(), Some(&b"checked"[..]));
+    }
+
+    #[test]
+    fn bl055_a_move_keeps_a_source_whose_streams_did_not_arrive() {
+        // Without CopyFile2, and with a destination that drops streams although CopyFile2 succeeds.
+        for plain in [true, false] {
+            for (is_move, stream_name, kept) in [
+                (false, "notes", true),
+                (true, "", false),
+                (true, "notes", true),
+                (true, "Zone.Identifier", false),
+            ] {
+                let root = fresh_root("bl055-streams");
+                let (file, dest) = (root.join("file.txt"), root.join("dest"));
+                std::fs::create_dir_all(&dest).unwrap();
+                std::fs::write(&file, b"content").unwrap();
+                if !stream_name.is_empty() {
+                    std::fs::write(stream(&file, stream_name), b"zone").unwrap();
+                }
+                let ctrl = new_control(WriteVerb::Move);
+                ctrl.force_plain_copy.store(plain, Ordering::Release);
+                ctrl.drop_streams.store(!plain, Ordering::Release);
+                let (st, detail, bytes) = copy_entry(&ctrl, &file, &dest, is_move);
+                let copied = std::fs::read(dest.join("file.txt")).ok();
+                let source_left = file.exists();
+                let _ = std::fs::remove_dir_all(&root);
+
+                let tag = format!("plain {plain} move {is_move} '{stream_name}': {detail:?}");
+                assert_eq!(copied.as_deref(), Some(&b"content"[..]), "{tag}");
+                assert_eq!(bytes, (7, 7), "{tag}");
+                assert_eq!(source_left, kept, "{tag}");
+                if is_move && kept {
+                    assert!(matches!(st, ItemStatus::Failed(_)), "{tag}");
+                    assert!(detail.is_some_and(|d| d.contains("kept the source")));
+                } else {
+                    assert_eq!(st, ItemStatus::Completed, "{tag}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bl055_many_streams_are_listed() {
+        let root = fresh_root("bl055-many");
+        let file = root.join("file.txt");
+        std::fs::write(&file, b"content").unwrap();
+        for n in 0..150 {
+            std::fs::write(
+                stream(&file, &format!("stream with a long name {n}")),
+                b"12",
+            )
+            .unwrap();
+        }
+        let f = std::fs::File::open(&file).unwrap();
+        use std::os::windows::io::AsRawHandle;
+        let streams = important_streams(HANDLE(f.as_raw_handle())).unwrap();
+        drop(f);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(streams.len(), 150);
+        assert!(streams.iter().all(|(_, size)| *size == 2));
+    }
+
+    #[test]
+    fn bl055_online_only_cloud_files_are_never_copied_as_sparse() {
+        let sparse = FILE_ATTRIBUTE_SPARSE_FILE.0;
+        assert!(wants_sparse_copy(sparse | FILE_ATTRIBUTE_ARCHIVE.0));
+        assert!(!wants_sparse_copy(FILE_ATTRIBUTE_ARCHIVE.0));
+        assert!(!wants_sparse_copy(INVALID_FILE_ATTRIBUTES));
+        for not_local in [
+            FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        ] {
+            assert!(!wants_sparse_copy(sparse | not_local.0), "{not_local:?}");
+        }
+    }
+
+    #[test]
+    fn bl055_sparse_files_stay_sparse() {
+        use windows::Win32::System::IO::DeviceIoControl;
+        use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+        let root = fresh_root("bl055-sparse");
+        let (file, dest) = (root.join("file.bin"), root.join("dest"));
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut f = std::fs::File::create(&file).unwrap();
+        unsafe {
+            use std::os::windows::io::AsRawHandle;
+            let h = HANDLE(f.as_raw_handle());
+            DeviceIoControl(h, FSCTL_SET_SPARSE, None, 0, None, 0, None, None).unwrap();
+        }
+        std::io::Write::write_all(&mut f, b"start").unwrap();
+        f.set_len(32 << 20).unwrap();
+        drop(f);
+        let ctrl = new_control(WriteVerb::Copy);
+        let (st, detail, bytes) = copy_entry(&ctrl, &file, &dest, false);
+        let copy = dest.join("file.bin");
+        let sparse = attrs_of(&copy) & FILE_ATTRIBUTE_SPARSE_FILE.0;
+        let same = std::fs::read(&copy).unwrap() == std::fs::read(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(st, ItemStatus::Completed, "{detail:?}");
+        assert_ne!(sparse, 0);
+        assert!(same);
+        assert_eq!(bytes, (32 << 20, 32 << 20));
+    }
+
+    #[test]
+    fn bl055_locked_source_can_be_retried_and_open_source_is_copied() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = fresh_root("bl055-locked");
+        let (file, dest) = (root.join("file.txt"), root.join("dest"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(&file, b"content").unwrap();
+        let locked = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let ctrl = new_control(WriteVerb::Copy);
+        let mut req = make_req(WriteVerb::Copy, vec![wp(&file)], &dest, false);
+        req.owner_hwnd = 1;
+        let worker = {
+            let ctrl = Arc::clone(&ctrl);
+            std::thread::spawn(move || execute_native_transfer(&req, &ctrl))
+        };
+        while ctrl.take_pending_locked_file().is_none() {
+            assert!(!worker.is_finished(), "expected locked-file prompt");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(locked);
+        // Another program that can write to it does not stop the copy.
+        let _writer = std::fs::File::options()
+            .write(true)
+            .share_mode(7)
+            .open(&file)
+            .unwrap();
+        ctrl.resolve_locked_file(LockedFileResolution::Retry);
+        let res = worker.join().unwrap();
+        let copied = std::fs::read(dest.join("file.txt")).ok();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
+        assert_eq!(copied.as_deref(), Some(&b"content"[..]));
     }
 
     fn make_test_recycle_i_v2(orig: &str) -> Vec<u8> {
