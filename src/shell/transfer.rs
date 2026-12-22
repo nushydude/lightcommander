@@ -153,6 +153,9 @@ pub struct TransferControl {
     /// Copy as if the destination had no named streams.
     #[cfg(test)]
     drop_streams: AtomicBool,
+    /// Treat the destination as another volume.
+    #[cfg(test)]
+    other_volume: AtomicBool,
     /// Runs once, after `CopyFile2` copied the first block.
     #[cfg(test)]
     during_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -176,6 +179,8 @@ impl TransferControl {
             force_plain_copy: AtomicBool::new(false),
             #[cfg(test)]
             drop_streams: AtomicBool::new(false),
+            #[cfg(test)]
+            other_volume: AtomicBool::new(false),
             #[cfg(test)]
             during_copy: Mutex::new(None),
             pause_mu: Mutex::new(false),
@@ -1292,6 +1297,12 @@ struct TransferCtx<'a> {
     copied_src_id: Option<FileIdentity>,
     /// Set when a move must keep that file because its copy lacks named streams.
     streams_left_behind: bool,
+    /// Set for a folder that is merged into another one on the same volume: what does not exist
+    /// there yet is renamed instead of copied and deleted.
+    can_rename: bool,
+    /// Files and bytes that the scan counted for each folder below such a source, itself included.
+    /// A renamed folder is never listed, so progress needs its totals.
+    scanned_folders: HashMap<WidePath, (u64, u64)>,
     buf: Vec<u8>,
     active_started: Instant,
     paused_accum: Duration,
@@ -1333,6 +1344,8 @@ impl<'a> TransferCtx<'a> {
             depth_limit: None,
             copied_src_id: None,
             streams_left_behind: false,
+            can_rename: false,
+            scanned_folders: HashMap::new(),
             buf: vec![0u8; buf_cap],
             active_started: now,
             paused_accum: Duration::ZERO,
@@ -1546,6 +1559,7 @@ impl<'a> TransferCtx<'a> {
             if self.is_dest_to_find(path) {
                 return Err(ScanError::DestinationInside);
             }
+            let before = (self.files_total, self.bytes_total);
             self.files_total += 1;
             let star = [b'*' as u16];
             let pat = path.join_child(&star).to_extended_wide_z();
@@ -1601,6 +1615,10 @@ impl<'a> TransferCtx<'a> {
                     }
                     break;
                 }
+            }
+            if self.can_rename && self.depth > 0 {
+                let counted = (self.files_total - before.0, self.bytes_total - before.1);
+                self.scanned_folders.insert(path.clone(), counted);
             }
             Ok(())
         } else {
@@ -2018,13 +2036,7 @@ impl<'a> TransferCtx<'a> {
         };
 
         #[cfg(test)]
-        if self
-            .control
-            .pause_before_commit
-            .swap(false, Ordering::AcqRel)
-        {
-            self.control.set_paused(true);
-        }
+        self.pause_before_commit_requested();
 
         if self.wait_pause_or_cancel() {
             discard_staging_file(&staging_ext);
@@ -2179,6 +2191,84 @@ impl<'a> TransferCtx<'a> {
         (ItemStatus::Completed, Some(final_target), None)
     }
 
+    /// Moves an item within its volume without replacing anything. `None` when it has to be moved
+    /// the long way: something with that name exists, the volumes differ, or a folder cannot be
+    /// renamed as a whole, for example because a file in it is open.
+    fn move_by_rename(
+        &mut self,
+        src: &WidePath,
+        dst: &WidePath,
+        is_real_dir: bool,
+    ) -> Option<(ItemStatus, Option<WidePath>, Option<String>)> {
+        #[cfg(test)]
+        if self.control.other_volume.load(Ordering::Acquire) {
+            self.can_rename = false;
+            return None;
+        }
+        #[cfg(test)]
+        if self.pause_before_commit_requested() && self.wait_pause_or_cancel() {
+            return Some((ItemStatus::Cancelled, None, None));
+        }
+        let counted = self.scanned_folders.get(src).copied();
+        let (files, bytes) = counted.unwrap_or_else(|| (1, query_file_meta(src).0));
+        let src_ext = src.to_extended_wide_z();
+        let dst_ext = dst.to_extended_wide_z();
+        loop {
+            // Acts on a junction or symlink itself, never on what it points at.
+            let Err(e) = (unsafe {
+                MoveFileExW(
+                    PCWSTR(src_ext.as_ptr()),
+                    PCWSTR(dst_ext.as_ptr()),
+                    MOVE_FILE_FLAGS(0),
+                )
+            }) else {
+                self.files_done += files;
+                self.bytes_done += bytes;
+                let name = src.display_name();
+                self.publish_progress(TransferPhase::Transferring, &name, bytes, bytes, false);
+                return Some((ItemStatus::Completed, Some(dst.clone()), None));
+            };
+            let code = e.code().0;
+            let error = WIN32_ERROR((code as u32) & 0xFFFF);
+            if error.0 == ERROR_NOT_SAME_DEVICE_CODE {
+                self.can_rename = false;
+                return None;
+            }
+            if is_real_dir || error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS {
+                return None;
+            }
+            let status = match self.ask_retry_if_locked(src, code) {
+                Some(LockedFileResolution::Retry) => continue,
+                Some(LockedFileResolution::Skip | LockedFileResolution::SkipAll) => {
+                    ItemStatus::Skipped
+                }
+                Some(LockedFileResolution::Cancel) => ItemStatus::Cancelled,
+                None => {
+                    let why = format!(
+                        "Could not move '{}': {}",
+                        src.display_name(),
+                        format_win32_error(code as u32)
+                    );
+                    return Some((ItemStatus::Failed(code), None, Some(why)));
+                }
+            };
+            return Some((status, None, None));
+        }
+    }
+
+    /// Lets a test act right before an item gets its final name.
+    #[cfg(test)]
+    fn pause_before_commit_requested(&self) -> bool {
+        let requested = self
+            .control
+            .pause_before_commit
+            .swap(false, Ordering::AcqRel);
+        if requested {
+            self.control.set_paused(true);
+        }
+        requested
+    }
+
     fn copy_entry_recursive(
         &mut self,
         src: &WidePath,
@@ -2200,6 +2290,21 @@ impl<'a> TransferCtx<'a> {
         let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
         let is_surrogate = is_name_surrogate_path(src, attrs);
 
+        let too_deep = self.depth_limit.is_some_and(|limit| self.depth > limit);
+        if is_dir && !is_surrogate && (too_deep || self.is_dest_to_find(src)) {
+            return (INTO_ITSELF, None, Some(into_itself_message(src)));
+        }
+
+        let leaf_u16 = src.file_name_u16();
+        let default_dst = dest_dir.join_child(leaf_u16);
+
+        if self.can_rename
+            && !is_top_level
+            && let Some(done) = self.move_by_rename(src, &default_dst, is_dir && !is_surrogate)
+        {
+            return done;
+        }
+
         if is_surrogate {
             return (
                 ItemStatus::Failed(5),
@@ -2211,14 +2316,6 @@ impl<'a> TransferCtx<'a> {
                 )),
             );
         }
-
-        let too_deep = self.depth_limit.is_some_and(|limit| self.depth > limit);
-        if is_dir && (too_deep || self.is_dest_to_find(src)) {
-            return (INTO_ITSELF, None, Some(into_itself_message(src)));
-        }
-
-        let leaf_u16 = src.file_name_u16();
-        let default_dst = dest_dir.join_child(leaf_u16);
 
         if !is_dir {
             // Only the copied item itself gets a new name, never the files inside it.
@@ -3000,8 +3097,10 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         }
         let mut contains_dest = vec![false; cross_or_copy_sources.len()];
         let mut depth_limits = vec![None; cross_or_copy_sources.len()];
-        for (i, (src, attrs, _, _)) in cross_or_copy_sources.iter().enumerate() {
+        let is_move = req.verb == WriteVerb::Move;
+        for (i, (src, attrs, top_level_replace, _)) in cross_or_copy_sources.iter().enumerate() {
             ctx.max_depth = 0;
+            ctx.can_rename = is_move && *top_level_replace;
             let scanned = ctx.scan_entry(src, *attrs);
             if scanned.is_ok() && !dest_identified {
                 depth_limits[i] = Some(ctx.max_depth);
@@ -3025,7 +3124,6 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         }
         ctx.publish_progress(TransferPhase::Transferring, "", 0, 0, true);
 
-        let is_move = req.verb == WriteVerb::Move;
         for (i, (src, _, top_level_replace, auto_rename)) in
             cross_or_copy_sources.iter().enumerate()
         {
@@ -3049,6 +3147,8 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             ctx.rename_on_collision = *auto_rename;
             ctx.depth_limit = depth_limits[i];
             ctx.merged_into_existing = false;
+            // Only a folder on the destination volume gets here with its merge already approved.
+            ctx.can_rename = is_move && *top_level_replace;
             let (st, dst_opt, detail) =
                 ctx.copy_entry_recursive(src, dest_dir, true, is_move, *top_level_replace);
             if ctx.merged_into_existing {
@@ -5161,7 +5261,9 @@ mod tests {
         let locked_file2 = mv_src2.join("locked2.txt");
         std::fs::write(&locked_file2, b"lock-mid-transfer").unwrap();
 
+        // On one volume the file is renamed, so nothing is copied before the lock is noticed.
         let ctrl_fail2 = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+        ctrl_fail2.other_volume.store(true, Ordering::Release);
         ctrl_fail2
             .pause_before_commit
             .store(true, Ordering::Release);
@@ -6419,6 +6521,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(res.outcomes[0].status, ItemStatus::Completed);
         assert_eq!(copied.as_deref(), Some(&b"content"[..]));
+    }
+
+    fn file_index(p: &Path) -> Option<FileIdentity> {
+        capture_file_identity(&wp(p))
+    }
+
+    #[test]
+    fn bl064_merge_on_one_volume_renames_what_does_not_exist_yet() {
+        let root = fresh_root("bl064-merge");
+        let (src, dest) = (root.join("a").join("dir"), root.join("d"));
+        let target = dest.join("dir");
+        for d in [src.join("new/deep"), src.join("both"), target.join("both")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for (f, text) in [
+            ("one.txt", "1"),
+            ("same.txt", "from source"),
+            ("new/two.txt", "22"),
+            ("new/deep/three.txt", "333"),
+            ("both/four.txt", "4444"),
+        ] {
+            std::fs::write(src.join(f), text).unwrap();
+        }
+        std::fs::write(target.join("same.txt"), "existing").unwrap();
+        std::fs::write(target.join("both/old.txt"), "old").unwrap();
+        // Moving the link must not touch what it points at.
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+        junction(&src.join("link"), &outside);
+        let moved = ["one.txt", "new", "new/deep/three.txt", "both/four.txt"];
+        let ids: Vec<_> = moved.iter().map(|f| file_index(&src.join(f))).collect();
+
+        let ctrl = new_control(WriteVerb::Move);
+        let res = execute_native_transfer(
+            &make_req(WriteVerb::Move, vec![wp(&src)], &dest, false),
+            &ctrl,
+        );
+        let ids_after: Vec<_> = moved.iter().map(|f| file_index(&target.join(f))).collect();
+        let replaced = std::fs::read_to_string(target.join("same.txt")).unwrap();
+        let old_kept = target.join("both/old.txt").exists();
+        let link_works = target.join("link/keep.txt").exists();
+        let link_is_link = attrs_of(&target.join("link")) & FILE_ATTRIBUTE_REPARSE_POINT.0;
+        let outside_kept = outside.join("keep.txt").exists();
+        let source_left = src.exists();
+        let done = ctrl.snapshot();
+        std::fs::remove_dir(target.join("link")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(res.outcomes[0].status, ItemStatus::Completed, "{res:?}");
+        assert!(ids.iter().all(Option::is_some));
+        assert_eq!(ids, ids_after, "copied instead of renamed");
+        assert_eq!(replaced, "from source");
+        assert!(old_kept && link_works && outside_kept && !source_left);
+        assert_ne!(link_is_link, 0);
+        assert_eq!((done.files_done, done.bytes_done), (10, 21));
+        assert_eq!(
+            (done.files_total, done.bytes_total),
+            (done.files_done, done.bytes_done)
+        );
+        assert!(res.merged_into_existing && res.completed_pairs.is_empty());
+    }
+
+    #[test]
+    fn bl064_skipped_and_locked_files_stay_in_the_source_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = fresh_root("bl064-skip");
+        let (src, dest) = (root.join("a").join("dir"), root.join("d"));
+        let target = dest.join("dir");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        for f in ["conflict.txt", "free.txt", "sub/locked.txt", "sub/free.txt"] {
+            std::fs::write(src.join(f), "new").unwrap();
+        }
+        std::fs::write(target.join("conflict.txt"), "existing").unwrap();
+        let ctrl = new_control(WriteVerb::Move);
+        ctrl.pause_before_commit.store(true, Ordering::Release);
+        let mut req = make_req(WriteVerb::Move, vec![wp(&src)], &dest, false);
+        req.owner_hwnd = 1;
+        let worker = {
+            let ctrl = Arc::clone(&ctrl);
+            std::thread::spawn(move || execute_native_transfer(&req, &ctrl))
+        };
+        let mut lock = None;
+        let (mut folder_asked, mut file_asked, mut lock_asked) = (0, 0, 0);
+        while !worker.is_finished() {
+            if let Some(p) = ctrl.take_pending_conflict() {
+                let resolution = if p.is_folder_merge {
+                    folder_asked += 1;
+                    ConflictResolution::Replace
+                } else {
+                    file_asked += 1;
+                    ConflictResolution::Skip
+                };
+                ctrl.resolve_conflict(ConflictDecision {
+                    resolution,
+                    apply_all: false,
+                });
+            }
+            if ctrl.take_pending_locked_file().is_some() {
+                lock_asked += 1;
+                ctrl.resolve_locked_file(LockedFileResolution::Skip);
+            }
+            if ctrl.is_paused() && lock.is_none() {
+                // Keeps the folder from being renamed as a whole, so its files go one by one.
+                let options = std::fs::File::options().read(true).share_mode(1).clone();
+                lock = Some(options.open(src.join("sub/locked.txt")).unwrap());
+                ctrl.set_paused(false);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let res = worker.join().unwrap();
+        drop(lock);
+        let left = (names_in(&src), names_in(&src.join("sub")));
+        let arrived = (names_in(&target), names_in(&target.join("sub")));
+        let existing = std::fs::read_to_string(target.join("conflict.txt")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(res.outcomes[0].status, ItemStatus::Skipped);
+        assert_eq!((folder_asked, file_asked, lock_asked), (1, 1, 1));
+        assert_eq!(left.0, ["conflict.txt", "sub"]);
+        assert_eq!(left.1, ["locked.txt"]);
+        assert_eq!(arrived.0, ["conflict.txt", "free.txt", "sub"]);
+        assert_eq!(arrived.1, ["free.txt"]);
+        assert_eq!(existing, "existing");
     }
 
     fn make_test_recycle_i_v2(orig: &str) -> Vec<u8> {
