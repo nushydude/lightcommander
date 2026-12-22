@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod crash;
 mod fs;
 mod jobs;
 mod metrics;
@@ -50,11 +51,12 @@ impl Drop for OleGuard {
 
 fn main() {
     let start_qpc = qpc_now();
-    update::cleanup_old_binary();
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
+    crash::install(crash::log_path(&args));
+    update::cleanup_old_binary();
     let opts = match parse_args(&args, start_qpc) {
         Ok(CliAction::Launch(o)) => o,
         Ok(CliAction::ExitOk) => std::process::exit(0),

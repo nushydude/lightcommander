@@ -1,3 +1,4 @@
+use crate::crash;
 use crate::fs::archive::{ArchiveError, extract_archive_entry_to_temp_with_password};
 use crate::fs::drives::{
     DriveInfo, KnownFolderSeed, drives_to_raw_batch, enumerate_drives, is_likely_local_fixed,
@@ -182,6 +183,12 @@ pub enum SearchEvent {
 pub enum JobEvent {
     Read(ReadEvent),
     Projection(ProjectionResult),
+    /// The worker panicked on this request, so no result will come.
+    ProjectionFailed {
+        tab_id: u64,
+        nav_gen: u64,
+        view_rev: u64,
+    },
     Search(SearchEvent),
     KnownFolders(Vec<KnownFolderSeed>),
     DrivesLoaded(Vec<DriveInfo>),
@@ -392,6 +399,40 @@ struct ProjectionTask {
     cancel: Arc<AtomicBool>,
 }
 
+/// Returns `None` if the request was cancelled.
+fn run_projection(t: &ProjectionTask) -> Option<(Vec<u32>, ProjectionStats)> {
+    #[cfg(test)]
+    panic_if_test_tab(t.tab_id);
+    if let Some((base_idx, base_stats)) = &t.cached_base_sorted {
+        let filtered =
+            filter_sorted_indices_query_cancellable(&t.snapshot, base_idx, &t.query, &t.cancel)?;
+        let mut stats = base_stats.clone();
+        stats.matched_count = filtered.len();
+        return Some((filtered, stats));
+    }
+    build_projection_query_with_context(
+        &t.snapshot,
+        &t.query,
+        t.show_hidden,
+        t.show_protected_system,
+        t.sort,
+        SortContext {
+            folder_sizes: t.folder_sizes.as_deref(),
+            type_names: t.type_names.as_deref(),
+        },
+        &t.cancel,
+    )
+}
+
+/// Requests of this tab panic, to test that the workers survive.
+#[cfg(test)]
+const PANIC_TAB: u64 = u64::MAX - 78;
+
+#[cfg(test)]
+fn panic_if_test_tab(tab_id: u64) {
+    assert!(tab_id != PANIC_TAB, "test panic in a worker task");
+}
+
 struct QueuedSearchTask {
     task: SearchTask,
     cancel: Arc<AtomicBool>,
@@ -561,7 +602,16 @@ fn process_shell_prop_batch(
         if batch.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             return;
         }
-        let values = read_shell_properties_for_file(path, *is_cloud, &batch.props);
+        let values = crash::catch(|| {
+            #[cfg(test)]
+            panic_if_test_tab(batch.tab_id);
+            read_shell_properties_for_file(path, *is_cloud, &batch.props)
+        })
+        .unwrap_or_else(|| {
+            // The same as for a file whose properties cannot be read.
+            let empty = |(name, _): &(String, PROPERTYKEY)| (name.clone(), String::new());
+            batch.props.iter().map(empty).collect()
+        });
         if batch.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -615,9 +665,12 @@ fn decode_thumb_batch(
         if factory.is_none() {
             *factory = create_wic_factory().ok();
         }
-        let decoded = decode_best_thumbnail(factory.as_ref(), path, THUMB_EDGE, *cloud_or_offline)
-            .ok()
-            .flatten();
+        let decoded = crash::catch(|| {
+            #[cfg(test)]
+            panic_if_test_tab(batch.tab_id);
+            decode_best_thumbnail(factory.as_ref(), path, THUMB_EDGE, *cloud_or_offline)
+        })
+        .and_then(|res| res.ok().flatten());
         let (width, height, pixels) = match decoded {
             Some(bmp) => (bmp.width, bmp.height, Some(Arc::<[u8]>::from(bmp.bgra))),
             None => (0, 0, None),
@@ -817,7 +870,7 @@ impl JobRuntime {
                             // this thread must not be aborted.
                             let _current =
                                 (t.location != Location::RecycleBin).then(|| cur.begin(&t.cancel));
-                            execute_read_task(&t, &tx, &hw, &wp, &sd, met.as_deref());
+                            read_or_report_panic(&t, &tx, &hw, &wp, &sd, met.as_deref());
                         }
                     }
                 })
@@ -876,40 +929,24 @@ impl JobRuntime {
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
                                 }
-                                let (ordered_indices, stats) = if let Some((base_idx, mut stats)) =
-                                    t.cached_base_sorted
-                                {
-                                    let Some(filtered) = filter_sorted_indices_query_cancellable(
-                                        &t.snapshot,
-                                        &base_idx,
-                                        &t.query,
+                                let Some(projected) = crash::catch(|| run_projection(&t)) else {
+                                    if send_cancellable(
+                                        &tx,
+                                        JobEvent::ProjectionFailed {
+                                            tab_id: t.tab_id,
+                                            nav_gen: t.nav_gen,
+                                            view_rev: t.view_rev,
+                                        },
                                         &t.cancel,
-                                    ) else {
-                                        continue;
-                                    };
-                                    stats.matched_count = filtered.len();
-                                    (filtered, stats)
-                                } else {
-                                    let sort_ctx = SortContext {
-                                        folder_sizes: t.folder_sizes.as_deref(),
-                                        type_names: t.type_names.as_deref(),
-                                    };
-                                    let Some(projected) = build_projection_query_with_context(
-                                        &t.snapshot,
-                                        &t.query,
-                                        t.show_hidden,
-                                        t.show_protected_system,
-                                        t.sort,
-                                        sort_ctx,
-                                        &t.cancel,
-                                    ) else {
-                                        continue;
-                                    };
-                                    projected
-                                };
-                                if t.cancel.load(Ordering::Acquire) {
+                                        &sd,
+                                    ) {
+                                        wake_ui(&hw, &wp);
+                                    }
                                     continue;
-                                }
+                                };
+                                let Some((ordered_indices, stats)) = projected else {
+                                    continue;
+                                };
                                 if send_cancellable(
                                     &tx,
                                     JobEvent::Projection(ProjectionResult {
@@ -957,7 +994,29 @@ impl JobRuntime {
                                 g.pop_front()
                             };
                             if let Some(t) = task {
-                                execute_search_task(&t, &mut ev_client, &tx, &hw, &wp, &sd);
+                                let done = crash::catch(|| {
+                                    #[cfg(test)]
+                                    panic_if_test_tab(t.task.tab_id);
+                                    execute_search_task(&t, &mut ev_client, &tx, &hw, &wp, &sd);
+                                });
+                                if done.is_none() {
+                                    ev_client = EverythingIpcClient::new();
+                                    if send_cancellable(
+                                        &tx,
+                                        JobEvent::Search(SearchEvent::Error {
+                                            tab_id: t.task.tab_id,
+                                            nav_gen: t.task.nav_gen,
+                                            search_gen: t.task.search_gen,
+                                            message: "The search stopped after an unexpected \
+                                                      error."
+                                                .to_string(),
+                                        }),
+                                        &t.cancel,
+                                        &sd,
+                                    ) {
+                                        wake_ui(&hw, &wp);
+                                    }
+                                }
                             }
                         }
                     })
@@ -994,7 +1053,18 @@ impl JobRuntime {
                                 g.pop_front()
                             };
                             if let Some(req) = item {
-                                let info = resolve_type_and_icon_off_thread(&req);
+                                // Without an answer this icon would count as pending for ever.
+                                let info = crash::catch(|| {
+                                    #[cfg(test)]
+                                    assert!(req.cache_key != "test:panic", "test icon panic");
+                                    resolve_type_and_icon_off_thread(&req)
+                                })
+                                .unwrap_or_else(|| IconTypeInfo {
+                                    ext_key: req.cache_key.clone(),
+                                    type_name: default_type_name(req.is_dir),
+                                    icon: 0,
+                                    dpi: req.dpi,
+                                });
                                 if send_cancellable(
                                     &tx,
                                     JobEvent::IconResolved(info),
@@ -1328,7 +1398,9 @@ impl JobRuntime {
                 let message = if sd.load(Ordering::Acquire) {
                     Some("LightCommander is closing.".to_string())
                 } else {
-                    eject_drive_root(&root).err()
+                    crash::catch(|| eject_drive_root(&root).err()).unwrap_or_else(|| {
+                        Some("Ejecting stopped after an unexpected error.".to_string())
+                    })
                 };
                 let never_cancel = AtomicBool::new(false);
                 if send_cancellable(
@@ -1414,7 +1486,7 @@ impl JobRuntime {
                 if sd.load(Ordering::Acquire) {
                     return;
                 }
-                let result = match intent {
+                let result = crash::catch(|| match intent {
                     ArchiveTempIntent::Copy => {
                         crate::fs::archive::extract_archive_entries_for_clipboard(
                             &archive,
@@ -1435,7 +1507,12 @@ impl JobRuntime {
                             }
                         }
                     }
-                };
+                })
+                .unwrap_or_else(|| {
+                    Err(ArchiveError::Other(
+                        "An unexpected error occurred while reading the archive.".to_string(),
+                    ))
+                });
                 let never_cancel = AtomicBool::new(false);
                 if send_cancellable(
                     &tx,
@@ -2469,6 +2546,37 @@ fn execute_search_task(
     }
 }
 
+/// A panic on one folder must not end the reader lane, nor leave the tab loading for ever.
+fn read_or_report_panic(
+    task: &ReadTask,
+    tx: &SyncSender<JobEvent>,
+    hwnd_raw: &AtomicU64,
+    wake_pending: &AtomicBool,
+    shutdown: &AtomicBool,
+    metrics: Option<&MetricsSink>,
+) {
+    let done = crash::catch(|| {
+        #[cfg(test)]
+        panic_if_test_tab(task.tab_id);
+        execute_read_task(task, tx, hwnd_raw, wake_pending, shutdown, metrics);
+    });
+    if done.is_none()
+        && send_cancellable(
+            tx,
+            JobEvent::Read(ReadEvent::Failure {
+                tab_id: task.tab_id,
+                nav_gen: task.nav_gen,
+                title: "Unable to show this location".to_string(),
+                detail: "An unexpected error occurred while reading it.".to_string(),
+            }),
+            &task.cancel,
+            shutdown,
+        )
+    {
+        wake_ui(hwnd_raw, wake_pending);
+    }
+}
+
 fn execute_read_task(
     task: &ReadTask,
     tx: &SyncSender<JobEvent>,
@@ -2899,6 +3007,10 @@ fn measure_dir_bytes_no_surrogate(
     Some(total)
 }
 
+fn default_type_name(is_dir: bool) -> String {
+    if is_dir { "File folder" } else { "File" }.to_string()
+}
+
 fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
     let mut sfi = SHFILEINFOW::default();
     let wide: Vec<u16> = req.query_path.encode_utf16().chain(Some(0)).collect();
@@ -3006,10 +3118,8 @@ fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
             .position(|&c| c == 0)
             .unwrap_or(sfi.szTypeName.len());
         String::from_utf16_lossy(&sfi.szTypeName[..len])
-    } else if req.is_dir {
-        "File folder".to_string()
     } else {
-        "File".to_string()
+        default_type_name(req.is_dir)
     };
     IconTypeInfo {
         ext_key: req.cache_key.clone(),
@@ -3081,6 +3191,151 @@ mod tests {
         assert!(rt.drain_watcher_unavailable().is_empty());
 
         watcher.stop();
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_worker_survives_a_panic_and_answers_the_request() {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-job-panic-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        let wp = WidePath::from_os_str(dir.as_os_str());
+        let file = WidePath::from_os_str(dir.join("a.txt").as_os_str());
+        let key = PROPERTYKEY::default();
+
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        let next = |what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(ev) = rt.try_recv() {
+                    return ev;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            panic!("no answer from the worker: {what}");
+        };
+        // First the request that panics, then a normal one on the same worker.
+        for tab_id in [PANIC_TAB, 1] {
+            let panics = tab_id == PANIC_TAB;
+
+            for (location, fake) in [
+                (Location::FsPath(wp.clone()), None),
+                (Location::RecycleBin, None),
+                (Location::FsPath(wp.clone()), Some(FakeMode::Denied)),
+            ] {
+                // More often than any lane has threads.
+                for _ in 0..if panics { 3 } else { 0 } {
+                    rt.request_read(tab_id, 5, location.clone(), fake.clone());
+                    let ev = next("read");
+                    assert!(
+                        matches!(
+                            &ev,
+                            JobEvent::Read(ReadEvent::Failure { tab_id: PANIC_TAB, nav_gen: 5, title, .. })
+                                if title == "Unable to show this location"
+                        ),
+                        "{ev:?}"
+                    );
+                }
+            }
+            if !panics {
+                rt.request_read(tab_id, 5, Location::FsPath(wp.clone()), None);
+                loop {
+                    match next("read") {
+                        JobEvent::Read(ReadEvent::Batch { .. }) => {}
+                        JobEvent::Read(ReadEvent::End { total_raw: 1, .. }) => break,
+                        ev => panic!("{ev:?}"),
+                    }
+                }
+                rt.request_read(
+                    tab_id,
+                    5,
+                    Location::FsPath(wp.clone()),
+                    Some(FakeMode::Denied),
+                );
+                let ev = next("remote read");
+                assert!(
+                    matches!(ev, JobEvent::Read(ReadEvent::Failure { .. })),
+                    "{ev:?}"
+                );
+            }
+
+            rt.request_projection(
+                tab_id,
+                5,
+                6,
+                Arc::new(DirSnapshot::new(Arc::new(wp.clone()))),
+                CompiledQuery::empty(),
+                false,
+                false,
+                SortSpec::default(),
+            );
+            match next("projection") {
+                JobEvent::ProjectionFailed {
+                    tab_id: PANIC_TAB,
+                    nav_gen: 5,
+                    view_rev: 6,
+                } if panics => {}
+                JobEvent::Projection(_) if !panics => {}
+                ev => panic!("{ev:?}"),
+            }
+
+            rt.request_search(SearchTask {
+                tab_id,
+                nav_gen: 5,
+                search_gen: 7,
+                root_dir: wp.clone(),
+                query: CompiledQuery::compile("a", false).unwrap(),
+                show_hidden: false,
+                show_protected_system: false,
+                use_everything: false,
+                everything_mode: EverythingMode::Disabled,
+                limits: StorageLimits::default(),
+            });
+            loop {
+                match next("search") {
+                    JobEvent::Search(SearchEvent::Error { search_gen: 7, .. }) if panics => break,
+                    JobEvent::Search(SearchEvent::End { .. }) if !panics => break,
+                    JobEvent::Search(_) if !panics => {}
+                    ev => panic!("{ev:?}"),
+                }
+            }
+
+            rt.request_icon_type(if panics { "test:panic" } else { ".txt" }, false, 96);
+            match next("icon") {
+                JobEvent::IconResolved(info) if panics => {
+                    assert_eq!((info.icon, info.type_name.as_str()), (0, "File"));
+                }
+                JobEvent::IconResolved(info) => assert_eq!(info.ext_key, ".txt"),
+                ev => panic!("{ev:?}"),
+            }
+
+            // Every item of the batch is answered, not only the first one.
+            let items = |n: usize| (0..n).map(|i| (format!("k{i}"), file.clone(), false));
+            rt.request_thumbnails(tab_id, 5, items(3).collect());
+            for i in 0..3 {
+                match next("thumbnail") {
+                    JobEvent::ThumbnailReady { key, pixels, .. } => {
+                        assert_eq!(key, format!("k{i}"));
+                        assert!(!panics || pixels.is_none());
+                    }
+                    ev => panic!("{ev:?}"),
+                }
+            }
+
+            rt.request_shell_props(tab_id, 5, vec![("P".into(), key)], items(3).collect());
+            match next("properties") {
+                JobEvent::ShellPropsReady { items, .. } => {
+                    assert_eq!(items.len(), 3);
+                    assert_eq!(items[2].1, [("P".to_string(), String::new())]);
+                }
+                ev => panic!("{ev:?}"),
+            }
+        }
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

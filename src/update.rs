@@ -633,7 +633,13 @@ fn fetch_manifest(
     Ok(Some((info.version.clone(), info)))
 }
 
+/// Never panics: the window allows no new check until this one has answered.
 pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
+    crate::crash::catch(|| find_update(channel))
+        .unwrap_or_else(|| Err("The update check stopped after an unexpected error".into()))
+}
+
+fn find_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
     let mut found = match channel {
         UpdateChannel::Stable => {
             let stable = fetch_manifest(STABLE_UPDATE_ENDPOINT, UpdateChannel::Stable)?;
@@ -655,7 +661,14 @@ pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, St
     Ok(found)
 }
 
+/// Never panics: the window allows no new attempt until this one has answered.
 pub fn install_update(info: &UpdateInfo) -> Result<PathBuf, String> {
+    crate::crash::catch(|| download_and_install(info)).unwrap_or_else(|| {
+        Err("The update stopped after an unexpected error and may not be installed".into())
+    })
+}
+
+fn download_and_install(info: &UpdateInfo) -> Result<PathBuf, String> {
     validate_download_url(&info.url)?;
     let bytes = http_get(&info.url, MAX_BINARY_BYTES)?;
     let actual_hash = sha256_hex(&bytes)?;

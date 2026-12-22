@@ -1066,7 +1066,15 @@ impl OpsStaHost {
                                 let Some((req, ctrl)) = next_item else {
                                     break;
                                 };
-                                let res = execute_on_sta_with_control(&req, &c_c, Some(ctrl));
+                                let res = crate::crash::catch(|| {
+                                    #[cfg(test)]
+                                    assert!(
+                                        req.password.as_deref() != Some("test panic"),
+                                        "test panic in a file operation"
+                                    );
+                                    execute_on_sta_with_control(&req, &c_c, Some(ctrl))
+                                })
+                                .unwrap_or_else(|| unknown_outcome(&req));
                                 let owner = HWND(req.owner_hwnd as *mut _);
                                 if let Ok(mut q) = r_c.lock() {
                                     q.push_back(res);
@@ -1307,6 +1315,46 @@ impl OpsStaHost {
                 let _ = h.join();
             }
         }
+    }
+}
+
+/// The result of an operation that panicked. Any part of it may have been done, so no item is
+/// reported as completed, failed or untouched.
+fn unknown_outcome(req: &WriteRequest) -> WriteResult {
+    let mut affected_locations: Vec<WidePath> = Vec::new();
+    let parents = req.sources.iter().filter_map(|s| s.parent());
+    for dir in parents.chain(req.destination.clone()) {
+        if !affected_locations.contains(&dir) {
+            affected_locations.push(dir);
+        }
+    }
+    let mut items: Vec<String> = req.sources.iter().map(|s| s.to_string_lossy()).collect();
+    if items.is_empty() {
+        items.push("Recycle Bin".to_string());
+    }
+    WriteResult {
+        operation_id: req.operation_id,
+        verb: req.verb,
+        outcomes: items
+            .into_iter()
+            .map(|source| ItemOutcome {
+                source,
+                destination: None,
+                status: ItemStatus::Unknown,
+            })
+            .collect(),
+        aborted: false,
+        affected_locations,
+        error_message: Some(
+            "The operation stopped after an unexpected error. Some items may already have been \
+             changed, so check them before you try again."
+                .to_string(),
+        ),
+        completed_pairs: Vec::new(),
+        archive_password_needed: None,
+        recycle_vetoed: Vec::new(),
+        // It may have merged, and then older undo steps are not safe to replay.
+        merged_into_existing: matches!(req.verb, WriteVerb::Copy | WriteVerb::Move),
     }
 }
 
@@ -2069,6 +2117,42 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for OpsStaHost result");
+    }
+
+    #[test]
+    fn a_panicking_operation_is_reported_as_unknown_and_the_next_one_runs() {
+        let root = std::env::temp_dir().join(format!("lc-ops-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        let wide = |p: &std::path::Path| WidePath::from_os_str(p.as_os_str());
+
+        let host = OpsStaHost::start();
+        for password in [Some("test panic".to_string()), None] {
+            host.submit_with_password(
+                WriteVerb::Copy,
+                vec![wide(&root.join("a.txt"))],
+                Some(wide(&dst)),
+                false,
+                HWND::default(),
+                password.clone(),
+            )
+            .unwrap();
+            let res = wait_for_result(&host);
+            if password.is_some() {
+                assert_eq!(res.summary_counts(), (0, 0, 0, 0, 1));
+                assert!(res.error_message.is_some());
+                assert!(res.completed_pairs.is_empty());
+                assert_eq!(res.affected_locations, [wide(&root), wide(&dst)]);
+                assert!(!dst.join("a.txt").exists());
+            } else {
+                assert_eq!(res.summary_counts(), (1, 0, 0, 0, 0));
+                assert!(dst.join("a.txt").exists());
+            }
+        }
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

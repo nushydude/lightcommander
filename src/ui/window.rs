@@ -2770,6 +2770,11 @@ impl WindowInner {
         match ev {
             JobEvent::Read(rev) => self.handle_read_event(rev),
             JobEvent::Projection(pres) => self.handle_projection_result(pres),
+            JobEvent::ProjectionFailed {
+                tab_id,
+                nav_gen,
+                view_rev,
+            } => self.handle_projection_failed(tab_id, nav_gen, view_rev),
             JobEvent::Search(sev) => self.handle_search_event(sev),
             JobEvent::IconResolved(mut info) => {
                 self.jobs.clear_pending_icon(&info.ext_key, info.dpi);
@@ -4074,6 +4079,26 @@ impl WindowInner {
                 );
             }
             self.arm_bench_exit_if_needed();
+        }
+    }
+
+    /// Sorting or filtering ended without a result, so the rows stay as they were.
+    fn handle_projection_failed(&mut self, tab_id: u64, nav_gen: u64, view_rev: u64) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == tab_id) else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_idx];
+        if !tab.matches_generation(tab_id, nav_gen) || tab.view_rev != view_rev {
+            return;
+        }
+        self.proj_pending = false;
+        if tab_idx == self.active_tab {
+            self.status_banner_notice = Some(
+                "This list could not be sorted or filtered. Press F5 to try again.".to_string(),
+            );
+            self.refresh_chrome_and_overlays();
+        } else if let Some(ref mut view) = tab.committed {
+            view.is_dirty = true;
         }
     }
 
@@ -7768,7 +7793,7 @@ impl WindowInner {
                     ));
                     self.last_transfer_reveal = None;
                     self.status_action_label = None;
-                } else if !res.aborted && fail == 0 && skip == 0 {
+                } else if !res.aborted && fail == 0 && skip == 0 && unk == 0 {
                     self.status_banner_notice = Some(if ok > 0 {
                         "Emptied Recycle Bin.".to_string()
                     } else {
@@ -7838,7 +7863,7 @@ impl WindowInner {
                 if issue_lines > 8 {
                     detail_lines.push(format!("… and {} more item(s).", issue_lines - 8));
                 }
-                let has_issues = fail > 0 || skip > 0 || res.aborted;
+                let has_issues = fail > 0 || skip > 0 || unk > 0 || res.aborted;
                 self.recent_ops.push(
                     summary,
                     detail_lines.join("\n"),
@@ -8288,9 +8313,9 @@ impl WindowInner {
         } else {
             self.focused_chrome_idx = None;
         }
-        unsafe {
-            let _ = SetFocus(Some(target));
-        }
+        // Not SetFocus here: it notifies this window at once, and the address box must be able to
+        // close itself when it loses the focus.
+        self.pending_sync.focus_target = Some(target);
     }
 
     fn launch_everything_current(&mut self) {
@@ -13455,10 +13480,16 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
     flush_win_sync(state);
     let mut ran_any = false;
     loop {
-        let action = state.borrow_mut().deferred_ui.take();
-        let Some(action) = action else {
+        // Borrowed means that a control sent a notification from inside one of our own calls to
+        // it. Such a notification cannot have queued anything, and the code that made the call
+        // drains the queue itself.
+        let Ok(mut inner) = state.try_borrow_mut() else {
             break;
         };
+        let Some(action) = inner.deferred_ui.take() else {
+            break;
+        };
+        drop(inner);
         ran_any = true;
         let hwnd = state.borrow().hwnd;
         match action {
@@ -14720,7 +14751,10 @@ unsafe extern "system" fn main_wnd_proc(
     let res = catch_unwind(AssertUnwindSafe(|| unsafe {
         wnd_proc_inner(hwnd, msg, wparam, lparam)
     }));
-    res.unwrap_or(LRESULT(0))
+    res.unwrap_or_else(|_| {
+        crate::crash::note_abandoned_message(msg);
+        LRESULT(0)
+    })
 }
 
 unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -15679,7 +15713,11 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 return LRESULT(0);
             } else if id == IDC_EDIT_FILTER && code == EN_CHANGE {
                 let (suppressed, debounce_ms) = {
-                    let s = state.borrow();
+                    // Typing never arrives while the state is borrowed. That is only our own
+                    // change of the text, which must not start a filter run.
+                    let Ok(s) = state.try_borrow() else {
+                        return LRESULT(0);
+                    };
                     let ms = if s.active_tab().search_subfolders {
                         120
                     } else {
@@ -16373,13 +16411,20 @@ unsafe fn handle_treeview_notify(
         }
         TVN_ITEMEXPANDINGW => {
             let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
-            let mut inner = state.borrow_mut();
+            // Borrowed means that the tree is being expanded by `TreeViewController` itself, which
+            // has the children already. Loading them again would be wrong.
+            let Ok(mut inner) = state.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let jobs = Rc::clone(&inner.jobs);
             LRESULT(inner.treeview.handle_expanding(nmtv, &jobs))
         }
         TVN_ITEMEXPANDEDW => {
             let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
-            state.borrow_mut().treeview.handle_expanded(nmtv);
+            // Borrowed: see TVN_ITEMEXPANDINGW. Only the user collapses an item with TVE_COLLAPSE.
+            if let Ok(mut inner) = state.try_borrow_mut() {
+                inner.treeview.handle_expanded(nmtv);
+            }
             LRESULT(0)
         }
         TVN_SELCHANGEDW => {
@@ -18229,6 +18274,85 @@ mod window_helper_tests {
         jobs.shutdown();
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Controls notify the window from inside calls that are made while the state is borrowed.
+    #[test]
+    fn notifications_from_our_own_control_calls_do_not_panic() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-reentry-window-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let app = AppWindow::create_and_show(LaunchOptions {
+            initial_location: Some(Location::FsPath(WidePath::from_os_str(root.as_os_str()))),
+            select_entry: None,
+            limits: crate::model::entry::StorageLimits::default(),
+            fake_mode: None,
+            bench_actions: Vec::new(),
+            bench_exit_after_settled_ms: None,
+            metrics: None,
+            settings_override: Some(root.join("settings.json")),
+            theme_override: Some(ThemeKind::Light),
+            size_override: Some((900, 600)),
+            relaunch: false,
+            shell_integrations: false,
+        })
+        .unwrap();
+        let hwnd = app.hwnd();
+        // Called directly, because main_wnd_proc would hide a panic.
+        let typed = || unsafe {
+            let wparam = WPARAM(IDC_EDIT_FILTER | (EN_CHANGE as usize) << 16);
+            wnd_proc_inner(hwnd, WM_COMMAND, wparam, LPARAM(0));
+            KillTimer(Some(hwnd), IDT_FILTER_DEBOUNCE).is_ok()
+        };
+        assert!(typed(), "typing starts the filter timer");
+
+        let mut nmtv = NMTREEVIEWW {
+            action: windows::Win32::UI::Controls::TVE_EXPAND,
+            ..Default::default()
+        };
+        nmtv.hdr.idFrom = IDC_TREEVIEW;
+        {
+            let mut inner = app.state.borrow_mut();
+            inner.deferred_ui = Some(DeferredUiAction::ShowChooseDetails);
+            assert!(
+                !typed(),
+                "our own text change must not start the filter timer"
+            );
+            for code in [TVN_ITEMEXPANDINGW, TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW] {
+                nmtv.hdr.code = code;
+                let lparam = LPARAM(&nmtv as *const _ as isize);
+                unsafe { wnd_proc_inner(hwnd, WM_NOTIFY, WPARAM(IDC_TREEVIEW), lparam) };
+            }
+            assert!(
+                inner.deferred_ui.take().is_some(),
+                "a queued action must wait for the code that queued it"
+            );
+
+            // F6 moves the focus only after the state is released.
+            inner.cycle_focus_region(true);
+            assert!(inner.pending_sync.focus_target.take().is_some());
+
+            // A failed sort or filter ends the wait, but only for the request it belongs to.
+            let (tab_id, nav_gen, rev) = {
+                let tab = inner.active_tab();
+                (tab.tab_id, tab.nav_gen, tab.view_rev)
+            };
+            inner.proj_pending = true;
+            inner.handle_projection_failed(tab_id, nav_gen, rev + 1);
+            assert!(inner.proj_pending);
+            inner.handle_projection_failed(tab_id, nav_gen, rev);
+            assert!(!inner.proj_pending);
+            assert!(inner.status_banner_notice.is_some());
+        }
+        let jobs = Rc::clone(&app.state.borrow().jobs);
+        jobs.shutdown();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
         }
         let _ = std::fs::remove_dir_all(&root);
     }
