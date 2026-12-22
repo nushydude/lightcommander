@@ -414,9 +414,12 @@ impl WriteResult {
     }
 }
 
+/// Whether every file of a pasted cut was moved. Only then may its source be told so, because it can
+/// delete its files after that, and only then is the cut on the clipboard used up.
 pub fn should_acknowledge_ole_move(res: &WriteResult) -> bool {
     res.verb == WriteVerb::Move
         && !res.aborted
+        && res.child_problems.total() == 0
         && !res.outcomes.is_empty()
         && res
             .outcomes
@@ -3103,6 +3106,9 @@ mod tests {
             false,
             &[ItemStatus::Completed, ItemStatus::Completed]
         )));
+        let mut partly = mk(WriteVerb::Move, false, &[ItemStatus::Completed]);
+        partly.child_problems.skipped = 1;
+        assert!(!should_acknowledge_ole_move(&partly));
         assert!(!should_acknowledge_ole_move(&mk(
             WriteVerb::Copy,
             false,

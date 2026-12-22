@@ -2,8 +2,8 @@ use crate::model::location::WidePath;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::Com::{IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -15,6 +15,7 @@ use windows::Win32::UI::Shell::{
     CFSTR_PASTESUCCEEDED, CFSTR_PERFORMEDDROPEFFECT, CFSTR_PREFERREDDROPEFFECT, DROPFILES,
     DragQueryFileW, HDROP,
 };
+use windows::core::{PCWSTR, w};
 
 const CF_HDROP_ID: u32 = 15;
 const CF_UNICODETEXT_ID: u32 = 13;
@@ -24,6 +25,28 @@ pub struct ClipboardFiles {
     pub paths: Vec<WidePath>,
     pub is_move: bool,
     pub data_object: Option<IDataObject>,
+    pub cut: Option<ClipboardCut>,
+}
+
+/// Names one cut on the clipboard, to clear exactly that one once its files were moved. Only for a
+/// cut without an OLE data object behind it, such as our own. The program behind such an object is
+/// told about the move instead (`notify_ole_paste_succeeded`) and clears the clipboard itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardCut(u32);
+
+/// Clears the clipboard if it still holds that cut. Anything that was copied or cut since, even
+/// the same files again, is kept.
+pub fn clear_pasted_cut(owner: HWND, cut: ClipboardCut) {
+    if open_clipboard_retry(owner).is_err() {
+        return;
+    }
+    // Nothing can change the clipboard while it is open here.
+    unsafe {
+        if GetClipboardSequenceNumber() == cut.0 {
+            let _ = EmptyClipboard();
+        }
+        let _ = CloseClipboard();
+    }
 }
 
 pub fn has_clipboard_files() -> bool {
@@ -203,6 +226,15 @@ pub fn read_clipboard_files(owner: HWND) -> Option<ClipboardFiles> {
                 }
             }
         }
+        // Read after the data: a program that delivers its data late changes the number then.
+        let cut = match GetClipboardSequenceNumber() {
+            0 => None,
+            // OLE puts this format on the clipboard with every data object.
+            _ if IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("DataObject"))).is_ok() => {
+                None
+            }
+            number => is_move.then_some(ClipboardCut(number)),
+        };
         let _ = CloseClipboard();
         if paths.is_empty() {
             None
@@ -211,6 +243,7 @@ pub fn read_clipboard_files(owner: HWND) -> Option<ClipboardFiles> {
                 paths,
                 is_move,
                 data_object: data_obj,
+                cut,
             })
         }
     }
@@ -218,34 +251,38 @@ pub fn read_clipboard_files(owner: HWND) -> Option<ClipboardFiles> {
 
 /// Notify an OLE clipboard source (e.g. Explorer) of the performed move effect so it doesn't issue a second deletion.
 pub fn notify_ole_paste_succeeded(data_obj: &IDataObject, effect: u32) {
+    for name in [CFSTR_PERFORMEDDROPEFFECT, CFSTR_PASTESUCCEEDED] {
+        set_effect(data_obj, name, effect);
+    }
+}
+
+fn set_effect(data_obj: &IDataObject, name: PCWSTR, effect: u32) {
     use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM};
-    for cf_name in [CFSTR_PERFORMEDDROPEFFECT, CFSTR_PASTESUCCEEDED] {
-        let cf = unsafe { RegisterClipboardFormatW(cf_name) };
-        if cf == 0 {
-            continue;
-        }
-        let fe = FORMATETC {
-            cfFormat: cf as u16,
-            ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as u32,
-        };
-        if let Ok(hg) = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) } {
-            unsafe {
-                let ptr = GlobalLock(hg) as *mut u32;
-                if !ptr.is_null() {
-                    *ptr = effect;
-                    let _ = GlobalUnlock(hg);
-                }
-                let mut med = STGMEDIUM {
-                    tymed: TYMED_HGLOBAL.0 as u32,
-                    u: windows::Win32::System::Com::STGMEDIUM_0 { hGlobal: hg },
-                    pUnkForRelease: std::mem::ManuallyDrop::new(None),
-                };
-                if data_obj.SetData(&fe, &med, true).is_err() {
-                    ReleaseStgMedium(&mut med);
-                }
+    let cf = unsafe { RegisterClipboardFormatW(name) };
+    if cf == 0 {
+        return;
+    }
+    let fe = FORMATETC {
+        cfFormat: cf as u16,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    if let Ok(hg) = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) } {
+        unsafe {
+            let ptr = GlobalLock(hg) as *mut u32;
+            if !ptr.is_null() {
+                *ptr = effect;
+                let _ = GlobalUnlock(hg);
+            }
+            let mut med = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: windows::Win32::System::Com::STGMEDIUM_0 { hGlobal: hg },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            };
+            if data_obj.SetData(&fe, &med, true).is_err() {
+                ReleaseStgMedium(&mut med);
             }
         }
     }
@@ -274,6 +311,68 @@ pub fn validate_transfer_targets(
         }
     }
     Ok(same_parent_copy)
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use windows::Win32::Foundation::{E_NOTIMPL, HGLOBAL};
+    use windows::Win32::System::Com::{
+        FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
+        STGMEDIUM,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+    use windows::core::{BOOL, HRESULT, Ref, Result, implement};
+
+    /// Stands in for a program that files were cut in. Writes down the effects it is told.
+    #[implement(IDataObject)]
+    pub(crate) struct Source(Rc<RefCell<Vec<u32>>>);
+
+    impl Source {
+        pub(crate) fn create() -> (IDataObject, Rc<RefCell<Vec<u32>>>) {
+            let told = Rc::default();
+            (Self(Rc::clone(&told)).into(), told)
+        }
+    }
+
+    impl IDataObject_Impl for Source_Impl {
+        fn GetData(&self, _: *const FORMATETC) -> Result<STGMEDIUM> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn QueryGetData(&self, _: *const FORMATETC) -> HRESULT {
+            E_NOTIMPL
+        }
+        fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, _: *mut FORMATETC) -> HRESULT {
+            E_NOTIMPL
+        }
+        fn SetData(&self, _: *const FORMATETC, m: *const STGMEDIUM, _: BOOL) -> Result<()> {
+            unsafe {
+                let mut medium = std::ptr::read(m);
+                let hg: HGLOBAL = medium.u.hGlobal;
+                self.0.borrow_mut().push(*(GlobalLock(hg) as *const u32));
+                let _ = GlobalUnlock(hg);
+                ReleaseStgMedium(&mut medium);
+            }
+            Ok(())
+        }
+        fn EnumFormatEtc(&self, _: u32) -> Result<IEnumFORMATETC> {
+            Err(E_NOTIMPL.into())
+        }
+        fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<IAdviseSink>) -> Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+        fn DUnadvise(&self, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn EnumDAdvise(&self) -> Result<IEnumSTATDATA> {
+            Err(E_NOTIMPL.into())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -336,6 +435,79 @@ mod tests {
                 let _ = CloseClipboard();
             }
         }
+    }
+
+    #[test]
+    fn bl088_only_the_cut_that_was_pasted_is_cleared() {
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let owner = HWND::default();
+        let file = [WidePath::from_str_lossless(r"C:\Temp\cut.txt")];
+        let read = || read_clipboard_files(owner).expect("files");
+
+        write_clipboard_files(owner, &file, false).unwrap();
+        assert_eq!(read().cut, None, "a copy can be pasted again");
+
+        // The same files, cut again after the paste began.
+        write_clipboard_files(owner, &file, true).unwrap();
+        let old = read().cut.expect("our own cut");
+        write_clipboard_files(owner, &file, true).unwrap();
+        clear_pasted_cut(owner, old);
+        assert_eq!(read().paths, file);
+
+        // Looking at it does not make it another one.
+        let cut = read().cut.expect("our own cut");
+        assert_eq!(read_clipboard_paths().as_deref(), Some(&file[..]));
+        assert_eq!(read().cut, Some(cut));
+        clear_pasted_cut(owner, cut);
+        assert!(!has_clipboard_files());
+
+        write_clipboard_files(owner, &file, true).unwrap();
+        let cut = read().cut.expect("our own cut");
+        copy_unicode_text_to_clipboard(owner, "mine").unwrap();
+        clear_pasted_cut(owner, cut);
+        assert!(unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_ID) }.is_ok());
+        let _ = open_clipboard_retry(owner);
+        unsafe {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+
+    /// The program behind such a cut is told about the move and clears the clipboard itself.
+    #[test]
+    fn bl088_a_cut_with_an_ole_source_is_not_ours_to_clear() {
+        use windows::Win32::System::Ole::{OleInitialize, OleSetClipboard, OleUninitialize};
+        use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
+        use windows::core::HSTRING;
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = std::env::temp_dir().join(format!(
+            "lc-ole-cut-{}-{}.txt",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::write(&path, b"x").unwrap();
+        unsafe { OleInitialize(None) }.unwrap();
+        let clip = unsafe {
+            let item: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).unwrap();
+            // What File Explorer puts on the clipboard.
+            let object: IDataObject = item.BindToHandler(None, &BHID_DataObject).unwrap();
+            set_effect(&object, CFSTR_PREFERREDDROPEFFECT, DROPEFFECT_MOVE.0);
+            OleSetClipboard(&object).unwrap();
+            let clip = read_clipboard_files(HWND::default());
+            OleSetClipboard(None).unwrap();
+            clip
+        };
+        std::fs::remove_file(&path).unwrap();
+        let clip = clip.expect("the file");
+        assert!(clip.is_move);
+        assert_eq!(clip.cut, None);
+        drop(clip);
+        unsafe { OleUninitialize() };
     }
 
     #[test]

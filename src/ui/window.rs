@@ -58,6 +58,7 @@ use crate::settings::{
     load_settings, notice_with_error, set_folder_sort,
 };
 use crate::shell::clipboard::{
+    ClipboardCut, ClipboardFiles, clear_pasted_cut,
     copy_unicode_text_to_clipboard as clipboard_copy_unicode_text, has_clipboard_files,
     notify_ole_paste_succeeded, read_clipboard_files, validate_transfer_targets,
     write_clipboard_files,
@@ -670,6 +671,15 @@ enum PopupKind {
     RightDrag(DropPayload),
 }
 
+/// Files that were cut or dragged, and what is left to do once all of them were moved.
+#[derive(Default)]
+struct PastedCut {
+    /// The program that offered them, which wants to know.
+    source: Option<IDataObject>,
+    /// What to clear from the clipboard.
+    clipboard: Option<ClipboardCut>,
+}
+
 #[derive(Clone)]
 struct PendingOpMeta {
     sources: Vec<WidePath>,
@@ -996,7 +1006,10 @@ struct WindowInner {
     ops_sta: Option<Arc<OpsStaHost>>,
     transfer_win: Option<TransferProgressWindow>,
     quicklook: Option<QuickLookWindow>,
-    pending_paste_ole: Option<(u64, IDataObject, u32)>,
+    /// Where the files of each move that is queued or running came from, by operation.
+    pasted_cuts: HashMap<u64, PastedCut>,
+    /// The ones whose files were all moved, for `finish_pasted_cuts`.
+    moved_cuts: Vec<PastedCut>,
     close_after_ops: bool,
     self_clipboard_write: bool,
     clipboard_listener_registered: bool,
@@ -1357,7 +1370,8 @@ impl AppWindow {
             ops_sta: None,
             transfer_win: None,
             quicklook: None,
-            pending_paste_ole: None,
+            pasted_cuts: HashMap::new(),
+            moved_cuts: Vec::new(),
             close_after_ops: false,
             self_clipboard_write: false,
             clipboard_listener_registered: false,
@@ -6789,7 +6803,15 @@ impl WindowInner {
             self.pending_sync.repaint_main = true;
             return;
         }
-        self.dispatch_transfer(clip.paths, dest_dir, clip.is_move, clip.data_object);
+        self.dispatch_paste(clip, dest_dir);
+    }
+
+    fn dispatch_paste(&mut self, clip: ClipboardFiles, dest: WidePath) {
+        let cut = PastedCut {
+            source: clip.data_object,
+            clipboard: clip.cut,
+        };
+        self.dispatch_checked_transfer(clip.paths, dest, clip.is_move, Some(cut), None);
     }
 
     fn perform_paste_shortcut(&mut self) {
@@ -8130,7 +8152,7 @@ impl WindowInner {
             self.pending_sync.repaint_main = true;
             return;
         }
-        self.dispatch_transfer(clip.paths, dest_dir, clip.is_move, clip.data_object);
+        self.dispatch_paste(clip, dest_dir);
     }
 
     /// Rename items of `dir`, given as old and new names. All get their new name or none does.
@@ -8187,7 +8209,11 @@ impl WindowInner {
         is_move: bool,
         ole_obj: Option<IDataObject>,
     ) -> bool {
-        self.dispatch_checked_transfer(sources, dest, is_move, ole_obj, None)
+        let cut = ole_obj.map(|source| PastedCut {
+            source: Some(source),
+            clipboard: None,
+        });
+        self.dispatch_checked_transfer(sources, dest, is_move, cut, None)
     }
 
     /// `chosen` says what the sources were when the user chose them, if that was a while ago.
@@ -8196,7 +8222,7 @@ impl WindowInner {
         sources: Vec<WidePath>,
         dest: WidePath,
         is_move: bool,
-        ole_obj: Option<IDataObject>,
+        cut: Option<PastedCut>,
         chosen: Option<ChosenItems>,
     ) -> bool {
         let same_parent_copy = match validate_transfer_targets(&sources, &dest, is_move) {
@@ -8234,8 +8260,8 @@ impl WindowInner {
                     },
                 );
                 self.pending_transfer_dest = Some((op_id, dest));
-                if is_move && let Some(obj) = ole_obj {
-                    self.pending_paste_ole = Some((op_id, obj, DROPEFFECT_MOVE.0));
+                if is_move && let Some(cut) = cut {
+                    self.pasted_cuts.insert(op_id, cut);
                 }
                 if let Some(ref tw) = self.transfer_win {
                     tw.set_queued_count(ops.queued_count());
@@ -8408,14 +8434,10 @@ impl WindowInner {
             let (ok, skip, cancel, fail, unk) = res.summary_counts();
             let mut op_meta = self.pending_op_meta.remove(&res.operation_id);
 
-            if let Some((op_id, obj, eff)) = self.pending_paste_ole.take() {
-                if op_id == res.operation_id {
-                    if should_acknowledge_ole_move(&res) {
-                        notify_ole_paste_succeeded(&obj, eff);
-                    }
-                } else {
-                    self.pending_paste_ole = Some((op_id, obj, eff));
-                }
+            if let Some(cut) = self.pasted_cuts.remove(&res.operation_id)
+                && should_acknowledge_ole_move(&res)
+            {
+                self.moved_cuts.push(cut);
             }
             let submitted_dest = if let Some(ref meta) = op_meta
                 && meta.dest.is_some()
@@ -14516,6 +14538,23 @@ fn apply_recycle_veto<'a>(opts: &mut MessageDialogOptions<'a>, veto: &'a Recycle
     opts.details = veto.details.as_deref();
 }
 
+/// Tells the sources of finished moves and clears the cuts that are used up. Not while the state is
+/// borrowed: both can call into other programs, and those back into this window.
+fn finish_pasted_cuts(state: &Rc<RefCell<WindowInner>>) {
+    let (hwnd, cuts) = {
+        let mut inner = state.borrow_mut();
+        (inner.hwnd, std::mem::take(&mut inner.moved_cuts))
+    };
+    for cut in cuts {
+        if let Some(source) = cut.source {
+            notify_ole_paste_succeeded(&source, DROPEFFECT_MOVE.0);
+        }
+        if let Some(clipboard) = cut.clipboard {
+            clear_pasted_cut(hwnd, clipboard);
+        }
+    }
+}
+
 /// Marks that a dialog or menu is open. One can open over another, for example a question of a
 /// running transfer, so the end of the guard brings back what was there before it.
 struct ModalPromptGuard<'a> {
@@ -17228,6 +17267,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_APP_OPS_DONE => {
             state.borrow_mut().handle_ops_done();
+            finish_pasted_cuts(&state);
             if !state.borrow().ops_is_busy() {
                 // Lets a shutdown that waited for the operation go on.
                 unsafe {
@@ -21715,6 +21755,46 @@ mod window_helper_tests {
         t.pump_until("the other tab", |inner| {
             inner.active_tab().committed.is_some() && rows(inner) == files && refresh_is_over(inner)
         });
+    }
+
+    /// Every queued cut-paste tells its own source, and only if all of its files were moved.
+    #[test]
+    fn bl088_each_pasted_cut_reports_to_its_own_source() {
+        use crate::shell::clipboard::testing::Source;
+        let t = RefreshTestApp::new("queued-cuts", 4);
+        std::fs::create_dir(t.root.join("dest")).unwrap();
+        let (sources, told): (Vec<_>, Vec<_>) = (0..4).map(|_| Source::create()).unzip();
+        let mut sources = sources.into_iter();
+        {
+            let mut inner = t.app.state.borrow_mut();
+            let mut paste = |inner: &mut WindowInner, name: &str| {
+                let files = vec![
+                    t.wide("work")
+                        .join_child(&name.encode_utf16().collect::<Vec<_>>()),
+                ];
+                assert!(inner.dispatch_transfer(files, t.wide("dest"), true, sources.next()));
+            };
+            // The first stays the active one until all are queued.
+            for name in ["item_0000.txt", "gone.txt", "item_0001.txt"] {
+                paste(&mut inner, name);
+            }
+            assert_eq!(inner.pasted_cuts.len(), 3);
+            finish_file_worker(&mut inner);
+            assert!(inner.pasted_cuts.is_empty());
+            inner.deferred_ui = None;
+
+            // A copy never says that the source may delete its files.
+            let files = vec![t.wide("work\\item_0002.txt")];
+            assert!(inner.dispatch_transfer(files, t.wide("dest"), false, sources.next()));
+            finish_file_worker(&mut inner);
+        }
+        assert!(told.iter().all(|t| t.borrow().is_empty()), "still borrowed");
+        finish_pasted_cuts(&t.app.state);
+        let moved = [DROPEFFECT_MOVE.0; 2];
+        assert_eq!(told[0].borrow()[..], moved);
+        assert!(told[1].borrow().is_empty(), "nothing was moved");
+        assert_eq!(told[2].borrow()[..], moved);
+        assert!(told[3].borrow().is_empty(), "only copied");
     }
 
     #[test]
