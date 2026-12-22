@@ -92,10 +92,10 @@ use crate::shell::file_ops::{
     suggest_unique_folder_name, validate_entry_name,
 };
 use crate::shell::ops_sta::{
-    ConflictPrompt, ElevatedVerb, InFlightOpsSnapshot, ItemOutcome, ItemStatus, LockedFilePrompt,
-    LockedFileResolution, OpsStaHost, RecycleVetoPrompt, StepCheck, TransferControl,
-    WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb, execute_elevated_file_op,
-    normalize_conflict_path, should_acknowledge_ole_move,
+    ConflictPrompt, ElevatedFailure, ElevatedVerb, InFlightOpsSnapshot, ItemOutcome, ItemStatus,
+    LockedFilePrompt, LockedFileResolution, OpsStaHost, RecycleVetoPrompt, StepCheck,
+    TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb,
+    execute_elevated_file_op, normalize_conflict_path, should_acknowledge_ole_move,
 };
 use crate::ui::chrome::{
     ChromeLayout, ChromeTarget, StatusBarContext, filter_cue_for_location,
@@ -8227,9 +8227,10 @@ impl WindowInner {
     /// Report an operation that ran with administrator rights. It does not say what it did, and may
     /// have merged folders even if it failed, so after a copy or move no step that was made before
     /// it ended is safe to use.
-    fn finish_elevated_op(&mut self, verb: ElevatedVerb, result: Result<(), String>) {
+    fn finish_elevated_op(&mut self, verb: ElevatedVerb, result: Result<(), ElevatedFailure>) {
         let mut cleared = "";
-        if matches!(verb, ElevatedVerb::Copy | ElevatedVerb::Move) {
+        let nothing_started = result.as_ref().is_err_and(|e| e.nothing_started);
+        if matches!(verb, ElevatedVerb::Copy | ElevatedVerb::Move) && !nothing_started {
             let mut had_history = self.undo_stack.can_undo() || self.undo_stack.can_redo();
             self.undo_stack.clear();
             for meta in self.pending_op_meta.values_mut() {
@@ -8247,10 +8248,10 @@ impl WindowInner {
                 let active = self.active_tab;
                 self.start_in_place_refresh(active, true);
             }
-            Err(msg) => {
+            Err(e) => {
                 self.deferred_ui = Some(DeferredUiAction::MessageError {
                     title: "Elevated operation failed".to_string(),
-                    msg: format!("{msg}{cleared}"),
+                    msg: format!("{}{cleared}", e.message),
                 });
             }
         }
@@ -8299,8 +8300,9 @@ impl WindowInner {
                 .as_ref()
                 .and_then(|m| m.undo_transition.clone())
                 .map(|transition| self.undo_stack.settle(transition, &res));
-            // Only Undo and Redo move without recording a new step.
-            let is_history_move = suppress_undo && res.verb == WriteVerb::Move;
+            // Only Undo and Redo run without recording a new step.
+            let is_history_step = suppress_undo;
+            let is_history_move = is_history_step && res.verb == WriteVerb::Move;
             let suppress_undo = suppress_undo || res.operation_id <= self.no_undo_through;
             // Before this operation's own step is pushed: that one covers unmerged items only.
             let merge_note = self.undo_stack.clear_after_merge(res.merged_into_existing);
@@ -8700,8 +8702,9 @@ impl WindowInner {
                     WriteVerb::Recycle => Some(ElevatedVerb::Recycle),
                     _ => None,
                 };
-                // An elevated move knows neither the exact paths nor the identities of a step.
-                if !is_history_move
+                // The elevated operation goes by path only. It knows neither the exact targets of a
+                // step nor what its items are, and would not update the history.
+                if !is_history_step
                     && let Some(ev) = elev_verb
                     && let Some(meta) = op_meta
                 {
@@ -20070,6 +20073,8 @@ mod window_helper_tests {
         inner.perform_undo();
         // Its result is not handled yet, whether or not the worker is done.
         inner.perform_undo();
+        assert_eq!(inner.undo_stack.undo_len(), 1);
+        assert_eq!(inner.pending_op_meta.len(), 1);
         inner.perform_redo();
         assert!(t.work.join("older").is_dir());
         assert_eq!(inner.undo_stack.undo_len(), 1);
@@ -20231,12 +20236,19 @@ mod window_helper_tests {
     fn bl099_an_elevated_copy_or_move_clears_the_undo_history() {
         let t = RefreshTestApp::new("undo-elevated", 0);
         let mut inner = t.app.state.borrow_mut();
-        let failed = || Err("Operation was cancelled.".to_string());
+        let failed = |nothing_started| {
+            Err(ElevatedFailure {
+                message: "Operation was cancelled.".to_string(),
+                nothing_started,
+            })
+        };
         for (verb, result, clears) in [
             (ElevatedVerb::Move, Ok(()), true),
-            (ElevatedVerb::Move, failed(), true),
+            (ElevatedVerb::Move, failed(false), true),
+            (ElevatedVerb::Move, failed(true), false),
             (ElevatedVerb::Copy, Ok(()), true),
-            (ElevatedVerb::Copy, failed(), true),
+            (ElevatedVerb::Copy, failed(false), true),
+            (ElevatedVerb::Copy, failed(true), false),
             (ElevatedVerb::Delete, Ok(()), false),
         ] {
             let tag = format!("{verb:?} {result:?}");
@@ -20464,6 +20476,64 @@ mod window_helper_tests {
         t.app.state.borrow_mut().perform_undo();
         let back = ["item_0001.txt", "item_0003.txt"].map(String::from);
         settle("the undone move", &back);
+    }
+
+    /// Administrator rights would be used by path only, on whatever is there by then.
+    #[test]
+    fn bl067_a_denied_undo_or_redo_is_not_offered_to_the_administrator() {
+        let t = RefreshTestApp::new("undo-denied", 0);
+        let mut inner = t.app.state.borrow_mut();
+        let ops = inner.ensure_ops_sta();
+        let path = t.wide("work\\a.txt");
+        let new_file = UndoOp::NewFile {
+            path: path.clone(),
+            stamp: None,
+            contents: None,
+        };
+        let delete = UndoOp::Recycle {
+            pairs: vec![(
+                path.clone(),
+                WidePath::from_str_lossless(r"C:\nobin\$R1.txt"),
+            )],
+            identities: vec![None],
+        };
+        for (id, transition) in [
+            (901, PendingUndoTransition::Undo(new_file)),
+            (902, PendingUndoTransition::Redo(delete)),
+        ] {
+            let kept_selection = Some(inner.keep_selection());
+            inner.pending_op_meta.insert(
+                id,
+                PendingOpMeta {
+                    sources: vec![path.clone()],
+                    dest: None,
+                    suppress_undo: true,
+                    undo_transition: Some(transition),
+                    kept_selection,
+                },
+            );
+            ops.push_result(crate::shell::ops_sta::WriteResult {
+                operation_id: id,
+                verb: WriteVerb::Recycle,
+                outcomes: vec![ItemOutcome {
+                    source: path.to_string_lossy(),
+                    destination: None,
+                    status: ItemStatus::Failed(0x8007_0005_u32 as i32),
+                }],
+                aborted: false,
+                affected_locations: Vec::new(),
+                error_message: None,
+                completed_pairs: Vec::new(),
+                identities: Vec::new(),
+                archive_password_needed: None,
+                recycle_vetoed: Vec::new(),
+                merged_into_existing: false,
+                child_problems: Default::default(),
+                refusal: None,
+            });
+            let msg = t.finish_ops(&mut inner).expect("the user must be told");
+            assert!(msg.contains("a.txt"), "{msg}");
+        }
     }
 
     #[test]

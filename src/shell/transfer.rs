@@ -16,8 +16,8 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_EXISTS,
     ERROR_FILE_INVALID, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
-    ERROR_NO_MORE_FILES, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
-    FILETIME, GetLastError, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
+    ERROR_NO_MORE_FILES, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_PARTIAL_COPY,
+    ERROR_PATH_NOT_FOUND, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
@@ -62,6 +62,9 @@ const INTO_ITSELF: ItemStatus = ItemStatus::Failed(ERROR_INVALID_PARAMETER.0 as 
 const REFUSED: ItemStatus = ItemStatus::Failed(ERROR_NOT_SUPPORTED.0 as i32);
 /// Outcomes of `check_item_identity`. Trying again cannot help, so Undo gives up on such an item.
 pub const ITEM_MISSING: ItemStatus = ItemStatus::Failed(ERROR_FILE_NOT_FOUND.0 as i32);
+/// Undo or Redo copied the item to another volume, or a part of it, but could not remove it from
+/// where it was.
+pub const ITEM_IN_BOTH_PLACES: ItemStatus = ItemStatus::Failed(ERROR_PARTIAL_COPY.0 as i32);
 pub const ITEM_REPLACED: ItemStatus = ItemStatus::Failed(ERROR_FILE_INVALID.0 as i32);
 const ERROR_SHARING_VIOLATION_CODE: u32 = 32;
 const ERROR_LOCK_VIOLATION_CODE: u32 = 33;
@@ -1383,6 +1386,8 @@ struct TransferCtx<'a> {
     can_rename: bool,
     /// Exact path for the current top-level source, instead of its own name in the destination.
     exact_target: Option<WidePath>,
+    /// Something of the current item is at the destination while its source is still there.
+    in_both_places: bool,
     /// Files and bytes that the scan counted for each folder below such a source, itself included.
     /// A renamed folder is never listed, so progress needs its totals.
     scanned_folders: HashMap<WidePath, (u64, u64)>,
@@ -1431,6 +1436,7 @@ impl<'a> TransferCtx<'a> {
             flush_copies: false,
             can_rename: false,
             exact_target: None,
+            in_both_places: false,
             scanned_folders: HashMap::new(),
             buf: vec![0u8; buf_cap],
             active_started: now,
@@ -2559,6 +2565,8 @@ impl<'a> TransferCtx<'a> {
             let (status, dst_opt, detail) =
                 self.copy_single_file(src, dest_dir, &default_dst, move_cleanup, rename);
             if move_cleanup && status == ItemStatus::Completed {
+                // Until the source is gone. If it stays, the item is not reported as completed.
+                self.in_both_places = true;
                 loop {
                     match self.delete_copied_source(src) {
                         Ok(()) => break,
@@ -2698,6 +2706,8 @@ impl<'a> TransferCtx<'a> {
                 return (ItemStatus::Failed(code), None, None);
             }
         }
+        // The new folder is there, and the source stays until all children are moved.
+        self.in_both_places |= move_cleanup;
 
         let star = [b'*' as u16];
         let pat = src.join_child(&star).to_extended_wide_z();
@@ -3440,6 +3450,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             ctx.rename_on_collision = *auto_rename;
             ctx.depth_limit = depth_limits[i];
             ctx.merged_into_existing = false;
+            ctx.in_both_places = false;
             // Only a folder on the destination volume gets here with its merge already approved.
             ctx.can_rename = is_move && *top_level_replace;
             ctx.flush_copies = other_volume[i];
@@ -3485,6 +3496,12 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             {
                 completed_pairs.push((src.clone(), d.clone()));
             }
+            // `st` can be the problem of a child, which says nothing about the whole item.
+            let st = match st {
+                ItemStatus::Completed => st,
+                _ if !req.targets.is_empty() && ctx.in_both_places => ITEM_IN_BOTH_PLACES,
+                _ => st,
+            };
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
                 destination: if st == ItemStatus::Completed {
@@ -6269,6 +6286,81 @@ mod tests {
             };
             assert_eq!(items.len(), 3);
         }
+    }
+
+    /// Another volume is simulated. A child that is in use cannot be moved, and then the folder is
+    /// in both places, whatever the user answers. So is a file whose source cannot be deleted.
+    #[test]
+    fn bl067_an_item_that_is_in_both_places_is_reported_and_not_tried_again() {
+        use crate::model::undo::{PendingUndoTransition, UndoOp, UndoStack};
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("lc-bl067-split-{}", std::process::id()));
+        let answers = [
+            Some(LockedFileResolution::Skip),
+            Some(LockedFileResolution::Cancel),
+            None,
+        ];
+        for (answer, item) in answers.into_iter().flat_map(|a| [(a, "F"), (a, "one.txt")]) {
+            let tag = format!("{item} {answer:?}");
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("x")).unwrap();
+            std::fs::create_dir_all(root.join("D/F")).unwrap();
+            for f in ["D/F/a.txt", "D/F/b.txt", "D/F/c.txt", "D/one.txt"] {
+                std::fs::write(root.join(f), f).unwrap();
+            }
+            let busy = if item == "F" {
+                "D/F/b.txt"
+            } else {
+                "D/one.txt"
+            };
+            // Others may read it, but not delete it.
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(root.join(busy))
+                .unwrap();
+            let (from, to) = (
+                wp(&root.join("D").join(item)),
+                wp(&root.join("x").join(item)),
+            );
+            let identity = capture_file_identity(&from);
+            let ctrl = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+            ctrl.other_volume.store(true, Ordering::Release);
+            let mut req = make_req(WriteVerb::Move, vec![from.clone()], Path::new(""), false);
+            req.targets = vec![to.clone()];
+            req.expected_ids = Some(vec![identity]);
+            req.owner_hwnd = answer.is_some() as isize;
+            let worker = {
+                let ctrl = Arc::clone(&ctrl);
+                std::thread::spawn(move || execute_exact_moves(&req, &ctrl))
+            };
+            while !worker.is_finished() {
+                if ctrl.take_pending_locked_file().is_some() {
+                    ctrl.resolve_locked_file(answer.unwrap());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let res = worker.join().unwrap();
+            drop(held);
+            let in_both = root.join("x").join(item).exists() && root.join("D").join(item).exists();
+            assert!(in_both, "{tag}: {res:?}");
+            assert_eq!(res.outcomes[0].status, ITEM_IN_BOTH_PLACES, "{tag}");
+            let mut stack = UndoStack::new();
+            let op = UndoOp::Move {
+                items: vec![(to, from)],
+                identities: vec![identity],
+            };
+            let report = stack.settle(PendingUndoTransition::Undo(op), &res);
+            let msg = report.problem.expect("the user must be told");
+            assert!(msg.contains("in both places"), "{tag}: {msg}");
+            assert!(!msg.contains("Nothing was changed"), "{tag}: {msg}");
+            assert!(!msg.contains("try again"), "{tag}: {msg}");
+            if item == "F" && answer != Some(LockedFileResolution::Cancel) {
+                assert!(msg.contains("b.txt"), "{tag}: {msg}");
+            }
+            assert!(!stack.can_undo() && !stack.can_redo(), "{tag}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The place is taken after the first check, while the item is being copied.

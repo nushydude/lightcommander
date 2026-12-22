@@ -4,12 +4,15 @@ use crate::model::entry::{
     EntryRecord, FILE_ATTR_DIRECTORY, RawBatch, RecycleItemMeta, compute_ext_offset,
 };
 use crate::model::location::WidePath;
-use crate::shell::file_ops::strip_extended_prefix_string;
+use crate::shell::file_ops::{query_file_identity, strip_extended_prefix_string};
 use crate::shell::ops_sta::{ItemOutcome, ItemStatus};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, PROPERTYKEY, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, HWND,
+    PROPERTYKEY, S_OK,
+};
 use windows::Win32::Security::{
     GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
     TOKEN_QUERY, TOKEN_USER, TokenUser,
@@ -922,6 +925,22 @@ fn path_exists_on_disk(path: &WidePath) -> bool {
     attrs != INVALID_FILE_ATTRS
 }
 
+/// The item is not in the Recycle Bin any more, so it can never be restored.
+pub const ITEM_NOT_IN_BIN: ItemStatus = ItemStatus::Failed(ERROR_NOT_FOUND.0 as i32);
+
+/// The status of an item that the shell does not list in the Recycle Bin.
+fn not_found_in_bin(path: &WidePath) -> ItemStatus {
+    match query_file_identity(path) {
+        Err(e)
+            if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+        {
+            ITEM_NOT_IN_BIN
+        }
+        _ => ItemStatus::Failed(-1),
+    }
+}
+
 pub fn restore_recycle_items_sta(
     input_paths: &[WidePath],
     owner: HWND,
@@ -1001,7 +1020,10 @@ pub fn restore_recycle_items_sta(
             .map(|p| ItemOutcome {
                 source: p.to_string_lossy(),
                 destination: None,
-                status: ItemStatus::Failed(-1),
+                status: match cancel.load(Ordering::Acquire) {
+                    true => ItemStatus::Failed(-1),
+                    false => ITEM_NOT_IN_BIN,
+                },
             })
             .collect();
         return (
@@ -1061,7 +1083,7 @@ pub fn restore_recycle_items_sta(
             .map(|p| ItemOutcome {
                 source: p.to_string_lossy(),
                 destination: None,
-                status: ItemStatus::Failed(-1),
+                status: not_found_in_bin(p),
             })
             .collect();
         return (
@@ -1116,7 +1138,7 @@ pub fn restore_recycle_items_sta(
             .and_then(|d| d.as_ref())
             .map(|d| d.to_string_lossy());
         let status = if !matched_set.contains(&key) {
-            ItemStatus::Failed(-1)
+            not_found_in_bin(rp)
         } else if invoke_res.is_ok() && !path_exists_on_disk(rp) {
             ItemStatus::Completed
         } else if let Err(ref e) = invoke_res {
@@ -1362,6 +1384,16 @@ pub fn open_recycle_bin_in_explorer() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bl067_an_unlisted_item_is_only_given_up_when_it_is_gone() {
+        let dir = std::env::temp_dir().join(format!("lc-bl067-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let there = not_found_in_bin(&WidePath::from_os_str(dir.as_os_str()));
+        let gone = not_found_in_bin(&WidePath::from_os_str(dir.join("$R1.txt").as_os_str()));
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!((there, gone), (ItemStatus::Failed(-1), ITEM_NOT_IN_BIN));
+    }
 
     #[test]
     fn parses_recycle_i_v1_and_v2_headers_and_companion_path() {

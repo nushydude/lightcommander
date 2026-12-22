@@ -1508,6 +1508,12 @@ impl OpsStaHost {
         self.results_queue.lock().is_ok_and(|q| !q.is_empty())
     }
 
+    /// Report a result as the worker does.
+    #[cfg(test)]
+    pub fn push_result(&self, res: WriteResult) {
+        self.results_queue.lock().unwrap().push_back(res);
+    }
+
     pub fn pop_result(&self) -> Option<WriteResult> {
         self.results_queue
             .lock()
@@ -1927,28 +1933,17 @@ fn execute_on_sta_with_control(
     );
     set_progress(TransferPhase::Transferring, String::new());
     // After measuring, which can take long for large folders.
-    let mut unexpected: Vec<ItemOutcome> = Vec::new();
-    if let Some(ids) = &req.expected_ids {
-        let expected: std::collections::HashMap<&WidePath, _> =
-            req.sources.iter().zip(ids.iter().copied()).collect();
-        sources.retain(|src| {
-            let id = expected.get(src).copied().flatten();
-            let Err(status) = check_item_identity(src, id) else {
-                return true;
-            };
-            unexpected.push(ItemOutcome {
-                source: src.to_string_lossy(),
-                destination: None,
-                status,
-            });
-            false
-        });
-    }
+    let mut unexpected = leave_out_unexpected(req, &mut sources, &mut refused);
     let refusal = match (&req.check, req.sources.first()) {
         (StepCheck::NewFile(stamp), Some(file)) => check_undo_new_file(file, *stamp).err(),
         (StepCheck::History, _) => check_redo_recycle(&req.sources).err(),
         _ => None,
     };
+    for item in &mut refused {
+        if let Some(expected) = expected_identity(req, &item.path) {
+            item.identity = expected;
+        }
+    }
     if refusal.is_some() {
         sources.clear();
         refused.clear();
@@ -1979,7 +1974,11 @@ fn execute_on_sta_with_control(
                 error_message = Some(format!("'{vetoed}' cannot be moved to the Recycle Bin."));
                 break;
             };
-            recycle_vetoed.push(RefusedItem::new(&sources[next + off], RefusalReason::NoBin));
+            let mut item = RefusedItem::new(&sources[next + off], RefusalReason::NoBin);
+            if let Some(expected) = expected_identity(req, &item.path) {
+                item.identity = expected;
+            }
+            recycle_vetoed.push(item);
             next += off + 1;
             pass_len = 1;
         } else {
@@ -2072,6 +2071,46 @@ fn execute_on_sta_with_control(
         identities: Vec::new(),
         refusal,
     }
+}
+
+/// What `path` must be according to the request. `None` when the request does not say.
+fn expected_identity(req: &WriteRequest, path: &WidePath) -> Option<Option<FileIdentity>> {
+    if let StepCheck::NewFile(stamp) = &req.check {
+        return Some(stamp.map(|s| s.identity));
+    }
+    let i = req.sources.iter().position(|s| s == path)?;
+    Some(req.expected_ids.as_ref()?.get(i).copied().flatten())
+}
+
+/// Take out the items that are no longer what the request was made for, and return their outcomes.
+/// Also those that do not fit in the bin: the user is asked about deleting them for good, and that
+/// must never be about an item that was put there since.
+fn leave_out_unexpected(
+    req: &WriteRequest,
+    sources: &mut Vec<WidePath>,
+    refused: &mut Vec<RefusedItem>,
+) -> Vec<ItemOutcome> {
+    let Some(ids) = &req.expected_ids else {
+        return Vec::new();
+    };
+    let expected: std::collections::HashMap<&WidePath, _> =
+        req.sources.iter().zip(ids.iter().copied()).collect();
+    let mut unexpected = Vec::new();
+    let mut is_expected = |src: &WidePath| {
+        let id = expected.get(src).copied().flatten();
+        let Err(status) = check_item_identity(src, id) else {
+            return true;
+        };
+        unexpected.push(ItemOutcome {
+            source: src.to_string_lossy(),
+            destination: None,
+            status,
+        });
+        false
+    };
+    sources.retain(|src| is_expected(src));
+    refused.retain(|item| is_expected(&item.path));
+    unexpected
 }
 
 /// An outcome with `status` for every source of the request.
@@ -2263,6 +2302,24 @@ unsafe fn queue_items(op: &IFileOperation, req: &WriteRequest, sources: &[WidePa
     Ok(())
 }
 
+/// Why an operation with administrator rights did not succeed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElevatedFailure {
+    pub message: String,
+    /// It ended before any file was touched, for example because the user declined.
+    pub nothing_started: bool,
+}
+
+/// For errors while the operation is prepared.
+impl From<String> for ElevatedFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            nothing_started: true,
+        }
+    }
+}
+
 struct ElevatedComGuard(bool);
 impl ElevatedComGuard {
     fn enter() -> Self {
@@ -2291,7 +2348,7 @@ pub fn execute_elevated_file_op(
     verb: ElevatedVerb,
     sources: &[WidePath],
     dest: Option<&WidePath>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), ElevatedFailure> {
     let _com = ElevatedComGuard::enter();
 
     let mut bo = BIND_OPTS3::default();
@@ -2388,10 +2445,14 @@ pub fn execute_elevated_file_op(
             }
         }
 
+        let may_have_run = |message| ElevatedFailure {
+            message,
+            nothing_started: false,
+        };
         op.PerformOperations()
-            .map_err(|e| format!("Elevated operation failed: {}", e.message()))?;
+            .map_err(|e| may_have_run(format!("Elevated operation failed: {}", e.message())))?;
         if op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) {
-            return Err("Operation was cancelled.".to_string());
+            return Err(may_have_run("Operation was cancelled.".to_string()));
         }
     }
     Ok(())
@@ -3123,6 +3184,48 @@ mod tests {
             (&refused[0].path, refused[0].reason),
             (&large, RefusalReason::TooLarge)
         );
+    }
+
+    /// The user is asked to delete an item for good if it does not fit in the bin.
+    #[test]
+    fn bl067_a_replaced_item_that_does_not_fit_in_the_bin_is_not_offered_for_deletion() {
+        let root = std::env::temp_dir().join(format!("lc-bl067-fit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = ["same", "replaced", "gone", "small"]
+            .map(|n| WidePath::from_os_str(root.join(n).as_os_str()));
+        for n in ["same", "replaced", "gone", "small"] {
+            std::fs::write(root.join(n), "deleted before").unwrap();
+        }
+        let ids = paths.each_ref().map(usable_identity_no_follow);
+        std::fs::rename(root.join("replaced"), root.join("original")).unwrap();
+        std::fs::write(root.join("replaced"), "foreign").unwrap();
+        std::fs::remove_file(root.join("gone")).unwrap();
+        let req = WriteRequest {
+            operation_id: 1,
+            verb: WriteVerb::Recycle,
+            sources: paths.to_vec(),
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: 0,
+            password: None,
+            expected_ids: Some(ids.to_vec()),
+            targets: Vec::new(),
+            check: StepCheck::History,
+        };
+        let mut sources = vec![paths[3].clone()];
+        let mut refused: Vec<RefusedItem> = paths[..3]
+            .iter()
+            .map(|p| RefusedItem::new(p, RefusalReason::TooLarge))
+            .collect();
+        let left_out = leave_out_unexpected(&req, &mut sources, &mut refused);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(sources, [paths[3].clone()]);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].path, paths[0]);
+        let statuses: Vec<ItemStatus> = left_out.iter().map(|o| o.status).collect();
+        use crate::shell::transfer::{ITEM_MISSING, ITEM_REPLACED};
+        assert_eq!(statuses, [ITEM_REPLACED, ITEM_MISSING]);
     }
 
     #[test]

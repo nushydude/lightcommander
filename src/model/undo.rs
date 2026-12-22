@@ -1,10 +1,13 @@
+use crate::fs::recycle_bin::ITEM_NOT_IN_BIN;
 use crate::model::location::WidePath;
 use crate::shell::file_ops::{
     FileIdentity, FileStamp, UndoRefusal, capture_file_stamp, check_created_file_unchanged,
     check_recycle_safety, format_win32_error,
 };
 use crate::shell::ops_sta::{ItemStatus, WriteResult, normalize_conflict_path};
-use crate::shell::transfer::{ITEM_MISSING, ITEM_REPLACED, check_item_identity};
+use crate::shell::transfer::{
+    ITEM_IN_BOTH_PLACES, ITEM_MISSING, ITEM_REPLACED, check_item_identity,
+};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -340,13 +343,14 @@ impl UndoStack {
             .collect();
         let mut done = 0;
         let mut problems: Vec<(WidePath, ItemStatus)> = Vec::new();
-        let mut take = |from: &WidePath| {
+        // `shown` is the path that the user knows the item by.
+        let mut take = |from: &WidePath, shown: &WidePath| {
             let key = normalize_conflict_path(from);
             let status = status_of.get(&key).copied().unwrap_or(ItemStatus::Unknown);
             match status {
                 ItemStatus::Completed => done += 1,
                 ItemStatus::Cancelled => {}
-                _ => problems.push((from.clone(), status)),
+                _ => problems.push((shown.clone(), status)),
             }
             (status, went.get(&key).copied())
         };
@@ -355,7 +359,8 @@ impl UndoStack {
                 let (mut finished, mut finished_ids) = (Vec::new(), Vec::new());
                 let (mut retry, mut retry_ids) = (Vec::new(), Vec::new());
                 for (i, item) in items.into_iter().enumerate() {
-                    let (status, now) = take(if is_undo { &item.1 } else { &item.0 });
+                    let from = if is_undo { &item.1 } else { &item.0 };
+                    let (status, now) = take(from, from);
                     if status == ItemStatus::Completed {
                         finished.push(item);
                         finished_ids.push(now.and_then(|(_, id)| id));
@@ -373,7 +378,7 @@ impl UndoStack {
                 let (mut finished, mut finished_ids) = (Vec::new(), Vec::new());
                 let (mut retry, mut retry_ids) = (Vec::new(), Vec::new());
                 for (i, (original, in_bin)) in pairs.into_iter().enumerate() {
-                    let (status, now) = take(if is_undo { &in_bin } else { &original });
+                    let (status, now) = take(if is_undo { &in_bin } else { &original }, &original);
                     match (status, now) {
                         (ItemStatus::Completed, Some((_, id))) if is_undo => {
                             finished.push((original, in_bin));
@@ -406,7 +411,7 @@ impl UndoStack {
                 for (i, item) in items.into_iter().enumerate() {
                     let name = if is_undo { &item.1 } else { &item.0 };
                     let path = dir.join_child(&name.encode_utf16().collect::<Vec<u16>>());
-                    let (status, now) = take(&path);
+                    let (status, now) = take(&path, &path);
                     if status == ItemStatus::Completed {
                         finished.push(item);
                         finished_ids.push(now.and_then(|(_, id)| id));
@@ -427,7 +432,9 @@ impl UndoStack {
             // Undo of something that was created. A single rename is not queued.
             op => {
                 let item = match &op {
-                    UndoOp::NewFile { path, .. } | UndoOp::NewFolder { path, .. } => take(path).0,
+                    UndoOp::NewFile { path, .. } | UndoOp::NewFolder { path, .. } => {
+                        take(path, path).0
+                    }
                     _ => ItemStatus::Unknown,
                 };
                 match item {
@@ -440,12 +447,27 @@ impl UndoStack {
         if let Some(op) = finished {
             self.apply_queued_outcome(wrap(op), true, &[]);
         }
+        let in_both_places = problems.iter().any(|(_, s)| *s == ITEM_IN_BOTH_PLACES);
+        let may_work_later = problems.iter().any(|(_, s)| !is_hopeless(*s));
         let mut problem = (!problems.is_empty()).then(|| {
-            let mut lines = vec![match done {
-                0 => "Nothing was changed.".to_string(),
-                _ => format!("{done} item(s) were done, {} were not.", problems.len()),
-            }];
+            let mut lines = Vec::new();
+            if done > 0 {
+                lines.push(format!(
+                    "{done} item(s) were done, {} were not.",
+                    problems.len()
+                ));
+            } else if !in_both_places {
+                lines.push("Nothing was changed.".to_string());
+            }
             lines.extend(problem_lines(&problems));
+            if let Some(children) = res.child_problems.describe() {
+                const MAX_LINES: usize = 10;
+                let total = children.lines().count();
+                lines.extend(children.lines().take(MAX_LINES).map(str::to_string));
+                if total > MAX_LINES {
+                    lines.push("...".to_string());
+                }
+            }
             lines.extend(
                 res.error_message
                     .clone()
@@ -454,11 +476,11 @@ impl UndoStack {
             lines.join("\n")
         });
         if let Some(op) = retry {
-            match problem.take() {
+            match problem.take_if(|_| may_work_later) {
                 Some(message) => {
                     problem = Some(self.refuse(wrap(op), UndoRefusal::temporary(message)));
                 }
-                // The user cancelled, which says nothing about the step.
+                // The user cancelled the rest, which says nothing about it.
                 None => self.apply_queued_outcome(wrap(op), false, &[]),
             }
         }
@@ -497,6 +519,8 @@ pub fn is_hopeless(status: ItemStatus) -> bool {
     [
         ITEM_MISSING,
         ITEM_REPLACED,
+        ITEM_IN_BOTH_PLACES,
+        ITEM_NOT_IN_BIN,
         ItemStatus::Failed(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG.0),
         ItemStatus::Failed(COPYENGINE_E_RECYCLE_FORCE_NUKE.0),
     ]
@@ -512,6 +536,14 @@ pub fn problem_lines(problems: &[(WidePath, ItemStatus)]) -> Vec<String> {
         .map(|(path, status)| {
             let why = match *status {
                 ITEM_MISSING => "it no longer exists.".to_string(),
+                ITEM_IN_BOTH_PLACES => {
+                    "it was not moved completely and is now in both places. Compare them before \
+                     you delete one."
+                        .to_string()
+                }
+                ITEM_NOT_IN_BIN => "it is no longer in the Recycle Bin.".to_string(),
+                // The Recycle Bin code has no error number here.
+                ItemStatus::Failed(-1) => "it could not be restored.".to_string(),
                 ITEM_REPLACED => "it was changed or replaced, or cannot be identified.".to_string(),
                 ItemStatus::Failed(c) if c == ERROR_PATH_NOT_FOUND.0 as i32 => {
                     "the folder it belongs in no longer exists.".to_string()
@@ -1047,6 +1079,43 @@ mod tests {
                 identities: vec![id(3)],
             })
         );
+    }
+
+    #[test]
+    fn bl067_an_item_that_left_the_recycle_bin_is_named_and_given_up() {
+        use crate::shell::ops_sta::{ItemOutcome, WriteVerb};
+        let in_bin = wp(r"C:\$Recycle.Bin\S-1\$R8F2KQ1.txt");
+        let res = WriteResult {
+            operation_id: 1,
+            verb: WriteVerb::RestoreRecycle,
+            outcomes: vec![ItemOutcome {
+                source: in_bin.to_string_lossy(),
+                destination: None,
+                status: ITEM_NOT_IN_BIN,
+            }],
+            aborted: false,
+            affected_locations: Vec::new(),
+            error_message: None,
+            completed_pairs: Vec::new(),
+            identities: Vec::new(),
+            archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
+            merged_into_existing: false,
+            child_problems: Default::default(),
+            refusal: None,
+        };
+        let mut stack = UndoStack::new();
+        let step = UndoOp::Recycle {
+            pairs: vec![(wp(r"C:\Work\report.txt"), in_bin)],
+            identities: Vec::new(),
+        };
+        let report = stack.settle(PendingUndoTransition::Undo(step), &res);
+        let msg = report.problem.unwrap();
+        assert!(
+            msg.contains("'report.txt': it is no longer in the Recycle Bin."),
+            "{msg}"
+        );
+        assert!(!msg.contains("try again") && !stack.can_undo(), "{msg}");
     }
 
     #[test]
