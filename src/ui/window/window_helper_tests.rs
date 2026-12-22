@@ -8,6 +8,7 @@ use super::menus::{
     IDM_TREE_PROPS, IDM_TREE_SHOW_EXPLORER, append_run_actions, append_tree_folder_actions,
 };
 use super::undo::{MAX_RECENT_OP_DETAIL_CHARS, MAX_RECENT_OP_REVEAL_KEYS};
+use super::wndproc::wnd_proc_inner;
 use super::*;
 use crate::model::entry::{DirSnapshot, EntryRecord, compute_ext_offset};
 use crate::model::filter::build_projection;
