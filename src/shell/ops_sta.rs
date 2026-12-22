@@ -3,7 +3,12 @@ use crate::fs::archive::{
 };
 use crate::fs::recycle_bin::{delete_recycle_items_sta, restore_recycle_items_sta};
 use crate::model::location::WidePath;
-use crate::shell::file_ops::{FileIdentity, format_win32_error, recycle_bin_capacity};
+use crate::model::undo::{check_redo_recycle, check_undo_new_file};
+use crate::shell::batch_rename::execute_rename;
+use crate::shell::file_ops::{
+    FileIdentity, FileStamp, UndoRefusal, format_win32_error, recycle_bin_capacity,
+    remove_created_folder,
+};
 pub use crate::shell::transfer::{
     ConflictPrompt, LockedFilePrompt, LockedFileResolution, TransferControl, WM_APP_OPS_CONFLICT,
     WM_APP_OPS_LOCKED,
@@ -53,6 +58,10 @@ pub enum WriteVerb {
     CompressZip,
     Compress7z,
     ExtractArchive,
+    /// Give several items of one folder new names, all or none.
+    Rename,
+    /// Undo of a new folder: remove it while it is empty.
+    RemoveFolder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +95,19 @@ pub struct WriteRequest {
     pub expected_ids: Option<Vec<Option<FileIdentity>>>,
     /// For Undo and Redo of a move: the exact path for each source. Nothing there is replaced.
     pub targets: Vec<WidePath>,
+    pub check: StepCheck,
+}
+
+/// What the worker checks directly before it acts, besides `expected_ids`. The user may have changed
+/// the files while the request waited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepCheck {
+    None,
+    /// Undo or Redo: items that are gone or were replaced are left out of a rename, and a delete is
+    /// only repeated where the Recycle Bin works.
+    History,
+    /// Undo of a new file: it must not have been edited since this.
+    NewFile(Option<FileStamp>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +155,8 @@ pub struct WriteResult {
     /// cancelled. Undo history from before it is no longer safe to replay.
     pub merged_into_existing: bool,
     pub child_problems: ChildProblems,
+    /// Why the worker did nothing at all, or undid everything it had done.
+    pub refusal: Option<UndoRefusal>,
 }
 
 /// Something inside a copied or moved folder that failed or was skipped.
@@ -794,6 +818,8 @@ fn is_source_mutating_verb(verb: WriteVerb) -> bool {
             | WriteVerb::DeleteFromRecycle
             | WriteVerb::RestoreRecycle
             | WriteVerb::EmptyRecycleBin
+            | WriteVerb::Rename
+            | WriteVerb::RemoveFolder
     )
 }
 
@@ -1010,7 +1036,7 @@ impl InFlightOpsSnapshot {
 
 impl From<&WriteRequest> for InFlightOp {
     fn from(req: &WriteRequest) -> Self {
-        // An exact move leaves one set of paths and takes the other, so both are in use. It has no
+        // An exact move or a rename leaves one set of paths and takes the other, so both are in use. It has no
         // destination folder that receives items under their own names.
         let exact = !req.targets.is_empty();
         Self {
@@ -1325,6 +1351,7 @@ impl OpsStaHost {
             password,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         })
     }
 
@@ -1346,6 +1373,7 @@ impl OpsStaHost {
             password: None,
             expected_ids: Some(identities),
             targets: Vec::new(),
+            check: StepCheck::None,
         })
     }
 
@@ -1369,6 +1397,7 @@ impl OpsStaHost {
             password: None,
             expected_ids: Some(identities),
             targets,
+            check: StepCheck::History,
         })
     }
 
@@ -1389,6 +1418,55 @@ impl OpsStaHost {
             password: None,
             expected_ids: Some(identities),
             targets: Vec::new(),
+            check: StepCheck::History,
+        })
+    }
+
+    /// Rename each source to the target at the same position. All are in one folder.
+    pub fn submit_rename(
+        &self,
+        sources: Vec<WidePath>,
+        targets: Vec<WidePath>,
+        identities: Vec<Option<FileIdentity>>,
+        check: StepCheck,
+        owner: HWND,
+    ) -> Result<u64> {
+        debug_assert!(sources.len() == targets.len() && sources.len() == identities.len());
+        self.enqueue(WriteRequest {
+            operation_id: 0,
+            verb: WriteVerb::Rename,
+            sources,
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: owner.0 as isize,
+            password: None,
+            expected_ids: Some(identities),
+            targets,
+            check,
+        })
+    }
+
+    /// Undo the creation of one folder (`WriteVerb::RemoveFolder` with its identity) or file
+    /// (`WriteVerb::Recycle` with its stamp in `check`).
+    pub fn submit_undo_creation(
+        &self,
+        verb: WriteVerb,
+        sources: Vec<WidePath>,
+        identity: Option<FileIdentity>,
+        check: StepCheck,
+        owner: HWND,
+    ) -> Result<u64> {
+        self.enqueue(WriteRequest {
+            operation_id: 0,
+            verb,
+            sources,
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: owner.0 as isize,
+            password: None,
+            expected_ids: (verb == WriteVerb::RemoveFolder).then(|| vec![identity]),
+            targets: Vec::new(),
+            check,
         })
     }
 
@@ -1508,6 +1586,7 @@ fn unknown_outcome(req: &WriteRequest) -> WriteResult {
             && req.targets.is_empty(),
         child_problems: ChildProblems::default(),
         identities: Vec::new(),
+        refusal: None,
     }
 }
 
@@ -1521,6 +1600,29 @@ fn execute_on_sta_with_control(
     cancel_requested: &Arc<AtomicBool>,
     transfer_control: Option<Arc<TransferControl>>,
 ) -> WriteResult {
+    // The others log each item where they act on it.
+    #[cfg(test)]
+    if !matches!(
+        req.verb,
+        WriteVerb::Rename | WriteVerb::RemoveFolder | WriteVerb::Recycle
+    ) {
+        for src in &req.sources {
+            crate::shell::file_ops::log_action("start", src);
+        }
+    }
+    if matches!(req.verb, WriteVerb::Rename | WriteVerb::RemoveFolder) {
+        let ctrl = transfer_control
+            .unwrap_or_else(|| TransferControl::new(req.verb, String::new(), String::new()));
+        if cancel_requested.load(Ordering::Acquire) {
+            ctrl.request_cancel();
+        }
+        return if req.verb == WriteVerb::Rename {
+            execute_rename(req, &ctrl)
+        } else {
+            execute_remove_folder(req, &ctrl)
+        };
+    }
+
     if matches!(req.verb, WriteVerb::Copy | WriteVerb::Move) {
         let ctrl = transfer_control.unwrap_or_else(|| {
             let src_dir = req
@@ -1582,6 +1684,7 @@ fn execute_on_sta_with_control(
                 merged_into_existing: false,
                 child_problems: ChildProblems::default(),
                 identities: Vec::new(),
+                refusal: None,
             };
         };
         let ctrl = transfer_control.unwrap_or_else(|| {
@@ -1611,6 +1714,7 @@ fn execute_on_sta_with_control(
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     }
 
@@ -1630,6 +1734,7 @@ fn execute_on_sta_with_control(
                 merged_into_existing: false,
                 child_problems: ChildProblems::default(),
                 identities: Vec::new(),
+                refusal: None,
             };
         };
         let inner_filter: Vec<String> = req
@@ -1676,6 +1781,7 @@ fn execute_on_sta_with_control(
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     }
 
@@ -1725,6 +1831,7 @@ fn execute_on_sta_with_control(
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities,
+            refusal: None,
         };
     }
 
@@ -1762,6 +1869,7 @@ fn execute_on_sta_with_control(
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     }
 
@@ -1811,7 +1919,7 @@ fn execute_on_sta_with_control(
             });
         }
     };
-    let (mut sources, refused) = split_by_bin_fit(
+    let (mut sources, mut refused) = split_by_bin_fit(
         &req.sources,
         &recycle_bin_capacity,
         &|src| set_progress(TransferPhase::Scanning, src.display_name()),
@@ -1835,6 +1943,16 @@ fn execute_on_sta_with_control(
             });
             false
         });
+    }
+    let refusal = match (&req.check, req.sources.first()) {
+        (StepCheck::NewFile(stamp), Some(file)) => check_undo_new_file(file, *stamp).err(),
+        (StepCheck::History, _) => check_redo_recycle(&req.sources).err(),
+        _ => None,
+    };
+    if refusal.is_some() {
+        sources.clear();
+        refused.clear();
+        unexpected = untouched(req, ItemStatus::Skipped);
     }
     let mut recycle_vetoed = refused.clone();
     let reported = || sink_obj.outcomes.lock().map_or(0, |g| g.len());
@@ -1952,6 +2070,50 @@ fn execute_on_sta_with_control(
         merged_into_existing: false,
         child_problems: ChildProblems::default(),
         identities: Vec::new(),
+        refusal,
+    }
+}
+
+/// An outcome with `status` for every source of the request.
+fn untouched(req: &WriteRequest, status: ItemStatus) -> Vec<ItemOutcome> {
+    req.sources
+        .iter()
+        .map(|src| ItemOutcome {
+            source: src.to_string_lossy(),
+            destination: None,
+            status,
+        })
+        .collect()
+}
+
+/// Undo the creation of a folder. Only an empty folder with the expected identity is removed.
+fn execute_remove_folder(req: &WriteRequest, control: &TransferControl) -> WriteResult {
+    let expected = req.expected_ids.as_ref().and_then(|ids| *ids.first()?);
+    let mut refusal = None;
+    let status = match req.sources.first() {
+        Some(folder) if !control.is_cancelled() => match remove_created_folder(folder, expected) {
+            Ok(()) => ItemStatus::Completed,
+            Err(e) => {
+                refusal = Some(e);
+                ItemStatus::Skipped
+            }
+        },
+        _ => ItemStatus::Cancelled,
+    };
+    WriteResult {
+        operation_id: req.operation_id,
+        verb: req.verb,
+        outcomes: untouched(req, status),
+        aborted: control.is_cancelled() && status != ItemStatus::Completed,
+        affected_locations: req.sources.iter().filter_map(|s| s.parent()).collect(),
+        error_message: None,
+        completed_pairs: Vec::new(),
+        identities: Vec::new(),
+        archive_password_needed: None,
+        recycle_vetoed: Vec::new(),
+        merged_into_existing: false,
+        child_problems: ChildProblems::default(),
+        refusal,
     }
 }
 
@@ -2008,7 +2170,9 @@ unsafe fn run_ifileop(
         | WriteVerb::EmptyRecycleBin
         | WriteVerb::CompressZip
         | WriteVerb::Compress7z
-        | WriteVerb::ExtractArchive => {}
+        | WriteVerb::ExtractArchive
+        | WriteVerb::Rename
+        | WriteVerb::RemoveFolder => {}
     }
     unsafe {
         op.SetOperationFlags(flags)?;
@@ -2024,6 +2188,10 @@ unsafe fn run_ifileop(
         return Err(e);
     }
 
+    #[cfg(test)]
+    for src in sources {
+        crate::shell::file_ops::log_action("shell", src);
+    }
     let perf_res = unsafe { op.PerformOperations() };
     let any_aborted = unsafe { op.GetAnyOperationsAborted() }
         .map(|b| b.as_bool())
@@ -2087,7 +2255,9 @@ unsafe fn queue_items(op: &IFileOperation, req: &WriteRequest, sources: &[WidePa
             | WriteVerb::EmptyRecycleBin
             | WriteVerb::CompressZip
             | WriteVerb::Compress7z
-            | WriteVerb::ExtractArchive => {}
+            | WriteVerb::ExtractArchive
+            | WriteVerb::Rename
+            | WriteVerb::RemoveFolder => {}
         }
     }
     Ok(())
@@ -2462,6 +2632,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let res = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -2485,6 +2656,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let res_missing = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -2581,6 +2753,7 @@ mod tests {
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
 
         assert!(should_acknowledge_ole_move(&mk(
@@ -2814,6 +2987,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         TEST_NOT_RECYCLABLE
             .with(|l| *l.borrow_mut() = not_recyclable.iter().map(|s| s.to_string()).collect());
@@ -3017,6 +3191,7 @@ mod tests {
             password: None,
             expected_ids: Some(expected),
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let res = execute_on_sta(&req, &Arc::new(AtomicBool::new(false)));
         let left = names.map(|n| root.join(n).exists());
@@ -3091,6 +3266,7 @@ mod tests {
                 merged_into_existing: false,
                 child_problems: ChildProblems::default(),
                 identities: Vec::new(),
+                refusal: None,
             }
             .recycle_veto_prompt()
         };

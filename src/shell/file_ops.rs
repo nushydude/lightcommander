@@ -177,6 +177,16 @@ fn identity_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> FileIdentity {
     }
 }
 
+/// What the file code did to items, for tests that prove that a refused step did nothing.
+#[cfg(test)]
+pub static ACTION_LOG: std::sync::Mutex<Vec<(&str, WidePath)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn log_action(what: &'static str, path: &WidePath) {
+    let mut log = ACTION_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    log.push((what, path.clone()));
+}
+
 pub fn query_file_identity(path: &WidePath) -> windows::core::Result<FileIdentity> {
     query_file_info(path).map(|(info, _)| identity_from_info(&info))
 }
@@ -215,7 +225,7 @@ pub fn capture_file_stamp(path: &WidePath) -> Option<FileStamp> {
 }
 
 /// Why an undo or redo step was not carried out.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoRefusal {
     pub message: String,
     /// Trying again cannot succeed, so the step should leave the history instead of blocking it.
@@ -294,7 +304,10 @@ pub fn remove_created_folder(
         } else {
             UndoRefusal::from_error(path, &e)
         }
-    })
+    })?;
+    #[cfg(test)]
+    log_action("remove folder", path);
+    Ok(())
 }
 
 pub fn create_new_folder(dir: &WidePath, name: &str) -> Result<WidePath, String> {
@@ -363,6 +376,8 @@ pub fn rename_item_safe(
 
     let old_ext = old_path.to_extended_wide_z();
     let new_ext = new_path.to_extended_wide_z();
+    #[cfg(test)]
+    log_action("rename", &old_path);
     // MoveFileExW without MOVEFILE_REPLACE_EXISTING: never overwrites!
     unsafe {
         MoveFileExW(

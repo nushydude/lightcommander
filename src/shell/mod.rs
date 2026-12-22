@@ -1,3 +1,4 @@
+pub mod batch_rename;
 pub mod clipboard;
 pub mod columns;
 pub mod companions;

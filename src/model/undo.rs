@@ -109,6 +109,21 @@ impl UndoOp {
         }
     }
 
+    /// The old and the new path of a single rename.
+    pub fn renamed_paths(&self) -> Option<(WidePath, WidePath)> {
+        let UndoOp::Rename {
+            dir,
+            old_name,
+            new_name,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let child = |name: &str| dir.join_child(&name.encode_utf16().collect::<Vec<u16>>());
+        Some((child(old_name), child(new_name)))
+    }
+
     /// Every path that Undo or Redo of this step takes an item from or puts one at, except in the
     /// Recycle Bin.
     pub fn paths(&self) -> Vec<WidePath> {
@@ -293,6 +308,13 @@ impl UndoStack {
     /// side, items that may work later stay, and items that never will are dropped.
     pub fn settle(&mut self, transition: PendingUndoTransition, res: &WriteResult) -> StepReport {
         let is_undo = matches!(transition, PendingUndoTransition::Undo(_));
+        if let Some(refusal) = &res.refusal {
+            return StepReport {
+                is_undo,
+                done: 0,
+                problem: Some(self.refuse(transition, refusal.clone())),
+            };
+        }
         let wrap = |op| match is_undo {
             true => PendingUndoTransition::Undo(op),
             false => PendingUndoTransition::Redo(op),
@@ -374,10 +396,38 @@ impl UndoStack {
                 };
                 (step(finished, finished_ids), step(retry, retry_ids))
             }
-            // Recycling a new file. The other steps are not queued.
+            UndoOp::BatchRename {
+                dir,
+                items,
+                identities,
+            } => {
+                let (mut finished, mut finished_ids) = (Vec::new(), Vec::new());
+                let (mut retry, mut retry_ids) = (Vec::new(), Vec::new());
+                for (i, item) in items.into_iter().enumerate() {
+                    let name = if is_undo { &item.1 } else { &item.0 };
+                    let path = dir.join_child(&name.encode_utf16().collect::<Vec<u16>>());
+                    let (status, now) = take(&path);
+                    if status == ItemStatus::Completed {
+                        finished.push(item);
+                        finished_ids.push(now.and_then(|(_, id)| id));
+                    } else if !is_hopeless(status) {
+                        retry.push(item);
+                        retry_ids.push(identities.get(i).copied().flatten());
+                    }
+                }
+                let step = |items: Vec<_>, identities| {
+                    (!items.is_empty()).then(|| UndoOp::BatchRename {
+                        dir: dir.clone(),
+                        items,
+                        identities,
+                    })
+                };
+                (step(finished, finished_ids), step(retry, retry_ids))
+            }
+            // Undo of something that was created. A single rename is not queued.
             op => {
                 let item = match &op {
-                    UndoOp::NewFile { path, .. } => take(path).0,
+                    UndoOp::NewFile { path, .. } | UndoOp::NewFolder { path, .. } => take(path).0,
                     _ => ItemStatus::Unknown,
                 };
                 match item {
@@ -443,7 +493,7 @@ impl UndoStack {
 }
 
 /// Whether an item that ended like this can never be undone or redone.
-fn is_hopeless(status: ItemStatus) -> bool {
+pub fn is_hopeless(status: ItemStatus) -> bool {
     [
         ITEM_MISSING,
         ITEM_REPLACED,
@@ -454,7 +504,7 @@ fn is_hopeless(status: ItemStatus) -> bool {
 }
 
 /// One line for each of the first items that a step left alone.
-fn problem_lines(problems: &[(WidePath, ItemStatus)]) -> Vec<String> {
+pub fn problem_lines(problems: &[(WidePath, ItemStatus)]) -> Vec<String> {
     const MAX_LINES: usize = 8;
     let mut lines: Vec<String> = problems
         .iter()
@@ -484,54 +534,6 @@ fn problem_lines(problems: &[(WidePath, ItemStatus)]) -> Vec<String> {
     lines
 }
 
-/// The items of a rename step that can still be renamed, and a message about the others.
-pub struct RenameCheck {
-    pub items: Vec<(String, String)>,
-    pub identities: Vec<Option<FileIdentity>>,
-    pub dropped: Option<String>,
-}
-
-/// Leave out the items of a rename step that are gone or were replaced, so that they do not block
-/// the rest. Any other problem refuses the whole step, which may then work later.
-pub fn check_rename_items(
-    dir: &WidePath,
-    items: &[(String, String)],
-    identities: &[Option<FileIdentity>],
-    is_undo: bool,
-) -> Result<RenameCheck, UndoRefusal> {
-    let mut check = RenameCheck {
-        items: Vec::with_capacity(items.len()),
-        identities: Vec::with_capacity(items.len()),
-        dropped: None,
-    };
-    let mut problems = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        let now = if is_undo { &item.1 } else { &item.0 };
-        let path = dir.join_child(&now.encode_utf16().collect::<Vec<u16>>());
-        let expected = identities.get(i).copied().flatten();
-        match check_item_identity(&path, expected) {
-            Ok(()) => {
-                check.items.push(item.clone());
-                check.identities.push(expected);
-            }
-            Err(status) if is_hopeless(status) => problems.push((path, status)),
-            Err(status) => {
-                return Err(UndoRefusal::temporary(
-                    problem_lines(&[(path, status)]).join("\n"),
-                ));
-            }
-        }
-    }
-    if !problems.is_empty() {
-        let message = format!("Not renamed:\n{}", problem_lines(&problems).join("\n"));
-        if check.items.is_empty() {
-            return Err(UndoRefusal::permanent(message));
-        }
-        check.dropped = Some(message);
-    }
-    Ok(check)
-}
-
 /// Verify that `path` still refers to the same filesystem object as `expected`.
 pub fn verify_undo_identity(
     path: &WidePath,
@@ -543,25 +545,22 @@ pub fn verify_undo_identity(
     })
 }
 
-/// Check that undoing the creation of `path` may recycle it: it must be the same file, unedited, on
-/// a drive where recycling cannot turn into permanent deletion.
+/// Check that undoing the creation of `path` may recycle it: it must be on a drive where recycling
+/// cannot turn into permanent deletion, and still the same file, unedited.
 pub fn check_undo_new_file(path: &WidePath, stamp: Option<FileStamp>) -> Result<(), UndoRefusal> {
-    check_created_file_unchanged(path, stamp)?;
     check_recycle_safety(std::slice::from_ref(path)).map_err(|reason| {
         UndoRefusal::permanent(format!(
             "'{}' was not removed because it cannot be moved to the Recycle Bin. {reason}",
             path.display_name()
         ))
-    })
+    })?;
+    check_created_file_unchanged(path, stamp)
 }
 
-/// Original paths to delete again when redoing a Recycle Bin delete, or why that is not safe.
-pub fn redo_recycle_sources(pairs: &[(WidePath, WidePath)]) -> Result<Vec<WidePath>, UndoRefusal> {
-    let originals: Vec<WidePath> = pairs.iter().map(|(orig, _)| orig.clone()).collect();
-    check_recycle_safety(&originals).map_err(|reason| {
-        UndoRefusal::permanent(format!("The delete was not repeated. {reason}"))
-    })?;
-    Ok(originals)
+/// Check that `originals`, which were restored from the Recycle Bin, may be deleted again.
+pub fn check_redo_recycle(originals: &[WidePath]) -> Result<(), UndoRefusal> {
+    check_recycle_safety(originals)
+        .map_err(|reason| UndoRefusal::permanent(format!("The delete was not repeated. {reason}")))
 }
 
 fn wide_to_extended_pathbuf(path: &WidePath) -> PathBuf {
@@ -910,8 +909,7 @@ mod tests {
 
     #[test]
     fn redo_delete_refuses_drives_without_a_recycle_bin() {
-        let pairs = vec![(wp(r"\\server\share\a.txt"), wp(r"C:\$Recycle.Bin\R1.txt"))];
-        let err = redo_recycle_sources(&pairs).unwrap_err();
+        let err = check_redo_recycle(&[wp(r"\\server\share\a.txt")]).unwrap_err();
         assert!(
             err.permanent && err.message.contains("not repeated"),
             "{err:?}"
@@ -993,6 +991,7 @@ mod tests {
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: Default::default(),
+            refusal: None,
         };
         let mut stack = UndoStack::new();
         let step = UndoOp::Recycle {

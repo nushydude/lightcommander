@@ -69,7 +69,11 @@ fn verb_supports_pause(verb: WriteVerb) -> bool {
         | WriteVerb::CompressZip
         | WriteVerb::Compress7z
         | WriteVerb::ExtractArchive => true,
-        WriteVerb::Recycle | WriteVerb::RestoreRecycle | WriteVerb::DeleteFromRecycle => false,
+        WriteVerb::Recycle
+        | WriteVerb::RestoreRecycle
+        | WriteVerb::DeleteFromRecycle
+        | WriteVerb::Rename
+        | WriteVerb::RemoveFolder => false,
     }
 }
 
@@ -85,6 +89,8 @@ fn verb_title_noun(verb: WriteVerb) -> &'static str {
         WriteVerb::CompressZip => "Compressing to ZIP",
         WriteVerb::Compress7z => "Compressing to 7z",
         WriteVerb::ExtractArchive => "Extracting",
+        WriteVerb::Rename => "Renaming",
+        WriteVerb::RemoveFolder => "Removing folder",
     }
 }
 
@@ -103,6 +109,8 @@ fn verb_scanning_heading(verb: WriteVerb) -> &'static str {
         WriteVerb::RestoreRecycle => "Scanning items to restore…",
         WriteVerb::CompressZip | WriteVerb::Compress7z => "Scanning items to compress…",
         WriteVerb::ExtractArchive => "Scanning archive…",
+        WriteVerb::Rename => "Checking items to rename…",
+        WriteVerb::RemoveFolder => "Checking the folder…",
     }
 }
 
@@ -118,6 +126,8 @@ fn verb_active_heading(verb: WriteVerb) -> &'static str {
         WriteVerb::CompressZip => "Compressing to ZIP…",
         WriteVerb::Compress7z => "Compressing to 7z…",
         WriteVerb::ExtractArchive => "Extracting archive…",
+        WriteVerb::Rename => "Renaming items…",
+        WriteVerb::RemoveFolder => "Removing the folder…",
     }
 }
 
@@ -140,7 +150,9 @@ fn progress_fraction(snap: &TransferSnapshot) -> (u64, u64) {
         WriteVerb::PermanentDelete
         | WriteVerb::RestoreRecycle
         | WriteVerb::DeleteFromRecycle
-        | WriteVerb::EmptyRecycleBin => {
+        | WriteVerb::EmptyRecycleBin
+        | WriteVerb::Rename
+        | WriteVerb::RemoveFolder => {
             if snap.phase != TransferPhase::Scanning && snap.files_total > 0 {
                 (snap.files_done, snap.files_total)
             } else {
@@ -194,6 +206,15 @@ fn format_stats_left(snap: &TransferSnapshot) -> String {
                 )
             } else {
                 "Emptying Recycle Bin…".to_string()
+            }
+        }
+        WriteVerb::Rename | WriteVerb::RemoveFolder => {
+            if snap.is_cancelled {
+                "Cancelling…".to_string()
+            } else if snap.phase == TransferPhase::Scanning {
+                "Checking…".to_string()
+            } else {
+                format!("{} of {} items", snap.files_done, snap.files_total)
             }
         }
         WriteVerb::RestoreRecycle => {

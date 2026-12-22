@@ -49,15 +49,15 @@ use crate::model::tab::{
     SearchBackend, TabState,
 };
 use crate::model::undo::{
-    MAX_UNDO_FILE_CONTENT_BYTES, PendingUndoTransition, UndoOp, UndoStack, check_rename_items,
-    check_undo_new_file, read_bounded_file_bytes, redo_recycle_sources, verify_undo_identity,
-    write_new_file_exclusive,
+    MAX_UNDO_FILE_CONTENT_BYTES, PendingUndoTransition, UndoOp, UndoStack, read_bounded_file_bytes,
+    verify_undo_identity, write_new_file_exclusive,
 };
 use crate::settings::{
     DirtyFields, EverythingMode, FolderViewMode, PinEntry, Settings, SettingsSaver,
     center_and_clamp_dialog, clamp_rect_to_monitor, clear_folder_sort, get_folder_sort,
     load_settings, notice_with_error, set_folder_sort,
 };
+use crate::shell::batch_rename::{BatchRenameOutcome, execute_batch_rename};
 use crate::shell::clipboard::{
     copy_unicode_text_to_clipboard as clipboard_copy_unicode_text, has_clipboard_files,
     notify_ole_paste_succeeded, read_clipboard_files, validate_transfer_targets,
@@ -88,13 +88,13 @@ use crate::shell::file_ops::{
     compute_relative_path, create_new_folder, create_new_text_file, create_shortcut_lnk,
     extension_changed, is_shortcut_file, open_multi_shell_properties, open_shell_context_menu,
     open_shell_properties, open_terminal_at, open_with_default_verb, open_with_dialog,
-    remove_created_folder, rename_item_safe, rename_stem_selection, run_as_administrator,
-    show_in_file_explorer, suggest_unique_folder_name, validate_entry_name,
+    rename_item_safe, rename_stem_selection, run_as_administrator, show_in_file_explorer,
+    suggest_unique_folder_name, validate_entry_name,
 };
 use crate::shell::ops_sta::{
     ConflictPrompt, ElevatedVerb, InFlightOpsSnapshot, ItemOutcome, ItemStatus, LockedFilePrompt,
-    LockedFileResolution, OpsStaHost, RecycleVetoPrompt, TransferControl, WM_APP_OPS_CONFLICT,
-    WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb, execute_elevated_file_op,
+    LockedFileResolution, OpsStaHost, RecycleVetoPrompt, StepCheck, TransferControl,
+    WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb, execute_elevated_file_op,
     normalize_conflict_path, should_acknowledge_ole_move,
 };
 use crate::ui::chrome::{
@@ -113,9 +113,7 @@ use crate::ui::listview::{
 use crate::ui::message_dialog::{
     MessageButtons, MessageDialogOptions, MessageIcon, MessageResult, show_message_dialog_palette,
 };
-use crate::ui::multi_rename_dialog::{
-    BatchRenameOutcome, MultiRenameItem, execute_batch_rename, show_multi_rename_dialog,
-};
+use crate::ui::multi_rename_dialog::{MultiRenameItem, show_multi_rename_dialog};
 use crate::ui::picker_dialog::{PickerDialogMode, PickerDisplayItem, show_folder_picker};
 use crate::ui::popup_menu::{
     AppIconCache, AppIconSlot, MenuTone, PopupMenuEntry, PopupMenuItem, PopupSubmenu,
@@ -677,6 +675,18 @@ struct PendingOpMeta {
     dest: Option<WidePath>,
     suppress_undo: bool,
     undo_transition: Option<PendingUndoTransition>,
+    /// For an operation that gives items other names.
+    kept_selection: Option<KeptSelection>,
+}
+
+/// What was selected in the active tab when an operation started. A refresh that shows the changes
+/// before the operation reports back drops the old names from the selection.
+#[derive(Clone)]
+struct KeptSelection {
+    tab_id: u64,
+    location: Location,
+    selected: HashSet<EntryKey>,
+    focused: Option<EntryKey>,
 }
 
 #[derive(Clone, Default)]
@@ -6878,6 +6888,7 @@ impl WindowInner {
         submit: impl FnOnce(&OpsStaHost, Vec<WidePath>, HWND) -> windows::core::Result<u64>,
     ) -> Result<(), UndoRefusal> {
         let ops = self.ensure_ops_sta();
+        let kept_selection = self.keep_selection();
         let op_id = submit(&ops, sources.clone(), self.hwnd)
             .map_err(|e| UndoRefusal::temporary(e.message()))?;
         self.pending_op_meta.insert(
@@ -6887,6 +6898,7 @@ impl WindowInner {
                 dest: None,
                 suppress_undo: true,
                 undo_transition: Some(transition),
+                kept_selection: Some(kept_selection),
             },
         );
         if let Some(ref tw) = self.transfer_win {
@@ -6898,44 +6910,78 @@ impl WindowInner {
         Ok(())
     }
 
-    /// Rename the items of a multi-rename step back (`is_undo`) or again. Items that are gone or
-    /// were replaced are taken out of the step, and `warning` names them.
-    fn replay_batch_rename(
-        dir: &WidePath,
-        items: &mut Vec<(String, String)>,
-        identities: &mut Vec<Option<FileIdentity>>,
-        is_undo: bool,
-        warning: &mut Option<String>,
-    ) -> Result<usize, UndoRefusal> {
-        let check = check_rename_items(dir, items, identities, is_undo)?;
-        *items = check.items;
-        *identities = check.identities;
-        let outcome = if is_undo {
-            let pairs: Vec<(String, String)> = items
-                .iter()
-                .rev()
-                .map(|(old_n, new_n)| (new_n.clone(), old_n.clone()))
-                .collect();
-            let ids: Vec<Option<FileIdentity>> = identities.iter().rev().copied().collect();
-            execute_batch_rename(dir, &pairs, Some(&ids))
-        } else {
-            execute_batch_rename(dir, items, Some(identities))
+    fn keep_selection(&mut self) -> KeptSelection {
+        self.read_active_list_state();
+        let tab = self.active_tab();
+        let view = tab.committed.as_ref();
+        KeptSelection {
+            tab_id: tab.tab_id,
+            location: tab.visible_location().clone(),
+            selected: view.map(|v| v.selected_keys.clone()).unwrap_or_default(),
+            focused: view.and_then(|v| v.focused_key.clone()),
+        }
+    }
+
+    /// Keep items selected that got other names in the folder shown. If nothing was selected,
+    /// select those that came back to it. `moved` has the old and the new path of each item.
+    fn reselect_moved(&mut self, kept: KeptSelection, moved: &[(WidePath, WidePath)]) {
+        self.read_active_list_state();
+        let tab = self.active_tab();
+        if tab.tab_id != kept.tab_id
+            || *tab.visible_location() != kept.location
+            || tab.pending.is_some()
+            || tab.is_showing_search_results()
+            || tab.search_in_progress
+        {
+            return;
+        }
+        let Some(view) = tab.committed.as_ref() else {
+            return;
         };
-        match outcome {
-            BatchRenameOutcome::Completed { count, .. } => {
-                *warning = check.dropped;
-                Ok(count)
-            }
-            other => {
-                let mut msg = other
-                    .format_error()
-                    .unwrap_or_else(|| "The items could not be renamed.".to_string());
-                if let Some(dropped) = check.dropped {
-                    msg = format!("{msg}\n\n{dropped}");
-                }
-                Err(UndoRefusal::temporary(msg))
+        let Location::FsPath(ref dir) = view.location else {
+            return;
+        };
+        let is_here = |path: &WidePath| {
+            path.parent()
+                .is_some_and(|p| eq_ignore_ascii_case_u16(p.as_slice(), dir.as_slice()))
+        };
+        let key = |path: &WidePath| EntryKey::from_slice(path.file_name_u16());
+        let mut renamed = HashMap::new();
+        let mut came_back = HashSet::new();
+        // The items are moved back in reverse order.
+        let mut first_back = None;
+        for (from, to) in moved.iter().filter(|(_, to)| is_here(to)) {
+            if is_here(from) {
+                renamed.insert(key(from), key(to));
+            } else {
+                came_back.insert(key(to));
+                first_back = Some(key(to));
             }
         }
+        if renamed.is_empty() && !kept.selected.is_empty() {
+            return;
+        }
+        let now = |k: &EntryKey| renamed.get(k).unwrap_or(k).clone();
+        // The user may have selected something else in the meantime.
+        let is_known = |k: &EntryKey| kept.selected.contains(k);
+        if !view.selected_keys.iter().all(is_known) {
+            return;
+        }
+        let selected: HashSet<EntryKey> = if kept.selected.is_empty() {
+            came_back
+        } else {
+            kept.selected.iter().map(now).collect()
+        };
+        let focused = match kept.focused {
+            Some(ref k) if !kept.selected.is_empty() => Some(now(k)),
+            _ => first_back,
+        };
+        let Some(focused) = focused.filter(|_| selected != view.selected_keys) else {
+            return;
+        };
+        let mut refresh = reveal_refresh_state(tab, focused);
+        refresh.selected_keys = selected;
+        self.start_reveal_refresh(refresh, false);
     }
 
     /// Show what an Undo or Redo step did and update the history, unless it was queued.
@@ -6943,7 +6989,6 @@ impl WindowInner {
         &mut self,
         transition: PendingUndoTransition,
         result: Result<String, UndoRefusal>,
-        warning: Option<String>,
         queued: bool,
     ) {
         let title = match transition {
@@ -6952,14 +6997,22 @@ impl WindowInner {
         };
         let msg = match result {
             Ok(notice) => {
-                if !queued {
-                    self.undo_stack.apply_queued_outcome(transition, true, &[]);
-                }
                 self.status_banner_notice = Some(notice);
-                let active = self.active_tab;
-                self.start_in_place_refresh(active, true);
                 self.pending_sync.repaint_main = true;
-                warning
+                if !queued {
+                    let renamed = match &transition {
+                        PendingUndoTransition::Undo(op) => op.renamed_paths().map(|(a, b)| (b, a)),
+                        PendingUndoTransition::Redo(op) => op.renamed_paths(),
+                    };
+                    self.undo_stack.apply_queued_outcome(transition, true, &[]);
+                    let kept = self.keep_selection();
+                    let active = self.active_tab;
+                    self.start_in_place_refresh(active, true);
+                    if let Some(renamed) = renamed {
+                        self.reselect_moved(kept, &[renamed]);
+                    }
+                }
+                None
             }
             Err(refusal) => Some(self.undo_stack.refuse(transition, refusal)),
         };
@@ -7005,20 +7058,10 @@ impl WindowInner {
         if self.must_history_step_wait(step.as_ref()) {
             return;
         }
-        // The recycle request waits behind running operations, and the file could be edited after
-        // the check, so only undo when it can start right away.
-        if matches!(step, Some(UndoOp::NewFile { .. })) && self.ops_is_busy() {
-            self.deferred_ui = Some(DeferredUiAction::MessageError {
-                title: "Undo".to_string(),
-                msg: "Wait for the current file operation to finish, then undo again.".to_string(),
-            });
-            return;
-        }
         let Some(mut op) = self.undo_stack.pop_undo() else {
             return;
         };
         let mut queued = false;
-        let mut warning = None;
         let result: Result<String, UndoRefusal> = match &mut op {
             UndoOp::Rename {
                 dir,
@@ -7038,8 +7081,27 @@ impl WindowInner {
                 dir,
                 items,
                 identities,
-            } => Self::replay_batch_rename(dir, items, identities, true, &mut warning)
-                .map(|count| format!("Undid multi-rename ({count} items)")),
+            } => {
+                queued = true;
+                let path = |name: &str| dir.join_child(&name.encode_utf16().collect::<Vec<u16>>());
+                let (targets, sources) = items
+                    .iter()
+                    .rev()
+                    .map(|(old_name, new_name)| (path(old_name), path(new_name)))
+                    .unzip();
+                let mut ids = identities.clone();
+                ids.resize(items.len(), None);
+                ids.reverse();
+                let count = items.len();
+                self.queue_history_step(
+                    PendingUndoTransition::Undo(op.clone()),
+                    sources,
+                    |ops, sources, hwnd| {
+                        ops.submit_rename(sources, targets, ids, StepCheck::History, hwnd)
+                    },
+                )
+                .map(|()| format!("Renaming {count} item(s) back…"))
+            }
             UndoOp::Move { items, identities } => {
                 queued = true;
                 // Last moved, first back: an item may have been moved out of a folder that was
@@ -7057,35 +7119,40 @@ impl WindowInner {
                 .map(|()| format!("Moving {count} item(s) back…"))
             }
             UndoOp::NewFolder { path, identity } => {
-                remove_created_folder(path, *identity).map(|()| {
-                    if let Some(parent) = path.parent() {
-                        self.handle_folder_changed(&parent, true);
-                    }
-                    format!("Undid creation of '{}'", path.display_name())
-                })
+                queued = true;
+                let (path, identity) = (path.clone(), *identity);
+                self.queue_history_step(
+                    PendingUndoTransition::Undo(op.clone()),
+                    vec![path.clone()],
+                    |ops, sources, hwnd| {
+                        let verb = WriteVerb::RemoveFolder;
+                        ops.submit_undo_creation(verb, sources, identity, StepCheck::None, hwnd)
+                    },
+                )
+                .map(|()| format!("Removing '{}'…", path.display_name()))
             }
             UndoOp::NewFile {
                 path,
                 stamp,
                 contents,
-            } => match check_undo_new_file(path, *stamp) {
-                Err(refusal) => Err(refusal),
-                Ok(()) => {
-                    if contents.is_none() {
-                        *contents = read_bounded_file_bytes(path, MAX_UNDO_FILE_CONTENT_BYTES);
-                    }
-                    queued = true;
-                    let path = path.clone();
-                    self.queue_history_step(
-                        PendingUndoTransition::Undo(op.clone()),
-                        vec![path.clone()],
-                        |ops, sources, hwnd| {
-                            ops.submit(WriteVerb::Recycle, sources, None, false, hwnd)
-                        },
-                    )
-                    .map(|()| format!("Undid creation of '{}'", path.display_name()))
+            } => {
+                // If the file is edited before the worker checks it, the step is refused, and these
+                // contents are not used.
+                if contents.is_none() && stamp.is_some_and(|s| s.size > 0) {
+                    *contents = read_bounded_file_bytes(path, MAX_UNDO_FILE_CONTENT_BYTES);
                 }
-            },
+                queued = true;
+                let path = path.clone();
+                let check = StepCheck::NewFile(*stamp);
+                self.queue_history_step(
+                    PendingUndoTransition::Undo(op.clone()),
+                    vec![path.clone()],
+                    |ops, sources, hwnd| {
+                        ops.submit_undo_creation(WriteVerb::Recycle, sources, None, check, hwnd)
+                    },
+                )
+                .map(|()| format!("Removing '{}'…", path.display_name()))
+            }
             UndoOp::Recycle { pairs, .. } => {
                 queued = true;
                 let targets: Vec<WidePath> = pairs
@@ -7104,7 +7171,7 @@ impl WindowInner {
                 .map(|()| format!("Restoring {count} item(s) from Recycle Bin…"))
             }
         };
-        self.finish_history_step(PendingUndoTransition::Undo(op), result, warning, queued);
+        self.finish_history_step(PendingUndoTransition::Undo(op), result, queued);
     }
 
     fn perform_redo(&mut self) {
@@ -7116,7 +7183,6 @@ impl WindowInner {
             return;
         };
         let mut queued = false;
-        let mut warning = None;
         let result: Result<String, UndoRefusal> = match &mut op {
             UndoOp::Rename {
                 dir,
@@ -7136,8 +7202,25 @@ impl WindowInner {
                 dir,
                 items,
                 identities,
-            } => Self::replay_batch_rename(dir, items, identities, false, &mut warning)
-                .map(|count| format!("Redid multi-rename ({count} items)")),
+            } => {
+                queued = true;
+                let path = |name: &str| dir.join_child(&name.encode_utf16().collect::<Vec<u16>>());
+                let (sources, targets) = items
+                    .iter()
+                    .map(|(old_name, new_name)| (path(old_name), path(new_name)))
+                    .unzip();
+                let mut ids = identities.clone();
+                ids.resize(items.len(), None);
+                let count = items.len();
+                self.queue_history_step(
+                    PendingUndoTransition::Redo(op.clone()),
+                    sources,
+                    |ops, sources, hwnd| {
+                        ops.submit_rename(sources, targets, ids, StepCheck::History, hwnd)
+                    },
+                )
+                .map(|()| format!("Renaming {count} item(s) again…"))
+            }
             UndoOp::Move { items, identities } => {
                 queued = true;
                 let (sources, targets) = items.iter().cloned().unzip();
@@ -7176,23 +7259,21 @@ impl WindowInner {
                     format!("Recreated file '{}'", path.display_name())
                 })
                 .map_err(UndoRefusal::temporary),
-            UndoOp::Recycle { pairs, identities } => match redo_recycle_sources(pairs) {
-                Err(refusal) => Err(refusal),
-                Ok(originals) => {
-                    queued = true;
-                    let count = originals.len();
-                    let mut ids = identities.clone();
-                    ids.resize(count, None);
-                    self.queue_history_step(
-                        PendingUndoTransition::Redo(op.clone()),
-                        originals,
-                        |ops, sources, hwnd| ops.submit_redo_recycle(sources, ids, hwnd),
-                    )
-                    .map(|()| format!("Deleting {count} item(s) again…"))
-                }
-            },
+            UndoOp::Recycle { pairs, identities } => {
+                queued = true;
+                let originals: Vec<WidePath> = pairs.iter().map(|(orig, _)| orig.clone()).collect();
+                let count = originals.len();
+                let mut ids = identities.clone();
+                ids.resize(count, None);
+                self.queue_history_step(
+                    PendingUndoTransition::Redo(op.clone()),
+                    originals,
+                    |ops, sources, hwnd| ops.submit_redo_recycle(sources, ids, hwnd),
+                )
+                .map(|()| format!("Deleting {count} item(s) again…"))
+            }
         };
-        self.finish_history_step(PendingUndoTransition::Redo(op), result, warning, queued);
+        self.finish_history_step(PendingUndoTransition::Redo(op), result, queued);
     }
 
     fn perform_compute_folder_sizes(&mut self) {
@@ -8027,6 +8108,7 @@ impl WindowInner {
                         dest: Some(dest.clone()),
                         suppress_undo: false,
                         undo_transition: None,
+                        kept_selection: None,
                     },
                 );
                 self.pending_transfer_dest = Some((op_id, dest));
@@ -8091,6 +8173,7 @@ impl WindowInner {
                             dest: None,
                             suppress_undo: false,
                             undo_transition: None,
+                            kept_selection: None,
                         },
                     );
                     if let Some(ref tw) = self.transfer_win {
@@ -8185,7 +8268,7 @@ impl WindowInner {
         };
         while let Some(res) = ops.pop_result() {
             let (ok, skip, cancel, fail, unk) = res.summary_counts();
-            let op_meta = self.pending_op_meta.remove(&res.operation_id);
+            let mut op_meta = self.pending_op_meta.remove(&res.operation_id);
 
             if let Some((op_id, obj, eff)) = self.pending_paste_ole.take() {
                 if op_id == res.operation_id {
@@ -8367,6 +8450,26 @@ impl WindowInner {
                 self.status_banner_notice = Some(format!("Moved {ok} {noun} to Recycle Bin."));
                 self.last_transfer_reveal = None;
                 self.status_action_label = None;
+            } else if res.verb == WriteVerb::Rename && ok > 0 {
+                let how = match &step {
+                    Some(step) if step.is_undo => " back",
+                    Some(_) => " again",
+                    None => "",
+                };
+                self.status_banner_notice = Some(format!("Renamed {ok} item(s){how}."));
+                self.last_transfer_reveal = None;
+                self.status_action_label = None;
+            } else if res.verb == WriteVerb::RemoveFolder && ok > 0 {
+                let name = res.outcomes.first().map(|o| o.source.as_str());
+                let name = WidePath::from_str_lossless(name.unwrap_or_default()).display_name();
+                self.status_banner_notice = Some(format!("Undid creation of '{name}'."));
+                self.last_transfer_reveal = None;
+                self.status_action_label = None;
+            } else if step.is_some() && ok == 0 {
+                // Its notice said that the step was on its way. The message below says why not.
+                self.status_banner_notice = None;
+                self.last_transfer_reveal = None;
+                self.status_action_label = None;
             } else if res.verb == WriteVerb::RestoreRecycle && ok > 0 {
                 let noun = if ok == 1 { "item" } else { "items" };
                 self.status_banner_notice = Some(format!("Restored {ok} {noun} from Recycle Bin."));
@@ -8411,6 +8514,8 @@ impl WindowInner {
                         WriteVerb::CompressZip => "Compress to ZIP",
                         WriteVerb::Compress7z => "Compress to 7z",
                         WriteVerb::ExtractArchive => "Extract archive",
+                        WriteVerb::Rename => "Rename",
+                        WriteVerb::RemoveFolder => "Remove folder",
                     };
                     if res.aborted {
                         format!("{verb_label} cancelled ({ok} completed)")
@@ -8549,6 +8654,11 @@ impl WindowInner {
                         }
                     }
                 }
+            }
+            if ok > 0
+                && let Some(kept) = op_meta.as_mut().and_then(|m| m.kept_selection.take())
+            {
+                self.reselect_moved(kept, &res.completed_pairs);
             }
 
             if res.aborted
@@ -8763,6 +8873,7 @@ impl WindowInner {
                         dest: Some(destination),
                         suppress_undo: true,
                         undo_transition: None,
+                        kept_selection: None,
                     },
                 );
                 self.pending_transfer_dest = Some((op_id, reveal_dir));
@@ -13634,6 +13745,8 @@ fn format_operation_summary(
         WriteVerb::EmptyRecycleBin => "Empty Recycle Bin",
         WriteVerb::CompressZip | WriteVerb::Compress7z => "Compression",
         WriteVerb::ExtractArchive => "Extraction",
+        WriteVerb::Rename => "Rename",
+        WriteVerb::RemoveFolder => "Remove folder",
     };
 
     // The shell reported success but no item in the bin, as after a delete the user approved in
@@ -14308,6 +14421,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                                     dest: None,
                                     suppress_undo: false,
                                     undo_transition: None,
+                                    kept_selection: None,
                                 },
                             );
                             if let Some(ref tw) = inner.transfer_win {
@@ -14377,6 +14491,7 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                                     dest: None,
                                     suppress_undo: false,
                                     undo_transition: None,
+                                    kept_selection: None,
                                 },
                             );
                             if let Some(ref tw) = inner.transfer_win {
@@ -19003,6 +19118,16 @@ mod window_helper_tests {
         assert!(should_skip_history_on_refresh(&refresh, false));
     }
 
+    /// Waits for the file worker and handles its results without window messages.
+    fn finish_file_worker(inner: &mut WindowInner) {
+        let deadline = Instant::now() + 3 * REFRESH_WAIT_MAX;
+        while inner.ops_is_busy() {
+            assert!(Instant::now() < deadline, "the operation did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        inner.handle_ops_done();
+    }
+
     /// Drives `perform_undo` and `perform_redo` on a real, hidden window whose messages are never
     /// pumped. Undoing an untouched new file is left out: it would use the user's Recycle Bin.
     #[test]
@@ -19034,10 +19159,22 @@ mod window_helper_tests {
         .unwrap();
         {
             let mut inner = app.state.borrow_mut();
-            let refusal = |inner: &mut WindowInner| match inner.deferred_ui.take() {
-                Some(DeferredUiAction::MessageError { msg, .. }) => Some(msg),
-                Some(_) => panic!("expected an error message"),
-                None => None,
+            let refusal = |inner: &mut WindowInner| {
+                finish_file_worker(inner);
+                match inner.deferred_ui.take() {
+                    Some(DeferredUiAction::MessageError { msg, .. }) => Some(msg),
+                    Some(_) => panic!("expected an error message"),
+                    None => None,
+                }
+            };
+            // What the file code did to anything in this test, in order.
+            let server_file = WidePath::from_str_lossless(r"\\server\share\a.txt");
+            let actions = || -> Vec<(&str, WidePath)> {
+                let log = crate::shell::file_ops::ACTION_LOG.lock().unwrap();
+                log.iter()
+                    .filter(|(_, p)| p.is_same_or_descendant_of(&work_wp) || *p == server_file)
+                    .cloned()
+                    .collect()
             };
             let new_folder = |name: &str| {
                 let path = create_new_folder(&work_wp, name).unwrap();
@@ -19055,6 +19192,15 @@ mod window_helper_tests {
             inner.undo_stack.push(new_folder("filled"));
             std::fs::write(&file_disk, b"edited").unwrap();
             std::fs::write(work.join("filled").join("mine.txt"), b"mine").unwrap();
+            let identities = || {
+                [
+                    &file_disk,
+                    &work.join("filled"),
+                    &work.join("filled").join("mine.txt"),
+                ]
+                .map(|p| capture_file_identity(&WidePath::from_os_str(p.as_os_str())).unwrap())
+            };
+            let identities_before = identities();
 
             // Permanent refusals are shown once and leave the history. Nothing is deleted.
             inner.perform_undo();
@@ -19064,9 +19210,31 @@ mod window_helper_tests {
             assert!(refusal(&mut inner).is_some_and(|m| m.contains("was changed")));
             assert_eq!(inner.undo_stack.undo_len(), 1);
             assert_eq!(inner.undo_stack.redo_len(), 0);
-            assert!(inner.ops_sta.is_none(), "nothing may reach the ops worker");
+            assert_eq!(actions(), [], "a refused step must not do anything");
             assert_eq!(std::fs::read(&file_disk).unwrap(), b"edited");
-            assert!(work.join("filled").join("mine.txt").is_file());
+            assert_eq!(
+                std::fs::read(work.join("filled").join("mine.txt")).unwrap(),
+                b"mine"
+            );
+            assert_eq!(identities(), identities_before);
+
+            // So are a folder that was replaced, and a file that has no Recycle Bin to go to.
+            inner.undo_stack.push(new_folder("swapped"));
+            std::fs::rename(work.join("swapped"), work.join("original")).unwrap();
+            let swapped = create_new_folder(&work_wp, "swapped").unwrap();
+            let swapped_id = capture_file_identity(&swapped);
+            inner.perform_undo();
+            assert!(refusal(&mut inner).is_some_and(|m| m.contains("was replaced")));
+            assert_eq!(capture_file_identity(&swapped), swapped_id);
+            inner.undo_stack.push(UndoOp::NewFile {
+                path: server_file.clone(),
+                stamp: None,
+                contents: None,
+            });
+            inner.perform_undo();
+            assert!(refusal(&mut inner).is_some_and(|m| m.contains("moved to the Recycle Bin")));
+            assert_eq!(inner.undo_stack.undo_len(), 1);
+            assert_eq!(actions(), [], "a refused step must not do anything");
 
             // A temporary refusal keeps the step, and it works once the folder is free.
             let in_use = std::fs::OpenOptions::new()
@@ -19078,6 +19246,8 @@ mod window_helper_tests {
             inner.perform_undo();
             assert!(refusal(&mut inner).is_some());
             assert_eq!(inner.undo_stack.undo_len(), 1);
+            assert_eq!(actions(), [], "a refused step must not do anything");
+            assert!(work.join("older").is_dir());
             drop(in_use);
             inner.perform_undo();
             assert_eq!(refusal(&mut inner), None);
@@ -19090,6 +19260,10 @@ mod window_helper_tests {
             inner.perform_undo();
             assert_eq!(refusal(&mut inner), None);
             assert!(!work.join("older").exists());
+
+            let older = WidePath::from_os_str(work.join("older").as_os_str());
+            let done = [("remove folder", older.clone()), ("remove folder", older)];
+            assert_eq!(actions(), done);
 
             // Redoing a delete where nothing can be recycled is refused and dropped.
             inner.undo_stack.push_redo(UndoOp::Recycle {
@@ -19106,7 +19280,9 @@ mod window_helper_tests {
                 1,
                 "only the older redo step is left"
             );
-            assert!(inner.ops_sta.is_none(), "nothing may reach the ops worker");
+            assert_eq!(actions(), done, "a refused step must not do anything");
+            assert_eq!(std::fs::read(&file_disk).unwrap(), b"edited");
+            assert_eq!(identities(), identities_before);
         }
         let jobs = Rc::clone(&app.state.borrow().jobs);
         jobs.shutdown();
@@ -19745,12 +19921,7 @@ mod window_helper_tests {
         /// Waits for the file worker and handles its results without window messages, so that no
         /// dialog opens. Returns the text of the error that the user would see.
         fn finish_ops(&self, inner: &mut WindowInner) -> Option<String> {
-            let deadline = Instant::now() + 3 * REFRESH_WAIT_MAX;
-            while inner.ops_is_busy() {
-                assert!(Instant::now() < deadline, "the operation did not finish");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            inner.handle_ops_done();
+            finish_file_worker(inner);
             match inner.deferred_ui.take() {
                 Some(DeferredUiAction::MessageError { msg, .. }) => Some(msg),
                 Some(_) => panic!("expected an error message or nothing"),
@@ -20012,12 +20183,13 @@ mod window_helper_tests {
                 path: dir,
             });
             inner.perform_undo();
-            assert!(!t.work.join("elsewhere").exists());
+            assert!(inner.is_history_step_pending());
             // Used once the copy is over.
             inner.undo_stack.push(steps("move"));
         });
         assert_eq!(t.undo(&mut inner), None);
         assert!(t.root.join("origin\\X").is_dir());
+        assert!(!t.work.join("elsewhere").exists());
     }
 
     #[test]
@@ -20112,6 +20284,186 @@ mod window_helper_tests {
             assert_eq!(t.finish_ops(&mut inner), None);
             assert_eq!(inner.undo_stack.undo_len(), len + 2, "{tag}");
         }
+    }
+
+    #[test]
+    fn bl080_a_step_is_checked_when_it_runs_and_holds_back_the_next_one() {
+        let t = RefreshTestApp::new("undo-late", 0);
+        let mut inner = t.app.state.borrow_mut();
+        std::fs::create_dir_all(t.root.join("src\\X")).unwrap();
+        std::fs::create_dir_all(t.root.join("dest\\X")).unwrap();
+        let id = |rel: &str| capture_file_identity(&t.wide(rel));
+        let replace = |rel: &str| {
+            std::fs::rename(t.root.join(rel), t.root.join(format!("{rel}.old"))).unwrap();
+            std::fs::write(t.root.join(rel), "foreign").unwrap();
+        };
+        // Each case: the step, what the user does while it waits, and what must be left after it.
+        for case in ["new file", "new folder", "multi-rename", "move"] {
+            t.push_older_step(&mut inner);
+            let (step, file) = match case {
+                "new file" => {
+                    let path = create_new_text_file(&t.work_path()).unwrap();
+                    let step = UndoOp::NewFile {
+                        stamp: capture_file_stamp(&path),
+                        path: path.clone(),
+                        contents: None,
+                    };
+                    (step, format!("work\\{}", path.display_name()))
+                }
+                "new folder" => {
+                    let path = create_new_folder(&t.work_path(), "made").unwrap();
+                    let identity = capture_file_identity(&path);
+                    (UndoOp::NewFolder { path, identity }, "work\\made\\f".into())
+                }
+                "multi-rename" => {
+                    std::fs::write(t.work.join("b.txt"), "b").unwrap();
+                    let step = UndoOp::BatchRename {
+                        dir: t.work_path(),
+                        items: vec![("a.txt".into(), "b.txt".into())],
+                        identities: vec![id("work\\b.txt")],
+                    };
+                    (step, "work\\b.txt".into())
+                }
+                _ => {
+                    std::fs::write(t.work.join("m.txt"), "m").unwrap();
+                    let step = UndoOp::Move {
+                        items: vec![(t.wide("m.txt"), t.wide("work\\m.txt"))],
+                        identities: vec![id("work\\m.txt")],
+                    };
+                    (step, "work\\m.txt".into())
+                }
+            };
+            inner.undo_stack.push(step);
+            during_a_copy(&t, &mut inner, "src\\X", "dest", |inner| {
+                inner.perform_undo();
+                assert!(inner.is_history_step_pending(), "{case}");
+                match case {
+                    "new file" | "new folder" => {
+                        std::fs::write(t.root.join(&file), "foreign").unwrap()
+                    }
+                    _ => replace(&file),
+                }
+                // Neither the next undo nor a redo may overtake it.
+                inner.undo_stack.push_redo(UndoOp::NewFolder {
+                    path: t.wide("work\\redone"),
+                    identity: None,
+                });
+                for is_undo in [true, false] {
+                    inner.status_banner_notice = None;
+                    if is_undo {
+                        inner.perform_undo();
+                    } else {
+                        inner.perform_redo();
+                    }
+                    let notice = inner.status_banner_notice.take().unwrap_or_default();
+                    assert!(notice.contains("current undo or redo"), "{case}: {notice}");
+                }
+                inner.undo_stack.pop_redo();
+                assert_eq!(inner.undo_stack.undo_len(), 1, "{case}");
+            });
+            assert_eq!(t.read(&file).as_deref(), Some("foreign"), "{case}");
+            assert!(!t.root.join("work\\redone").exists(), "{case}");
+            assert!(!t.root.join("m.txt").exists() && !t.work.join("a.txt").exists());
+            // The refused step is gone, and the older one works.
+            assert_eq!(inner.undo_stack.undo_len(), 1, "{case}");
+            assert_eq!(inner.undo_stack.redo_len(), 0, "{case}");
+            assert_eq!(t.undo(&mut inner), None, "{case}");
+            assert!(!t.work.join("older").exists(), "{case}");
+        }
+    }
+
+    fn selection(inner: &WindowInner) -> Vec<String> {
+        let mut names: Vec<String> = shown(inner)
+            .selected_keys
+            .iter()
+            .map(|k| String::from_utf16_lossy(k.as_slice()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn bl080_renamed_and_returned_items_are_selected_after_undo_and_redo() {
+        let t = RefreshTestApp::new("undo-select", 4);
+        let names = |new: &str| [0, 2].map(|i| format!("{new}_{i:04}.txt"));
+        let dir = t.work_path();
+        let pairs: Vec<_> = std::iter::zip(names("item"), names("new")).collect();
+        let outcome = execute_batch_rename(&dir, &pairs, None);
+        let BatchRenameOutcome::Completed { identities, .. } = outcome else {
+            panic!("not renamed");
+        };
+        let settle = |what: &str, want: &[String]| {
+            t.pump_until(what, |inner| {
+                assert!(inner.deferred_ui.is_none());
+                refresh_is_over(inner)
+                    && inner.pending_op_meta.is_empty()
+                    && selection(inner) == want
+            });
+        };
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.undo_stack.push(UndoOp::BatchRename {
+                dir,
+                items: pairs,
+                identities,
+            });
+            inner.start_in_place_refresh(0, true);
+        }
+        t.pump_until("the new names", |inner| {
+            refresh_is_over(inner)
+                && shown(inner)
+                    .snapshot
+                    .find_by_key(&key("new_0000.txt"))
+                    .is_some()
+        });
+        t.select(&["new_0000.txt", "new_0002.txt"]);
+        t.app.state.borrow_mut().perform_undo();
+        settle("the undone rename", &names("item"));
+        assert_eq!(
+            shown(&t.app.state.borrow()).focused_key,
+            Some(key("item_0000.txt"))
+        );
+        t.app.state.borrow_mut().perform_redo();
+        settle("the repeated rename", &names("new"));
+
+        // A single rename.
+        {
+            let mut inner = t.app.state.borrow_mut();
+            let path = t.wide("work\\new_0002.txt");
+            std::fs::rename(t.work.join("item_0001.txt"), t.work.join("one.txt")).unwrap();
+            let identity = capture_file_identity(&t.wide("work\\one.txt"));
+            assert!(capture_file_identity(&path).is_some());
+            inner.undo_stack.push(UndoOp::Rename {
+                dir: t.work_path(),
+                old_name: "item_0001.txt".into(),
+                new_name: "one.txt".into(),
+                identity,
+            });
+            inner.start_in_place_refresh(0, true);
+        }
+        t.pump_until("the single name", |inner| {
+            refresh_is_over(inner) && shown(inner).snapshot.find_by_key(&key("one.txt")).is_some()
+        });
+        t.select(&["one.txt"]);
+        t.app.state.borrow_mut().perform_undo();
+        settle("the undone single rename", &["item_0001.txt".to_string()]);
+
+        // Items that come back, with nothing selected.
+        t.select(&[]);
+        {
+            let mut inner = t.app.state.borrow_mut();
+            std::fs::create_dir(t.root.join("dest")).unwrap();
+            let sources = vec![t.wide("work\\item_0001.txt"), t.wide("work\\item_0003.txt")];
+            assert!(inner.dispatch_transfer(sources, t.wide("dest"), true, None));
+        }
+        t.pump_until("the move", |inner| {
+            refresh_is_over(inner)
+                && inner.pending_op_meta.is_empty()
+                && shown(inner).ordered_indices.len() == 2
+        });
+        t.app.state.borrow_mut().perform_undo();
+        let back = ["item_0001.txt", "item_0003.txt"].map(String::from);
+        settle("the undone move", &back);
     }
 
     #[test]
@@ -21047,6 +21399,7 @@ mod window_helper_tests {
                 dest: Some(dest),
                 suppress_undo: false,
                 undo_transition: None,
+                kept_selection: None,
             },
         );
         let deadline = Instant::now() + 3 * REFRESH_WAIT_MAX;
@@ -21902,6 +22255,7 @@ mod window_helper_tests {
             merged_into_existing: false,
             child_problems: Default::default(),
             identities: Vec::new(),
+            refusal: None,
         };
 
         let (title, heading, body, details, icon, copy_text) = format_operation_summary(&res);
@@ -21949,6 +22303,7 @@ mod window_helper_tests {
             merged_into_existing: false,
             child_problems,
             identities: Vec::new(),
+            refusal: None,
         };
         let (_, _, _, details, _, copy_text) = format_operation_summary(&res);
         for text in [details.unwrap(), copy_text.unwrap()] {
@@ -22025,6 +22380,7 @@ mod window_helper_tests {
             merged_into_existing: false,
             child_problems: Default::default(),
             identities: Vec::new(),
+            refusal: None,
         };
         let (_, heading, body, details, icon, _) = format_operation_summary(&res);
         assert_eq!(heading, "Deleted without a Recycle Bin copy");

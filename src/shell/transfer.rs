@@ -3,6 +3,8 @@ use crate::shell::file_ops::{
     FileIdentity, FileStamp, capture_file_identity, find_locking_processes, format_win32_error,
     query_file_identity, stamp_from_info,
 };
+#[cfg(test)]
+use crate::shell::ops_sta::StepCheck;
 use crate::shell::ops_sta::{
     ChildProblems, ItemOutcome, ItemStatus, WriteRequest, WriteResult, WriteVerb,
 };
@@ -2926,6 +2928,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     }
 
@@ -2952,6 +2955,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     };
 
@@ -2980,6 +2984,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     }
 
@@ -3533,6 +3538,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         merged_into_existing,
         child_problems: ctx.child_problems,
         identities: Vec::new(),
+        refusal: None,
     }
 }
 
@@ -3707,6 +3713,7 @@ pub fn execute_exact_moves(req: &WriteRequest, control: &Arc<TransferControl>) -
         recycle_vetoed: Vec::new(),
         merged_into_existing: false,
         child_problems,
+        refusal: None,
     }
 }
 
@@ -4035,6 +4042,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     }
 
@@ -4119,6 +4127,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
         merged_into_existing: false,
         child_problems: ChildProblems::default(),
         identities: Vec::new(),
+        refusal: None,
     }
 }
 
@@ -4720,6 +4729,7 @@ pub fn execute_empty_recycle_bin(
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     }
 
@@ -4768,6 +4778,7 @@ pub fn execute_empty_recycle_bin(
         merged_into_existing: false,
         child_problems: ChildProblems::default(),
         identities: Vec::new(),
+        refusal: None,
     }
 }
 
@@ -4794,6 +4805,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     }
 
@@ -4832,6 +4844,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
             identities: Vec::new(),
+            refusal: None,
         };
     }
 
@@ -5084,6 +5097,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
         merged_into_existing: false,
         child_problems: ChildProblems::default(),
         identities: Vec::new(),
+        refusal: None,
     }
 }
 
@@ -5108,6 +5122,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         }
     }
 
@@ -5914,6 +5929,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let ctrl_w = Arc::clone(&ctrl);
         let h = std::thread::spawn(move || execute_permanent_delete(&req, &ctrl_w));
@@ -5987,6 +6003,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let ctrl_w = Arc::clone(&ctrl);
         let h = std::thread::spawn(move || execute_permanent_delete(&req, &ctrl_w));
@@ -7734,6 +7751,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let rb_dirs = vec![
             WidePath::from_os_str(rb1.as_os_str()),
@@ -7795,6 +7813,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let res_pre = execute_empty_recycle_bin_in_dirs(&req_pre, &ctrl_pre, &rb_dirs, false);
         assert!(res_pre.aborted);
@@ -7819,6 +7838,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let ctrl_w = Arc::clone(&ctrl_pause);
         let rb_dirs_w = rb_dirs.clone();
@@ -7867,6 +7887,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let res = execute_empty_recycle_bin_in_dirs(
             &req,
@@ -7930,6 +7951,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let res = execute_empty_recycle_bin_in_dirs(
             &req,
@@ -8008,6 +8030,7 @@ mod tests {
             password: None,
             expected_ids: None,
             targets: Vec::new(),
+            check: StepCheck::None,
         };
         let ctrl_w = Arc::clone(&ctrl);
         let rb_dirs = vec![WidePath::from_os_str(rb.as_os_str())];
