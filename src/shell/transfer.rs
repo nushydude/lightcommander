@@ -3147,7 +3147,21 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                             None
                         };
 
-                        match ctx.resolve_conflict(src, &dst_path, is_dir && tgt_is_dir) {
+                        let choice = ctx.resolve_conflict(src, &dst_path, is_dir && tgt_is_dir);
+                        // The question can stay open for a long time.
+                        if matches!(
+                            choice,
+                            ConflictResolution::Replace | ConflictResolution::KeepBoth
+                        ) && let Some(status) = refuse_unexpected_source(req, index)
+                        {
+                            outcomes.push(ItemOutcome {
+                                source: src.to_string_lossy(),
+                                destination: None,
+                                status,
+                            });
+                            continue;
+                        }
+                        match choice {
                             ConflictResolution::Replace => {
                                 let cur_tgt_attrs =
                                     unsafe { GetFileAttributesW(PCWSTR(dst_ext.as_ptr())) };
@@ -3560,12 +3574,12 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
 }
 
 /// Why source `index` must not be touched: it is gone, or no longer the item the request was made
-/// for. Only requests with `targets` are checked here.
+/// for. Undo and Redo (with `targets`) also refuse items whose identity was never known.
 fn refuse_unexpected_source(req: &WriteRequest, index: usize) -> Option<ItemStatus> {
-    if req.targets.is_empty() {
+    let expected = req.expected_ids.as_ref()?.get(index).copied().flatten();
+    if req.targets.is_empty() && !expected.as_ref().is_some_and(is_usable) {
         return None;
     }
-    let expected = req.expected_ids.as_ref()?.get(index).copied().flatten();
     check_item_identity(&req.sources[index], expected).err()
 }
 
@@ -6286,6 +6300,45 @@ mod tests {
             };
             assert_eq!(items.len(), 3);
         }
+    }
+
+    /// The name conflict question can stay open for a long time.
+    #[test]
+    fn bl080_a_chosen_item_that_is_replaced_during_the_question_is_not_moved() {
+        let root = std::env::temp_dir().join(format!("lc-bl080-ask-{}", std::process::id()));
+        for resolution in [ConflictResolution::Replace, ConflictResolution::KeepBoth] {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("dest")).unwrap();
+            std::fs::write(root.join("a.txt"), "chosen").unwrap();
+            std::fs::write(root.join("dest/a.txt"), "existing").unwrap();
+            let from = wp(&root.join("a.txt"));
+            let ctrl = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+            let dest = root.join("dest");
+            let mut req = make_req(WriteVerb::Move, vec![from.clone()], &dest, false);
+            req.expected_ids = Some(vec![capture_file_identity(&from)]);
+            req.owner_hwnd = 1;
+            let worker = {
+                let ctrl = Arc::clone(&ctrl);
+                std::thread::spawn(move || execute_native_transfer(&req, &ctrl))
+            };
+            while ctrl.take_pending_conflict().is_none() {
+                assert!(!worker.is_finished(), "expected a question");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::fs::rename(root.join("a.txt"), root.join("original")).unwrap();
+            std::fs::write(root.join("a.txt"), "foreign").unwrap();
+            ctrl.resolve_conflict(ConflictDecision {
+                resolution,
+                apply_all: false,
+            });
+            let res = worker.join().unwrap();
+            let read = |n: &str| std::fs::read_to_string(root.join(n)).unwrap_or_default();
+            assert_eq!(res.outcomes[0].status, ITEM_REPLACED, "{resolution:?}");
+            assert_eq!(read("a.txt"), "foreign", "{resolution:?}");
+            assert_eq!(read("dest/a.txt"), "existing", "{resolution:?}");
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Another volume is simulated. A child that is in use cannot be moved, and then the folder is

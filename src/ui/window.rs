@@ -57,7 +57,6 @@ use crate::settings::{
     center_and_clamp_dialog, clamp_rect_to_monitor, clear_folder_sort, get_folder_sort,
     load_settings, notice_with_error, set_folder_sort,
 };
-use crate::shell::batch_rename::{BatchRenameOutcome, execute_batch_rename};
 use crate::shell::clipboard::{
     copy_unicode_text_to_clipboard as clipboard_copy_unicode_text, has_clipboard_files,
     notify_ole_paste_succeeded, read_clipboard_files, validate_transfer_targets,
@@ -84,16 +83,16 @@ use crate::shell::dnd::{
 };
 use crate::shell::everything::{launch_everything_for_dir_with_query, resolve_everything_exe};
 use crate::shell::file_ops::{
-    FileIdentity, UndoRefusal, capture_file_identity, capture_file_stamp, check_recycle_safety,
-    compute_relative_path, create_new_folder, create_new_text_file, create_shortcut_lnk,
-    extension_changed, is_shortcut_file, open_multi_shell_properties, open_shell_context_menu,
-    open_shell_properties, open_terminal_at, open_with_default_verb, open_with_dialog,
-    rename_item_safe, rename_stem_selection, run_as_administrator, show_in_file_explorer,
-    suggest_unique_folder_name, validate_entry_name,
+    FileIdentity, UndoRefusal, capture_file_identity, capture_file_stamp,
+    check_listed_recycle_safety, compute_relative_path, create_new_folder, create_new_text_file,
+    create_shortcut_lnk, extension_changed, is_shortcut_file, open_multi_shell_properties,
+    open_shell_context_menu, open_shell_properties, open_terminal_at, open_with_default_verb,
+    open_with_dialog, rename_item_safe, rename_stem_selection, run_as_administrator,
+    show_in_file_explorer, suggest_unique_folder_name, validate_entry_name,
 };
 use crate::shell::ops_sta::{
-    ConflictPrompt, ElevatedFailure, ElevatedVerb, InFlightOpsSnapshot, ItemOutcome, ItemStatus,
-    LockedFilePrompt, LockedFileResolution, OpsStaHost, RecycleVetoPrompt, StepCheck,
+    ChosenItems, ConflictPrompt, ElevatedFailure, ElevatedVerb, InFlightOpsSnapshot, ItemOutcome,
+    ItemStatus, LockedFilePrompt, LockedFileResolution, OpsStaHost, RecycleVetoPrompt, StepCheck,
     TransferControl, WM_APP_OPS_CONFLICT, WM_APP_OPS_DONE, WM_APP_OPS_LOCKED, WriteVerb,
     execute_elevated_file_op, normalize_conflict_path, should_acknowledge_ole_move,
 };
@@ -643,7 +642,8 @@ fn should_arm_click_rename_on_nm_click(
 
 #[derive(Clone)]
 struct CapturedTransferSources {
-    sources: Vec<(WidePath, Option<FileIdentity>)>,
+    sources: Vec<WidePath>,
+    items: ChosenItems,
 }
 
 #[derive(Clone)]
@@ -7097,7 +7097,7 @@ impl WindowInner {
                     PendingUndoTransition::Undo(op.clone()),
                     sources,
                     |ops, sources, hwnd| {
-                        ops.submit_rename(sources, targets, ids, StepCheck::History, hwnd)
+                        ops.submit_rename(sources, targets, Some(ids), StepCheck::History, hwnd)
                     },
                 )
                 .map(|()| format!("Renaming {count} item(s) back…"))
@@ -7216,7 +7216,7 @@ impl WindowInner {
                     PendingUndoTransition::Redo(op.clone()),
                     sources,
                     |ops, sources, hwnd| {
-                        ops.submit_rename(sources, targets, ids, StepCheck::History, hwnd)
+                        ops.submit_rename(sources, targets, Some(ids), StepCheck::History, hwnd)
                     },
                 )
                 .map(|()| format!("Renaming {count} item(s) again…"))
@@ -8069,12 +8069,71 @@ impl WindowInner {
         self.dispatch_transfer(clip.paths, dest_dir, clip.is_move, clip.data_object);
     }
 
+    /// Rename items of `dir`, given as old and new names. All get their new name or none does.
+    fn dispatch_multi_rename(
+        &mut self,
+        dir: &WidePath,
+        pairs: &[(String, String)],
+        chosen: ChosenItems,
+    ) {
+        let path = |name: &str| dir.join_child(&name.encode_utf16().collect::<Vec<u16>>());
+        let sources: Vec<WidePath> = pairs.iter().map(|(old_name, _)| path(old_name)).collect();
+        let targets: Vec<WidePath> = pairs.iter().map(|(_, new_name)| path(new_name)).collect();
+        let in_flight = self.in_flight_ops();
+        let result = if in_flight.blocks_selection(&sources, true)
+            || in_flight.blocks_selection(&targets, true)
+        {
+            Err("A file operation uses the same files. Try again when it is finished.".to_string())
+        } else {
+            let kept_selection = Some(self.keep_selection());
+            let ops = self.ensure_ops_sta();
+            let check = StepCheck::Chosen(chosen);
+            ops.submit_rename(sources.clone(), targets, None, check, self.hwnd)
+                .map(|op_id| {
+                    let meta = PendingOpMeta {
+                        sources,
+                        dest: None,
+                        suppress_undo: false,
+                        undo_transition: None,
+                        kept_selection,
+                    };
+                    self.pending_op_meta.insert(op_id, meta);
+                    if let Some(ref tw) = self.transfer_win {
+                        tw.set_queued_count(ops.queued_count());
+                    }
+                    self.refresh_chrome_only();
+                    unsafe {
+                        SetTimer(Some(self.hwnd), IDT_TRANSFER_SHOW, 180, None);
+                    }
+                })
+                .map_err(|e| e.message())
+        };
+        if let Err(msg) = result {
+            self.deferred_ui = Some(DeferredUiAction::MessageError {
+                title: "Multi-Rename".to_string(),
+                msg,
+            });
+        }
+    }
+
     fn dispatch_transfer(
         &mut self,
         sources: Vec<WidePath>,
         dest: WidePath,
         is_move: bool,
         ole_obj: Option<IDataObject>,
+    ) -> bool {
+        self.dispatch_checked_transfer(sources, dest, is_move, ole_obj, None)
+    }
+
+    /// `chosen` says what the sources were when the user chose them, if that was a while ago.
+    fn dispatch_checked_transfer(
+        &mut self,
+        sources: Vec<WidePath>,
+        dest: WidePath,
+        is_move: bool,
+        ole_obj: Option<IDataObject>,
+        chosen: Option<ChosenItems>,
     ) -> bool {
         let same_parent_copy = match validate_transfer_targets(&sources, &dest, is_move) {
             Ok(sp) => sp,
@@ -8093,13 +8152,12 @@ impl WindowInner {
         };
         let ops = self.ensure_ops_sta();
         let sources_meta = sources.clone();
-        match ops.submit(
-            verb,
-            sources,
-            Some(dest.clone()),
-            same_parent_copy,
-            self.hwnd,
-        ) {
+        let (to, keep_both) = (dest.clone(), same_parent_copy);
+        let submitted = match chosen {
+            Some(items) => ops.submit_chosen(verb, sources, to, keep_both, items, self.hwnd),
+            None => ops.submit(verb, sources, Some(to), keep_both, self.hwnd),
+        };
+        match submitted {
             Ok(op_id) => {
                 self.pending_op_meta.insert(
                     op_id,
@@ -8134,6 +8192,20 @@ impl WindowInner {
         }
     }
 
+    /// Paths of the selected junctions, symbolic links and mounted volumes.
+    fn selected_links(&self) -> HashSet<WidePath> {
+        let Some(view) = self.active_tab().committed.as_ref() else {
+            return HashSet::new();
+        };
+        let snapshot = &view.snapshot;
+        let entries = view.ordered_indices.iter().map(|&i| i as usize);
+        entries
+            .filter(|&i| snapshot.entries[i].is_symlink_or_junction())
+            .filter(|&i| snapshot.is_idx_in_key_set(i, &view.selected_keys))
+            .map(|i| snapshot.entry_full_path(i))
+            .collect()
+    }
+
     fn perform_recycle_delete(&mut self) {
         if matches!(self.active_tab().visible_location(), Location::RecycleBin) {
             self.perform_delete_from_recycle();
@@ -8149,7 +8221,8 @@ impl WindowInner {
         if cap.sources.is_empty() {
             return;
         }
-        if let Err(reason) = check_recycle_safety(&cap.sources) {
+        let links = self.selected_links();
+        if let Err(reason) = check_listed_recycle_safety(&cap.sources, |p| links.contains(p)) {
             let folder_name = cap.committed_dir.display_name();
             self.deferred_ui = Some(DeferredUiAction::ConfirmPermanentDelete {
                 sources: cap.sources,
@@ -8321,16 +8394,23 @@ impl WindowInner {
                     }
                 }
                 if !suppress_undo && !res.completed_pairs.is_empty() {
-                    let identities = res
-                        .completed_pairs
-                        .iter()
-                        .map(|(_, dst)| capture_file_identity(dst))
-                        .collect();
                     self.undo_stack.push(UndoOp::Move {
                         items: res.completed_pairs.clone(),
-                        identities,
+                        identities: res.identities.clone(),
                     });
                 }
+            }
+            if res.verb == WriteVerb::Rename
+                && !suppress_undo
+                && let Some(dir) = res.completed_pairs.first().and_then(|(p, _)| p.parent())
+            {
+                let name = |p: &WidePath| String::from_utf16_lossy(p.file_name_u16());
+                let pairs = res.completed_pairs.iter();
+                self.undo_stack.push(UndoOp::BatchRename {
+                    dir,
+                    items: pairs.map(|(from, to)| (name(from), name(to))).collect(),
+                    identities: res.identities.clone(),
+                });
             }
             if res.verb == WriteVerb::Recycle
                 && ok > 0
@@ -8670,6 +8750,22 @@ impl WindowInner {
                 || unk > 0
                 || res.error_message.is_some()
             {
+                // Also for a step of a history that was cleared while the step ran.
+                if step.is_none()
+                    && let Some(refusal) = res.refusal
+                {
+                    self.deferred_ui = Some(DeferredUiAction::MessageError {
+                        title: match res.verb {
+                            _ if is_history_step => "Undo or Redo",
+                            WriteVerb::Move => "Move",
+                            WriteVerb::Copy => "Copy",
+                            _ => "Multi-Rename",
+                        }
+                        .to_string(),
+                        msg: refusal.message,
+                    });
+                    continue;
+                }
                 if res.verb == WriteVerb::ExtractArchive
                     && let Some(wrong_prev) = res.archive_password_needed
                     && let Some(ref meta) = op_meta
@@ -9796,14 +9892,8 @@ impl WindowInner {
         };
         let count = cap.sources.len();
         let captured = CapturedTransferSources {
-            sources: cap
-                .sources
-                .into_iter()
-                .map(|p| {
-                    let id = capture_file_identity(&p);
-                    (p, id)
-                })
-                .collect(),
+            items: ChosenItems::read(cap.sources.clone()),
+            sources: cap.sources,
         };
         let mode = if is_move {
             PickerDialogMode::MoveTo { count }
@@ -14912,35 +15002,18 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             } => {
                 let _guard = ModalPromptGuard::enter(state);
                 let palette = state.borrow().theme.palette;
+                let name_path = |item: &MultiRenameItem| {
+                    dir.join_child(&item.name.encode_utf16().collect::<Vec<u16>>())
+                };
+                let chosen = ChosenItems::read(items.iter().map(name_path).collect());
                 let planned = show_multi_rename_dialog(hwnd, &palette, &items, &existing_names);
                 drop(_guard);
                 if let Some(pairs) = planned
                     && !pairs.is_empty()
                 {
-                    let outcome = execute_batch_rename(&dir, &pairs, None);
-                    let mut inner = state.borrow_mut();
-                    match outcome {
-                        BatchRenameOutcome::Failed { .. } => {
-                            let msg = outcome
-                                .format_error()
-                                .unwrap_or_else(|| "Multi-rename failed.".to_string());
-                            inner.deferred_ui = Some(DeferredUiAction::MessageError {
-                                title: "Multi-Rename".to_string(),
-                                msg,
-                            });
-                        }
-                        BatchRenameOutcome::Completed { count, identities } => {
-                            inner.undo_stack.push(UndoOp::BatchRename {
-                                dir,
-                                items: pairs,
-                                identities,
-                            });
-                            inner.status_banner_notice = Some(format!("Renamed {count} items."));
-                        }
-                    }
-                    let active = inner.active_tab;
-                    inner.start_in_place_refresh(active, true);
-                    inner.pending_sync.repaint_main = true;
+                    state
+                        .borrow_mut()
+                        .dispatch_multi_rename(&dir, &pairs, chosen);
                 }
             }
             DeferredUiAction::SelectByPattern => {
@@ -15139,45 +15212,14 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                             let Some(cap) = captured else {
                                 continue;
                             };
-                            let mut verified_sources = Vec::with_capacity(cap.sources.len());
-                            let mut verify_err: Option<String> = None;
-                            for (src_path, orig_id) in cap.sources {
-                                match capture_file_identity(&src_path) {
-                                    None => {
-                                        verify_err = Some(format!(
-                                            "The source item '{}' is no longer available. Refresh and try again.",
-                                            src_path.display_name()
-                                        ));
-                                        break;
-                                    }
-                                    Some(cur_id) => {
-                                        if let Some(expected) = orig_id
-                                            && cur_id != expected
-                                        {
-                                            verify_err = Some(format!(
-                                                "The source item '{}' was replaced after selection. Refresh and try again.",
-                                                src_path.display_name()
-                                            ));
-                                            break;
-                                        }
-                                        verified_sources.push(src_path);
-                                    }
-                                }
-                            }
-                            if let Some(msg) = verify_err {
-                                state.borrow_mut().deferred_ui =
-                                    Some(DeferredUiAction::MessageError {
-                                        title: if is_move { "Move" } else { "Copy" }.to_string(),
-                                        msg,
-                                    });
-                            } else if !verified_sources.is_empty() {
-                                state.borrow_mut().dispatch_transfer(
-                                    verified_sources,
-                                    dest_dir,
-                                    is_move,
-                                    None,
-                                );
-                            }
+                            // The file worker checks that they are still the chosen ones.
+                            state.borrow_mut().dispatch_checked_transfer(
+                                cap.sources,
+                                dest_dir,
+                                is_move,
+                                None,
+                                Some(cap.items),
+                            );
                         }
                         PickerDialogMode::CommandPalette => {}
                     }
@@ -20400,10 +20442,6 @@ mod window_helper_tests {
         let names = |new: &str| [0, 2].map(|i| format!("{new}_{i:04}.txt"));
         let dir = t.work_path();
         let pairs: Vec<_> = std::iter::zip(names("item"), names("new")).collect();
-        let outcome = execute_batch_rename(&dir, &pairs, None);
-        let BatchRenameOutcome::Completed { identities, .. } = outcome else {
-            panic!("not renamed");
-        };
         let settle = |what: &str, want: &[String]| {
             t.pump_until(what, |inner| {
                 assert!(inner.deferred_ui.is_none());
@@ -20412,39 +20450,39 @@ mod window_helper_tests {
                     && selection(inner) == want
             });
         };
-        {
+        // Finishes the operation without window messages, because an error would open a dialog.
+        let act = |what: &dyn Fn(&mut WindowInner)| {
             let mut inner = t.app.state.borrow_mut();
-            inner.undo_stack.push(UndoOp::BatchRename {
-                dir,
-                items: pairs,
-                identities,
-            });
-            inner.start_in_place_refresh(0, true);
-        }
-        t.pump_until("the new names", |inner| {
-            refresh_is_over(inner)
-                && shown(inner)
-                    .snapshot
-                    .find_by_key(&key("new_0000.txt"))
-                    .is_some()
+            what(&mut inner);
+            assert_eq!(t.finish_ops(&mut inner), None);
+        };
+        t.select(&["item_0000.txt", "item_0002.txt"]);
+        let paths = names("item").map(|n| t.wide(&format!("work\\{n}")));
+        act(&|inner| {
+            inner.dispatch_multi_rename(&dir, &pairs, ChosenItems::read(paths.to_vec()));
         });
-        t.select(&["new_0000.txt", "new_0002.txt"]);
-        t.app.state.borrow_mut().perform_undo();
+        settle("the rename", &names("new"));
+        act(&|inner| {
+            inner.perform_undo();
+            // As after a refresh that already shows the new names.
+            let idx = inner.active_tab;
+            let view = inner.tabs[idx].committed.as_mut().unwrap();
+            view.selected_keys.clear();
+            inner.sync_active_view_to_listview(true, false);
+        });
         settle("the undone rename", &names("item"));
         assert_eq!(
             shown(&t.app.state.borrow()).focused_key,
             Some(key("item_0000.txt"))
         );
-        t.app.state.borrow_mut().perform_redo();
+        act(&|inner| inner.perform_redo());
         settle("the repeated rename", &names("new"));
 
         // A single rename.
         {
             let mut inner = t.app.state.borrow_mut();
-            let path = t.wide("work\\new_0002.txt");
             std::fs::rename(t.work.join("item_0001.txt"), t.work.join("one.txt")).unwrap();
             let identity = capture_file_identity(&t.wide("work\\one.txt"));
-            assert!(capture_file_identity(&path).is_some());
             inner.undo_stack.push(UndoOp::Rename {
                 dir: t.work_path(),
                 old_name: "item_0001.txt".into(),
@@ -20457,23 +20495,22 @@ mod window_helper_tests {
             refresh_is_over(inner) && shown(inner).snapshot.find_by_key(&key("one.txt")).is_some()
         });
         t.select(&["one.txt"]);
-        t.app.state.borrow_mut().perform_undo();
+        act(&|inner| inner.perform_undo());
         settle("the undone single rename", &["item_0001.txt".to_string()]);
 
         // Items that come back, with nothing selected.
         t.select(&[]);
-        {
-            let mut inner = t.app.state.borrow_mut();
-            std::fs::create_dir(t.root.join("dest")).unwrap();
+        std::fs::create_dir(t.root.join("dest")).unwrap();
+        act(&|inner| {
             let sources = vec![t.wide("work\\item_0001.txt"), t.wide("work\\item_0003.txt")];
             assert!(inner.dispatch_transfer(sources, t.wide("dest"), true, None));
-        }
+        });
         t.pump_until("the move", |inner| {
             refresh_is_over(inner)
                 && inner.pending_op_meta.is_empty()
                 && shown(inner).ordered_indices.len() == 2
         });
-        t.app.state.borrow_mut().perform_undo();
+        act(&|inner| inner.perform_undo());
         let back = ["item_0001.txt", "item_0003.txt"].map(String::from);
         settle("the undone move", &back);
     }
@@ -20534,6 +20571,62 @@ mod window_helper_tests {
             let msg = t.finish_ops(&mut inner).expect("the user must be told");
             assert!(msg.contains("a.txt"), "{msg}");
         }
+    }
+
+    /// The user chose the items before a dialog, and one of them is another file by now.
+    #[test]
+    fn bl080_items_that_changed_while_a_dialog_was_open_are_left_alone() {
+        let t = RefreshTestApp::new("chosen", 3);
+        let mut inner = t.app.state.borrow_mut();
+        std::fs::create_dir(t.root.join("dest")).unwrap();
+        let names = ["item_0000.txt", "item_0001.txt", "item_0002.txt"];
+        let paths = names.map(|n| t.wide(&format!("work\\{n}")));
+        let choose = || {
+            let chosen = ChosenItems::read(paths.to_vec());
+            // The dialog is open for longer than this takes.
+            chosen.identity(&paths[0]);
+            chosen
+        };
+        let pairs = names.map(|n| (n.to_string(), format!("new_{n}")));
+
+        let chosen = choose();
+        std::fs::rename(t.work.join(names[1]), t.root.join("original")).unwrap();
+        std::fs::write(t.work.join(names[1]), "foreign").unwrap();
+        let refused = |inner: &mut WindowInner, what: &str| {
+            let msg = t.finish_ops(inner).expect("the user must be told");
+            assert!(
+                msg.contains("was replaced after selection"),
+                "{what}: {msg}"
+            );
+            assert!(!inner.undo_stack.can_undo(), "{what}");
+            assert_eq!(std::fs::read_dir(t.root.join("dest")).unwrap().count(), 0);
+            for n in names {
+                assert!(t.work.join(n).is_file(), "{what}: {n}");
+            }
+        };
+        for is_move in [true, false] {
+            let dest = t.wide("dest");
+            let items = Some(chosen.clone());
+            inner.dispatch_checked_transfer(paths.to_vec(), dest, is_move, None, items);
+            refused(&mut inner, "transfer");
+        }
+        inner.dispatch_multi_rename(&t.work_path(), &pairs, chosen);
+        refused(&mut inner, "rename");
+
+        // Unchanged items go through, and a move can be undone.
+        inner.dispatch_multi_rename(&t.work_path(), &pairs, choose());
+        assert_eq!(t.finish_ops(&mut inner), None);
+        assert_eq!(
+            t.read("work\\new_item_0001.txt").as_deref(),
+            Some("foreign")
+        );
+        assert_eq!(t.undo(&mut inner), None);
+        let items = Some(choose());
+        inner.dispatch_checked_transfer(paths.to_vec(), t.wide("dest"), true, None, items);
+        assert_eq!(t.finish_ops(&mut inner), None);
+        assert_eq!(t.read("dest\\item_0001.txt").as_deref(), Some("foreign"));
+        assert_eq!(t.undo(&mut inner), None);
+        assert_eq!(t.read("work\\item_0001.txt").as_deref(), Some("foreign"));
     }
 
     #[test]

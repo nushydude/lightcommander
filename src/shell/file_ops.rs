@@ -393,6 +393,26 @@ pub fn rename_item_safe(
 /// Verify Recycle Bin policy and drive support before issuing a delete request (SPEC §4).
 /// Never silently falls back to permanent deletion!
 pub fn check_recycle_safety(paths: &[WidePath]) -> Result<(), String> {
+    check_recycle_volumes(paths, recycle_lookup_path)
+}
+
+/// Like `check_recycle_safety`, but without reading each item, so that it is quick enough for the
+/// UI thread. `is_link` is what the listing knows. The file worker checks each item again.
+pub fn check_listed_recycle_safety(
+    paths: &[WidePath],
+    is_link: impl Fn(&WidePath) -> bool,
+) -> Result<(), String> {
+    check_recycle_volumes(paths, |item| {
+        item.parent()
+            .filter(|_| !is_link(item))
+            .unwrap_or_else(|| item.clone())
+    })
+}
+
+fn check_recycle_volumes(
+    paths: &[WidePath],
+    lookup_path: impl Fn(&WidePath) -> WidePath,
+) -> Result<(), String> {
     if paths.is_empty() {
         return Err("No items selected.".to_string());
     }
@@ -402,7 +422,7 @@ pub fn check_recycle_safety(paths: &[WidePath]) -> Result<(), String> {
     // Volume lookups take milliseconds each, so share one between all items of a folder.
     let mut checked: HashSet<WidePath> = HashSet::new();
     for p in paths {
-        let lookup = recycle_lookup_path(p);
+        let lookup = lookup_path(p);
         if !checked.contains(&lookup) {
             check_volume_recycle_safety(&lookup)?;
             checked.insert(lookup);
@@ -1632,6 +1652,23 @@ pub fn show_in_file_explorer(path: &WidePath, select_item: bool) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bl080_a_listed_link_is_looked_up_itself_and_other_items_with_their_folder() {
+        let dir = WidePath::from_os_str(std::env::temp_dir().as_os_str());
+        let items = ["a", "link", "b"].map(|n| dir.join_child(&[n.as_bytes()[0] as u16]));
+        let looked_up = std::cell::RefCell::new(Vec::new());
+        let is_link = |p: &WidePath| {
+            looked_up.borrow_mut().push(p.clone());
+            *p == items[1]
+        };
+        // None of the items exists, so this also shows that they are not read.
+        assert_eq!(check_listed_recycle_safety(&items, is_link), Ok(()));
+        assert_eq!(*looked_up.borrow(), items);
+        let on_server = [WidePath::from_str_lossless(r"\\server\share\a.txt")];
+        assert!(check_listed_recycle_safety(&on_server, |_| false).is_err());
+        assert!(check_listed_recycle_safety(&[], |_| false).is_err());
+    }
 
     #[test]
     fn bl051_bin_capacity_from_settings_policy_or_default() {

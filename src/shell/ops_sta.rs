@@ -6,8 +6,8 @@ use crate::model::location::WidePath;
 use crate::model::undo::{check_redo_recycle, check_undo_new_file};
 use crate::shell::batch_rename::execute_rename;
 use crate::shell::file_ops::{
-    FileIdentity, FileStamp, UndoRefusal, format_win32_error, recycle_bin_capacity,
-    remove_created_folder,
+    FileIdentity, FileStamp, UndoRefusal, capture_file_identity, format_win32_error,
+    recycle_bin_capacity, remove_created_folder,
 };
 pub use crate::shell::transfer::{
     ConflictPrompt, LockedFilePrompt, LockedFileResolution, TransferControl, WM_APP_OPS_CONFLICT,
@@ -18,9 +18,9 @@ use crate::shell::transfer::{
     execute_native_transfer, execute_permanent_delete, measure_size_no_follow,
     usable_identity_no_follow,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{E_ABORT, HWND, LPARAM, S_OK, WPARAM};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
@@ -108,6 +108,43 @@ pub enum StepCheck {
     History,
     /// Undo of a new file: it must not have been edited since this.
     NewFile(Option<FileStamp>),
+    /// The user chose the items before a dialog. If any is gone or was replaced, nothing is done.
+    Chosen(ChosenItems),
+}
+
+/// What the items were that the user chose, read on a thread of its own while a dialog is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenItems(Arc<OnceLock<HashMap<WidePath, Option<FileIdentity>>>>);
+
+impl ChosenItems {
+    pub fn read(paths: Vec<WidePath>) -> Self {
+        let items = Self(Arc::new(OnceLock::new()));
+        let reader = items.clone();
+        let read = move || {
+            let ids = crate::crash::catch(|| {
+                let id_of = |p: WidePath| (capture_file_identity(&p), p);
+                paths
+                    .into_iter()
+                    .map(id_of)
+                    .map(|(id, p)| (p, id))
+                    .collect()
+            });
+            // Items without an identity are only checked for being there.
+            let _ = reader.0.set(ids.unwrap_or_default());
+        };
+        let started = thread::Builder::new()
+            .name("lc-chosen-items".into())
+            .spawn(read);
+        if started.is_err() {
+            let _ = items.0.set(HashMap::new());
+        }
+        items
+    }
+
+    /// Waits until all items were read, so not for the UI thread.
+    pub fn identity(&self, path: &WidePath) -> Option<FileIdentity> {
+        self.0.wait().get(path).copied().flatten()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1332,6 +1369,30 @@ impl OpsStaHost {
         self.submit_with_password(verb, sources, destination, rename_on_collision, owner, None)
     }
 
+    /// Copy or move items that the user chose before a dialog. See `StepCheck::Chosen`.
+    pub fn submit_chosen(
+        &self,
+        verb: WriteVerb,
+        sources: Vec<WidePath>,
+        destination: WidePath,
+        rename_on_collision: bool,
+        items: ChosenItems,
+        owner: HWND,
+    ) -> Result<u64> {
+        self.enqueue(WriteRequest {
+            operation_id: 0,
+            verb,
+            sources,
+            destination: Some(destination),
+            rename_on_collision,
+            owner_hwnd: owner.0 as isize,
+            password: None,
+            expected_ids: None,
+            targets: Vec::new(),
+            check: StepCheck::Chosen(items),
+        })
+    }
+
     pub fn submit_with_password(
         &self,
         verb: WriteVerb,
@@ -1427,11 +1488,11 @@ impl OpsStaHost {
         &self,
         sources: Vec<WidePath>,
         targets: Vec<WidePath>,
-        identities: Vec<Option<FileIdentity>>,
+        identities: Option<Vec<Option<FileIdentity>>>,
         check: StepCheck,
         owner: HWND,
     ) -> Result<u64> {
-        debug_assert!(sources.len() == targets.len() && sources.len() == identities.len());
+        debug_assert!(sources.len() == targets.len());
         self.enqueue(WriteRequest {
             operation_id: 0,
             verb: WriteVerb::Rename,
@@ -1440,7 +1501,7 @@ impl OpsStaHost {
             rename_on_collision: false,
             owner_hwnd: owner.0 as isize,
             password: None,
-            expected_ids: Some(identities),
+            expected_ids: identities,
             targets,
             check,
         })
@@ -1606,6 +1667,37 @@ fn execute_on_sta_with_control(
     cancel_requested: &Arc<AtomicBool>,
     transfer_control: Option<Arc<TransferControl>>,
 ) -> WriteResult {
+    if let StepCheck::Chosen(items) = &req.check {
+        let is_cancelled = || {
+            cancel_requested.load(Ordering::Acquire)
+                || transfer_control.as_ref().is_some_and(|c| c.is_cancelled())
+        };
+        if let Err(refusal) = check_chosen(req, items, &is_cancelled) {
+            return WriteResult {
+                operation_id: req.operation_id,
+                verb: req.verb,
+                outcomes: untouched(req, ItemStatus::Skipped),
+                aborted: false,
+                affected_locations: Vec::new(),
+                error_message: None,
+                completed_pairs: Vec::new(),
+                identities: Vec::new(),
+                archive_password_needed: None,
+                recycle_vetoed: Vec::new(),
+                merged_into_existing: false,
+                child_problems: ChildProblems::default(),
+                refusal: Some(refusal),
+            };
+        }
+        // Each item is checked again directly before it is touched.
+        let ids = req.sources.iter().map(|p| items.identity(p)).collect();
+        let req = WriteRequest {
+            expected_ids: Some(ids),
+            check: StepCheck::None,
+            ..req.clone()
+        };
+        return execute_on_sta_with_control(&req, cancel_requested, transfer_control);
+    }
     // The others log each item where they act on it.
     #[cfg(test)]
     if !matches!(
@@ -1648,7 +1740,13 @@ fn execute_on_sta_with_control(
             ctrl.request_cancel();
         }
         return if req.targets.is_empty() {
-            execute_native_transfer(req, &ctrl)
+            let mut res = execute_native_transfer(req, &ctrl);
+            if req.verb == WriteVerb::Move {
+                // For Undo.
+                let moved = res.completed_pairs.iter();
+                res.identities = moved.map(|(_, to)| capture_file_identity(to)).collect();
+            }
+            res
         } else {
             execute_exact_moves(req, &ctrl)
         };
@@ -2111,6 +2209,31 @@ fn leave_out_unexpected(
     sources.retain(|src| is_expected(src));
     refused.retain(|item| is_expected(&item.path));
     unexpected
+}
+
+/// Check that all items are still what the user chose.
+fn check_chosen(
+    req: &WriteRequest,
+    items: &ChosenItems,
+    is_cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<(), UndoRefusal> {
+    for src in &req.sources {
+        if is_cancelled() {
+            // The operation reports the cancelling itself.
+            break;
+        }
+        let chosen = items.identity(src);
+        let why = match capture_file_identity(src) {
+            None => "is no longer available",
+            Some(now) if chosen.is_some_and(|id| id != now) => "was replaced after selection",
+            Some(_) => continue,
+        };
+        return Err(UndoRefusal::permanent(format!(
+            "The source item '{}' {why}. Refresh and try again.",
+            src.display_name()
+        )));
+    }
+    Ok(())
 }
 
 /// An outcome with `status` for every source of the request.

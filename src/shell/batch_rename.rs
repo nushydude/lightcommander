@@ -115,6 +115,7 @@ impl BatchRenameOutcome {
 
 /// Execute a batch rename with `FileIdentity` tracking and automatic reverse-order rollback
 /// if any step (including temporary hop steps) fails mid-batch.
+#[cfg(test)]
 pub fn execute_batch_rename(
     dir: &WidePath,
     pairs: &[(String, String)],
@@ -123,8 +124,9 @@ pub fn execute_batch_rename(
     execute_batch_rename_while(dir, pairs, expected_ids, |_| true)
 }
 
-/// Like `execute_batch_rename`, but calls `go_on` with the name of each item before it is renamed.
-/// `false` stops there and rolls back, as a failure does.
+/// Execute a batch rename with `FileIdentity` tracking and automatic reverse-order rollback if any
+/// step (including temporary hop steps) fails mid-batch. Calls `go_on` with the name of each item
+/// before it is renamed. `false` stops there and rolls back, as a failure does.
 fn execute_batch_rename_while(
     dir: &WidePath,
     pairs: &[(String, String)],
@@ -142,7 +144,7 @@ fn execute_batch_rename_while(
         {
             return BatchRenameOutcome::Failed {
                 error: format!(
-                    "Item '{old_name}' changed or was replaced since the original rename."
+                    "Item '{old_name}' changed or was replaced, so nothing was renamed."
                 ),
                 rolled_back: 0,
                 unresolved: Vec::new(),
