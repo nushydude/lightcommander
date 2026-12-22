@@ -1005,11 +1005,13 @@ fn no_lookup(inner: &WindowInner) -> bool {
 #[test]
 fn shortcuts_open_as_before_once_their_target_is_known() {
     let (t, to_folder, to_file) = app_with_links("link-open");
-    let target = t.root.join("target").to_string_lossy().to_lowercase();
+    // The shortcut stores the long path, while the temp folder may be given as a short one.
+    let target = t.root.join("target").canonicalize().unwrap();
     let is_target = |tab: &TabState| {
-        tab.visible_location()
-            .as_fs_path()
-            .is_some_and(|p| p.to_string_lossy().to_lowercase() == target)
+        tab.visible_location().as_fs_path().is_some_and(|p| {
+            let shown = std::path::PathBuf::from(p.to_os_string());
+            shown.canonicalize().is_ok_and(|shown| shown == target)
+        })
     };
 
     t.select(&[&to_file]);

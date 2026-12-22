@@ -24,7 +24,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::Win32::Foundation::{E_ABORT, HWND, LPARAM, S_OK, WPARAM};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, GetLongPathNameW};
 use windows::Win32::System::Com::{
     BIND_OPTS, BIND_OPTS3, CLSCTX_ALL, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
     COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoGetObject, CoInitializeEx, CoTaskMemFree,
@@ -885,6 +885,38 @@ pub(crate) fn normalize_conflict_path(path: &WidePath) -> String {
     } else {
         trimmed.to_lowercase()
     }
+}
+
+/// Like `normalize_conflict_path`, but with short (8.3) names such as `RUNNER~1` written out, as the
+/// shell reports them. Links are not followed. Reads the disk. `None` if the path cannot be read.
+fn normalize_long_path(path: &WidePath) -> Option<String> {
+    let path_z = path.to_extended_wide_z();
+    let mut buf = vec![0u16; path_z.len() + 260];
+    loop {
+        let len = unsafe { GetLongPathNameW(PCWSTR(path_z.as_ptr()), Some(&mut buf)) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            let long = WidePath::from_slice(&buf[..len]);
+            return Some(normalize_conflict_path(&long));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+/// Index of the source that is, or contains, the item that the shell reported.
+fn position_of_reported(sources: &[WidePath], reported: &str) -> Option<usize> {
+    let reported = normalize_conflict_path(&WidePath::from_str_lossless(reported));
+    let holds = |norm: &str| is_same_or_ancestor_norm(norm, &reported);
+    sources
+        .iter()
+        .position(|s| holds(&normalize_conflict_path(s)))
+        .or_else(|| {
+            sources
+                .iter()
+                .position(|s| normalize_long_path(s).is_some_and(|norm| holds(&norm)))
+        })
 }
 
 /// O(depth) ancestor-indexed path set so `blocks_selection` runs in O((M + N) * depth) instead
@@ -2201,11 +2233,7 @@ fn execute_on_sta_with_control(
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(vetoed) = vetoed {
-            let vetoed_n = normalize_conflict_path(&WidePath::from_str_lossless(&vetoed));
-            let Some(off) = sources[next..end]
-                .iter()
-                .position(|s| is_same_or_ancestor_norm(&normalize_conflict_path(s), &vetoed_n))
-            else {
+            let Some(off) = position_of_reported(&sources[next..end], &vetoed) else {
                 // Never offer to destroy an item we cannot match to the user's selection.
                 error_message = Some(format!("'{vetoed}' cannot be moved to the Recycle Bin."));
                 break;
@@ -3724,6 +3752,34 @@ mod tests {
         let mut with_other_failure = res;
         with_other_failure.aborted = true;
         assert_eq!(with_other_failure.recycle_veto_prompt(), Some(prompt));
+    }
+
+    /// The shell reports long names, also for items that were given to it with short ones.
+    #[test]
+    fn bl148_a_vetoed_item_is_recognized_by_its_short_path() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let root = std::env::temp_dir().join(format!("lc-bl148-short-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root_z = WidePath::from_os_str(root.as_os_str()).to_wide_z();
+        let mut buf = [0u16; 1024];
+        let len = unsafe { GetShortPathNameW(PCWSTR(root_z.as_ptr()), Some(&mut buf)) } as usize;
+        assert!(len > 0 && len < buf.len());
+        // The same as `root` on a volume without short names.
+        let short = std::path::PathBuf::from(WidePath::from_slice(&buf[..len]).to_os_string());
+        let paths = ["a.txt", "big.bin", "b.txt"].map(|n| short.join(n));
+        for p in &paths {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let res = recycle_on_this_thread(&paths, &["big.bin"]);
+        drop(OwnBinItems::new(&res));
+        let left = paths.each_ref().map(|p| p.exists());
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(left, [false, true, false], "{res:?}");
+        assert_eq!(res.summary_counts(), (2, 0, 0, 1, 0));
+        let vetoed: Vec<_> = res.recycle_vetoed.iter().map(|i| i.path.clone()).collect();
+        assert_eq!(vetoed, [WidePath::from_os_str(paths[1].as_os_str())]);
+        assert!(res.recycle_veto_prompt().is_some());
     }
 
     #[test]
