@@ -13,6 +13,7 @@ use crate::shell::columns::{
     builtin_column_for_canonical, builtin_sort_column, format_file_attributes,
 };
 use crate::ui::theme::{ThemeKind, ThemeResources, apply_control_theme};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use windows::Win32::Foundation::{
     FILETIME, HINSTANCE, HWND, LPARAM, POINT, PROPERTYKEY, RECT, SIZE, SYSTEMTIME, WPARAM,
@@ -2590,6 +2591,19 @@ fn reset_listview_scroll_origin(hwnd: HWND) {
     }
 }
 
+/// How to select `rows` (in order) of a list without a selection: whether to select all rows at
+/// once first, and then the rows to change one by one. The control needs a message for each single
+/// row, but only one for all rows.
+fn selection_steps(rows: &[usize], total: usize) -> (bool, Cow<'_, [usize]>) {
+    let in_order = rows.is_sorted_by(|a, b| a < b) && rows.last().is_none_or(|&r| r < total);
+    if !in_order || rows.len() * 2 <= total {
+        return (false, Cow::Borrowed(rows));
+    }
+    let mut selected = rows.iter().peekable();
+    let others = (0..total).filter(|row| selected.next_if_eq(&row).is_none());
+    (true, Cow::Owned(others.collect()))
+}
+
 pub fn apply_selection_sync_plan(hwnd: HWND, plan: &SelectionSyncPlan) {
     unsafe {
         let clear_item = LVITEMW {
@@ -2609,22 +2623,28 @@ pub fn apply_selection_sync_plan(hwnd: HWND, plan: &SelectionSyncPlan) {
             state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0),
             ..Default::default()
         };
-        if plan.select_all {
+        let total = SendMessageW(hwnd, LVM_GETITEMCOUNT, None, None).0.max(0) as usize;
+        let (all_first, rows) = if plan.select_all {
+            (true, Cow::default())
+        } else {
+            selection_steps(&plan.selected_rows, total)
+        };
+        if all_first {
             SendMessageW(
                 hwnd,
                 LVM_SETITEMSTATE,
                 Some(WPARAM(usize::MAX)),
                 Some(LPARAM(&sel_item as *const _ as isize)),
             );
-        } else {
-            for &row_idx in &plan.selected_rows {
-                SendMessageW(
-                    hwnd,
-                    LVM_SETITEMSTATE,
-                    Some(WPARAM(row_idx)),
-                    Some(LPARAM(&sel_item as *const _ as isize)),
-                );
-            }
+        }
+        let row_item = if all_first { &clear_item } else { &sel_item };
+        for &row_idx in rows.iter() {
+            SendMessageW(
+                hwnd,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(row_idx)),
+                Some(LPARAM(row_item as *const _ as isize)),
+            );
         }
 
         if let Some(foc_row) = plan.focused_row {
@@ -3066,6 +3086,39 @@ mod tests {
         assert_eq!(host.ctrl.top_visible_row(), 75);
         assert!(host.ctrl.is_row_visible(80));
         assert_eq!(host.ctrl.focused_row(), Some(80));
+    }
+
+    #[test]
+    fn a_large_selection_is_set_by_changing_only_the_other_rows() {
+        let host = LiveListViewHarness::new(640, 360);
+        let hwnd = host.ctrl.hwnd;
+        let total = 500usize;
+        let mut view = make_numbered_view(total);
+        apply_virtual_count_and_selection(hwnd, total, true, true, None);
+        let all_but = |out: &[usize]| (0..total).filter(|r| !out.contains(r)).collect::<Vec<_>>();
+        for (rows, steps) in [
+            (all_but(&[499]), 1),
+            (all_but(&[0, 7, 8, 250]), 4),
+            (all_but(&[]), 0),
+            ((0..251).collect(), 249),
+            ((0..250).collect(), 250),
+            (vec![3], 1),
+            (vec![], 0),
+        ] {
+            assert_eq!(selection_steps(&rows, total).1.len(), steps);
+            view.selected_keys = rows.iter().map(|&r| view.snapshot.entry_key(r)).collect();
+            view.focused_key = Some(view.snapshot.entry_key(7));
+            let want = view.selected_keys.clone();
+            let plan = build_selection_only_plan(&view);
+            apply_virtual_count_and_selection(hwnd, total, true, false, Some(&plan));
+            host.ctrl.read_selected_rows_into_model(&mut view);
+            assert_eq!(view.selected_keys, want);
+            assert_eq!(host.ctrl.focused_row(), Some(7));
+        }
+        // Rows in another order, or beyond the end, are set one by one as they are.
+        for rows in [vec![2, 1, 0], vec![0, 1, 1], vec![0, 1, 3]] {
+            assert_eq!(selection_steps(&rows, 3), (false, Cow::Borrowed(&rows[..])));
+        }
     }
 
     #[test]
