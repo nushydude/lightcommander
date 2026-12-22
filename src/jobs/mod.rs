@@ -33,7 +33,7 @@ use crate::model::location::{
 use crate::model::sort::{SortContext, SortSpec};
 use crate::model::tab::SearchBackend;
 use crate::settings::EverythingMode;
-use crate::shell::clipboard::{has_clipboard_files, read_clipboard_files};
+use crate::shell::clipboard::read_clipboard_paths;
 use crate::shell::columns::{
     ColumnDescriptor, enumerate_os_column_descriptors, read_shell_properties_for_file,
 };
@@ -502,6 +502,9 @@ impl<T> LatestSlot<T> {
             self.cv.notify_one();
         }
     }
+    fn clear(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     fn wake_all(&self) {
         // With the lock held, no worker can be between its check for shutdown and its wait.
         let _state = self.state.lock();
@@ -557,7 +560,7 @@ impl PreviewWorker {
         let _ = crash::catch(|| self.temp.close());
     }
 
-    /// Waits for a request, and cleans up once in the meantime. Returns `None` on shutdown.
+    /// Waits for a request, and starts the clean-up once. Returns `None` on shutdown.
     fn next_task(&self, sweep_at: &mut Option<Instant>) -> Option<PreviewTask> {
         let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -578,33 +581,35 @@ impl PreviewWorker {
                         .0
                 }
                 Some(_) => {
-                    drop(state);
-                    let done = crash::catch(|| self.sweep_temp()).unwrap_or(true);
-                    *sweep_at = (!done).then(|| Instant::now() + TEMP_SWEEP_DELAY);
-                    self.slot.state.lock().unwrap_or_else(|e| e.into_inner())
+                    *sweep_at = None;
+                    self.spawn_temp_sweep();
+                    state
                 }
             };
         }
     }
 
-    fn sweep_temp(&self) -> bool {
-        let clipboard = || {
-            if !has_clipboard_files() {
-                return Some(Vec::new());
-            }
-            read_clipboard_files(HWND::default()).map(|files| files.paths)
-        };
-        let has_work = || {
-            self.shutdown.load(Ordering::Acquire)
-                || self.slot.state.lock().is_ok_and(|task| task.is_some())
-        };
-        self.temp.sweep(&clipboard, &has_work)
+    /// On a thread of its own, because reading the clipboard waits for the program that filled it.
+    /// Closing the app does not wait for this thread: it may end at any point.
+    fn spawn_temp_sweep(&self) {
+        let temp = Arc::clone(&self.temp);
+        let shutdown = Arc::clone(&self.shutdown);
+        let _ = thread::Builder::new()
+            .name("lc-arch-sweep".into())
+            .spawn(move || {
+                let stop = || shutdown.load(Ordering::Acquire);
+                crash::catch(|| temp.sweep(&read_clipboard_paths, &stop));
+            });
     }
 
     fn read_item(&self, task: &PreviewTask) {
         let mut stage = None;
         let result = {
             let _current = begin_archive_read(&self.current, &task.archive, &task.cancel);
+            // A request that was cancelled before this point is not aborted by anyone any more.
+            if task.cancel.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
             crash::catch(|| {
                 extract_archive_entry_for_preview(
                     &self.temp,
@@ -1751,6 +1756,7 @@ impl JobRuntime {
     fn drop_preview_request(&self, requests: &mut PreviewRequests) {
         if let Some(old) = requests.current.take() {
             old.cancel.store(true, Ordering::Release);
+            self.preview_slot.clear();
             self.read_abort.notify();
         }
     }
@@ -3873,6 +3879,52 @@ mod tests {
         assert!(started.elapsed() < SHUTDOWN_WAIT);
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preview_cancelled_before_it_starts_reads_nothing() {
+        let root = unique_test_dir("preview-cancelled");
+        let archive = root.join("a.zip");
+        std::fs::write(&archive, b"x").unwrap();
+        let archive = WidePath::from_os_str(archive.as_os_str());
+
+        let base = root.join("base");
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let worker = PreviewWorker {
+            slot: Arc::new(LatestSlot::new()),
+            temp: Arc::new(ArchiveTemp::new(base.clone())),
+            current: Arc::new(CurrentRead::default()),
+            tx,
+            ui_hwnd: Arc::new(AtomicU64::new(0)),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let task = |cancelled| PreviewTask {
+            request: 1,
+            tab_id: 1,
+            archive: archive.clone(),
+            inner_path: "a.txt".into(),
+            password: None,
+            cancel: Arc::new(AtomicBool::new(cancelled)),
+        };
+        worker.read_item(&task(true));
+        assert!(!base.exists(), "it was started");
+        worker.shutdown.store(true, Ordering::Release);
+        worker.read_item(&task(false));
+        assert!(!base.exists(), "it was started");
+        worker.shutdown.store(false, Ordering::Release);
+        worker.read_item(&task(false));
+        assert!(base.exists(), "this shows that something was started");
+        drop(worker);
+
+        // Without a worker, the request stays where it waits.
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        rt.shutdown();
+        assert!(rt.request_archive_preview(1, archive, "a.txt".into(), None));
+        assert!(rt.preview_slot.state.lock().unwrap().is_some());
+        assert!(rt.cancel_archive_preview());
+        assert!(rt.preview_slot.state.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

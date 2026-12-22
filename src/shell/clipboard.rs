@@ -142,6 +142,40 @@ pub fn copy_unicode_text_to_clipboard(owner: HWND, text: &str) -> Result<(), Str
     Ok(())
 }
 
+/// The files on the clipboard, which must be open. `None` if they cannot be read.
+fn open_clipboard_paths() -> Option<Vec<WidePath>> {
+    let mut paths = Vec::new();
+    unsafe {
+        let hdrop = HDROP(GetClipboardData(CF_HDROP_ID).ok()?.0);
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, None);
+            if len > 0 {
+                let mut buf = vec![0u16; len as usize + 1];
+                let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if got > 0 {
+                    paths.push(WidePath::from_slice(&buf[..got as usize]));
+                }
+            }
+        }
+    }
+    Some(paths)
+}
+
+/// Only the paths of the files on the clipboard, or `None` if they cannot be read. This waits for
+/// the program that put them there, so call it on a thread that nothing else needs.
+pub fn read_clipboard_paths() -> Option<Vec<WidePath>> {
+    if !has_clipboard_files() {
+        return Some(Vec::new());
+    }
+    open_clipboard_retry(HWND::default()).ok()?;
+    let paths = open_clipboard_paths();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    paths
+}
+
 pub fn read_clipboard_files(owner: HWND) -> Option<ClipboardFiles> {
     if !has_clipboard_files() {
         return None;
@@ -153,21 +187,7 @@ pub fn read_clipboard_files(owner: HWND) -> Option<ClipboardFiles> {
         return None;
     }
     unsafe {
-        let mut paths = Vec::new();
-        if let Ok(h) = GetClipboardData(CF_HDROP_ID) {
-            let hdrop = HDROP(h.0);
-            let count = DragQueryFileW(hdrop, u32::MAX, None);
-            for i in 0..count {
-                let len = DragQueryFileW(hdrop, i, None);
-                if len > 0 {
-                    let mut buf = vec![0u16; len as usize + 1];
-                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
-                    if got > 0 {
-                        paths.push(WidePath::from_slice(&buf[..got as usize]));
-                    }
-                }
-            }
-        }
+        let paths = open_clipboard_paths().unwrap_or_default();
 
         let mut is_move = false;
         if fmt_pref != 0

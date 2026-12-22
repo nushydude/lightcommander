@@ -9,7 +9,8 @@
 //! - `view`: files for Quick Look, which nobody else is given. They go when the owner exits.
 //! - `open` and `clip`: files given to another program or to the clipboard, which can still need
 //!   them after the owner has exited. The lock file lists what was put there. Only a file that is
-//!   still exactly as listed is ever deleted, so work that a program saved there stays.
+//!   still exactly as listed is ever deleted, so work that a program saved there stays. The change
+//!   time is compared too: Windows sets it on every write, even if the write time is set back.
 
 use super::archive::move_stage_without_overwrite;
 use crate::model::location::WidePath;
@@ -23,9 +24,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FileDispositionInfo,
-    GetFileInformationByHandle, SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FileBasicInfo, FileDispositionInfo, GetFileInformationByHandleEx,
+    SetFileInformationByHandle,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
@@ -41,8 +43,16 @@ const MAX_VIEW_BYTES: u64 = 1024 * 1024 * 1024;
 const KEEP_GIVEN_FILES: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_LIST_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Path below the folder of the owner in lower case, size and last write time.
-type GivenFiles = HashSet<(String, u64, u64)>;
+/// The size, last write time and change time of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FileState {
+    size: u64,
+    written: i64,
+    changed: i64,
+}
+
+/// Path below the folder of the owner in lower case, and what the file was like there.
+type GivenFiles = HashSet<(String, FileState)>;
 
 pub struct ArchiveTemp {
     base: PathBuf,
@@ -167,31 +177,36 @@ impl ArchiveTemp {
     /// there stays: it is the same item, read at the same time by another thread.
     pub fn publish(&self, mut stage: Stage, target: &Path) -> io::Result<()> {
         drop(stage.file.take());
-        let meta = fs::symlink_metadata(&stage.path)?;
+        // Nobody can write to the file until it is listed.
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .open(&stage.path)?;
         self.with_folder(|own| {
             let rel = target
                 .strip_prefix(&own.dir)
                 .map_err(|_| io::Error::other("Not a folder for archive items."))?;
-            if !rel.starts_with(VIEW) {
-                // Listed first: a file that is there but not listed would never be deleted.
+            match move_stage_without_overwrite(&stage.path, target) {
+                Ok(()) => stage.published = true,
+                Err(_) if extended(target).is_file() => return Ok(()),
+                Err(e) => return Err(io::Error::other(e.message())),
+            }
+            // Listed last, since moving a file sets its change time. A file that did not get
+            // listed can be used all the same. It is only never deleted.
+            if !rel.starts_with(VIEW)
+                && let Ok(state) = file_state(&file)
+            {
                 let line = format!(
-                    "{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\n",
                     rel.to_string_lossy(),
-                    meta.file_size(),
-                    meta.last_write_time()
+                    state.size,
+                    state.written,
+                    state.changed
                 );
-                own.lock.write_all(line.as_bytes())?;
+                let _ = own.lock.write_all(line.as_bytes());
             }
             Ok(())
-        })?;
-        match move_stage_without_overwrite(&stage.path, target) {
-            Ok(()) => {
-                stage.published = true;
-                Ok(())
-            }
-            Err(_) if extended(target).is_file() => Ok(()),
-            Err(e) => Err(io::Error::other(e.message())),
-        }
+        })
     }
 
     /// Notes that the Quick Look file in `dir` was asked for now, and deletes the ones not used
@@ -427,7 +442,14 @@ fn read_given_files(lock: &File) -> Option<GivenFiles> {
         let path = fields.next()?.to_lowercase();
         let size = fields.next()?.parse().ok()?;
         let written = fields.next()?.parse().ok()?;
-        Some((path, size, written))
+        let changed = fields.next()?.parse().ok()?;
+        let state = FileState {
+            size,
+            written,
+            changed,
+        };
+        // Not every file system has a change time. Without it, an edit could go unnoticed.
+        (changed != 0).then_some((path, state))
     };
     Some(text.lines().filter_map(parse).collect())
 }
@@ -493,27 +515,36 @@ fn delete_unused_file(path: &Path, given: Option<(&Path, &GivenFiles)>) -> io::R
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(extended(path))?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
-    let mut ours =
-        info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) == 0;
+    let mut ours = file.metadata()?.file_attributes()
+        & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0)
+        == 0;
     if let Some((dir, files)) = given {
-        let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
-        ours &= path.strip_prefix(dir).is_ok_and(|rel| {
-            files.contains(&(
-                rel.to_string_lossy().to_lowercase(),
-                join(info.nFileSizeHigh, info.nFileSizeLow),
-                join(
-                    info.ftLastWriteTime.dwHighDateTime,
-                    info.ftLastWriteTime.dwLowDateTime,
-                ),
-            ))
-        });
+        let state = file_state(&file)?;
+        ours &= path
+            .strip_prefix(dir)
+            .is_ok_and(|rel| files.contains(&(rel.to_string_lossy().to_lowercase(), state)));
     }
     if !ours {
         return Err(io::Error::other("Not a file that LightCommander made."));
     }
     delete_by_handle(&file)
+}
+
+fn file_state(file: &File) -> io::Result<FileState> {
+    let mut info = FILE_BASIC_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }?;
+    Ok(FileState {
+        size: file.metadata()?.len(),
+        written: info.LastWriteTime,
+        changed: info.ChangeTime,
+    })
 }
 
 fn delete_by_handle(file: &File) -> io::Result<()> {
@@ -653,7 +684,7 @@ mod tests {
         fs::write(base.join("1-2-3").join("x.txt"), b"x").unwrap();
         fs::write(base.join("notes.lock"), b"n").unwrap();
         junction(&base.join("4-5-6"));
-        fs::write(base.join("4-5-6.lock"), b"open\\x\t1\t1\n").unwrap();
+        fs::write(base.join("4-5-6.lock"), b"open\\x\t1\t1\t1\n").unwrap();
         drop(temp);
 
         for _ in 0..2 {
@@ -675,6 +706,54 @@ mod tests {
         assert!(ArchiveTemp::new(linked).stage().is_err());
         fs::remove_dir_all(&root).unwrap();
         assert!(!outside.exists());
+    }
+
+    #[test]
+    fn a_file_is_kept_if_it_was_edited_or_may_have_been() {
+        let root = test_root("edited");
+        let base = root.join("base");
+        let temp = ArchiveTemp::new(base.clone());
+        let dir = temp.open_dir(1).unwrap();
+        let edited = put(&temp, &dir, "edited.txt", b"before");
+        let same = put(&temp, &dir, "same.txt", b"before");
+        // As after a crash between moving the file and listing it.
+        let unlisted = dir.join("unlisted.txt");
+        fs::write(&unlisted, b"before").unwrap();
+        assert_eq!(fs::read(&same).unwrap(), b"before");
+
+        // The same size, and the write time set back, as some editors and sync tools do.
+        let written = fs::metadata(&edited).unwrap().modified().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&edited).unwrap();
+        file.write_all(b"after!").unwrap();
+        file.set_modified(written).unwrap();
+        drop(file);
+        assert_eq!(fs::metadata(&edited).unwrap().modified().unwrap(), written);
+        drop(temp);
+
+        sweep_later(&base, 30, true, Some(vec![]));
+        assert_eq!(fs::read(&edited).unwrap(), b"after!");
+        assert!(unlisted.is_file());
+        assert!(!same.exists(), "reading a file is no reason to keep it");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_a_known_change_time_is_not_in_the_list() {
+        let root = test_root("list");
+        let path = root.join("list");
+        fs::write(
+            &path,
+            b"open\\A\t1\t2\t3\nopen\\b\t1\t2\t0\nopen\\c\t1\t2\nopen\\d\t1",
+        )
+        .unwrap();
+        let state = FileState {
+            size: 1,
+            written: 2,
+            changed: 3,
+        };
+        let listed = read_given_files(&File::open(&path).unwrap()).unwrap();
+        assert_eq!(listed, HashSet::from([("open\\a".to_string(), state)]));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

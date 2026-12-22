@@ -47,7 +47,7 @@ Want it to replace Explorer for folders? See [Default File Explorer](#default-fi
 | | |
 |---|---|
 | **Instant Folder Picker** | Rank open tabs, pins, recents and typed paths; `Ctrl+Enter` opens in a new tab. |
-| **Quick Look** | Preview images, PDFs, video and rendered documents without leaving the list. |
+| **Quick Look** | Preview images, PDFs, video and rendered documents without leaving the list. Items inside archives are previewed up to 512 MB; open or extract larger ones instead. |
 | **Archives** | Browse and extract zip, 7z, tar and tar.gz natively, with password support for zip and 7z. Names Windows does not allow are renamed, and anything left out is listed in the summary. Compressing to zip or 7z includes OneDrive files (downloading them if needed) and never follows links. |
 | **This PC** | A Windows 11-style drive tile grid with capacity bars and safe eject. |
 | **Native high-speed copy/move** | Live throughput, ETA, pause/resume and conflict resolution. |

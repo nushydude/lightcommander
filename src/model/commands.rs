@@ -177,7 +177,7 @@ impl CommandEligibility {
             let foc = c
                 .focused_key
                 .as_ref()
-                .is_some_and(|k| c.snapshot.find_by_key(k).is_some());
+                .is_some_and(|k| c.shown_entry(k).is_some());
             (
                 is_fs,
                 is_this_pc,
@@ -269,7 +269,7 @@ impl CommandEligibility {
                     } else {
                         c.focused_key
                             .as_ref()
-                            .and_then(|k| c.snapshot.find_by_key(k))
+                            .and_then(|k| c.shown_entry(k))
                             .map(|idx| c.snapshot.entry_full_path(idx))
                     };
                     if let Some(ref target) = rename_target
@@ -365,7 +365,7 @@ pub fn capture_recycle_selection(tab: &TabState) -> Vec<WidePath> {
     }
     if out.is_empty()
         && let Some(ref fk) = c.focused_key
-        && let Some(idx) = c.snapshot.find_by_key(fk)
+        && let Some(idx) = c.shown_entry(fk)
     {
         out.push(c.snapshot.entry_full_path(idx));
     }
@@ -393,7 +393,7 @@ pub fn capture_this_pc_selection(tab: &TabState) -> Vec<WidePath> {
     }
     if out.is_empty()
         && let Some(ref fk) = c.focused_key
-        && let Some(idx) = c.snapshot.find_by_key(fk)
+        && let Some(idx) = c.shown_entry(fk)
     {
         out.push(WidePath::from_slice(c.snapshot.name_slice(idx)));
     }
@@ -775,6 +775,14 @@ mod tests {
         assert_eq!(sel.len(), 1);
         assert_eq!(sel[0].to_string_lossy(), r"C:\$Recycle.Bin\S-1\$R1.txt");
         assert_eq!(capture_all_recycle_items(&tab), sel);
+
+        // The item with the focus counts as chosen, but not while a filter hides it.
+        let view = tab.committed.as_mut().unwrap();
+        view.focused_key = view.selected_keys.drain().next();
+        assert_eq!(capture_recycle_selection(&tab).len(), 1);
+        tab.committed.as_mut().unwrap().ordered_indices.clear();
+        assert!(capture_recycle_selection(&tab).is_empty());
+        assert!(!CommandEligibility::compute(&tab, true, false).can_open);
     }
 
     #[test]

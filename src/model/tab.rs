@@ -119,6 +119,15 @@ impl CommittedView {
         rows
     }
 
+    /// The entry with this key if it has a row. A filter can hide the entry that has the focus,
+    /// and a command must not act on something that is not shown.
+    pub fn shown_entry(&self, key: &EntryKey) -> Option<usize> {
+        let entry = self.snapshot.find_by_key(key)?;
+        self.ordered_indices
+            .contains(&(entry as u32))
+            .then_some(entry)
+    }
+
     pub fn entry_index_at_row(&self, row: usize) -> Option<usize> {
         self.ordered_indices.get(row).map(|&i| i as usize)
     }

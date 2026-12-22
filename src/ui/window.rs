@@ -8883,7 +8883,7 @@ impl WindowInner {
         match &view.focused_key {
             Some(key) => at_row
                 .filter(|&ei| view.snapshot.entry_key_matches(ei, key))
-                .or_else(|| view.snapshot.find_by_key(key)),
+                .or_else(|| view.shown_entry(key)),
             None => at_row,
         }
     }
@@ -9382,6 +9382,15 @@ impl WindowInner {
             is_dir,
             label,
         });
+    }
+
+    /// The password that was entered while something else still ran into the missing one. An empty
+    /// one counts as none, or the same question would come back without end.
+    fn password_entered_since(&self, archive: &WidePath, wrong_prev: bool) -> Option<String> {
+        self.archive_passwords
+            .get(&archive.to_string_lossy().to_lowercase())
+            .filter(|password| !wrong_prev && !password.is_empty())
+            .cloned()
     }
 
     /// Whether Quick Look is open or about to open.
@@ -9975,6 +9984,7 @@ impl WindowInner {
         let target_loc = rec.location;
         let filter_txt = rec.filter_text;
         let focused_key = rec.focused_key;
+        self.close_quicklook();
         let old_idx = self.active_tab;
         self.park_tab_in_inactive_cache(old_idx);
 
@@ -10006,6 +10016,7 @@ impl WindowInner {
     }
 
     fn duplicate_active_tab(&mut self) {
+        self.close_quicklook();
         self.read_active_list_state();
         let (loc, sort, filter_txt, show_hidden, focused_key, top_anchor_key, keep_focused_visible) = {
             let t = self.active_tab();
@@ -10453,6 +10464,7 @@ impl WindowInner {
                 self.pending_sync.focus_target = Some(self.listview.hwnd);
             }
         } else {
+            self.close_quicklook();
             let old_idx = self.active_tab;
             self.park_tab_in_inactive_cache(old_idx);
             let eff_sort =
@@ -15137,19 +15149,20 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 if !is_wanted() {
                     continue;
                 }
-                let _guard = ModalPromptGuard::enter(state);
-                let palette = state.borrow().theme.palette;
-                let prompt = if wrong_prev {
-                    format!(
-                        "Incorrect password for \"{}\". Enter password:",
-                        archive.display_name()
-                    )
-                } else {
-                    format!("Enter password for \"{}\":", archive.display_name())
-                };
-                let pw =
-                    show_text_input_modal(hwnd, &palette, "Archive Password", &prompt, "", true);
-                drop(_guard);
+                let known = state.borrow().password_entered_since(&archive, wrong_prev);
+                let pw = known.or_else(|| {
+                    let _guard = ModalPromptGuard::enter(state);
+                    let palette = state.borrow().theme.palette;
+                    let prompt = if wrong_prev {
+                        format!(
+                            "Incorrect password for \"{}\". Enter password:",
+                            archive.display_name()
+                        )
+                    } else {
+                        format!("Enter password for \"{}\":", archive.display_name())
+                    };
+                    show_text_input_modal(hwnd, &palette, "Archive Password", &prompt, "", true)
+                });
                 if let Some(password) = pw {
                     let mut inner = state.borrow_mut();
                     let key = archive.to_string_lossy().to_lowercase();
@@ -15180,16 +15193,19 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 let Some(archive_name) = sources.first().map(|p| p.display_name()) else {
                     continue;
                 };
-                let _guard = ModalPromptGuard::enter(state);
-                let palette = state.borrow().theme.palette;
-                let prompt = if wrong_prev {
-                    format!("Incorrect password for \"{archive_name}\". Enter password:")
-                } else {
-                    format!("Enter password for \"{archive_name}\":")
-                };
-                let pw =
-                    show_text_input_modal(hwnd, &palette, "Archive Password", &prompt, "", true);
-                drop(_guard);
+                let known = sources
+                    .first()
+                    .and_then(|a| state.borrow().password_entered_since(a, wrong_prev));
+                let pw = known.or_else(|| {
+                    let _guard = ModalPromptGuard::enter(state);
+                    let palette = state.borrow().theme.palette;
+                    let prompt = if wrong_prev {
+                        format!("Incorrect password for \"{archive_name}\". Enter password:")
+                    } else {
+                        format!("Enter password for \"{archive_name}\":")
+                    };
+                    show_text_input_modal(hwnd, &palette, "Archive Password", &prompt, "", true)
+                });
                 if let Some(password) = pw {
                     let mut inner = state.borrow_mut();
                     if let Some(archive) = sources.first() {
@@ -19829,6 +19845,94 @@ mod window_helper_tests {
             inner.close_quicklook();
             assert_eq!(queued_preview(&inner), None);
         }
+    }
+
+    #[test]
+    fn a_new_active_tab_closes_quick_look() {
+        type Open = fn(&mut WindowInner, WidePath);
+        let ways: [(&str, Open); 3] = [
+            ("reopened", |inner, _| inner.reopen_closed_tab()),
+            ("duplicated", |inner, _| inner.duplicate_active_tab()),
+            ("revealed", |inner, folder| {
+                inner.reveal_transfer_targets(folder, vec![key("item_0000.txt")])
+            }),
+        ];
+        for (way, open) in ways {
+            let t = app_with_archive("ql-new-tab");
+            let folder = t.work_path();
+            {
+                let mut inner = t.app.state.borrow_mut();
+                inner.open_tab(Location::FsPath(folder.clone()), false);
+                inner.close_tab(1);
+                inner.toggle_quicklook();
+            }
+            pump_until_shown(&t, "a.txt");
+            let mut inner = t.app.state.borrow_mut();
+            // Now it says "Loading" for the next item.
+            inner.step_quicklook(1);
+            open(&mut inner, folder);
+            assert_eq!((inner.tabs.len(), inner.active_tab), (2, 1), "{way}");
+            assert!(inner.quicklook.is_none(), "{way}");
+            assert!(!inner.jobs.archive_preview_pending(), "{way}");
+            drop(inner);
+            flush_win_sync(&t.app.state);
+        }
+    }
+
+    #[test]
+    fn a_password_entered_in_the_meantime_is_used_without_asking_again() {
+        let t = app_with_archive("ql-known-pw");
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.toggle_quicklook();
+            let mut answer = take_preview(&mut inner);
+            let JobEvent::ArchiveTempExtracted {
+                archive, result, ..
+            } = &mut answer
+            else {
+                unreachable!()
+            };
+            let archive = archive.clone();
+            *result = Err(ArchiveError::PasswordRequired);
+            inner.handle_job_event(answer);
+            let name = archive.to_string_lossy().to_lowercase();
+            inner.archive_passwords.insert(name.clone(), String::new());
+            assert_eq!(inner.password_entered_since(&archive, false), None);
+            inner.archive_passwords.insert(name, "known".to_string());
+            assert_eq!(inner.password_entered_since(&archive, true), None);
+        }
+        // If it asked, this test would wait in the dialog.
+        drain_deferred_ui(&t.app.state);
+        let mut inner = t.app.state.borrow_mut();
+        assert!(inner.jobs.archive_preview_pending());
+        let answer = take_preview(&mut inner);
+        inner.handle_job_event(answer);
+        assert_eq!(queued_preview(&inner).as_deref(), Some("a.txt"));
+        inner.close_quicklook();
+    }
+
+    #[test]
+    fn commands_do_not_act_on_a_focused_item_that_the_filter_hides() {
+        let t = RefreshTestApp::new("hidden-focus", 3);
+        t.select(&["item_0000.txt"]);
+        t.app
+            .state
+            .borrow_mut()
+            .apply_filter_text("0002".to_string());
+        t.pump_until("the filter", |inner| {
+            let view = inner.active_tab().committed.as_ref().unwrap();
+            view.ordered_indices.len() == 1 && !inner.proj_pending
+        });
+        let mut inner = t.app.state.borrow_mut();
+        let view = inner.tabs[0].committed.as_mut().unwrap();
+        view.focused_key = Some(key("item_0000.txt"));
+        assert!(inner.focused_row_target().is_none());
+        inner.execute_command(Command::OpenFocused);
+        assert!(inner.deferred_ui.is_none());
+        let view = inner.tabs[0].committed.as_mut().unwrap();
+        view.focused_key = Some(key("item_0002.txt"));
+        let shown = inner.focused_row_target().map(|(_, p)| p.display_name());
+        assert_eq!(shown.as_deref(), Some("item_0002.txt"));
     }
 
     fn no_lookup(inner: &WindowInner) -> bool {
