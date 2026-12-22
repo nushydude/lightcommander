@@ -5598,7 +5598,21 @@ impl WindowInner {
         self.pending_sync.repaint_main = true;
     }
 
+    /// Applies filter text that was typed a moment ago and still waits for the timer. It belongs
+    /// to the tab it was typed in, so this comes before another tab gets the text box.
+    fn apply_waiting_filter(&mut self) {
+        if unsafe { KillTimer(Some(self.hwnd), IDT_FILTER_DEBOUNCE) }.is_err() {
+            return;
+        }
+        let text = get_window_text_string(self.edit_filter);
+        if self.active_tab().saved_filter != text {
+            self.read_active_list_state();
+            self.apply_filter_text(text);
+        }
+    }
+
     fn park_tab_in_inactive_cache(&mut self, old_idx: usize) {
+        self.apply_waiting_filter();
         self.tabs[old_idx].last_focused_region = if unsafe { GetFocus() } == self.treeview.hwnd {
             FocusRegion::Tree
         } else {
@@ -5637,6 +5651,8 @@ impl WindowInner {
         } else if base_view.is_some() {
             self.inactive_cache.put_views(tid, None, base_view);
         }
+        // What is still being sorted or filtered is not for the list that is shown next.
+        self.proj_pending = false;
     }
 
     fn activate_tab(&mut self, new_idx: usize) {
@@ -5859,6 +5875,7 @@ impl WindowInner {
         self.drop_off_screen_refresh(idx);
         if idx == self.active_tab {
             self.close_quicklook();
+            self.apply_waiting_filter();
             self.read_active_list_state();
             self.proj_pending = false;
         }
@@ -10047,6 +10064,7 @@ impl WindowInner {
 
     fn duplicate_active_tab(&mut self) {
         self.close_quicklook();
+        self.apply_waiting_filter();
         self.read_active_list_state();
         let (loc, sort, filter_txt, show_hidden, focused_key, top_anchor_key, keep_focused_visible) = {
             let t = self.active_tab();
@@ -14498,23 +14516,31 @@ fn apply_recycle_veto<'a>(opts: &mut MessageDialogOptions<'a>, veto: &'a Recycle
     opts.details = veto.details.as_deref();
 }
 
-struct ModalPromptGuard<'a>(&'a Rc<RefCell<WindowInner>>);
+/// Marks that a dialog or menu is open. One can open over another, for example a question of a
+/// running transfer, so the end of the guard brings back what was there before it.
+struct ModalPromptGuard<'a> {
+    state: &'a Rc<RefCell<WindowInner>>,
+    was_in_prompt: bool,
+}
 
 impl<'a> ModalPromptGuard<'a> {
     fn enter(state: &'a Rc<RefCell<WindowInner>>) -> Self {
-        {
+        let was_in_prompt = {
             let mut inner = state.borrow_mut();
             inner.remember_current_focus_child();
-            inner.in_modal_prompt = true;
+            std::mem::replace(&mut inner.in_modal_prompt, true)
+        };
+        Self {
+            state,
+            was_in_prompt,
         }
-        Self(state)
     }
 }
 
 impl Drop for ModalPromptGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.0.try_borrow_mut() {
-            inner.in_modal_prompt = false;
+        if let Ok(mut inner) = self.state.try_borrow_mut() {
+            inner.in_modal_prompt = self.was_in_prompt;
         }
     }
 }
@@ -21688,6 +21714,70 @@ mod window_helper_tests {
         t.app.state.borrow_mut().open_tab(loc, true);
         t.pump_until("the other tab", |inner| {
             inner.active_tab().committed.is_some() && rows(inner) == files && refresh_is_over(inner)
+        });
+    }
+
+    #[test]
+    fn bl088_a_prompt_that_closes_leaves_the_one_below_it_open() {
+        let t = RefreshTestApp::new("nested-prompt", 0);
+        let open = || t.app.state.borrow().in_modal_prompt;
+        {
+            let _outer = ModalPromptGuard::enter(&t.app.state);
+            {
+                let _inner = ModalPromptGuard::enter(&t.app.state);
+                assert!(open());
+            }
+            assert!(open(), "the outer prompt is still open");
+        }
+        assert!(!open());
+    }
+
+    /// Types into the filter box. The timer that applies the text has not run yet.
+    fn type_filter(t: &RefreshTestApp, text: &str) {
+        let edit = t.app.state.borrow().edit_filter;
+        set_window_text_str(edit, text);
+    }
+
+    #[test]
+    fn bl088_filter_text_stays_in_the_tab_it_was_typed_in() {
+        let t = RefreshTestApp::new("filter-switch", 20);
+        open_other_tab(&t, 5);
+        t.app.state.borrow_mut().switch_to_tab(0);
+        t.pump_until("the first tab", |inner| {
+            rows(inner) == 20 && refresh_is_over(inner)
+        });
+        let box_text = |inner: &WindowInner| get_window_text_string(inner.edit_filter);
+
+        type_filter(&t, "item_0001");
+        {
+            let mut inner = t.app.state.borrow_mut();
+            assert_eq!(inner.tabs[0].saved_filter, "", "the timer still waits");
+            inner.switch_to_tab(1);
+            assert_eq!(inner.tabs[0].saved_filter, "item_0001");
+            assert_eq!(inner.tabs[1].saved_filter, "");
+            assert_eq!(box_text(&inner), "");
+            assert!(unsafe { KillTimer(Some(inner.hwnd), IDT_FILTER_DEBOUNCE) }.is_err());
+        }
+        t.pump_until("the other tab", |inner| {
+            rows(inner) == 5 && refresh_is_over(inner)
+        });
+        t.app.state.borrow_mut().switch_to_tab(0);
+        t.pump_until("the filtered tab", |inner| {
+            rows(inner) == 1 && refresh_is_over(inner)
+        });
+        assert_eq!(box_text(&t.app.state.borrow()), "item_0001");
+
+        // A tab that is closed and opened again has it too.
+        type_filter(&t, "item_000");
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.close_tab(0);
+            assert_eq!(inner.active_tab().saved_filter, "");
+            inner.reopen_closed_tab();
+            assert_eq!(inner.active_tab().saved_filter, "item_000");
+        }
+        t.pump_until("the reopened tab", |inner| {
+            inner.active_tab().committed.is_some() && rows(inner) == 10 && refresh_is_over(inner)
         });
     }
 
