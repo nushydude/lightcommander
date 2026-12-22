@@ -2238,4 +2238,43 @@ mod tests {
         assert_eq!(next_mnemonic_index(&entries, None, 's'), Some(1));
         assert_eq!(next_mnemonic_index(&entries, None, 'd'), None);
     }
+
+    #[test]
+    fn contrast_themes_keep_menu_rows_readable() {
+        use crate::ui::theme::contrast_test::{Painted, THEMES};
+        let entries: Vec<PopupMenuEntry> = vec![
+            PopupMenuItem::new(1, "Details\tCtrl+1")
+                .checked(true)
+                .into(),
+            PopupMenuItem::new(2, "Delete\tDel")
+                .tone(MenuTone::Danger)
+                .into(),
+            PopupMenuItem::new(3, "Paste").enabled(false).into(),
+            PopupSubmenu::new("Sort by", vec![PopupMenuItem::new(4, "Name").into()]).into(),
+        ];
+        for (name, colors) in THEMES {
+            let p = Palette::from_contrast_colors(colors);
+            let res = MenuPaintResources::new(p, 192);
+            let lay = compute_layout(&entries, &res, 192, 2000);
+            for active in [None, Some(0), Some(1), Some(2), Some(3)] {
+                let image = Painted::new(lay.width, lay.height, |dc| unsafe {
+                    paint_menu_surface(dc, &entries, &lay, &p, &res, 192, true, active, None);
+                });
+                for (row, band) in lay.rows.iter().enumerate() {
+                    // Without the accent bar at the left.
+                    let rc = RECT {
+                        left: lay.pad_x + 20,
+                        top: band.top + 8,
+                        right: lay.width - lay.pad_x - 8,
+                        bottom: band.bottom - 8,
+                    };
+                    let (ground, contrast) = image.legibility(&rc);
+                    let lit = active == Some(row) && is_enabled_item(&entries[row]);
+                    let expected = if lit { colors.highlight } else { colors.window };
+                    assert_eq!(ground, expected, "{name}: row {row}, active {active:?}");
+                    assert!(contrast >= 3.0, "{name}: row {row} has {contrast:.1}");
+                }
+            }
+        }
+    }
 }

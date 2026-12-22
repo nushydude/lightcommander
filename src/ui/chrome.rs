@@ -4,8 +4,8 @@ use crate::model::tab::{SearchBackend, TabState};
 use crate::settings::FolderViewMode;
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::listview::{format_thousands, format_total_size_human};
-use crate::ui::theme::ThemeResources;
-use windows::Win32::Foundation::RECT;
+use crate::ui::theme::{Palette, ThemeResources};
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
     DrawTextW, FillRect, FrameRect, HDC, HGDIOBJ, RoundRect, SelectObject, SetBkMode, SetTextColor,
@@ -1140,10 +1140,15 @@ impl ChromeLayout {
             FillRect(hdc, &tab_bg, theme.brush_bar);
 
             for slot in &self.tab_slots {
-                if slot.active {
+                // In a contrast theme the tab strip and the page have the same colour.
+                let highlighted = slot.active && p.is_high_contrast();
+                let ink = |normal| ink_on(p, highlighted, normal);
+                if highlighted {
+                    FillRect(hdc, &slot.rect, theme.brush_active);
+                } else if slot.active {
                     FillRect(hdc, &slot.rect, theme.brush_page);
                 } else if hover_target == Some(&ChromeTarget::Tab(slot.index)) {
-                    FillRect(hdc, &slot.rect, theme.brush_sel);
+                    mark_hover(hdc, &slot.rect, theme);
                 }
                 // Folder glyph
                 let folder_rc = RECT {
@@ -1152,7 +1157,7 @@ impl ChromeLayout {
                     right: slot.rect.left + d.scale(28),
                     bottom: slot.rect.bottom,
                 };
-                draw_glyph(hdc, theme.font_icon, 0xE8B7, &folder_rc, p.folder_top);
+                draw_glyph(hdc, theme.font_icon, 0xE8B7, &folder_rc, ink(p.folder_top));
 
                 // Title
                 SelectObject(
@@ -1163,7 +1168,7 @@ impl ChromeLayout {
                         theme.font_body.0
                     }),
                 );
-                SetTextColor(hdc, p.text);
+                SetTextColor(hdc, ink(p.text));
                 let mut trc = RECT {
                     left: slot.rect.left + d.scale(32),
                     top: slot.rect.top,
@@ -1179,30 +1184,38 @@ impl ChromeLayout {
                 );
 
                 // Close x
+                let close_hovered = hover_target == Some(&ChromeTarget::TabClose(slot.index));
                 draw_glyph(
                     hdc,
                     theme.font_icon_sm,
                     0xE711,
                     &slot.close_rect,
-                    if hover_target == Some(&ChromeTarget::TabClose(slot.index)) {
-                        p.text
-                    } else {
-                        p.secondary
-                    },
+                    ink(if close_hovered { p.text } else { p.secondary }),
                 );
+                if close_hovered && p.is_high_contrast() {
+                    let brush = if highlighted {
+                        theme.brush_focus_on_highlight
+                    } else {
+                        theme.brush_focus
+                    };
+                    FrameRect(hdc, &slot.close_rect, brush);
+                }
             }
 
             if let Some(ref nr) = self.new_tab_rect {
-                if hover_target == Some(&ChromeTarget::NewTab) {
+                let hovered = hover_target == Some(&ChromeTarget::NewTab);
+                if hovered {
                     FillRect(hdc, nr, theme.brush_sel);
                 }
-                draw_glyph(hdc, theme.font_icon, 0xE710, nr, p.text);
+                draw_glyph(hdc, theme.font_icon, 0xE710, nr, ink_on(p, hovered, p.text));
             }
             if let Some(ref or) = self.tab_overflow_rect {
-                if hover_target == Some(&ChromeTarget::TabOverflow) {
+                let hovered = hover_target == Some(&ChromeTarget::TabOverflow);
+                if hovered {
                     FillRect(hdc, or, theme.brush_sel);
                 }
-                draw_glyph(hdc, theme.font_icon_sm, 0xE70D, or, p.secondary);
+                let fg = ink_on(p, hovered, p.secondary);
+                draw_glyph(hdc, theme.font_icon_sm, 0xE70D, or, fg);
             }
             if let Some(dx) = self.drag_indicator_x {
                 let line_w = d.scale(3).max(2);
@@ -1273,18 +1286,18 @@ impl ChromeLayout {
 
                 SelectObject(hdc, HGDIOBJ(theme.font_body.0));
                 for (idx, seg) in self.breadcrumb_slots.iter().enumerate() {
-                    if hover_target
+                    let hovered = hover_target
                         == seg
                             .target
                             .as_ref()
                             .map(|l| ChromeTarget::BreadcrumbSegment(l.clone()))
                             .as_ref()
                         || (seg.target.is_none()
-                            && hover_target == Some(&ChromeTarget::BreadcrumbElided))
-                    {
+                            && hover_target == Some(&ChromeTarget::BreadcrumbElided));
+                    if hovered {
                         FillRect(hdc, &seg.rect, theme.brush_sel);
                     }
-                    SetTextColor(hdc, p.text);
+                    SetTextColor(hdc, ink_on(p, hovered, p.text));
                     let mut r = seg.rect;
                     let mut w: Vec<u16> = seg.label.encode_utf16().collect();
                     DrawTextW(
@@ -1358,10 +1371,10 @@ impl ChromeLayout {
 
                 if let Some(ref sr) = self.filter_subfolders_rect {
                     if self.search_subfolders {
-                        FillRect(hdc, sr, theme.brush_update_bg);
+                        FillRect(hdc, sr, theme.brush_active);
                         FrameRect(hdc, sr, theme.brush_focus);
                     } else if hover_target == Some(&ChromeTarget::FilterSubfolders) {
-                        FillRect(hdc, sr, theme.brush_sel);
+                        mark_hover(hdc, sr, theme);
                     }
                     draw_glyph(
                         hdc,
@@ -1369,7 +1382,7 @@ impl ChromeLayout {
                         0xE8B7,
                         sr,
                         if self.search_subfolders {
-                            p.focus
+                            p.on_highlight(p.focus)
                         } else {
                             p.secondary
                         },
@@ -1378,10 +1391,10 @@ impl ChromeLayout {
 
                 if let Some(ref rr) = self.filter_regex_rect {
                     if self.search_regex {
-                        FillRect(hdc, rr, theme.brush_update_bg);
+                        FillRect(hdc, rr, theme.brush_active);
                         FrameRect(hdc, rr, theme.brush_focus);
                     } else if hover_target == Some(&ChromeTarget::FilterRegex) {
-                        FillRect(hdc, rr, theme.brush_sel);
+                        mark_hover(hdc, rr, theme);
                     }
                     SelectObject(
                         hdc,
@@ -1394,9 +1407,9 @@ impl ChromeLayout {
                     SetTextColor(
                         hdc,
                         if tab.search_error_is_regex {
-                            p.danger
+                            ink_on(p, self.search_regex, p.danger)
                         } else if self.search_regex {
-                            p.focus
+                            p.on_highlight(p.focus)
                         } else {
                             p.secondary
                         },
@@ -1412,30 +1425,33 @@ impl ChromeLayout {
                 }
 
                 if let Some(ref cr) = self.filter_clear_rect {
-                    if hover_target == Some(&ChromeTarget::FilterClear) {
+                    let hovered = hover_target == Some(&ChromeTarget::FilterClear);
+                    if hovered {
                         FillRect(hdc, cr, theme.brush_sel);
                     }
-                    draw_glyph(hdc, theme.font_icon_sm, 0xE711, cr, p.text);
+                    let fg = ink_on(p, hovered, p.text);
+                    draw_glyph(hdc, theme.font_icon_sm, 0xE711, cr, fg);
                 }
                 if let Some(ref mr) = self.filter_menu_rect {
-                    if hover_target == Some(&ChromeTarget::FilterMenu) {
+                    let hovered = hover_target == Some(&ChromeTarget::FilterMenu);
+                    if hovered {
                         FillRect(hdc, mr, theme.brush_sel);
                     }
-                    draw_glyph(hdc, theme.font_icon_sm, 0xE70D, mr, p.secondary);
+                    let fg = ink_on(p, hovered, p.secondary);
+                    draw_glyph(hdc, theme.font_icon_sm, 0xE70D, mr, fg);
                 }
             }
 
             // 5. Chrome buttons
             for b in &self.buttons {
-                if hover_target == Some(&b.target) && b.enabled {
+                let hovered = hover_target == Some(&b.target) && b.enabled;
+                if hovered {
                     FillRect(hdc, &b.rect, theme.brush_sel);
                 }
                 let fg = if !b.enabled {
                     p.disabled
-                } else if b.accent_glyph {
-                    p.focus
                 } else {
-                    p.text
+                    ink_on(p, hovered, if b.accent_glyph { p.focus } else { p.text })
                 };
 
                 if b.label.is_empty() {
@@ -1447,7 +1463,12 @@ impl ChromeLayout {
                             right: b.rect.right - d.scale(3),
                             bottom: b.rect.top + d.scale(10),
                         };
-                        FillRect(hdc, &dot, theme.brush_focus);
+                        let brush = if hovered {
+                            theme.brush_focus_on_highlight
+                        } else {
+                            theme.brush_focus
+                        };
+                        FillRect(hdc, &dot, brush);
                     }
                 } else {
                     let ico_rc = RECT {
@@ -1481,13 +1502,15 @@ impl ChromeLayout {
                             right: b.rect.right - d.scale(4),
                             bottom: b.rect.bottom,
                         };
-                        draw_glyph(hdc, theme.font_icon_sm, 0xE70D, &dr_rc, p.secondary);
+                        let fg = ink_on(p, hovered, p.secondary);
+                        draw_glyph(hdc, theme.font_icon_sm, 0xE70D, &dr_rc, fg);
                     }
                 }
             }
 
             if let (Some(ur), Some(label)) = (&self.update_pill_rect, &self.update_pill_label) {
-                let bg_brush = if hover_target == Some(&ChromeTarget::CmdUpdate) {
+                let hovered = hover_target == Some(&ChromeTarget::CmdUpdate);
+                let bg_brush = if hovered {
                     theme.brush_update_hover
                 } else {
                     theme.brush_update_bg
@@ -1505,10 +1528,16 @@ impl ChromeLayout {
                     right: ur.left + d.scale(22),
                     bottom: ur.bottom,
                 };
-                draw_glyph(hdc, theme.font_icon_sm, 0xE896, &ico_rc, p.focus);
+                draw_glyph(
+                    hdc,
+                    theme.font_icon_sm,
+                    0xE896,
+                    &ico_rc,
+                    ink_on(p, hovered, p.focus),
+                );
 
                 SelectObject(hdc, HGDIOBJ(theme.font_semibold.0));
-                SetTextColor(hdc, p.text);
+                SetTextColor(hdc, ink_on(p, hovered, p.text));
                 let mut trc = RECT {
                     left: ur.left + d.scale(24),
                     top: ur.top,
@@ -1580,7 +1609,8 @@ impl ChromeLayout {
             );
 
             if let (Some(sr), Some(label)) = (&self.status_action_rect, &self.status_action_label) {
-                let bg_brush = if hover_target == Some(&ChromeTarget::StatusAction) {
+                let hovered = hover_target == Some(&ChromeTarget::StatusAction);
+                let bg_brush = if hovered {
                     theme.brush_update_hover
                 } else {
                     theme.brush_update_bg
@@ -1593,7 +1623,7 @@ impl ChromeLayout {
                 let _ = SelectObject(hdc, old_pen);
 
                 SelectObject(hdc, HGDIOBJ(theme.font_semibold.0));
-                SetTextColor(hdc, p.text);
+                SetTextColor(hdc, ink_on(p, hovered, p.text));
                 let mut trc = RECT {
                     left: sr.left + d.scale(8),
                     top: sr.top,
@@ -1610,7 +1640,8 @@ impl ChromeLayout {
             }
 
             if let Some(ref st) = self.scroll_top_rect {
-                let bg_brush = if hover_target == Some(&ChromeTarget::ScrollToTop) {
+                let hovered = hover_target == Some(&ChromeTarget::ScrollToTop);
+                let bg_brush = if hovered {
                     theme.brush_update_hover
                 } else {
                     theme.brush_update_bg
@@ -1628,10 +1659,16 @@ impl ChromeLayout {
                     right: st.left + d.scale(22),
                     bottom: st.bottom,
                 };
-                draw_glyph(hdc, theme.font_icon_sm, 0xE74A, &ico_rc, p.focus);
+                draw_glyph(
+                    hdc,
+                    theme.font_icon_sm,
+                    0xE74A,
+                    &ico_rc,
+                    ink_on(p, hovered, p.focus),
+                );
 
                 SelectObject(hdc, HGDIOBJ(theme.font_semibold.0));
-                SetTextColor(hdc, p.text);
+                SetTextColor(hdc, ink_on(p, hovered, p.text));
                 let mut trc = RECT {
                     left: st.left + d.scale(22),
                     top: st.top,
@@ -1664,17 +1701,17 @@ impl ChromeLayout {
             ] {
                 if let Some(ref rc) = rect_opt {
                     if is_active {
-                        let old_brush = SelectObject(hdc, HGDIOBJ(theme.brush_update_bg.0));
+                        let old_brush = SelectObject(hdc, HGDIOBJ(theme.brush_active.0));
                         let old_pen = SelectObject(hdc, HGDIOBJ(theme.pen_update_border.0));
                         let rad = d.scale(4);
                         let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
                         let _ = SelectObject(hdc, old_brush);
                         let _ = SelectObject(hdc, old_pen);
                     } else if hover_target == Some(&target_kind) {
-                        FillRect(hdc, rc, theme.brush_sel);
+                        mark_hover(hdc, rc, theme);
                     }
                     let fg = if is_active {
-                        p.focus
+                        p.on_highlight(p.focus)
                     } else if hover_target == Some(&target_kind) {
                         p.text
                     } else {
@@ -1683,6 +1720,27 @@ impl ChromeLayout {
                     draw_glyph(hdc, theme.font_icon, glyph, rc, fg);
                 }
             }
+        }
+    }
+}
+
+/// `normal`, or the colour that goes with the highlight when the item is drawn on one.
+fn ink_on(p: &Palette, highlighted: bool, normal: COLORREF) -> COLORREF {
+    if highlighted {
+        p.on_highlight(normal)
+    } else {
+        normal
+    }
+}
+
+/// Marks the hovered one of several items that can also be active. A contrast theme has a single
+/// highlight, which belongs to the active item there, so the hovered one gets an outline.
+unsafe fn mark_hover(hdc: HDC, rc: &RECT, theme: &ThemeResources) {
+    unsafe {
+        if theme.palette.is_high_contrast() {
+            FrameRect(hdc, rc, theme.brush_focus);
+        } else {
+            FillRect(hdc, rc, theme.brush_sel);
         }
     }
 }
@@ -2288,5 +2346,119 @@ mod tests {
             format_chrome_button_accessible_name(&buttons[1]),
             "New, menu"
         );
+    }
+
+    #[test]
+    fn contrast_themes_show_each_state_readably_and_apart() {
+        use crate::ui::theme::contrast_test::{Painted, THEMES};
+        // Twice the size, so that thin strokes reach their full colour.
+        let d = DpiMetrics::from_dpi(192, false, false);
+        let (w, h) = (2400, 1200);
+        let tabs: Vec<TabState> = (0..3)
+            .map(|i| {
+                let location = Location::FsPath(WidePath::from_str_lossless(r"C:\One\Two"));
+                TabState::new(i + 1, location, SortSpec::default(), false)
+            })
+            .collect();
+        let elig = CommandEligibility::compute(&tabs[0], true, false);
+        let layout = |toggles_on: bool, view_mode| {
+            let mut lay = ChromeLayout::compute(
+                w,
+                h,
+                &d,
+                &tabs,
+                0,
+                &elig,
+                false,
+                false,
+                "x",
+                toggles_on,
+                toggles_on,
+                false,
+                false,
+                Some("Update"),
+                view_mode,
+            );
+            lay.set_status_action(w, &d, Some("Cancel"));
+            lay
+        };
+        let on = layout(true, FolderViewMode::Detailed);
+        let off = layout(false, FolderViewMode::Thumbnails);
+        let inner = |rc: &RECT| RECT {
+            left: rc.left + 8,
+            top: rc.top + 8,
+            right: rc.right - 8,
+            bottom: rc.bottom - 8,
+        };
+
+        for (name, colors) in THEMES {
+            let theme = ThemeResources::new(Palette::from_contrast_colors(colors), 192);
+            let paint = |lay: &ChromeLayout, hover: Option<&ChromeTarget>| {
+                Painted::new(w, h, |dc| {
+                    let status = StatusBarContext::default();
+                    lay.paint_with_status(
+                        dc, w, h, &d, &theme, &tabs[0], false, "x", hover, status,
+                    );
+                })
+            };
+            let check = |image: &Painted, rc: &RECT, ground: COLORREF, what: &str| {
+                let (found, contrast) = image.legibility(&inner(rc));
+                assert_eq!(found, ground, "{name}: background of {what}");
+                assert!(contrast >= 3.0, "{name}: {what} has contrast {contrast:.1}");
+            };
+            let (page, lit) = (colors.window, colors.highlight);
+            let (all_on, all_off) = (paint(&on, None), paint(&off, None));
+
+            check(&all_on, &on.tab_slots[0].rect, lit, "active tab");
+            check(&all_on, &on.tab_slots[1].rect, page, "other tab");
+            let toggles = [
+                (
+                    on.filter_subfolders_rect,
+                    ChromeTarget::FilterSubfolders,
+                    "subfolders",
+                ),
+                (on.filter_regex_rect, ChromeTarget::FilterRegex, "regex"),
+                (
+                    on.status_view_details_rect,
+                    ChromeTarget::StatusViewDetails,
+                    "details view",
+                ),
+            ];
+            for (rect, target, what) in toggles {
+                let rect = rect.unwrap();
+                check(&all_on, &rect, lit, what);
+                check(&all_off, &rect, page, what);
+                // A hovered toggle looks neither idle nor active.
+                let hovered = paint(&off, Some(&target));
+                check(&hovered, &rect, page, what);
+                assert!(hovered.region(&rect) != all_off.region(&rect), "{name}");
+            }
+
+            let pills = [
+                (on.update_pill_rect, ChromeTarget::CmdUpdate, "update"),
+                (on.status_action_rect, ChromeTarget::StatusAction, "action"),
+            ];
+            for (rect, target, what) in pills {
+                let rect = rect.unwrap();
+                check(&all_on, &rect, page, what);
+                check(&paint(&on, Some(&target)), &rect, lit, what);
+            }
+
+            let hovered = paint(&on, Some(&ChromeTarget::NewTab));
+            check(&hovered, &on.new_tab_rect.unwrap(), lit, "new tab");
+            let part = on
+                .breadcrumb_slots
+                .iter()
+                .find(|s| s.target.is_some())
+                .unwrap();
+            let target = ChromeTarget::BreadcrumbSegment(part.target.clone().unwrap());
+            check(&paint(&on, Some(&target)), &part.rect, lit, "breadcrumb");
+            for b in &on.buttons {
+                check(&all_on, &b.rect, page, b.tooltip);
+                if b.enabled {
+                    check(&paint(&on, Some(&b.target)), &b.rect, lit, b.tooltip);
+                }
+            }
+        }
     }
 }

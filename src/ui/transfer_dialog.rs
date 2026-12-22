@@ -520,7 +520,11 @@ impl TransferProgressWindow {
         }
 
         let is_paused = snap.is_paused;
-        let paused_rgb = windows::Win32::Foundation::COLORREF(0x002896D2);
+        let paused_rgb = if palette.is_high_contrast() {
+            palette.disabled
+        } else {
+            windows::Win32::Foundation::COLORREF(0x002896D2)
+        };
         let queued_count = Arc::new(AtomicUsize::new(initial_queued));
         let state = Box::new(ProgressWndState {
             control,

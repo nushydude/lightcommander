@@ -20,9 +20,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    ETO_OPAQUE, ExtTextOutW, FrameRect, GetDC, GetTextExtentPoint32W, HGDIOBJ, InvalidateRect,
-    PatBlt, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT, WHITENESS,
+    ETO_OPAQUE, ExtTextOutW, FrameRect, GetDC, GetTextExtentPoint32W, HGDIOBJ, InflateRect,
+    InvalidateRect, PatBlt, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, TRANSPARENT, WHITENESS,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -1498,13 +1498,11 @@ impl ListViewController {
                 } else {
                     theme.palette.inactive_selection
                 };
-                cd.clrText = if is_cut || is_hidden {
+                cd.clrText = theme.palette.on_highlight(if is_cut || is_hidden {
                     theme.palette.secondary
-                } else if list_has_focus {
-                    theme.palette.selection_text
                 } else {
                     theme.palette.text
-                };
+                });
             } else {
                 cd.clrTextBk = theme.palette.page;
                 cd.clrText = if is_cut {
@@ -1531,10 +1529,19 @@ impl ListViewController {
             let is_focused = (state & LVIS_FOCUSED.0) != 0;
             let is_selected = (state & LVIS_SELECTED.0) != 0;
             if is_focused && list_has_focus {
-                let rc = cd.nmcd.rc;
+                let mut rc = cd.nmcd.rc;
+                let brush = if is_selected {
+                    if theme.palette.is_high_contrast() {
+                        // At the very edge the frame would merge with the page.
+                        let _ = unsafe { InflateRect(&mut rc, -2, -2) };
+                    }
+                    theme.brush_focus_on_highlight
+                } else {
+                    theme.brush_focus
+                };
                 if rc.right > rc.left && rc.bottom > rc.top {
                     unsafe {
-                        let _ = FrameRect(cd.nmcd.hdc, &rc, theme.brush_focus);
+                        let _ = FrameRect(cd.nmcd.hdc, &rc, brush);
                     }
                 }
             }
@@ -1564,7 +1571,12 @@ impl ListViewController {
                             None,
                         );
                         let old = SelectObject(cd.nmcd.hdc, HGDIOBJ(theme.font_icon.0));
-                        SetTextColor(cd.nmcd.hdc, theme.palette.warm_accent);
+                        let glyph_color = if is_selected {
+                            theme.palette.on_highlight(theme.palette.warm_accent)
+                        } else {
+                            theme.palette.warm_accent
+                        };
+                        SetTextColor(cd.nmcd.hdc, glyph_color);
                         SetBkMode(cd.nmcd.hdc, TRANSPARENT);
                         let mut buf = [0xE8FBu16];
                         let mut text_rc = button;

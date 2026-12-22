@@ -331,7 +331,7 @@ impl DialogGdi {
                 brush_sel: CreateSolidBrush(p.selection),
                 brush_hover: CreateSolidBrush(p.inactive_selection),
                 brush_badge: CreateSolidBrush(p.update_bg),
-                brush_focus: CreateSolidBrush(p.focus),
+                brush_focus: CreateSolidBrush(p.on_highlight(p.focus)),
                 brush_divider: CreateSolidBrush(p.divider),
                 pen_border: CreatePen(PS_SOLID, 1, p.divider),
                 pen_focus: CreatePen(PS_SOLID, 1, p.focus),
@@ -796,7 +796,7 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
         0xE711,
         &lay.close_rect,
         if state.hover_close.get() {
-            p.text
+            p.on_highlight(p.text)
         } else {
             p.secondary
         },
@@ -915,7 +915,12 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
                     bottom: row_rc.bottom - d.scale(2),
                 };
                 unsafe {
-                    FillRect(hdc, &hov_rc, g.brush_hover);
+                    if is_hc {
+                        // The selected row is the filled one.
+                        FrameRect(hdc, &hov_rc, g.brush_divider);
+                    } else {
+                        FillRect(hdc, &hov_rc, g.brush_hover);
+                    }
                 }
             }
 

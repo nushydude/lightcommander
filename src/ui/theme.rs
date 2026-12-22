@@ -1,13 +1,13 @@
 use crate::ui::dpi::scale_dip;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, COLOR_3DFACE, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
-    COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontW, CreatePen, CreateSolidBrush,
-    DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, GetSysColor, HBRUSH,
-    HFONT, HGDIOBJ, HPEN, PS_SOLID,
+    CLEARTYPE_QUALITY, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, GetSysColor, HBRUSH, HFONT, HGDIOBJ, HPEN,
+    PS_SOLID,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -49,6 +49,8 @@ pub struct Palette {
     pub inactive_selection: COLORREF,
     pub divider: COLORREF,
     pub folder_top: COLORREF,
+    /// Background of a toggle that is on.
+    pub active_bg: COLORREF,
     pub update_bg: COLORREF,
     pub update_hover: COLORREF,
     pub update_border: COLORREF,
@@ -56,6 +58,16 @@ pub struct Palette {
     pub danger: COLORREF,
     pub danger_hover: COLORREF,
     pub warm_accent: COLORREF,
+}
+
+/// The system colours that a contrast theme defines.
+#[derive(Clone, Copy, Debug)]
+pub struct ContrastColors {
+    pub window: COLORREF,
+    pub window_text: COLORREF,
+    pub highlight: COLORREF,
+    pub highlight_text: COLORREF,
+    pub gray_text: COLORREF,
 }
 
 impl Palette {
@@ -75,6 +87,7 @@ impl Palette {
             inactive_selection: rgb_ref(0xEA, 0xED, 0xE6),
             divider: rgb_ref(0xDC, 0xDD, 0xD4),
             folder_top: rgb_ref(0xDD, 0xA1, 0x42),
+            active_bg: rgb_ref(221, 236, 224),
             update_bg: rgb_ref(221, 236, 224),
             update_hover: rgb_ref(206, 226, 210),
             update_border: rgb_ref(174, 202, 181),
@@ -101,6 +114,7 @@ impl Palette {
             inactive_selection: rgb_ref(0x26, 0x2C, 0x28),
             divider: rgb_ref(0x3F, 0x46, 0x41),
             folder_top: rgb_ref(0xDD, 0xA1, 0x42),
+            active_bg: rgb_ref(36, 60, 45),
             update_bg: rgb_ref(36, 60, 45),
             update_hover: rgb_ref(46, 74, 56),
             update_border: rgb_ref(64, 108, 78),
@@ -112,38 +126,58 @@ impl Palette {
     }
 
     pub fn high_contrast() -> Self {
-        unsafe {
-            let win = COLORREF(GetSysColor(COLOR_WINDOW));
-            let win_text = COLORREF(GetSysColor(COLOR_WINDOWTEXT));
-            let btn_face = COLORREF(GetSysColor(COLOR_BTNFACE));
-            let btn_text = COLORREF(GetSysColor(COLOR_BTNTEXT));
-            let hi = COLORREF(GetSysColor(COLOR_HIGHLIGHT));
-            let hi_text = COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT));
-            let gray = COLORREF(GetSysColor(COLOR_GRAYTEXT));
-            let face3d = COLORREF(GetSysColor(COLOR_3DFACE));
-            Self {
-                kind: ThemeKind::HighContrast,
-                page: win,
-                bar: btn_face,
-                tree_bg: win,
-                input_bg: win,
-                text: win_text,
-                secondary: btn_text,
-                disabled: gray,
-                focus: hi,
-                selection: hi,
-                selection_text: hi_text,
-                inactive_selection: face3d,
-                divider: gray,
-                folder_top: hi,
-                update_bg: hi,
-                update_hover: hi,
-                update_border: btn_text,
-                menu_bg: win,
-                danger: win_text,
-                danger_hover: hi,
-                warm_accent: hi,
-            }
+        let color = |index| COLORREF(unsafe { GetSysColor(index) });
+        Self::from_contrast_colors(ContrastColors {
+            window: color(COLOR_WINDOW),
+            window_text: color(COLOR_WINDOWTEXT),
+            highlight: color(COLOR_HIGHLIGHT),
+            highlight_text: color(COLOR_HIGHLIGHTTEXT),
+            gray_text: color(COLOR_GRAYTEXT),
+        })
+    }
+
+    /// Every background is the window or the highlight colour, because a contrast theme only
+    /// promises that the text colour belonging to a background can be read on it. Text on
+    /// `selection`, `inactive_selection`, `active_bg` and `update_hover` goes through
+    /// [`Self::on_highlight`]; everything else is drawn on the window colour.
+    pub fn from_contrast_colors(c: ContrastColors) -> Self {
+        Self {
+            kind: ThemeKind::HighContrast,
+            page: c.window,
+            bar: c.window,
+            tree_bg: c.window,
+            input_bg: c.window,
+            text: c.window_text,
+            secondary: c.window_text,
+            disabled: c.gray_text,
+            focus: c.window_text,
+            selection: c.highlight,
+            selection_text: c.highlight_text,
+            inactive_selection: c.highlight,
+            divider: c.gray_text,
+            folder_top: c.window_text,
+            active_bg: c.highlight,
+            update_bg: c.window,
+            update_hover: c.highlight,
+            update_border: c.window_text,
+            menu_bg: c.window,
+            danger: c.window_text,
+            danger_hover: c.highlight,
+            warm_accent: c.window_text,
+        }
+    }
+
+    pub fn is_high_contrast(&self) -> bool {
+        self.kind == ThemeKind::HighContrast
+    }
+
+    /// The colour for text or a glyph that is `normal` elsewhere, on a selected, active or
+    /// hovered background.
+    pub fn on_highlight(&self, normal: COLORREF) -> COLORREF {
+        if self.is_high_contrast() {
+            self.selection_text
+        } else {
+            normal
         }
     }
 
@@ -230,7 +264,12 @@ pub fn apply_immersive_dark_titlebar(hwnd: HWND, palette: &Palette) {
             &dark as *const _ as *const _,
             std::mem::size_of::<i32>() as u32,
         );
-        let caption = palette.bar.0;
+        // A contrast theme has its own pair of title bar colours.
+        let caption = if palette.is_high_contrast() {
+            DWMWA_COLOR_DEFAULT
+        } else {
+            palette.bar.0
+        };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR,
@@ -282,7 +321,10 @@ pub struct ThemeResources {
     pub brush_input: HBRUSH,
     pub brush_sel: HBRUSH,
     pub brush_focus: HBRUSH,
+    /// The focus mark on a selected or hovered background.
+    pub brush_focus_on_highlight: HBRUSH,
     pub brush_divider: HBRUSH,
+    pub brush_active: HBRUSH,
     pub brush_update_bg: HBRUSH,
     pub brush_update_hover: HBRUSH,
     pub pen_update_border: HPEN,
@@ -310,6 +352,8 @@ impl ThemeResources {
             let brush_input = CreateSolidBrush(palette.input_bg);
             let brush_sel = CreateSolidBrush(palette.selection);
             let brush_focus = CreateSolidBrush(palette.focus);
+            let brush_focus_on_highlight = CreateSolidBrush(palette.on_highlight(palette.focus));
+            let brush_active = CreateSolidBrush(palette.active_bg);
             let brush_divider = CreateSolidBrush(palette.divider);
             let brush_update_bg = CreateSolidBrush(palette.update_bg);
             let brush_update_hover = CreateSolidBrush(palette.update_hover);
@@ -332,7 +376,9 @@ impl ThemeResources {
                 brush_input,
                 brush_sel,
                 brush_focus,
+                brush_focus_on_highlight,
                 brush_divider,
+                brush_active,
                 brush_update_bg,
                 brush_update_hover,
                 pen_update_border,
@@ -359,7 +405,9 @@ impl Drop for ThemeResources {
                 HGDIOBJ(self.brush_input.0),
                 HGDIOBJ(self.brush_sel.0),
                 HGDIOBJ(self.brush_focus.0),
+                HGDIOBJ(self.brush_focus_on_highlight.0),
                 HGDIOBJ(self.brush_divider.0),
+                HGDIOBJ(self.brush_active.0),
                 HGDIOBJ(self.brush_update_bg.0),
                 HGDIOBJ(self.brush_update_hover.0),
                 HGDIOBJ(self.pen_update_border.0),
@@ -399,5 +447,196 @@ pub(crate) unsafe fn make_font(face: &str, height: i32, weight: i32) -> HFONT {
             0,
             PCWSTR(face_w.as_ptr()),
         )
+    }
+}
+
+/// Contrast themes as values, and what a surface painted with one looks like. The tests never
+/// change the theme of the system.
+#[cfg(test)]
+pub(crate) mod contrast_test {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{
+        BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteDC, HDC, SelectObject,
+    };
+
+    /// The four themes that ship with Windows 11, and one of a user whose highlight is too dark
+    /// to be read as text on the window colour.
+    pub(crate) const THEMES: [(&str, ContrastColors); 5] = [
+        (
+            "Aquatic",
+            ContrastColors {
+                window: rgb_ref(32, 32, 32),
+                window_text: rgb_ref(255, 255, 255),
+                highlight: rgb_ref(142, 227, 240),
+                highlight_text: rgb_ref(38, 59, 80),
+                gray_text: rgb_ref(166, 166, 166),
+            },
+        ),
+        (
+            "Desert",
+            ContrastColors {
+                window: rgb_ref(255, 250, 239),
+                window_text: rgb_ref(61, 61, 61),
+                highlight: rgb_ref(144, 57, 9),
+                highlight_text: rgb_ref(255, 245, 227),
+                gray_text: rgb_ref(103, 103, 103),
+            },
+        ),
+        (
+            "Dusk",
+            ContrastColors {
+                window: rgb_ref(45, 50, 54),
+                window_text: rgb_ref(255, 255, 255),
+                highlight: rgb_ref(161, 191, 222),
+                highlight_text: rgb_ref(33, 45, 59),
+                gray_text: rgb_ref(166, 166, 166),
+            },
+        ),
+        (
+            "Night sky",
+            ContrastColors {
+                window: rgb_ref(0, 0, 0),
+                window_text: rgb_ref(255, 255, 255),
+                highlight: rgb_ref(214, 180, 253),
+                highlight_text: rgb_ref(43, 43, 43),
+                gray_text: rgb_ref(166, 166, 166),
+            },
+        ),
+        (
+            "Custom blue on black",
+            ContrastColors {
+                window: rgb_ref(0, 0, 0),
+                window_text: rgb_ref(0, 255, 0),
+                highlight: rgb_ref(0, 0, 255),
+                highlight_text: rgb_ref(255, 255, 255),
+                gray_text: rgb_ref(0, 255, 255),
+            },
+        ),
+    ];
+
+    /// The WCAG contrast ratio, from 1 (the same) to 21.
+    pub(crate) fn contrast(a: COLORREF, b: COLORREF) -> f64 {
+        let luminance = |c: COLORREF| {
+            let part = |shift: u32| {
+                let v = ((c.0 >> shift) & 0xFF) as f64 / 255.0;
+                if v <= 0.040_45 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(0) + 0.7152 * part(8) + 0.0722 * part(16)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    pub(crate) struct Painted {
+        width: i32,
+        pixels: Vec<u32>,
+    }
+
+    impl Painted {
+        pub(crate) fn new(width: i32, height: i32, paint: impl FnOnce(HDC)) -> Self {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            unsafe {
+                let dc = CreateCompatibleDC(None);
+                let mut bits = std::ptr::null_mut();
+                let bmp =
+                    CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                paint(dc);
+                let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+                let len = (width * height) as usize;
+                let pixels = std::slice::from_raw_parts(bits as *const u32, len).to_vec();
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                Self { width, pixels }
+            }
+        }
+
+        pub(crate) fn region(&self, rc: &windows::Win32::Foundation::RECT) -> Vec<COLORREF> {
+            (rc.top..rc.bottom)
+                .flat_map(|y| (rc.left..rc.right).map(move |x| (y * self.width + x) as usize))
+                .map(|at| {
+                    let [b, g, r, _] = self.pixels[at].to_le_bytes();
+                    rgb_ref(r, g, b)
+                })
+                .collect()
+        }
+
+        /// The colour that covers most of a region, and the contrast of what stands out most
+        /// from it.
+        pub(crate) fn legibility(&self, rc: &windows::Win32::Foundation::RECT) -> (COLORREF, f64) {
+            let region = self.region(rc);
+            let mut counts = std::collections::HashMap::new();
+            for c in &region {
+                *counts.entry(c.0).or_insert(0usize) += 1;
+            }
+            let ground = COLORREF(*counts.iter().max_by_key(|(_, n)| **n).unwrap().0);
+            let best = region
+                .iter()
+                .map(|c| contrast(*c, ground))
+                .fold(1.0, f64::max);
+            (ground, best)
+        }
+    }
+
+    #[test]
+    fn contrast_palette_pairs_every_text_with_its_background() {
+        for (name, colors) in THEMES {
+            let p = Palette::from_contrast_colors(colors);
+            for ground in [p.page, p.bar, p.tree_bg, p.input_bg, p.menu_bg, p.update_bg] {
+                for ink in [
+                    p.text,
+                    p.secondary,
+                    p.focus,
+                    p.folder_top,
+                    p.danger,
+                    p.warm_accent,
+                    p.update_border,
+                    p.disabled,
+                ] {
+                    let ratio = contrast(ink, ground);
+                    assert!(ratio >= 4.5, "{name}: {ink:?} on {ground:?} is {ratio:.1}");
+                }
+            }
+            for ground in [
+                p.selection,
+                p.inactive_selection,
+                p.active_bg,
+                p.update_hover,
+                p.danger_hover,
+            ] {
+                for normal in [p.text, p.secondary, p.focus, p.danger, p.warm_accent] {
+                    let ratio = contrast(p.on_highlight(normal), ground);
+                    assert!(ratio >= 4.5, "{name}: {ratio:.1} on {ground:?}");
+                }
+                assert_ne!(ground, p.page, "{name}");
+            }
+            assert_ne!(p.update_bg, p.update_hover, "{name}");
+            assert_ne!(p.disabled, p.text, "{name}");
+        }
+    }
+
+    #[test]
+    fn ordinary_palettes_keep_their_own_text_colours() {
+        for p in [Palette::light(), Palette::dark()] {
+            assert_eq!(p.on_highlight(p.focus), p.focus);
+            assert_eq!(p.selection_text, p.text);
+            assert_eq!(p.active_bg, p.update_bg);
+        }
     }
 }
