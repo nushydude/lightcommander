@@ -33,7 +33,7 @@ LightCommander separates the Win32 UI thread from all filesystem, projection, ic
 - **Cached Base Sort & Fast Filtering (`src/model/filter.rs`, `src/model/tab.rs`, `src/ui/window.rs`)**:
   - When an unfiltered listing finishes sorting, `CommittedView::base_sorted` caches `(SortSpec, show_hidden, ordered_indices)`.
   - Subsequent filter typing or clearing filters via `filter_sorted_indices` directly over `base_sorted` without re-sorting, eliminating sort spikes on 100k-entry folders.
-- **Name ordering (`src/model/sort.rs`)**: Uses precomputed `LCMapStringEx` sort keys that match `StrCmpLogicalW`. Names outside the verified character ranges, and groups under 32, are compared directly. Projection sorts check their cancel flag throughout.
+- **Name ordering (`src/model/sort.rs`)**: Every name gets one `LCMapStringEx` sort key (`SortKeys`), with ties decided by UTF-16 units and then by location, so the order is valid for any text and locale and does not depend on arrival order. Never sort with `StrCmpLogicalW`: it has cycles, and Rust's sorts may panic on them. Type, Extension and Folder rank their distinct texts by the same keys. Projection sorts check their cancel flag throughout.
 - **Generation Gating & Streaming (`src/fs/enum_dir.rs`, `src/ui/window.rs`, `src/ui/window/refresh.rs`)**:
   - Every `TabState` increments `(tab_id, nav_gen, view_rev)` monotonically. Worker batches carrying stale generations are discarded and counted in `MetricsSink`.
   - First batch flushes at 64 entries or `8 ms` after the first entry (`FIRST_BATCH_US`), painting the initial viewport before remaining entries stream in batches of up to 512 entries (`STREAM_BATCH_MAX`).

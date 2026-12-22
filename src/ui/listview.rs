@@ -5,7 +5,7 @@ use crate::model::entry::{
     EntryKey, FILE_ATTR_REPARSE_POINT, is_cloud_placeholder, is_name_surrogate_reparse,
 };
 use crate::model::location::{Location, WidePath};
-use crate::model::sort::{SortColumn, SortDirection, SortSpec, natural_cmp_u16};
+use crate::model::sort::{SortColumn, SortDirection, SortSpec};
 use crate::model::tab::CommittedView;
 use crate::settings::FolderViewMode;
 use crate::shell::columns::{
@@ -2166,7 +2166,6 @@ fn starts_with_icase_u16(hay: &[u16], prefix: &[u16]) -> bool {
     if hay.len() < prefix.len() {
         return false;
     }
-    let _ = natural_cmp_u16;
     hay[..prefix.len()]
         .iter()
         .zip(prefix.iter())

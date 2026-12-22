@@ -1,13 +1,14 @@
 use crate::model::entry::{DirSnapshot, EntryKey};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Globalization::{
-    LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE, NORM_LINGUISTIC_CASING, SORT_DIGITSASNUMBERS,
+    GetUserDefaultLocaleName, LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE,
+    NORM_LINGUISTIC_CASING, SORT_DIGITSASNUMBERS,
 };
-use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::PCWSTR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -98,59 +99,15 @@ pub fn sort_indices_cancellable(
     ctx: SortContext<'_>,
     cancel: &AtomicBool,
 ) -> bool {
-    // Precompute O(unique_ext) dense type ranks once so SortColumn::Type avoids O(N log N)
-    // String/Vec<u16> allocations per comparison.
-    let precomputed_type_ranks: Option<Vec<u32>> = if spec.column == SortColumn::Type
-        && indices.len() >= 16
-        && let Some(map) = ctx.type_names
-    {
-        let mut unique_exts: HashMap<&[u16], usize> = HashMap::new();
-        let mut ext_labels: Vec<(Vec<u16>, &[u16])> = Vec::new();
-        let mut entry_ext_id: Vec<u32> = vec![0; snap.entries.len()];
-        for &raw_idx in indices.iter() {
-            let idx = raw_idx as usize;
-            if snap.entries[idx].is_dir() {
-                continue;
-            }
-            let ext = snap.ext_slice(idx);
-            let id = *unique_exts.entry(ext).or_insert_with(|| {
-                let id = ext_labels.len();
-                let label_u16: Vec<u16> = resolve_type_label(ext, map).encode_utf16().collect();
-                ext_labels.push((label_u16, ext));
-                id
-            });
-            entry_ext_id[idx] = id as u32;
-        }
-        let mut order: Vec<usize> = (0..ext_labels.len()).collect();
-        order.sort_unstable_by(|&a, &b| {
-            let (ref la, ea) = ext_labels[a];
-            let (ref lb, eb) = ext_labels[b];
-            let ord = natural_cmp_u16(la, lb);
-            if ord != Ordering::Equal {
-                return ord;
-            }
-            if ea.is_empty() && !eb.is_empty() {
-                Ordering::Less
-            } else if !ea.is_empty() && eb.is_empty() {
-                Ordering::Greater
-            } else {
-                natural_cmp_u16(ea, eb)
-            }
-        });
-        let mut rank_of_ext = vec![0u32; ext_labels.len()];
-        for (rank, &ext_id) in order.iter().enumerate() {
-            rank_of_ext[ext_id] = rank as u32;
-        }
-        let mut entry_ranks = vec![0u32; snap.entries.len()];
-        for &raw_idx in indices.iter() {
-            let idx = raw_idx as usize;
-            if !snap.entries[idx].is_dir() {
-                entry_ranks[idx] = rank_of_ext[entry_ext_id[idx] as usize];
+    let mut keys = SortKeys::for_user();
+    let text_ranks = match spec.column {
+        SortColumn::Type | SortColumn::Folder | SortColumn::Extension => {
+            match rank_text_column(snap, indices, spec.column, ctx, &mut keys, cancel) {
+                Some(ranks) => ranks,
+                None => return false,
             }
         }
-        Some(entry_ranks)
-    } else {
-        None
+        _ => Vec::new(),
     };
 
     // Precompute folder sizes once in O(N) when sorting recursive snapshots by Size.
@@ -173,23 +130,12 @@ pub fn sort_indices_cancellable(
     let primary = |ia: u32, ib: u32| {
         let a_idx = ia as usize;
         let b_idx = ib as usize;
-        if let Some(ref ranks) = precomputed_type_ranks {
-            return compare_primary_with_type_ranks(snap, a_idx, b_idx, spec, ranks);
-        }
         if let Some(ref ftable) = precomputed_folder_sizes {
             return compare_primary_with_folder_sizes(snap, a_idx, b_idx, spec, ftable);
         }
-        compare_primary(snap, a_idx, b_idx, spec, ctx)
+        compare_primary(snap, a_idx, b_idx, spec, ctx, &text_ranks)
     };
     let names_descending = spec.names_descending();
-
-    if indices.len() < KEYED_SORT_MIN {
-        indices.sort_unstable_by(|&a, &b| {
-            primary(a, b)
-                .then_with(|| compare_names(snap, a as usize, b as usize, names_descending))
-        });
-        return !cancel.load(AtomicOrdering::Acquire);
-    }
 
     // Order by the column alone first, then order each run of ties by name, so that sort keys are
     // only built for names that really decide the order.
@@ -206,7 +152,7 @@ pub fn sort_indices_cancellable(
             .take_while(|&&i| primary(first, i) != Ordering::Less)
             .count();
         let (ties, tail) = rest.split_at_mut(run);
-        if !sort_by_name(snap, ties, names_descending, cancel) {
+        if !sort_by_name(snap, ties, names_descending, &mut keys, cancel) {
             return false;
         }
         rest = tail;
@@ -214,50 +160,163 @@ pub fn sort_indices_cancellable(
     true
 }
 
-/// Below this many names, building sort keys costs more than the comparisons they save.
-const KEYED_SORT_MIN: usize = 32;
 /// Elements sorted or merged between two checks of the cancel flag.
 const CANCEL_STRIDE: usize = 4096;
-/// Names longer than this (no NTFS component is) are compared directly.
-const MAX_KEYED_NAME: usize = 255;
-const MAX_KEY_BYTES: usize = 4096;
-/// Names that do not fit in this much key data are compared directly.
+/// Beyond this much key data, a key is built again for each comparison that needs it.
 const MAX_KEY_ARENA_BYTES: usize = 256 * 1024 * 1024;
+/// Enough for the key of any NTFS name. The buffer grows for longer text.
+const KEY_BUFFER_BYTES: usize = 4096;
 
-/// One name to sort. `key_len == 0` means the name has no sort key.
+/// Builds the sort keys that order file, folder and type names: digits by value, case ignored,
+/// letters as the locale orders them. These are the rules of `StrCmpLogicalW`, but that function
+/// must not be used for sorting: it has cycles ("11" < "²" < "2." < "11"), and Rust's sorts
+/// may panic on those. A key depends on its own text alone and keys compare as plain bytes, so
+/// their order cannot have a cycle, whatever the text or the locale is.
+pub struct SortKeys {
+    /// Null-terminated, and read only once, so that one sort never mixes the keys of two locales.
+    locale: Vec<u16>,
+    /// `LCMapStringEx` writes each key here as bytes. It counts the length of this in bytes too, so
+    /// only the first half is ever used.
+    buf: Vec<u16>,
+}
+
+impl SortKeys {
+    pub fn for_user() -> Self {
+        let mut name = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+        let len = unsafe { GetUserDefaultLocaleName(&mut name) }.max(0) as usize;
+        // Without a name this is the invariant locale, which orders text as well.
+        Self::for_locale(&name[..len.saturating_sub(1)])
+    }
+
+    fn for_locale(name: &[u16]) -> Self {
+        let mut locale = name.to_vec();
+        locale.push(0);
+        Self {
+            locale,
+            buf: vec![0; KEY_BUFFER_BYTES],
+        }
+    }
+
+    /// The key of `text`: empty, which sorts first, for empty text or if Windows cannot map it.
+    /// Different texts can have equal keys, so callers need a tie-break.
+    pub fn key(&mut self, text: &[u16]) -> &[u8] {
+        if text.is_empty() {
+            return &[];
+        }
+        let mut len = self.map(text, true);
+        if len == 0 {
+            let needed = self.map(text, false);
+            if needed > self.buf.len() {
+                self.buf.resize(needed, 0);
+                len = self.map(text, true);
+            }
+        }
+        // SAFETY: `len` is at most `buf.len()`, so these bytes are inside the buffer.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), len) }
+    }
+
+    /// Writes the key of `text` to the buffer and returns its length, or 0 on failure. Without
+    /// `write` it only returns the length.
+    fn map(&mut self, text: &[u16], write: bool) -> usize {
+        let flags =
+            LCMAP_SORTKEY | (NORM_IGNORECASE | NORM_LINGUISTIC_CASING | SORT_DIGITSASNUMBERS).0;
+        let len = unsafe {
+            LCMapStringEx(
+                PCWSTR(self.locale.as_ptr()),
+                flags,
+                text,
+                write.then_some(&mut self.buf[..]),
+                None,
+                None,
+                LPARAM(0),
+            )
+        };
+        len.max(0) as usize
+    }
+}
+
+/// The rank of each listed entry by its text in `column`, indexed by entry. Texts that differ only
+/// in ways the keys ignore, such as ".TXT" and ".txt", share a rank. `None` means cancelled.
+fn rank_text_column(
+    snap: &DirSnapshot,
+    indices: &[u32],
+    column: SortColumn,
+    ctx: SortContext<'_>,
+    keys: &mut SortKeys,
+    cancel: &AtomicBool,
+) -> Option<Vec<u32>> {
+    let text = |idx: usize| match column {
+        SortColumn::Folder => snap.entry_rel_dir(idx),
+        _ => snap.ext_slice(idx),
+    };
+    let type_names = ctx.type_names.filter(|_| column == SortColumn::Type);
+
+    let mut ids: HashMap<&[u16], u32> = HashMap::new();
+    let mut text_keys: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // Holds text ids first, then the ranks of those texts.
+    let mut ranks = vec![0u32; snap.entries.len()];
+    for (step, &idx) in indices.iter().enumerate() {
+        if step % 1024 == 0 && cancel.load(AtomicOrdering::Acquire) {
+            return None;
+        }
+        let text = text(idx as usize);
+        ranks[idx as usize] = *ids.entry(text).or_insert_with(|| {
+            let label: Vec<u16> = type_names
+                .map(|map| resolve_type_label(text, map).encode_utf16().collect())
+                .unwrap_or_default();
+            text_keys.push((keys.key(&label).to_vec(), keys.key(text).to_vec()));
+            text_keys.len() as u32 - 1
+        });
+    }
+
+    let mut order: Vec<u32> = (0..text_keys.len() as u32).collect();
+    let key = |id: u32| &text_keys[id as usize];
+    if !sort_cancellable(&mut order, cancel, |&a, &b| key(a).cmp(key(b))) {
+        return None;
+    }
+    let mut rank_of_id = vec![0u32; order.len()];
+    for pair in order.windows(2) {
+        let step = u32::from(key(pair[0]) != key(pair[1]));
+        rank_of_id[pair[1] as usize] = rank_of_id[pair[0] as usize] + step;
+    }
+    for &idx in indices {
+        let slot = &mut ranks[idx as usize];
+        *slot = rank_of_id[*slot as usize];
+    }
+    Some(ranks)
+}
+
+/// One name to sort.
 #[derive(Clone, Copy)]
 struct NameRec {
     /// First key bytes, big-endian and zero-padded, so most comparisons never touch the arena.
     prefix: u64,
     key_start: u32,
+    /// 0 when the arena had no room for the key.
+    key_len: u32,
     idx: u32,
-    key_len: u16,
-    ascii_alnum: bool,
 }
 
-/// Sorts entries by name alone. Each pair compares exactly as [`compare_names`] would.
+/// Sorts entries by name alone: by sort key, reversed when `descending`, then by ascending UTF-16
+/// code units, then by where the entry is. No two entries are equal in all of these, so the result
+/// does not depend on the order they arrive in. Returns `false` when cancelled.
 fn sort_by_name(
     snap: &DirSnapshot,
     indices: &mut [u32],
     descending: bool,
+    keys: &mut SortKeys,
     cancel: &AtomicBool,
 ) -> bool {
-    // ASCII alphanumeric names compare without a system call, so keys would only slow them down.
-    if indices.len() < KEYED_SORT_MIN
-        || indices
-            .iter()
-            .all(|&i| is_ascii_alnum_name(snap.name_slice(i as usize)))
-    {
-        return sort_cancellable(indices, cancel, |&a, &b| {
-            compare_names(snap, a as usize, b as usize, descending)
-        });
+    if indices.len() < 2 {
+        return true;
     }
-    let Some((mut recs, arena)) = build_name_keys(snap, indices, MAX_KEY_ARENA_BYTES, cancel)
+    let Some((mut recs, arena)) = build_name_keys(snap, indices, MAX_KEY_ARENA_BYTES, keys, cancel)
     else {
         return false;
     };
+    let keys = RefCell::new(keys);
     let sorted = sort_cancellable(&mut recs, cancel, |a, b| {
-        compare_name_recs(snap, &arena, a, b, descending)
+        compare_name_recs(snap, &arena, &keys, a, b, descending)
     });
     if sorted {
         for (slot, rec) in indices.iter_mut().zip(&recs) {
@@ -267,37 +326,51 @@ fn sort_by_name(
     sorted
 }
 
-/// Same result as [`compare_names`], from the sort keys whenever both names have one.
 #[inline]
 fn compare_name_recs(
     snap: &DirSnapshot,
     arena: &[u8],
+    keys: &RefCell<&mut SortKeys>,
     a: &NameRec,
     b: &NameRec,
     descending: bool,
 ) -> Ordering {
     let (a_idx, b_idx) = (a.idx as usize, b.idx as usize);
-    // Two ASCII alphanumeric names follow natural_cmp_u16's own rules, which differ from the sort
-    // keys in locales that tailor ASCII letters (Danish "aa", Czech "ch").
-    if a.key_len == 0 || b.key_len == 0 || (a.ascii_alnum && b.ascii_alnum) {
-        return compare_names(snap, a_idx, b_idx, descending);
-    }
-    let key = |r: &NameRec| &arena[r.key_start as usize..][..r.key_len as usize];
-    let by_key = a.prefix.cmp(&b.prefix).then_with(|| key(a).cmp(key(b)));
+    let (name_a, name_b) = (snap.name_slice(a_idx), snap.name_slice(b_idx));
+    let by_key = a.prefix.cmp(&b.prefix).then_with(|| {
+        let stored = |r: &NameRec| &arena[r.key_start as usize..][..r.key_len as usize];
+        if a.key_len > 0 && b.key_len > 0 {
+            return stored(a).cmp(stored(b));
+        }
+        let mut keys = keys.borrow_mut();
+        let key_a = keys.key(name_a).to_vec();
+        key_a.as_slice().cmp(keys.key(name_b))
+    });
     let directed = if descending { by_key.reverse() } else { by_key };
-    directed.then_with(|| snap.name_slice(a_idx).cmp(snap.name_slice(b_idx)))
+    directed
+        .then_with(|| name_a.cmp(name_b))
+        .then_with(|| compare_places(snap, a_idx, b_idx))
 }
 
-/// Builds the sort key of every eligible name into one arena. Names that are not eligible, or that
-/// come after `max_arena` or available memory runs out, get no key. `None` means cancelled.
+/// Orders entries of the same name in search results and in the Recycle Bin.
+#[cold]
+fn compare_places(snap: &DirSnapshot, a_idx: usize, b_idx: usize) -> Ordering {
+    let by_folder = snap.entry_rel_dir(a_idx).cmp(snap.entry_rel_dir(b_idx));
+    by_folder.then_with(|| {
+        let (a, b) = (snap.entry_key(a_idx), snap.entry_key(b_idx));
+        a.as_slice().cmp(b.as_slice())
+    })
+}
+
+/// Builds the sort key of every name into one arena. Names that come after `max_arena` or available
+/// memory runs out only get their prefix. `None` means cancelled.
 fn build_name_keys(
     snap: &DirSnapshot,
     indices: &[u32],
     max_arena: usize,
+    keys: &mut SortKeys,
     cancel: &AtomicBool,
 ) -> Option<(Vec<NameRec>, Vec<u8>)> {
-    // StrCmpLogicalW compares with exactly these flags in the user default locale.
-    let flags = LCMAP_SORTKEY | (NORM_IGNORECASE | NORM_LINGUISTIC_CASING | SORT_DIGITSASNUMBERS).0;
     let mut recs = Vec::with_capacity(indices.len());
     let mut arena: Vec<u8> = Vec::new();
     // Typical keys need two bytes per code unit and a few more. A failure here is not final: the
@@ -308,117 +381,28 @@ fn build_name_keys(
         .sum();
     let _ = arena.try_reserve_exact(expected.min(max_arena));
     let mut arena_full = false;
-    // LCMapStringEx writes bytes here but counts the buffer length it is given as bytes too, so
-    // only the first half of this buffer is ever used.
-    let mut buf = [0u16; MAX_KEY_BYTES];
     for (step, &idx) in indices.iter().enumerate() {
         if step % 1024 == 0 && cancel.load(AtomicOrdering::Acquire) {
             return None;
         }
-        let name = snap.name_slice(idx as usize);
-        let mut rec = NameRec {
-            prefix: 0,
-            key_start: arena.len() as u32,
-            idx,
-            key_len: 0,
-            ascii_alnum: is_ascii_alnum_name(name),
-        };
-        if !arena_full && sort_key_matches_logical_order(name) {
-            let len = unsafe {
-                LCMapStringEx(
-                    PCWSTR::null(),
-                    flags,
-                    name,
-                    Some(&mut buf),
-                    None,
-                    None,
-                    LPARAM(0),
-                )
-            }
-            .max(0) as usize;
-            if arena.len() + len > max_arena || arena.try_reserve(len).is_err() {
-                arena_full = true;
-            } else {
-                arena.extend(buf.iter().flat_map(|u| u.to_ne_bytes()).take(len));
-                let key = &arena[rec.key_start as usize..];
-                let mut head = [0u8; 8];
-                let n = len.min(8);
-                head[..n].copy_from_slice(&key[..n]);
-                rec.prefix = u64::from_be_bytes(head);
-                rec.key_len = len as u16;
-            }
+        let key = keys.key(snap.name_slice(idx as usize));
+        let mut head = [0u8; 8];
+        for (slot, &byte) in head.iter_mut().zip(key) {
+            *slot = byte;
         }
-        recs.push(rec);
+        arena_full |= arena.len() + key.len() > max_arena || arena.try_reserve(key.len()).is_err();
+        let key_start = arena.len() as u32;
+        if !arena_full {
+            arena.extend_from_slice(key);
+        }
+        recs.push(NameRec {
+            prefix: u64::from_be_bytes(head),
+            key_start,
+            key_len: arena.len() as u32 - key_start,
+            idx,
+        });
     }
     Some((recs, arena))
-}
-
-/// Whether comparing this name's sort key with that of another such name gives the same result as
-/// `StrCmpLogicalW`. That does not hold for combining marks, digits of other scripts, or iteration
-/// and prolonged sound marks, so only ranges that were checked against `StrCmpLogicalW` are listed
-/// here. Everything else is compared directly.
-fn sort_key_matches_logical_order(name: &[u16]) -> bool {
-    if name.is_empty() || name.len() > MAX_KEYED_NAME {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < name.len() {
-        let c = name[i];
-        i += 1;
-        let ok = match c {
-            // ASCII, Latin (without superscript digits, fractions and soft hyphen)
-            0x20..=0x7E
-            | 0xA0..=0xAC
-            | 0xAE..=0xB1
-            | 0xB4..=0xB8
-            | 0xBA..=0xBB
-            | 0xBF..=0x1BA
-            | 0x1C0..=0x24F
-            | 0x1E00..=0x1EFF => true,
-            // Greek, Cyrillic, Hebrew, Arabic and Thai letters
-            0x386..=0x481
-            | 0x48A..=0x52F
-            | 0x5D0..=0x5EA
-            | 0x621..=0x63A
-            | 0x641..=0x64A
-            | 0xE01..=0xE46 => true,
-            // Punctuation, currency, trademark, symbols, emoji joiners
-            0x200D
-            | 0x2010..=0x2027
-            | 0x2030..=0x205E
-            | 0x20A0..=0x20BF
-            | 0x2122
-            | 0x2600..=0x267F
-            | 0x2690..=0x2775
-            | 0x2794..=0x27BF
-            | 0xFE0F => true,
-            // CJK punctuation, kana, ideographs, Hangul, fullwidth forms without digits
-            0x3001..=0x3004
-            | 0x3006
-            | 0x3008..=0x3020
-            | 0x3041..=0x3096
-            | 0x30A1..=0x30FB
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xAC00..=0xD7A3
-            | 0xFF01..=0xFF0F
-            | 0xFF1A..=0xFF5E => true,
-            // Emoji pairs
-            0xD83C..=0xD83E => {
-                let first_low = if c == 0xD83C { 0xDF00 } else { 0xDC00 };
-                let paired = name
-                    .get(i)
-                    .is_some_and(|low| (first_low..=0xDFFF).contains(low));
-                i += 1;
-                paired
-            }
-            _ => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
 }
 
 /// Sorts in chunks and merges them, because `slice::sort_unstable_by` cannot be interrupted.
@@ -479,42 +463,6 @@ fn directed(primary: Ordering, direction: SortDirection) -> Ordering {
         SortDirection::Ascending => primary,
         SortDirection::Descending => primary.reverse(),
     }
-}
-
-/// Natural name order, reversed when `descending`, then ascending UTF-16 code units so that the
-/// order is total.
-fn compare_names(snap: &DirSnapshot, a_idx: usize, b_idx: usize, descending: bool) -> Ordering {
-    let name_a = snap.name_slice(a_idx);
-    let name_b = snap.name_slice(b_idx);
-    let natural = natural_cmp_u16(name_a, name_b);
-    let natural = if descending {
-        natural.reverse()
-    } else {
-        natural
-    };
-    natural.then_with(|| name_a.cmp(name_b))
-}
-
-fn compare_primary_with_type_ranks(
-    snap: &DirSnapshot,
-    a_idx: usize,
-    b_idx: usize,
-    spec: SortSpec,
-    ranks: &[u32],
-) -> Ordering {
-    let a = &snap.entries[a_idx];
-    let b = &snap.entries[b_idx];
-    match (a.is_dir(), b.is_dir()) {
-        (true, false) => return Ordering::Less,
-        (false, true) => return Ordering::Greater,
-        _ => {}
-    }
-    let primary = if a.is_dir() && b.is_dir() {
-        Ordering::Equal
-    } else {
-        ranks[a_idx].cmp(&ranks[b_idx])
-    };
-    directed(primary, spec.direction)
 }
 
 fn compare_primary_with_folder_sizes(
@@ -579,30 +527,15 @@ fn format_file_attributes_stack(attrs: u32) -> ([u8; 8], usize) {
     (buf, n)
 }
 
-#[allow(dead_code)]
-pub fn compare_entries(snap: &DirSnapshot, a_idx: usize, b_idx: usize, spec: SortSpec) -> Ordering {
-    compare_entries_with_context(snap, a_idx, b_idx, spec, SortContext::default())
-}
-
-pub fn compare_entries_with_context(
-    snap: &DirSnapshot,
-    a_idx: usize,
-    b_idx: usize,
-    spec: SortSpec,
-    ctx: SortContext<'_>,
-) -> Ordering {
-    compare_primary(snap, a_idx, b_idx, spec, ctx)
-        .then_with(|| compare_names(snap, a_idx, b_idx, spec.names_descending()))
-}
-
 /// Folders first, then the sort column in its direction. Names are left to the caller, including
-/// for the Name column.
+/// for the Name column. `text_ranks` comes from [`rank_text_column`] for the columns that need it.
 fn compare_primary(
     snap: &DirSnapshot,
     a_idx: usize,
     b_idx: usize,
     spec: SortSpec,
     ctx: SortContext<'_>,
+    text_ranks: &[u32],
 ) -> Ordering {
     let a = &snap.entries[a_idx];
     let b = &snap.entries[b_idx];
@@ -648,17 +581,8 @@ fn compare_primary(
                 a.size.cmp(&b.size)
             }
         }
-        SortColumn::Type => {
-            if a.is_dir() && b.is_dir() {
-                Ordering::Equal
-            } else {
-                compare_file_types(snap, a_idx, b_idx, ctx.type_names)
-            }
-        }
-        SortColumn::Folder => {
-            let dir_a = snap.entry_rel_dir(a_idx);
-            let dir_b = snap.entry_rel_dir(b_idx);
-            natural_cmp_u16(dir_a, dir_b)
+        SortColumn::Type | SortColumn::Folder | SortColumn::Extension => {
+            text_ranks[a_idx].cmp(&text_ranks[b_idx])
         }
         SortColumn::DateCreated => {
             match (snap.entry_created_ft(a_idx), snap.entry_created_ft(b_idx)) {
@@ -681,51 +605,9 @@ fn compare_primary(
             let (bb, lb) = format_file_attributes_stack(b.attrs);
             ba[..la].cmp(&bb[..lb])
         }
-        SortColumn::Extension => {
-            if a.is_dir() && b.is_dir() {
-                Ordering::Equal
-            } else {
-                let ext_a = snap.ext_slice(a_idx);
-                let ext_b = snap.ext_slice(b_idx);
-                if ext_a.is_empty() && !ext_b.is_empty() {
-                    Ordering::Less
-                } else if !ext_a.is_empty() && ext_b.is_empty() {
-                    Ordering::Greater
-                } else {
-                    natural_cmp_u16(ext_a, ext_b)
-                }
-            }
-        }
     };
 
     directed(primary, spec.direction)
-}
-
-fn compare_file_types(
-    snap: &DirSnapshot,
-    a_idx: usize,
-    b_idx: usize,
-    type_names: Option<&HashMap<String, String>>,
-) -> Ordering {
-    let ext_a = snap.ext_slice(a_idx);
-    let ext_b = snap.ext_slice(b_idx);
-    if let Some(map) = type_names {
-        let label_a = resolve_type_label(ext_a, map);
-        let label_b = resolve_type_label(ext_b, map);
-        let u16_a: Vec<u16> = label_a.encode_utf16().collect();
-        let u16_b: Vec<u16> = label_b.encode_utf16().collect();
-        let ord = natural_cmp_u16(&u16_a, &u16_b);
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    if ext_a.is_empty() && !ext_b.is_empty() {
-        Ordering::Less
-    } else if !ext_a.is_empty() && ext_b.is_empty() {
-        Ordering::Greater
-    } else {
-        natural_cmp_u16(ext_a, ext_b)
-    }
 }
 
 fn resolve_type_label(ext_u16: &[u16], map: &HashMap<String, String>) -> String {
@@ -745,130 +627,70 @@ fn resolve_type_label(ext_u16: &[u16], map: &HashMap<String, String>) -> String 
     }
 }
 
-#[inline]
-fn is_ascii_digit_u16(c: u16) -> bool {
-    c >= b'0' as u16 && c <= b'9' as u16
-}
-
-#[inline]
-fn is_ascii_alnum_u16(c: u16) -> bool {
-    (c >= b'0' as u16 && c <= b'9' as u16)
-        || (c >= b'A' as u16 && c <= b'Z' as u16)
-        || (c >= b'a' as u16 && c <= b'z' as u16)
-}
-
-#[inline]
-fn is_ascii_alnum_name(name: &[u16]) -> bool {
-    name.iter().all(|&c| is_ascii_alnum_u16(c))
-}
-
-/// Zero-allocation natural sort on UTF-16 code units:
-/// - Fast zero-alloc ASCII path when both strings are pure ASCII alphanumerics (`0-9`, `A-Z`, `a-z`),
-///   which is strictly order-isomorphic to Windows `StrCmpLogicalW`.
-/// - Zero-alloc stack-buffered `StrCmpLogicalW` for strings containing punctuation or non-ASCII
-///   code units so the comparator is strictly transitive across all mixed folders.
-pub fn natural_cmp_u16(a: &[u16], b: &[u16]) -> Ordering {
-    if !is_ascii_alnum_name(a) || !is_ascii_alnum_name(b) {
-        return str_cmp_logical_u16(a, b);
-    }
-
-    let mut ia = 0usize;
-    let mut ib = 0usize;
-
-    while ia < a.len() && ib < b.len() {
-        let ca = a[ia];
-        let cb = b[ib];
-
-        if is_ascii_digit_u16(ca) && is_ascii_digit_u16(cb) {
-            let start_a = ia;
-            let start_b = ib;
-            while ia < a.len() && a[ia] == b'0' as u16 {
-                ia += 1;
-            }
-            while ib < b.len() && b[ib] == b'0' as u16 {
-                ib += 1;
-            }
-            let zeros_a = ia - start_a;
-            let zeros_b = ib - start_b;
-
-            let nz_a = ia;
-            let nz_b = ib;
-            while ia < a.len() && is_ascii_digit_u16(a[ia]) {
-                ia += 1;
-            }
-            while ib < b.len() && is_ascii_digit_u16(b[ib]) {
-                ib += 1;
-            }
-            let len_a = ia - nz_a;
-            let len_b = ib - nz_b;
-
-            if len_a != len_b {
-                return len_a.cmp(&len_b);
-            }
-            for k in 0..len_a {
-                let da = a[nz_a + k];
-                let db = b[nz_b + k];
-                if da != db {
-                    return da.cmp(&db);
-                }
-            }
-            // Equal numeric magnitude: more leading zeros sorts earlier (consistent with StrCmpLogicalW: "01" < "1")
-            if zeros_a != zeros_b {
-                return zeros_b.cmp(&zeros_a);
-            }
-            continue;
-        }
-
-        let la = (ca as u8).to_ascii_lowercase();
-        let lb = (cb as u8).to_ascii_lowercase();
-        if la != lb {
-            return la.cmp(&lb);
-        }
-        ia += 1;
-        ib += 1;
-    }
-
-    a.len().saturating_sub(ia).cmp(&b.len().saturating_sub(ib))
-}
-
-fn str_cmp_logical_u16(a: &[u16], b: &[u16]) -> Ordering {
-    const STACK_CAP: usize = 260;
-    if a.len() < STACK_CAP && b.len() < STACK_CAP {
-        let mut buf_a = [0u16; STACK_CAP];
-        let mut buf_b = [0u16; STACK_CAP];
-        buf_a[..a.len()].copy_from_slice(a);
-        buf_b[..b.len()].copy_from_slice(b);
-        // Replace any interior NULs so StrCmpLogicalW compares the entire slice.
-        for c in &mut buf_a[..a.len()] {
-            if *c == 0 {
-                *c = 1;
-            }
-        }
-        for c in &mut buf_b[..b.len()] {
-            if *c == 0 {
-                *c = 1;
-            }
-        }
-        let cmp = unsafe { StrCmpLogicalW(PCWSTR(buf_a.as_ptr()), PCWSTR(buf_b.as_ptr())) };
-        return cmp.cmp(&0);
-    }
-
-    let mut va = Vec::with_capacity(a.len() + 1);
-    va.extend(a.iter().map(|&c| if c == 0 { 1 } else { c }));
-    va.push(0);
-    let mut vb = Vec::with_capacity(b.len() + 1);
-    vb.extend(b.iter().map(|&c| if c == 0 { 1 } else { c }));
-    vb.push(0);
-    let cmp = unsafe { StrCmpLogicalW(PCWSTR(va.as_ptr()), PCWSTR(vb.as_ptr())) };
-    cmp.cmp(&0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::entry::{EntryRecord, FILE_ATTR_DIRECTORY, compute_ext_offset};
     use crate::model::location::WidePath;
     use std::sync::Arc;
+    use windows::Win32::UI::Shell::StrCmpLogicalW;
+
+    /// What the sorts must agree with: one pair at a time, with new keys for each.
+    fn natural_cmp_u16(a: &[u16], b: &[u16]) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        thread_local!(static KEYS: RefCell<SortKeys> = RefCell::new(SortKeys::for_user()));
+        KEYS.with_borrow_mut(|keys| {
+            let key_a = keys.key(a).to_vec();
+            key_a.as_slice().cmp(keys.key(b))
+        })
+    }
+
+    fn compare_names(snap: &DirSnapshot, a_idx: usize, b_idx: usize, descending: bool) -> Ordering {
+        let (name_a, name_b) = (snap.name_slice(a_idx), snap.name_slice(b_idx));
+        let natural = natural_cmp_u16(name_a, name_b);
+        let natural = if descending {
+            natural.reverse()
+        } else {
+            natural
+        };
+        natural.then_with(|| name_a.cmp(name_b))
+    }
+
+    fn compare_entries_with_context(
+        snap: &DirSnapshot,
+        a_idx: usize,
+        b_idx: usize,
+        spec: SortSpec,
+        ctx: SortContext<'_>,
+    ) -> Ordering {
+        let (ext_a, ext_b) = (snap.ext_slice(a_idx), snap.ext_slice(b_idx));
+        let by_text = match spec.column {
+            SortColumn::Folder => {
+                natural_cmp_u16(snap.entry_rel_dir(a_idx), snap.entry_rel_dir(b_idx))
+            }
+            SortColumn::Type | SortColumn::Extension => {
+                let label = |ext| match ctx.type_names {
+                    Some(map) if spec.column == SortColumn::Type => {
+                        resolve_type_label(ext, map).encode_utf16().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                natural_cmp_u16(&label(ext_a), &label(ext_b))
+                    .then_with(|| natural_cmp_u16(ext_a, ext_b))
+            }
+            _ => compare_primary(snap, a_idx, b_idx, spec, ctx, &[]),
+        };
+        let is_dir = |idx: usize| snap.entries[idx].is_dir();
+        let primary = match spec.column {
+            SortColumn::Folder | SortColumn::Type | SortColumn::Extension => is_dir(b_idx)
+                .cmp(&is_dir(a_idx))
+                .then(directed(by_text, spec.direction)),
+            _ => by_text,
+        };
+        primary.then_with(|| compare_names(snap, a_idx, b_idx, spec.names_descending()))
+    }
 
     #[test]
     fn natural_order_and_folders_first() {
@@ -1010,7 +832,7 @@ mod tests {
             SortDirection::Ascending
         );
 
-        // Non-ASCII accented letter sorts before 'z' via StrCmpLogicalW
+        // Non-ASCII accented letter sorts before 'z'
         assert_eq!(
             natural_cmp_u16(
                 &"éclair.txt".encode_utf16().collect::<Vec<_>>(),
@@ -1301,24 +1123,48 @@ mod tests {
         corpus
     }
 
-    /// The comparator is not a total order on these classes, so they have no single correct order
-    /// and only pairs are compared. `StrCmpLogicalW` itself has "11" < "²" < "2." < "11", and it
-    /// disagrees with the ASCII rules of `natural_cmp_u16` on digit runs over 19 long.
-    const NO_TOTAL_ORDER: &[&str] = &[
-        "long digit runs",
+    /// `StrCmpLogicalW` has cycles in these classes, so no valid order can agree with it. It has
+    /// "11" < "²" < "2." < "11", for example.
+    const STRCMPLOGICALW_HAS_CYCLES: &[&str] = &[
+        "combining marks",
         "repeat marks",
         "superscripts and fractions",
         "mathematical digits",
     ];
-    /// Has a total order alone, but `StrCmpLogicalW` has cycles between combining and repeat marks.
-    const NO_TOTAL_ORDER_WHEN_MIXED: &str = "combining marks";
+
+    #[test]
+    fn other_names_keep_the_order_of_strcmplogicalw() {
+        for (class, mut names) in order_corpus(250) {
+            if STRCMPLOGICALW_HAS_CYCLES.contains(&class) {
+                continue;
+            }
+            // StrCmpLogicalW ends at a null.
+            names.retain(|name| !name.contains(&0));
+            for name in &mut names {
+                name.push(0);
+            }
+            let mut keys = SortKeys::for_user();
+            let keyed: Vec<Vec<u8>> = names
+                .iter()
+                .map(|name| keys.key(&name[..name.len() - 1]).to_vec())
+                .collect();
+            for (a, key_a) in names.iter().zip(&keyed) {
+                for (b, key_b) in names.iter().zip(&keyed) {
+                    // To StrCmpLogicalW an empty name equals one of control characters only.
+                    if key_a.is_empty() || key_b.is_empty() {
+                        continue;
+                    }
+                    let expected =
+                        unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0);
+                    assert_eq!(key_a.cmp(key_b), expected, "{class}: {a:04X?} {b:04X?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn keyed_sort_matches_comparator_sort_for_each_class() {
         for (class, names) in order_corpus(900) {
-            if NO_TOTAL_ORDER.contains(&class) {
-                continue;
-            }
             let snap = snapshot_of(&names);
             for descending in [false, true] {
                 let mut expected: Vec<u32> = (0..names.len() as u32).collect();
@@ -1330,6 +1176,7 @@ mod tests {
                     &snap,
                     &mut actual,
                     descending,
+                    &mut SortKeys::for_user(),
                     &AtomicBool::new(false)
                 ));
                 assert!(actual == expected, "{class}, descending: {descending}");
@@ -1343,11 +1190,14 @@ mod tests {
         for (class, names) in order_corpus(250) {
             let snap = snapshot_of(&names);
             let all: Vec<u32> = (0..names.len() as u32).collect();
-            let (recs, arena) = build_name_keys(&snap, &all, MAX_KEY_ARENA_BYTES, &live).unwrap();
+            let mut keys = SortKeys::for_user();
+            let (recs, arena) =
+                build_name_keys(&snap, &all, MAX_KEY_ARENA_BYTES, &mut keys, &live).unwrap();
+            let keys = RefCell::new(&mut keys);
             for a in &recs {
                 for b in &recs {
                     assert_eq!(
-                        compare_name_recs(&snap, &arena, a, b, false),
+                        compare_name_recs(&snap, &arena, &keys, a, b, false),
                         compare_names(&snap, a.idx as usize, b.idx as usize, false),
                         "{class}: {:04X?} against {:04X?}",
                         names[a.idx as usize],
@@ -1363,9 +1213,6 @@ mod tests {
         let corpus = order_corpus(900);
         let mixed: Vec<Vec<u16>> = corpus
             .iter()
-            .filter(|(class, _)| {
-                !NO_TOTAL_ORDER.contains(class) && *class != NO_TOTAL_ORDER_WHEN_MIXED
-            })
             .flat_map(|(_, names)| names.iter().cloned())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -1376,11 +1223,10 @@ mod tests {
         for i in (0..mixed.len()).step_by(14) {
             folder_sizes.insert(snap.entry_key(i), (i % 3) as u64);
         }
-        // No type names: with them, sort_indices ranks extensions that differ only in case apart,
-        // which the comparator does not.
+        let type_names = HashMap::from([(".txt".to_string(), "Text Document".to_string())]);
         let ctx = SortContext {
             folder_sizes: Some(&folder_sizes),
-            type_names: None,
+            type_names: Some(&type_names),
         };
         for column in [
             SortColumn::Name,
@@ -1407,18 +1253,20 @@ mod tests {
     }
 
     #[test]
-    fn names_without_a_key_fall_back_to_the_comparator() {
+    fn names_without_a_stored_key_get_it_for_each_comparison() {
         let live = AtomicBool::new(false);
         let (_, names) = order_corpus(900).swap_remove(1);
         let snap = snapshot_of(&names);
         let all: Vec<u32> = (0..names.len() as u32).collect();
-        let (recs, arena) = build_name_keys(&snap, &all, 4_000, &live).unwrap();
+        let mut keys = SortKeys::for_user();
+        let (recs, arena) = build_name_keys(&snap, &all, 4_000, &mut keys, &live).unwrap();
+        let keys = RefCell::new(&mut keys);
         assert!(arena.len() <= 4_000);
         assert!(recs.iter().any(|r| r.key_len > 0));
         assert!(recs.iter().any(|r| r.key_len == 0));
         let mut by_partial_keys = recs.clone();
         assert!(sort_cancellable(&mut by_partial_keys, &live, |a, b| {
-            compare_name_recs(&snap, &arena, a, b, false)
+            compare_name_recs(&snap, &arena, &keys, a, b, false)
         }));
         let mut expected = all.clone();
         expected.sort_unstable_by(|&a, &b| compare_names(&snap, a as usize, b as usize, false));
@@ -1434,7 +1282,8 @@ mod tests {
         let snap = snapshot_of(&names);
         let all: Vec<u32> = (0..200).collect();
         let cancelled = AtomicBool::new(true);
-        assert!(build_name_keys(&snap, &all, MAX_KEY_ARENA_BYTES, &cancelled).is_none());
+        let mut keys = SortKeys::for_user();
+        assert!(build_name_keys(&snap, &all, MAX_KEY_ARENA_BYTES, &mut keys, &cancelled).is_none());
         assert!(!sort_indices_cancellable(
             &snap,
             &mut all.clone(),
@@ -1467,6 +1316,257 @@ mod tests {
             let (done, calls) = run(cancel_after);
             assert!(!done);
             assert!(calls < total, "stopped early: {calls} of {total}");
+        }
+    }
+
+    /// Deterministic shuffle of `0..len`.
+    fn shuffled(len: usize, seed: &mut u64) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..len as u32).collect();
+        for i in (1..len).rev() {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            order.swap(i, ((*seed >> 11) % (i as u64 + 1)) as usize);
+        }
+        order
+    }
+
+    #[test]
+    fn a_cycle_of_strcmplogicalw_does_not_reach_the_sort() {
+        // "11" < "²" < "2." < "11" and "1" < "0…09" < "0." < "1", many times over.
+        for cycle in [["11", "²", "2."], ["1", "000000000000000000009", "0."]] {
+            let names: Vec<Vec<u16>> = (0..200)
+                .flat_map(|i| cycle.map(|n| format!("{n}{}", ".".repeat(i % 3))))
+                .map(|n| n.encode_utf16().collect())
+                .collect();
+            assert_same_order_for_every_arrival(&names, "cycle");
+        }
+    }
+
+    #[test]
+    fn awkward_names_sort_the_same_for_every_arrival_order() {
+        let mut all = Vec::new();
+        for (class, names) in order_corpus(300) {
+            assert_same_order_for_every_arrival(&names, class);
+            all.extend(names);
+        }
+        assert_same_order_for_every_arrival(&all, "all classes");
+    }
+
+    fn assert_same_order_for_every_arrival(names: &[Vec<u16>], what: &str) {
+        let snap = snapshot_of(names);
+        let mut seed = 0x2545_F491_4F6C_DD1D;
+        for direction in [SortDirection::Ascending, SortDirection::Descending] {
+            let spec = SortSpec {
+                column: SortColumn::Name,
+                direction,
+            };
+            let mut first: Option<Vec<&[u16]>> = None;
+            for _ in 0..6 {
+                let mut order = shuffled(names.len(), &mut seed);
+                sort_indices(&snap, &mut order, spec);
+                let sorted: Vec<&[u16]> =
+                    order.iter().map(|&i| snap.name_slice(i as usize)).collect();
+                order.sort_unstable();
+                assert!(order.iter().copied().eq(0..names.len() as u32), "{what}");
+                let first = first.get_or_insert_with(|| sorted.clone());
+                assert!(*first == sorted, "{what}: {direction:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn names_have_a_valid_order_in_every_locale() {
+        let mut names: Vec<Vec<u16>> = [
+            "",
+            "0",
+            "1",
+            "01",
+            "001",
+            "2",
+            "2.",
+            "9",
+            "10",
+            "11",
+            "11.",
+            "0.",
+            "²",
+            "2²",
+            "½",
+            "①",
+            "٣",
+            "１",
+            "000000000000000000009",
+            "99999999999999999999",
+            "100000000000000000000",
+            "a",
+            "A",
+            "aa",
+            "AA",
+            "å",
+            "ab",
+            "z",
+            "ch",
+            "c",
+            "cz",
+            "d",
+            "dd",
+            "h",
+            "i",
+            "I",
+            "ı",
+            "İ",
+            "j",
+            "ll",
+            "lz",
+            "ng",
+            "nz",
+            "y",
+            "ø",
+            "é",
+            "e\u{301}",
+            "e",
+            "e\u{301}.",
+            "\u{301}",
+            "co-op",
+            "coop",
+            "a.txt",
+            "a.TXT",
+            "データ",
+            "デエタ",
+            "時々",
+            "時時",
+            "1ー",
+            "1'1",
+            "ゝ",
+            "\u{ad}",
+            "\u{200b}",
+            "\u{1}",
+            "\u{0}",
+            "😀",
+            "𝟏",
+        ]
+        .iter()
+        .map(|n| n.encode_utf16().collect())
+        .collect();
+        names.extend([
+            vec![0xD800],
+            vec![0xDC00],
+            vec![0xDC00, 0xD800],
+            vec![b'a' as u16; 32_000],
+        ]);
+        let snap = snapshot_of(&names);
+        let all: Vec<u32> = (0..names.len() as u32).collect();
+        let live = AtomicBool::new(false);
+        let mut seed = 0x2545_F491_4F6C_DD1D;
+        for locale in [
+            "", "en-US", "da-DK", "cs-CZ", "tr-TR", "cy-GB", "hu-HU", "lt-LT", "sv-SE", "ja-JP",
+            "zh-CN", "ar-SA", "th-TH",
+        ] {
+            let mut keys = SortKeys::for_locale(&locale.encode_utf16().collect::<Vec<_>>());
+            let mut sorted = all.clone();
+            assert!(sort_by_name(&snap, &mut sorted, false, &mut keys, &live));
+            for _ in 0..8 {
+                let mut again = shuffled(names.len(), &mut seed);
+                assert!(sort_by_name(&snap, &mut again, false, &mut keys, &live));
+                assert_eq!(again, sorted, "{locale}");
+            }
+
+            let (recs, arena) =
+                build_name_keys(&snap, &all, MAX_KEY_ARENA_BYTES, &mut keys, &live).unwrap();
+            assert!(
+                recs.iter()
+                    .all(|r| r.key_len > 0 || names[r.idx as usize].is_empty()),
+                "{locale}: Windows made a key for every name"
+            );
+            let keys = RefCell::new(&mut keys);
+            let cmp: Vec<Vec<Ordering>> = recs
+                .iter()
+                .map(|a| {
+                    let row = recs.iter();
+                    row.map(|b| compare_name_recs(&snap, &arena, &keys, a, b, false))
+                        .collect()
+                })
+                .collect();
+            for a in 0..names.len() {
+                for b in 0..names.len() {
+                    assert_eq!(cmp[a][b] == Ordering::Equal, a == b, "{locale} {a} {b}");
+                    assert_eq!(cmp[a][b], cmp[b][a].reverse(), "{locale} {a} {b}");
+                    for c in 0..names.len() {
+                        if cmp[a][b] == Ordering::Less && cmp[b][c] == Ordering::Less {
+                            assert_eq!(cmp[a][c], Ordering::Less, "{locale} {a} {b} {c}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn letters_and_digits_follow_the_locale() {
+        let order = |locale: &str, names: &str| -> String {
+            let names: Vec<Vec<u16>> = names
+                .split(' ')
+                .map(|n| n.encode_utf16().collect())
+                .collect();
+            let mut order: Vec<u32> = (0..names.len() as u32).collect();
+            let mut keys = SortKeys::for_locale(&locale.encode_utf16().collect::<Vec<_>>());
+            let live = AtomicBool::new(false);
+            assert!(sort_by_name(
+                &snapshot_of(&names),
+                &mut order,
+                false,
+                &mut keys,
+                &live
+            ));
+            let sorted: Vec<String> = order
+                .iter()
+                .map(|&i| String::from_utf16_lossy(&names[i as usize]))
+                .collect();
+            sorted.join(" ")
+        };
+        assert_eq!(order("en-US", "z ab10 aa ab9"), "aa ab9 ab10 z");
+        assert_eq!(order("da-DK", "z ab10 aa ab9"), "ab9 ab10 z aa");
+        assert_eq!(order("en-US", "ch cz d h i"), "ch cz d h i");
+        assert_eq!(order("cs-CZ", "ch cz d h i"), "cz d h ch i");
+    }
+
+    #[test]
+    fn text_columns_and_equal_names_do_not_depend_on_arrival_order() {
+        let mut snap = DirSnapshot::new_recursive(Arc::new(WidePath::from_str_lossless(r"D:\")));
+        for i in 0..240 {
+            let dir = ["11", "²", "2.", "", "Sub", "sub"][i / 40];
+            let name = [
+                "a.TXT", "b.txt", "c.Txt", "d.²", "e.11", "f.2-", "g", "h.rs",
+            ][i / 5 % 8];
+            let name = format!("{}{name}", i % 5);
+            let [dir, name] = [dir, &name].map(|s| s.encode_utf16().collect::<Vec<u16>>());
+            assert!(snap.push_search_entry(&dir, &name, 0x20, 0, 10, 1));
+        }
+        let type_names = HashMap::from([(".txt".to_string(), "Text Document".to_string())]);
+        let mut seed = 0x2545_F491_4F6C_DD1D;
+        for column in [
+            SortColumn::Name,
+            SortColumn::Type,
+            SortColumn::Folder,
+            SortColumn::Extension,
+        ] {
+            for direction in [SortDirection::Ascending, SortDirection::Descending] {
+                let spec = SortSpec { column, direction };
+                let mut sort = || {
+                    let mut order = shuffled(snap.entries.len(), &mut seed);
+                    let ctx = SortContext {
+                        folder_sizes: None,
+                        type_names: Some(&type_names),
+                    };
+                    sort_indices_with_context(&snap, &mut order, spec, ctx);
+                    order
+                };
+                let first = sort();
+                for _ in 0..8 {
+                    assert_eq!(sort(), first, "{spec:?}");
+                }
+            }
         }
     }
 }

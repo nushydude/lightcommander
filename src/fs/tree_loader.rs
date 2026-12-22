@@ -3,7 +3,7 @@ use crate::model::entry::{
     is_name_surrogate_reparse,
 };
 use crate::model::location::WidePath;
-use crate::model::sort::natural_cmp_u16;
+use crate::model::sort::SortKeys;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, WIN32_ERROR};
@@ -135,7 +135,8 @@ pub fn enumerate_tree_children(
         }
     }
 
-    dirs.sort_unstable_by(|a, b| natural_cmp_u16(&a.0, &b.0));
+    let mut keys = SortKeys::for_user();
+    dirs.sort_by_cached_key(|dir| (keys.key(&dir.0).to_vec(), dir.0.clone()));
 
     let total = dirs.len();
     if offset >= total {
