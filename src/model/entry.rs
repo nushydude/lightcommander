@@ -2,6 +2,7 @@ use crate::model::location::WidePath;
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, OnceLock};
 
 pub const FILE_ATTR_DIRECTORY: u32 = 0x10;
@@ -276,9 +277,57 @@ fn trim_backslashes_u16(mut s: &[u16]) -> &[u16] {
     s
 }
 
-/// Lazily-populated O(1) key -> entry index map for large completed snapshots.
-/// Cloning resets the cache to empty so streaming/copy-on-write snapshots stay cheap.
-struct SnapshotKeyIndex(OnceLock<HashMap<EntryKey, u32>>);
+/// Shorter lists are searched without an index.
+const MIN_INDEXED_ENTRIES: usize = 128;
+
+/// Finds entries by key without a copy of the keys: a hash table of entry numbers, whose keys are
+/// read from the snapshot itself. Made by a worker for a completed snapshot.
+struct KeyTable {
+    hasher: RandomState,
+    /// The entry at the place its hash gives, or in the first free place after that.
+    slots: Box<[u32]>,
+}
+
+impl KeyTable {
+    const FREE: u32 = u32::MAX;
+
+    /// A power of two that leaves at least a third of the places free.
+    fn slot_count(entries: usize) -> usize {
+        (entries + entries / 2).next_power_of_two()
+    }
+
+    fn build(snap: &DirSnapshot) -> Self {
+        let mut table = Self {
+            hasher: RandomState::new(),
+            slots: vec![Self::FREE; Self::slot_count(snap.len())].into_boxed_slice(),
+        };
+        let mut joined = Vec::new();
+        for idx in 0..snap.len() {
+            let key = snap.key_slice(idx, &mut joined);
+            // Of entries with the same key, the first is found.
+            if let Err(free) = table.find(snap, key) {
+                table.slots[free] = idx as u32;
+            }
+        }
+        table
+    }
+
+    /// The entry with this key, or the free place where it belongs.
+    fn find(&self, snap: &DirSnapshot, key: &[u16]) -> Result<usize, usize> {
+        let mask = self.slots.len() - 1;
+        let mut slot = self.hasher.hash_one(key) as usize & mask;
+        loop {
+            match self.slots[slot] {
+                Self::FREE => return Err(slot),
+                idx if snap.key_equals(idx as usize, key) => return Ok(idx as usize),
+                _ => slot = (slot + 1) & mask,
+            }
+        }
+    }
+}
+
+/// Cloning resets the table to empty so streaming/copy-on-write snapshots stay cheap.
+struct SnapshotKeyIndex(OnceLock<KeyTable>);
 
 impl SnapshotKeyIndex {
     fn new() -> Self {
@@ -398,7 +447,14 @@ impl DirSnapshot {
                         .sum::<usize>(),
                 )
         });
+        // Counted as soon as a worker may be making it, so that the size does not change later.
+        let index_bytes = if self.is_complete && self.entries.len() >= MIN_INDEXED_ENTRIES {
+            KeyTable::slot_count(self.entries.len()).saturating_mul(4)
+        } else {
+            0
+        };
         arena_bytes
+            .saturating_add(index_bytes)
             .saturating_add(rec_bytes)
             .saturating_add(parent_bytes)
             .saturating_add(rel_bytes)
@@ -518,10 +574,34 @@ impl DirSnapshot {
         }
     }
 
+    /// `entry_key(idx)` without an allocation of its own; `joined` holds the key of a nested entry.
+    fn key_slice<'a>(&'a self, idx: usize, joined: &'a mut Vec<u16>) -> &'a [u16] {
+        if let Some(m) = self.recycle_meta.as_ref().and_then(|meta| meta.get(idx)) {
+            return m.recycle_path.as_slice();
+        }
+        let name = self.name_slice(idx);
+        if self.rel_dirs.is_none() {
+            return name;
+        }
+        let rel = self.entry_rel_dir(idx);
+        if rel.is_empty() {
+            return name;
+        }
+        joined.clear();
+        joined.extend_from_slice(rel);
+        joined.push(b'\\' as u16);
+        joined.extend_from_slice(name);
+        joined
+    }
+
     /// Zero-allocation equality check between `entry_key(idx)` and `key`.
     #[inline]
     pub fn entry_key_matches(&self, idx: usize, key: &EntryKey) -> bool {
-        let target = key.as_slice();
+        self.key_equals(idx, key.as_slice())
+    }
+
+    #[inline]
+    fn key_equals(&self, idx: usize, target: &[u16]) -> bool {
         if let Some(ref meta) = self.recycle_meta {
             return meta
                 .get(idx)
@@ -540,16 +620,39 @@ impl DirSnapshot {
         }
     }
 
-    pub fn find_by_key(&self, key: &EntryKey) -> Option<usize> {
-        if self.is_complete && self.entries.len() >= 128 {
-            let map = self.key_index.0.get_or_init(|| {
-                let mut m = HashMap::with_capacity(self.entries.len());
-                for i in 0..self.entries.len() {
-                    m.entry(self.entry_key(i)).or_insert(i as u32);
+    /// Makes the lookups by key fast. It reads every name, so only workers call it.
+    pub fn build_key_index(&self) {
+        if self.is_complete && self.entries.len() >= MIN_INDEXED_ENTRIES {
+            self.key_index.0.get_or_init(|| KeyTable::build(self));
+        }
+    }
+
+    /// Whether `find_by_key` does not have to go through a long list.
+    pub fn finds_keys_fast(&self) -> bool {
+        self.entries.len() < MIN_INDEXED_ENTRIES || self.key_index.0.get().is_some()
+    }
+
+    /// Whether every key names an entry.
+    pub fn contains_all(&self, keys: &HashSet<EntryKey>) -> bool {
+        if self.finds_keys_fast() {
+            return keys.iter().all(|k| self.find_by_key(k).is_some());
+        }
+        let mut missing = keys.clone();
+        for idx in 0..self.entries.len() {
+            if self.is_idx_in_key_set(idx, &missing) {
+                missing.remove(&self.entry_key(idx));
+                if missing.is_empty() {
+                    return true;
                 }
-                m
-            });
-            return map.get(key.as_slice()).map(|&i| i as usize);
+            }
+        }
+        missing.is_empty()
+    }
+
+    /// The first entry with this key. Goes through the list until a worker has made the index.
+    pub fn find_by_key(&self, key: &EntryKey) -> Option<usize> {
+        if let Some(table) = self.key_index.0.get() {
+            return table.find(self, key.as_slice()).ok();
         }
         let target = key.as_slice();
         if let Some(ref meta) = self.recycle_meta {
@@ -829,6 +932,87 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(snap.len(), 5);
         assert!(snap.truncated_reason.is_some());
+    }
+
+    #[test]
+    fn the_key_index_finds_what_a_search_of_the_list_finds() {
+        // Names that differ in case or in half of a surrogate pair, and names that occur twice.
+        let mut names: Vec<Vec<u16>> = (0..200).map(|i| u16s(&format!("file {i}.txt"))).collect();
+        names.extend([
+            u16s("FILE 7.txt"),
+            u16s("\u{c4}rger.txt"),
+            u16s("\u{e4}rger.txt"),
+            vec![0xD800, 0x41],
+            vec![0xD801, 0x41],
+            vec![0xFFFD, 0x41],
+            u16s("file 9.txt"),
+            u16s("FILE 7.txt"),
+        ]);
+        let folder = Arc::new(WidePath::from_str_lossless(r"C:\Many"));
+        let mut plain = DirSnapshot::new(Arc::clone(&folder));
+        let mut found = DirSnapshot::new_recursive(folder);
+        let mut bin = DirSnapshot::new_recycle_bin();
+        for (i, name) in names.iter().enumerate() {
+            assert!(found.push_search_entry(
+                &u16s(["", "Sub", r"Sub\Deep"][i % 3]),
+                name,
+                0,
+                0,
+                1,
+                1
+            ));
+            for snap in [&mut plain, &mut bin] {
+                snap.entries.push(EntryRecord {
+                    name_offset: snap.name_arena.len() as u32,
+                    name_len: name.len() as u16,
+                    ext_offset: u16::MAX,
+                    attrs: 0,
+                    reparse_tag: 0,
+                    size: 1,
+                    modified_ft: 1,
+                });
+                snap.name_arena.extend_from_slice(name);
+            }
+            bin.recycle_meta.as_mut().unwrap().push(RecycleItemMeta {
+                recycle_path: WidePath::from_str_lossless(&format!(
+                    r"C:\$Recycle.Bin\$R{}",
+                    i % 205
+                )),
+                original_dir: WidePath::from_str_lossless(r"C:\Old"),
+            });
+        }
+        for mut snap in [plain, found, bin] {
+            let missing = [
+                u16s("File 7.txt"),
+                u16s("file 200.txt"),
+                vec![0xD802, 0x41],
+                vec![],
+            ];
+            let keys: Vec<EntryKey> = (0..snap.len())
+                .map(|i| snap.entry_key(i))
+                .chain(missing.iter().map(|m| EntryKey::from_slice(m)))
+                .collect();
+            let present: HashSet<EntryKey> = keys[..snap.len()].iter().cloned().collect();
+            let search = |snap: &DirSnapshot| -> Vec<Option<usize>> {
+                assert!(snap.contains_all(&present));
+                assert!(!snap.contains_all(&keys.iter().cloned().collect()));
+                keys.iter().map(|k| snap.find_by_key(k)).collect()
+            };
+            snap.build_key_index();
+            assert!(!snap.finds_keys_fast(), "an unfinished list gets no index");
+            let without_index = snap.memory_bytes();
+            let listed = search(&snap);
+            for (key, idx) in keys.iter().zip(&listed) {
+                let first = (0..snap.len()).find(|&i| snap.entry_key(i) == *key);
+                assert_eq!(*idx, first);
+            }
+            snap.is_complete = true;
+            snap.build_key_index();
+            assert!(snap.finds_keys_fast());
+            assert_eq!(snap.memory_bytes(), without_index + 512 * 4);
+            assert_eq!(search(&snap), listed);
+            assert!(!snap.clone().finds_keys_fast(), "a copy may be changed");
+        }
     }
 
     #[test]

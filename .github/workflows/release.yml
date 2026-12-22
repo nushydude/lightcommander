@@ -22,6 +22,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   detect-release:
     name: Detect Release Version
@@ -35,12 +38,12 @@ jobs:
       prerelease: ${{ steps.check.outputs.prerelease }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
 
@@ -76,32 +79,37 @@ jobs:
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           fi
 
-  publish-windows:
-    name: Build & Publish Windows Release
+  # Runs dependencies, build scripts and tests, so it must not be able to change the repository.
+  build-windows:
+    name: Build Windows Release
     needs: detect-release
     if: needs.detect-release.outputs.should_release == 'true'
     permissions:
-      contents: write
+      contents: read
     timeout-minutes: 25
     runs-on: windows-2025
+    outputs:
+      hashes: ${{ steps.hash.outputs.hashes }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        # Its stable branch is rewritten, so pin its master branch and name the toolchain.
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Verify version consistency
         run: node scripts/bump-version.mjs --check
@@ -116,6 +124,8 @@ jobs:
         run: cargo test --locked --workspace -- --test-threads=1
 
       - name: Build release binary
+        env:
+          LC_LINK_MAP: ${{ github.workspace }}\target\release\lightcommander.map
         run: cargo build --release --workspace --locked
 
       - name: Generate release notes
@@ -124,11 +134,12 @@ jobs:
           RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
+          mkdir -p dist
           if ! node scripts/generate-release-notes.mjs \
             --tag "${RELEASE_TAG}" \
             --repo "${REPO}" \
-            --out release-notes.md; then
-            printf 'Release %s.\n' "${RELEASE_TAG}" > release-notes.md
+            --out dist/release-notes.md; then
+            printf 'Release %s.\n' "${RELEASE_TAG}" > dist/release-notes.md
           fi
 
       - name: Package artifacts and generate latest.json
@@ -146,7 +157,7 @@ jobs:
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  lightcommander-windows-x64.exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii -NoNewline
 
-          $notes = if (Test-Path "release-notes.md") { Get-Content -Raw "release-notes.md" } else { "Release $env:RELEASE_TAG" }
+          $notes = if (Test-Path "dist/release-notes.md") { Get-Content -Raw "dist/release-notes.md" } else { "Release $env:RELEASE_TAG" }
           $manifest = [ordered]@{
             version  = $env:VERSION
             notes    = $notes.Trim()
@@ -155,6 +166,91 @@ jobs:
             sha256   = $hash
           }
           $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath "dist/latest.json" -Encoding utf8
+
+      - name: Check that the packaged executable starts
+        run: target/release/lc-bench.exe launch-test dist/lightcommander-windows-x64.exe
+
+      # The hashes travel as a job output, apart from the files, so the publish job can check them.
+      - name: Hash release files
+        id: hash
+        shell: bash
+        working-directory: dist
+        run: |
+          {
+            echo "hashes<<END_OF_HASHES"
+            sha256sum \
+              lightcommander-windows-x64.exe \
+              lightcommander-windows-x64.exe.sha256 \
+              lightcommander-windows-x64.zip \
+              latest.json \
+              release-notes.md
+            echo "END_OF_HASHES"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Hand over release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      # Turns the offsets in a user's crash log into function names. Not part of the release.
+      - name: Keep linker map
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linker-map-${{ needs.detect-release.outputs.version }}
+          path: target/release/lightcommander.map
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+
+  # The only job that can write to the repository. It has no checkout and runs no repository code.
+  publish-release:
+    name: Publish Windows Release
+    needs: [detect-release, build-windows]
+    if: needs.detect-release.outputs.should_release == 'true'
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Fetch release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: dist
+
+      - name: Verify release files
+        shell: bash
+        working-directory: dist
+        env:
+          HASHES: ${{ needs.build-windows.outputs.hashes }}
+          VERSION: ${{ needs.detect-release.outputs.version }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          exe=lightcommander-windows-x64.exe
+          names="$(printf '%s\n' "$exe" "$exe.sha256" lightcommander-windows-x64.zip latest.json release-notes.md | sort)"
+          found="$(find . -type f -printf '%P\n' | sort)"
+          hashed="$(printf '%s\n' "$HASHES" | sed -E 's/^[0-9a-f]{64} [ *]//' | sort)"
+          if [ "$found" != "$names" ] || [ "$hashed" != "$names" ]; then
+            printf 'Expected files:\n%s\nFound:\n%s\nHashed by the build:\n%s\n' "$names" "$found" "$hashed" >&2
+            exit 1
+          fi
+          printf '%s\n' "$HASHES" | sha256sum --check --strict -
+
+          # What the updater and users check must describe the exe that is published.
+          exe_hash="$(sha256sum "$exe" | cut -d ' ' -f 1)"
+          test "$(cut -d ' ' -f 1 "$exe.sha256")" = "$exe_hash"
+          test "$(unzip -p lightcommander-windows-x64.zip "$exe" | sha256sum | cut -d ' ' -f 1)" = "$exe_hash"
+          jq --exit-status \
+            --arg version "$VERSION" \
+            --arg sha256 "$exe_hash" \
+            --arg url "https://github.com/$REPO/releases/download/$RELEASE_TAG/$exe" \
+            '.version == $version and .sha256 == $sha256 and .url == $url' latest.json
 
       - name: Publish GitHub Release
         shell: bash
@@ -165,7 +261,7 @@ jobs:
           IS_PRERELEASE: ${{ needs.detect-release.outputs.prerelease }}
           KEEP_DRAFT: ${{ inputs.draft == true }}
         run: |
-          FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "LightCommander v${VERSION}" --notes-file release-notes.md)
+          FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "LightCommander v${VERSION}" --notes-file dist/release-notes.md)
           if [ "$IS_PRERELEASE" = "true" ]; then
             FLAGS+=(--prerelease)
           fi
@@ -181,7 +277,7 @@ jobs:
               dist/latest.json \
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
-            EDIT_FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "LightCommander v${VERSION}" --notes-file release-notes.md)
+            EDIT_FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "LightCommander v${VERSION}" --notes-file dist/release-notes.md)
             if [ "$KEEP_DRAFT" != "true" ]; then
               EDIT_FLAGS+=(--draft=false)
             fi
@@ -196,35 +292,10 @@ jobs:
               "${FLAGS[@]}"
           fi
 
-  publish-preview-manifest:
-    name: Sync Preview Channel Manifest
-    needs: [detect-release, publish-windows]
-    if: >
-      needs.detect-release.outputs.should_release == 'true' &&
-      needs.detect-release.outputs.prerelease == 'true' &&
-      inputs.draft != true
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      PREVIEW_CHANNEL_TAG: app-preview-channel
-
-    steps:
-      - name: Download prerelease updater manifest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
-        run: |
-          mkdir -p preview-channel
-          gh release download "$RELEASE_TAG" \
-            --repo "$GH_REPO" \
-            --pattern latest.json \
-            --dir preview-channel \
-            --clobber
-
       - name: Publish preview channel manifest
+        if: needs.detect-release.outputs.prerelease == 'true' && inputs.draft != true
         env:
+          PREVIEW_CHANNEL_TAG: app-preview-channel
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -245,6 +316,6 @@ jobs:
               --notes "Machine-maintained updater manifest for opt-in preview builds."
           fi
 
-          gh release upload "$PREVIEW_CHANNEL_TAG" preview-channel/latest.json \
+          gh release upload "$PREVIEW_CHANNEL_TAG" dist/latest.json \
             --repo "$GH_REPO" \
             --clobber

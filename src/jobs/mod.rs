@@ -1,4 +1,11 @@
-use crate::fs::archive::{ArchiveError, extract_archive_entry_to_temp_with_password};
+mod path_probes;
+
+use crate::crash;
+use crate::fs::archive::{
+    ArchiveError, extract_archive_entries_for_clipboard, extract_archive_entry_for_open,
+    extract_archive_entry_for_preview,
+};
+use crate::fs::archive_temp::ArchiveTemp;
 use crate::fs::drives::{
     DriveInfo, KnownFolderSeed, drives_to_raw_batch, enumerate_drives, is_likely_local_fixed,
     probe_drive_details, query_default_pinned_folders, should_probe_media,
@@ -26,13 +33,19 @@ use crate::model::location::{
 use crate::model::sort::{SortContext, SortSpec};
 use crate::model::tab::SearchBackend;
 use crate::settings::EverythingMode;
+use crate::shell::clipboard::read_clipboard_paths;
 use crate::shell::columns::{
     ColumnDescriptor, enumerate_os_column_descriptors, read_shell_properties_for_file,
 };
 use crate::shell::everything_ipc::{
     EverythingIpcClient, EverythingIpcError, EverythingMatchMode, EverythingQuery,
 };
+use crate::shell::file_ops::read_shortcut_target;
+#[cfg(test)]
+pub use path_probes::hold_lookups;
+pub use path_probes::{PathProbes, ProbeKey, ProbeStep};
 use std::collections::{HashMap, VecDeque};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -51,6 +64,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     FOLDERID_ComputerFolder, FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, SHFILEINFOW, SHGFI_ICON,
@@ -180,6 +194,12 @@ pub enum SearchEvent {
 pub enum JobEvent {
     Read(ReadEvent),
     Projection(ProjectionResult),
+    /// The worker panicked on this request, so no result will come.
+    ProjectionFailed {
+        tab_id: u64,
+        nav_gen: u64,
+        view_rev: u64,
+    },
     Search(SearchEvent),
     KnownFolders(Vec<KnownFolderSeed>),
     DrivesLoaded(Vec<DriveInfo>),
@@ -204,8 +224,9 @@ pub enum JobEvent {
         path: WidePath,
     },
     ArchiveTempExtracted {
-        #[allow(dead_code)]
         tab_id: u64,
+        /// The Quick Look request this answers, or 0 for the other intents.
+        request: u64,
         archive: WidePath,
         inner_paths: Vec<String>,
         intent: ArchiveTempIntent,
@@ -216,6 +237,20 @@ pub enum JobEvent {
         nav_gen: u64,
         original_path: WidePath,
         target: Option<Location>,
+    },
+    /// `folder` is the shortcut's target if that is an existing folder.
+    LinkResolved {
+        tab_id: u64,
+        probe_gen: u64,
+        folder: Option<WidePath>,
+    },
+    /// Where a reopened tab goes instead of `original`, which could not be read.
+    ReopenResolved {
+        tab_id: u64,
+        probe_gen: u64,
+        original: Location,
+        resolved: Location,
+        notice: Option<String>,
     },
     BreadcrumbChildrenLoaded {
         req_gen: u64,
@@ -251,6 +286,149 @@ struct ReadTask {
     fake_mode: Option<FakeMode>,
 }
 
+/// Which reader threads serve a read. A read that can stall for long must not share a lane with
+/// reads that should always be quick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadLane {
+    /// Folders on fixed drives.
+    Local,
+    /// This PC, the Recycle Bin and archives on fixed drives: can take seconds, and a drive that
+    /// does not answer can hold up This PC.
+    Virtual,
+    /// Network, removable and test paths, including archives stored there.
+    Remote,
+}
+
+impl ReadLane {
+    /// Whether a cancelled read that is blocked in I/O is aborted. Only where a read can hang for
+    /// long: a volume query on a fixed drive never came back once it was aborted, and then not
+    /// even the process could be ended. Other reads stop at their cancel flag between two calls.
+    fn aborts_blocked_reads(self) -> bool {
+        self == ReadLane::Remote
+    }
+}
+
+fn read_lane(location: &Location, fake_mode: Option<&FakeMode>) -> ReadLane {
+    if fake_mode.is_some() {
+        return ReadLane::Remote;
+    }
+    match location {
+        Location::ThisPc | Location::RecycleBin => ReadLane::Virtual,
+        Location::Archive { archive, .. } if is_likely_local_fixed(archive) => ReadLane::Virtual,
+        Location::FsPath(path) if is_likely_local_fixed(path) => ReadLane::Local,
+        Location::Archive { .. } | Location::FsPath(_) => ReadLane::Remote,
+    }
+}
+
+/// How often a cancelled read that is still running is aborted again. One attempt is not enough:
+/// it does nothing if the reader is between two I/O calls at that moment.
+const READ_ABORT_RETRY: Duration = Duration::from_millis(50);
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(800);
+
+/// The read a reader thread is running now, identified by that read's own cancel flag.
+#[derive(Default)]
+struct CurrentRead(Mutex<Option<Arc<AtomicBool>>>);
+
+impl CurrentRead {
+    fn begin(&self, cancel: &Arc<AtomicBool>) -> CurrentReadGuard<'_> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(cancel));
+        CurrentReadGuard(self)
+    }
+}
+
+struct CurrentReadGuard<'a>(&'a CurrentRead);
+
+/// Let `lc-read-abort` abort a preview's reads, if they can hang like those of the remote lane.
+fn begin_archive_read<'a>(
+    current: &'a CurrentRead,
+    archive: &WidePath,
+    cancel: &Arc<AtomicBool>,
+) -> Option<CurrentReadGuard<'a>> {
+    (!is_likely_local_fixed(archive)).then(|| current.begin(cancel))
+}
+
+impl Drop for CurrentReadGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+struct ReaderThread {
+    #[cfg(test)]
+    name: &'static str,
+    thread: OwnedHandle,
+    current: Arc<CurrentRead>,
+}
+
+impl ReaderThread {
+    /// Abort the I/O of the current read if it was cancelled. Returns true while such a read is
+    /// still running. The lock is held across the call, so the thread cannot move on to another
+    /// read between the check and the abort.
+    fn abort_cancelled_read(&self, shutdown: bool) -> bool {
+        let current = self.current.0.lock().unwrap_or_else(|e| e.into_inner());
+        let cancelled = current
+            .as_ref()
+            .is_some_and(|cancel| shutdown || cancel.load(Ordering::Acquire));
+        if cancelled {
+            unsafe {
+                let _ = CancelSynchronousIo(HANDLE(self.thread.as_raw_handle()));
+            }
+        }
+        cancelled
+    }
+}
+
+/// Wakes the `lc-read-abort` thread after a read was cancelled.
+#[derive(Default)]
+struct ReadAbortSignal {
+    pending: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ReadAbortSignal {
+    fn notify(&self) {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_one();
+    }
+
+    /// Wait for the next notification, or at most `READ_ABORT_RETRY` when `retry` is set.
+    fn wait(&self, retry: bool) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if retry && !*pending {
+            pending = self
+                .cv
+                .wait_timeout(pending, READ_ABORT_RETRY)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        while !retry && !*pending {
+            pending = self.cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+        *pending = false;
+    }
+}
+
+/// Free readers stuck in I/O for a read nobody wants any more. Runs on its own thread because
+/// aborting calls into the file system driver, which must not happen on the UI thread.
+fn run_read_aborter(readers: &[ReaderThread], signal: &ReadAbortSignal, shutdown: &AtomicBool) {
+    let mut still_running = false;
+    let mut stop_at = None;
+    loop {
+        signal.wait(still_running);
+        let stopping = shutdown.load(Ordering::Acquire);
+        still_running = false;
+        for reader in readers {
+            still_running |= reader.abort_cancelled_read(stopping);
+        }
+        if stopping {
+            let stop_at = *stop_at.get_or_insert_with(|| Instant::now() + SHUTDOWN_WAIT);
+            if !still_running || Instant::now() >= stop_at {
+                return;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ProjectionTask {
     tab_id: u64,
@@ -265,6 +443,40 @@ struct ProjectionTask {
     type_names: Option<Arc<HashMap<String, String>>>,
     cached_base_sorted: Option<(Arc<Vec<u32>>, ProjectionStats)>,
     cancel: Arc<AtomicBool>,
+}
+
+/// Returns `None` if the request was cancelled.
+fn run_projection(t: &ProjectionTask) -> Option<(Vec<u32>, ProjectionStats)> {
+    #[cfg(test)]
+    panic_if_test_tab(t.tab_id);
+    if let Some((base_idx, base_stats)) = &t.cached_base_sorted {
+        let filtered =
+            filter_sorted_indices_query_cancellable(&t.snapshot, base_idx, &t.query, &t.cancel)?;
+        let mut stats = base_stats.clone();
+        stats.matched_count = filtered.len();
+        return Some((filtered, stats));
+    }
+    build_projection_query_with_context(
+        &t.snapshot,
+        &t.query,
+        t.show_hidden,
+        t.show_protected_system,
+        t.sort,
+        SortContext {
+            folder_sizes: t.folder_sizes.as_deref(),
+            type_names: t.type_names.as_deref(),
+        },
+        &t.cancel,
+    )
+}
+
+/// Requests of this tab panic, to test that the workers survive.
+#[cfg(test)]
+const PANIC_TAB: u64 = u64::MAX - 78;
+
+#[cfg(test)]
+fn panic_if_test_tab(tab_id: u64) {
+    assert!(tab_id != PANIC_TAB, "test panic in a worker task");
 }
 
 struct QueuedSearchTask {
@@ -290,9 +502,154 @@ impl<T> LatestSlot<T> {
             self.cv.notify_one();
         }
     }
+    fn clear(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     fn wake_all(&self) {
+        // With the lock held, no worker can be between its check for shutdown and its wait.
+        let _state = self.state.lock();
         self.cv.notify_all();
     }
+}
+
+struct PreviewTask {
+    request: u64,
+    tab_id: u64,
+    archive: WidePath,
+    inner_path: String,
+    password: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// The newest Quick Look request for an item in an archive.
+struct PreviewRequest {
+    request: u64,
+    tab_id: u64,
+    archive: WidePath,
+    inner_path: String,
+    password: Option<String>,
+    cancel: Arc<AtomicBool>,
+    answered: bool,
+}
+
+#[derive(Default)]
+struct PreviewRequests {
+    last: u64,
+    current: Option<PreviewRequest>,
+}
+
+/// Leftovers of processes that have ended can wait until the start is over.
+const TEMP_SWEEP_DELAY: Duration = Duration::from_secs(30);
+
+struct PreviewWorker {
+    slot: Arc<LatestSlot<PreviewTask>>,
+    temp: Arc<ArchiveTemp>,
+    current: Arc<CurrentRead>,
+    tx: SyncSender<JobEvent>,
+    ui_hwnd: Arc<AtomicU64>,
+    wake_pending: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl PreviewWorker {
+    fn run(&self) {
+        let mut sweep_at = Some(Instant::now() + TEMP_SWEEP_DELAY);
+        while let Some(task) = self.next_task(&mut sweep_at) {
+            self.read_item(&task);
+        }
+        let _ = crash::catch(|| self.temp.close());
+    }
+
+    /// Waits for a request, and starts the clean-up once. Returns `None` on shutdown.
+    fn next_task(&self, sweep_at: &mut Option<Instant>) -> Option<PreviewTask> {
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(task) = state.take() {
+                return Some(task);
+            }
+            let wait = sweep_at.map(|at| at.saturating_duration_since(Instant::now()));
+            state = match wait {
+                None => self.slot.cv.wait(state).unwrap_or_else(|e| e.into_inner()),
+                Some(wait) if !wait.is_zero() => {
+                    self.slot
+                        .cv
+                        .wait_timeout(state, wait)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                Some(_) => {
+                    *sweep_at = None;
+                    self.spawn_temp_sweep();
+                    state
+                }
+            };
+        }
+    }
+
+    /// On a thread of its own, because reading the clipboard waits for the program that filled it.
+    /// Closing the app does not wait for this thread: it may end at any point.
+    fn spawn_temp_sweep(&self) {
+        let temp = Arc::clone(&self.temp);
+        let shutdown = Arc::clone(&self.shutdown);
+        let _ = thread::Builder::new()
+            .name("lc-arch-sweep".into())
+            .spawn(move || {
+                let stop = || shutdown.load(Ordering::Acquire);
+                crash::catch(|| temp.sweep(&read_clipboard_paths, &stop));
+            });
+    }
+
+    fn read_item(&self, task: &PreviewTask) {
+        let mut stage = None;
+        let result = {
+            let _current = begin_archive_read(&self.current, &task.archive, &task.cancel);
+            // A request that was cancelled before this point is not aborted by anyone any more.
+            if task.cancel.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            crash::catch(|| {
+                extract_archive_entry_for_preview(
+                    &self.temp,
+                    &task.archive,
+                    &task.inner_path,
+                    task.password.as_deref(),
+                    &task.cancel,
+                    &mut stage,
+                )
+            })
+            .unwrap_or_else(|| Err(archive_panic_error()))
+        };
+        // Deleted only now, because the I/O of a cancelled read above can be aborted.
+        drop(stage);
+        if let Ok(path) = &result {
+            let path = std::path::PathBuf::from(path.to_os_string());
+            if let (Some(dir), Ok(meta)) = (path.parent(), std::fs::metadata(&path)) {
+                self.temp.used_view(dir, meta.len());
+            }
+        }
+        if send_cancellable(
+            &self.tx,
+            JobEvent::ArchiveTempExtracted {
+                tab_id: task.tab_id,
+                request: task.request,
+                archive: task.archive.clone(),
+                inner_paths: vec![task.inner_path.clone()],
+                intent: ArchiveTempIntent::QuickLook,
+                result: result.map(|path| vec![path]),
+            },
+            &task.cancel,
+            &self.shutdown,
+        ) {
+            wake_ui(&self.ui_hwnd, &self.wake_pending);
+        }
+    }
+}
+
+fn archive_panic_error() -> ArchiveError {
+    ArchiveError::Other("An unexpected error occurred while reading the archive.".to_string())
 }
 
 struct BlockingQueue<T> {
@@ -436,7 +793,16 @@ fn process_shell_prop_batch(
         if batch.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             return;
         }
-        let values = read_shell_properties_for_file(path, *is_cloud, &batch.props);
+        let values = crash::catch(|| {
+            #[cfg(test)]
+            panic_if_test_tab(batch.tab_id);
+            read_shell_properties_for_file(path, *is_cloud, &batch.props)
+        })
+        .unwrap_or_else(|| {
+            // The same as for a file whose properties cannot be read.
+            let empty = |(name, _): &(String, PROPERTYKEY)| (name.clone(), String::new());
+            batch.props.iter().map(empty).collect()
+        });
         if batch.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -490,9 +856,12 @@ fn decode_thumb_batch(
         if factory.is_none() {
             *factory = create_wic_factory().ok();
         }
-        let decoded = decode_best_thumbnail(factory.as_ref(), path, THUMB_EDGE, *cloud_or_offline)
-            .ok()
-            .flatten();
+        let decoded = crash::catch(|| {
+            #[cfg(test)]
+            panic_if_test_tab(batch.tab_id);
+            decode_best_thumbnail(factory.as_ref(), path, THUMB_EDGE, *cloud_or_offline)
+        })
+        .and_then(|res| res.ok().flatten());
         let (width, height, pixels) = match decoded {
             Some(bmp) => (bmp.width, bmp.height, Some(Arc::<[u8]>::from(bmp.bgra))),
             None => (0, 0, None),
@@ -609,7 +978,11 @@ pub struct JobRuntime {
     ui_rx: Receiver<JobEvent>,
     ui_tx: SyncSender<JobEvent>,
     local_slot: Arc<BlockingQueue<ReadTask>>,
+    virtual_queue: Arc<BlockingQueue<ReadTask>>,
     remote_queue: Arc<BlockingQueue<ReadTask>>,
+    read_abort: Arc<ReadAbortSignal>,
+    #[cfg(test)]
+    abortable_threads: Vec<&'static str>,
     proj_slot: Arc<BlockingQueue<ProjectionTask>>,
     search_slot: Arc<BlockingQueue<QueuedSearchTask>>,
     icon_queue: Arc<BlockingQueue<IconRequest>>,
@@ -620,14 +993,17 @@ pub struct JobRuntime {
     active_read_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_proj_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_search_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
-    active_probe_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
-    active_folder_size_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    path_probes: Arc<PathProbes>,
+    active_folder_size_cancels: Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>,
     probe_results: Arc<Mutex<VecDeque<AddressProbeResult>>>,
     sticky_dirty_paths: Arc<Mutex<Vec<WidePath>>>,
     sticky_unavailable_paths: Arc<Mutex<Vec<WidePath>>>,
     active_workers: Arc<(Mutex<usize>, Condvar)>,
     pending_icon_keys: Mutex<HashMap<(String, u32), bool>>,
     drives_probe_state: Arc<Mutex<DrivesProbeState>>,
+    archive_temp: Arc<ArchiveTemp>,
+    preview_slot: Arc<LatestSlot<PreviewTask>>,
+    preview_requests: Mutex<PreviewRequests>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -639,7 +1015,9 @@ impl JobRuntime {
         let (ui_tx, ui_rx) = mpsc::sync_channel::<JobEvent>(256);
 
         let local_slot = Arc::new(BlockingQueue::<ReadTask>::new(64));
+        let virtual_queue = Arc::new(BlockingQueue::<ReadTask>::new(16));
         let remote_queue = Arc::new(BlockingQueue::<ReadTask>::new(16));
+        let read_abort = Arc::new(ReadAbortSignal::default());
         let proj_slot = Arc::new(BlockingQueue::<ProjectionTask>::new(64));
         let search_slot = Arc::new(BlockingQueue::<QueuedSearchTask>::new(64));
         let icon_queue = Arc::new(BlockingQueue::<IconRequest>::new(256));
@@ -649,71 +1027,113 @@ impl JobRuntime {
 
         let mut threads = Vec::new();
 
-        // Lane 1: local foreground reader (1 thread)
-        {
-            let slot = Arc::clone(&local_slot);
+        // Directory readers, each serving its newest request first: 1 local thread, 2 for slow
+        // local views (This PC, Recycle Bin, archives), 2 for paths that may hang (network,
+        // removable).
+        // `abortable` gets the threads whose blocked I/O `lc-read-abort` may abort.
+        let mut abortable = Vec::new();
+        for (name, lane, queue) in [
+            ("lc-local-reader", ReadLane::Local, &local_slot),
+            ("lc-virtual-reader-0", ReadLane::Virtual, &virtual_queue),
+            ("lc-virtual-reader-1", ReadLane::Virtual, &virtual_queue),
+            ("lc-remote-reader-0", ReadLane::Remote, &remote_queue),
+            ("lc-remote-reader-1", ReadLane::Remote, &remote_queue),
+        ] {
+            let q = Arc::clone(queue);
             let sd = Arc::clone(&shutdown);
             let tx = ui_tx.clone();
             let hw = Arc::clone(&ui_hwnd);
             let wp = Arc::clone(&wake_pending);
             let met = metrics.clone();
             let wg = WorkerGuard::enter(&active_workers);
-            threads.push(
-                thread::Builder::new()
-                    .name("lc-local-reader".into())
-                    .spawn(move || {
-                        let _wg = wg;
-                        loop {
-                            let task = {
-                                let mut g = slot.queue.lock().unwrap();
-                                while g.is_empty() && !sd.load(Ordering::Acquire) {
-                                    g = slot.cv.wait(g).unwrap();
-                                }
-                                if sd.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                g.pop_front()
-                            };
-                            if let Some(t) = task {
-                                execute_read_task(&t, &tx, &hw, &wp, &sd, met.as_deref());
+            let current = Arc::new(CurrentRead::default());
+            let cur = Arc::clone(&current);
+            let handle = thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let _wg = wg;
+                    loop {
+                        let task = {
+                            let mut g = q.queue.lock().unwrap();
+                            while g.is_empty() && !sd.load(Ordering::Acquire) {
+                                g = q.cv.wait(g).unwrap();
                             }
+                            if sd.load(Ordering::Acquire) {
+                                return;
+                            }
+                            g.pop_back()
+                        };
+                        if let Some(t) = task {
+                            let _current = cur.begin(&t.cancel);
+                            read_or_report_panic(&t, &tx, &hw, &wp, &sd, met.as_deref());
                         }
-                    })
-                    .expect("spawn local reader"),
-            );
+                    }
+                })
+                .expect("spawn directory reader");
+            if lane.aborts_blocked_reads() {
+                abortable.push(ReaderThread {
+                    #[cfg(test)]
+                    name,
+                    thread: handle
+                        .as_handle()
+                        .try_clone_to_owned()
+                        .expect("duplicate reader thread handle"),
+                    current,
+                });
+            }
+            threads.push(handle);
         }
 
-        // Lane 2: potentially blocking / remote / slow reader (2 threads)
-        for idx in 0..2 {
-            let q = Arc::clone(&remote_queue);
+        // Reads items out of archives for Quick Look, newest request only (1 thread)
+        let archive_temp = Arc::new(ArchiveTemp::new(ArchiveTemp::default_base()));
+        let preview_slot = Arc::new(LatestSlot::<PreviewTask>::new());
+        {
+            let current = Arc::new(CurrentRead::default());
+            let worker = PreviewWorker {
+                slot: Arc::clone(&preview_slot),
+                temp: Arc::clone(&archive_temp),
+                current: Arc::clone(&current),
+                tx: ui_tx.clone(),
+                ui_hwnd: Arc::clone(&ui_hwnd),
+                wake_pending: Arc::clone(&wake_pending),
+                shutdown: Arc::clone(&shutdown),
+            };
+            let wg = WorkerGuard::enter(&active_workers);
+            let handle = thread::Builder::new()
+                .name("lc-arch-preview".into())
+                .spawn(move || {
+                    let _wg = wg;
+                    worker.run();
+                })
+                .expect("spawn archive preview worker");
+            abortable.push(ReaderThread {
+                #[cfg(test)]
+                name: "lc-arch-preview",
+                thread: handle
+                    .as_handle()
+                    .try_clone_to_owned()
+                    .expect("duplicate preview thread handle"),
+                current,
+            });
+            threads.push(handle);
+        }
+
+        #[cfg(test)]
+        let abortable_threads = abortable.iter().map(|reader| reader.name).collect();
+
+        // Frees readers stuck in I/O for a cancelled read (1 thread)
+        {
+            let signal = Arc::clone(&read_abort);
             let sd = Arc::clone(&shutdown);
-            let tx = ui_tx.clone();
-            let hw = Arc::clone(&ui_hwnd);
-            let wp = Arc::clone(&wake_pending);
-            let met = metrics.clone();
             let wg = WorkerGuard::enter(&active_workers);
             threads.push(
                 thread::Builder::new()
-                    .name(format!("lc-remote-reader-{idx}"))
+                    .name("lc-read-abort".into())
                     .spawn(move || {
                         let _wg = wg;
-                        loop {
-                            let task = {
-                                let mut g = q.queue.lock().unwrap();
-                                while g.is_empty() && !sd.load(Ordering::Acquire) {
-                                    g = q.cv.wait(g).unwrap();
-                                }
-                                if sd.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                g.pop_back()
-                            };
-                            if let Some(t) = task {
-                                execute_read_task(&t, &tx, &hw, &wp, &sd, met.as_deref());
-                            }
-                        }
+                        run_read_aborter(&abortable, &signal, &sd);
                     })
-                    .expect("spawn remote reader"),
+                    .expect("spawn read aborter"),
             );
         }
 
@@ -745,36 +1165,24 @@ impl JobRuntime {
                                 if t.cancel.load(Ordering::Acquire) {
                                     continue;
                                 }
-                                let (ordered_indices, stats) = if let Some((base_idx, mut stats)) =
-                                    t.cached_base_sorted
-                                {
-                                    let Some(filtered) = filter_sorted_indices_query_cancellable(
-                                        &t.snapshot,
-                                        &base_idx,
-                                        &t.query,
+                                let Some(projected) = crash::catch(|| run_projection(&t)) else {
+                                    if send_cancellable(
+                                        &tx,
+                                        JobEvent::ProjectionFailed {
+                                            tab_id: t.tab_id,
+                                            nav_gen: t.nav_gen,
+                                            view_rev: t.view_rev,
+                                        },
                                         &t.cancel,
-                                    ) else {
-                                        continue;
-                                    };
-                                    stats.matched_count = filtered.len();
-                                    (filtered, stats)
-                                } else {
-                                    let sort_ctx = SortContext {
-                                        folder_sizes: t.folder_sizes.as_deref(),
-                                        type_names: t.type_names.as_deref(),
-                                    };
-                                    build_projection_query_with_context(
-                                        &t.snapshot,
-                                        &t.query,
-                                        t.show_hidden,
-                                        t.show_protected_system,
-                                        t.sort,
-                                        sort_ctx,
-                                    )
-                                };
-                                if t.cancel.load(Ordering::Acquire) {
+                                        &sd,
+                                    ) {
+                                        wake_ui(&hw, &wp);
+                                    }
                                     continue;
-                                }
+                                };
+                                let Some((ordered_indices, stats)) = projected else {
+                                    continue;
+                                };
                                 if send_cancellable(
                                     &tx,
                                     JobEvent::Projection(ProjectionResult {
@@ -788,6 +1196,8 @@ impl JobRuntime {
                                     &sd,
                                 ) {
                                     wake_ui(&hw, &wp);
+                                    // The rows are on their way, and the UI thread never does this.
+                                    crash::catch(|| t.snapshot.build_key_index());
                                 }
                             }
                         }
@@ -822,7 +1232,29 @@ impl JobRuntime {
                                 g.pop_front()
                             };
                             if let Some(t) = task {
-                                execute_search_task(&t, &mut ev_client, &tx, &hw, &wp, &sd);
+                                let done = crash::catch(|| {
+                                    #[cfg(test)]
+                                    panic_if_test_tab(t.task.tab_id);
+                                    execute_search_task(&t, &mut ev_client, &tx, &hw, &wp, &sd);
+                                });
+                                if done.is_none() {
+                                    ev_client = EverythingIpcClient::new();
+                                    if send_cancellable(
+                                        &tx,
+                                        JobEvent::Search(SearchEvent::Error {
+                                            tab_id: t.task.tab_id,
+                                            nav_gen: t.task.nav_gen,
+                                            search_gen: t.task.search_gen,
+                                            message: "The search stopped after an unexpected \
+                                                      error."
+                                                .to_string(),
+                                        }),
+                                        &t.cancel,
+                                        &sd,
+                                    ) {
+                                        wake_ui(&hw, &wp);
+                                    }
+                                }
                             }
                         }
                     })
@@ -859,7 +1291,18 @@ impl JobRuntime {
                                 g.pop_front()
                             };
                             if let Some(req) = item {
-                                let info = resolve_type_and_icon_off_thread(&req);
+                                // Without an answer this icon would count as pending for ever.
+                                let info = crash::catch(|| {
+                                    #[cfg(test)]
+                                    assert!(req.cache_key != "test:panic", "test icon panic");
+                                    resolve_type_and_icon_off_thread(&req)
+                                })
+                                .unwrap_or_else(|| IconTypeInfo {
+                                    ext_key: req.cache_key.clone(),
+                                    type_name: default_type_name(req.is_dir),
+                                    icon: 0,
+                                    dpi: req.dpi,
+                                });
                                 if send_cancellable(
                                     &tx,
                                     JobEvent::IconResolved(info),
@@ -954,7 +1397,11 @@ impl JobRuntime {
             ui_rx,
             ui_tx,
             local_slot,
+            virtual_queue,
             remote_queue,
+            read_abort,
+            #[cfg(test)]
+            abortable_threads,
             proj_slot,
             search_slot,
             icon_queue,
@@ -965,7 +1412,7 @@ impl JobRuntime {
             active_read_cancels: Mutex::new(HashMap::new()),
             active_proj_cancels: Mutex::new(HashMap::new()),
             active_search_cancels: Mutex::new(HashMap::new()),
-            active_probe_cancels: Mutex::new(HashMap::new()),
+            path_probes: Arc::new(PathProbes::default()),
             active_folder_size_cancels: Mutex::new(HashMap::new()),
             probe_results: Arc::new(Mutex::new(VecDeque::new())),
             sticky_dirty_paths: Arc::new(Mutex::new(Vec::new())),
@@ -973,6 +1420,9 @@ impl JobRuntime {
             active_workers,
             pending_icon_keys: Mutex::new(HashMap::new()),
             drives_probe_state: Arc::new(Mutex::new(DrivesProbeState::default())),
+            archive_temp,
+            preview_slot,
+            preview_requests: Mutex::new(PreviewRequests::default()),
             threads: Mutex::new(threads),
         })
     }
@@ -1191,7 +1641,9 @@ impl JobRuntime {
                 let message = if sd.load(Ordering::Acquire) {
                     Some("LightCommander is closing.".to_string())
                 } else {
-                    eject_drive_root(&root).err()
+                    crash::catch(|| eject_drive_root(&root).err()).unwrap_or_else(|| {
+                        Some("Ejecting stopped after an unexpected error.".to_string())
+                    })
                 };
                 let never_cancel = AtomicBool::new(false);
                 if send_cancellable(
@@ -1254,6 +1706,98 @@ impl JobRuntime {
             });
     }
 
+    fn preview_requests(&self) -> std::sync::MutexGuard<'_, PreviewRequests> {
+        self.preview_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reads an item out of an archive for Quick Look, in place of the item asked for before.
+    /// Returns false if just this item is being read already.
+    pub fn request_archive_preview(
+        &self,
+        tab_id: u64,
+        archive: WidePath,
+        inner_path: String,
+        password: Option<String>,
+    ) -> bool {
+        let mut requests = self.preview_requests();
+        if requests.current.as_ref().is_some_and(|c| {
+            !c.answered
+                && c.tab_id == tab_id
+                && c.archive == archive
+                && c.inner_path == inner_path
+                && c.password == password
+        }) {
+            return false;
+        }
+        self.drop_preview_request(&mut requests);
+        requests.last += 1;
+        let request = requests.last;
+        let cancel = Arc::new(AtomicBool::new(false));
+        requests.current = Some(PreviewRequest {
+            request,
+            tab_id,
+            archive: archive.clone(),
+            inner_path: inner_path.clone(),
+            password: password.clone(),
+            cancel: Arc::clone(&cancel),
+            answered: false,
+        });
+        self.preview_slot.replace(PreviewTask {
+            request,
+            tab_id,
+            archive,
+            inner_path,
+            password,
+            cancel,
+        });
+        true
+    }
+
+    fn drop_preview_request(&self, requests: &mut PreviewRequests) {
+        if let Some(old) = requests.current.take() {
+            old.cancel.store(true, Ordering::Release);
+            self.preview_slot.clear();
+            self.read_abort.notify();
+        }
+    }
+
+    /// Nothing may be shown any more for the last `request_archive_preview`. Returns whether it
+    /// was still waiting for its answer.
+    pub fn cancel_archive_preview(&self) -> bool {
+        let mut requests = self.preview_requests();
+        let waiting = requests.current.as_ref().is_some_and(|c| !c.answered);
+        self.drop_preview_request(&mut requests);
+        waiting
+    }
+
+    pub fn archive_preview_pending(&self) -> bool {
+        let requests = self.preview_requests();
+        requests.current.as_ref().is_some_and(|c| !c.answered)
+    }
+
+    /// Whether `request` is the last one and was not cancelled.
+    pub fn is_current_archive_preview(&self, request: u64) -> bool {
+        let requests = self.preview_requests();
+        requests
+            .current
+            .as_ref()
+            .is_some_and(|c| c.request == request)
+    }
+
+    /// Call this when the answer to `request` arrives. It may only be used if this returns true.
+    pub fn accept_archive_preview(&self, request: u64) -> bool {
+        let mut requests = self.preview_requests();
+        match &mut requests.current {
+            Some(c) if c.request == request => {
+                c.answered = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Extract archive entry/entries into temp files off the UI thread so Open, Copy,
     /// and Quick Look inside `.zip`/`.7z`/`.tar` archives never stall the UI message pump
     /// and remain distinct across password retries (BL-005).
@@ -1265,10 +1809,17 @@ impl JobRuntime {
         password: Option<String>,
         intent: ArchiveTempIntent,
     ) {
+        if intent == ArchiveTempIntent::QuickLook {
+            if let Some(first) = inner_paths.into_iter().next() {
+                self.request_archive_preview(tab_id, archive, first, password);
+            }
+            return;
+        }
         let tx = self.ui_tx.clone();
         let hw = Arc::clone(&self.ui_hwnd);
         let wp = Arc::clone(&self.wake_pending);
         let sd = Arc::clone(&self.shutdown);
+        let temp = Arc::clone(&self.archive_temp);
         let wg = WorkerGuard::enter(&self.active_workers);
         let _ = thread::Builder::new()
             .name("lc-arch-temp".into())
@@ -1277,33 +1828,29 @@ impl JobRuntime {
                 if sd.load(Ordering::Acquire) {
                     return;
                 }
-                let result = match intent {
-                    ArchiveTempIntent::Copy => {
-                        crate::fs::archive::extract_archive_entries_for_clipboard(
+                let result = crash::catch(|| {
+                    if intent == ArchiveTempIntent::Copy {
+                        return extract_archive_entries_for_clipboard(
+                            &temp,
                             &archive,
                             &inner_paths,
                             password.as_deref(),
-                        )
+                            &sd,
+                        );
                     }
-                    ArchiveTempIntent::Open | ArchiveTempIntent::QuickLook => {
-                        match inner_paths.first() {
-                            Some(first) => extract_archive_entry_to_temp_with_password(
-                                &archive,
-                                first,
-                                password.as_deref(),
-                            )
-                            .map(|p| vec![p]),
-                            None => {
-                                Err(ArchiveError::Other("No archive item selected.".to_string()))
-                            }
-                        }
-                    }
-                };
+                    let Some(first) = inner_paths.first() else {
+                        return Err(ArchiveError::Other("No archive item selected.".to_string()));
+                    };
+                    extract_archive_entry_for_open(&temp, &archive, first, password.as_deref(), &sd)
+                        .map(|p| vec![p])
+                })
+                .unwrap_or_else(|| Err(archive_panic_error()));
                 let never_cancel = AtomicBool::new(false);
                 if send_cancellable(
                     &tx,
                     JobEvent::ArchiveTempExtracted {
                         tab_id,
+                        request: 0,
                         archive,
                         inner_paths,
                         intent,
@@ -1427,10 +1974,18 @@ impl JobRuntime {
     /// Cancel any in-flight on-demand folder size computation for `tab_id`.
     pub fn cancel_folder_sizes(&self, tab_id: u64) {
         if let Ok(mut map) = self.active_folder_size_cancels.lock()
-            && let Some(flag) = map.remove(&tab_id)
+            && let Some((_, flag)) = map.remove(&tab_id)
         {
             flag.store(true, Ordering::Release);
         }
+    }
+
+    /// Whether results tagged `nav_gen` come from the tab's current folder size run. A refresh
+    /// raises the tab's own `nav_gen` but keeps the run, so the two must not be compared.
+    pub fn is_current_folder_size_run(&self, tab_id: u64, nav_gen: u64) -> bool {
+        self.active_folder_size_cancels
+            .lock()
+            .is_ok_and(|map| map.get(&tab_id).is_some_and(|(run, _)| *run == nav_gen))
     }
 
     /// Compute on-demand recursive sizes for `folder_names` inside `dir` off the UI thread,
@@ -1445,7 +2000,7 @@ impl JobRuntime {
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut map) = self.active_folder_size_cancels.lock()
-            && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
+            && let Some((_, prev)) = map.insert(tab_id, (nav_gen, Arc::clone(&cancel)))
         {
             prev.store(true, Ordering::Release);
         }
@@ -1543,59 +2098,105 @@ impl JobRuntime {
             .unwrap_or_default()
     }
 
-    pub fn request_address_probe(&self, tab_id: u64, probe_gen: u64, path: WidePath) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        if let Ok(mut map) = self.active_probe_cancels.lock()
-            && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
-        {
-            prev.store(true, Ordering::Release);
-        }
+    pub fn path_probes(&self) -> Arc<PathProbes> {
+        Arc::clone(&self.path_probes)
+    }
 
+    pub fn request_address_probe(&self, tab_id: u64, probe_gen: u64, path: WidePath) {
         let results = Arc::clone(&self.probe_results);
         let hw = Arc::clone(&self.ui_hwnd);
         let wp = Arc::clone(&self.wake_pending);
-        let sd = Arc::clone(&self.shutdown);
-        let wg = WorkerGuard::enter(&self.active_workers);
-        let _ = thread::Builder::new()
-            .name("lc-addr-probe".into())
-            .spawn(move || {
-                let _wg = wg;
-                if cancel.load(Ordering::Acquire) || sd.load(Ordering::Acquire) {
-                    return;
-                }
-                let ext = path.to_extended_wide_z();
-                let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
-                if cancel.load(Ordering::Acquire) || sd.load(Ordering::Acquire) {
-                    return;
-                }
-                let (resolved_dir, reveal_key) = if attrs != INVALID_FILE_ATTRIBUTES
-                    && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
-                    && let Some(parent) = path.parent()
-                {
-                    (parent, Some(EntryKey::from_slice(path.file_name_u16())))
-                } else {
-                    (path.clone(), None)
-                };
-                if let Ok(mut q) = results.lock() {
-                    q.retain(|r| r.tab_id != tab_id);
-                    q.push_back(AddressProbeResult {
+        let probed = path.clone();
+        let step = ProbeStep::new(&probed, move |cancel| {
+            let attrs = file_attributes(&path);
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            let (resolved_dir, reveal_key) = if attrs != INVALID_FILE_ATTRIBUTES
+                && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+                && let Some(parent) = path.parent()
+            {
+                (parent, Some(EntryKey::from_slice(path.file_name_u16())))
+            } else {
+                (path.clone(), None)
+            };
+            if let Ok(mut q) = results.lock() {
+                q.retain(|r| r.tab_id != tab_id);
+                q.push_back(AddressProbeResult {
+                    tab_id,
+                    probe_gen,
+                    input_path: path,
+                    resolved_dir,
+                    reveal_key,
+                });
+            }
+            wake_ui(&hw, &wp);
+            None
+        });
+        self.path_probes.request(ProbeKey::Tab(tab_id), step);
+    }
+
+    /// Finds out whether the shortcut `link` leads to a folder. It is read first, and its target
+    /// is then looked up as a path of its own: that may be the only one that is offline.
+    pub fn request_link_probe(&self, tab_id: u64, probe_gen: u64, link: WidePath) {
+        let send = self.probe_event_sender();
+        let probed = link.clone();
+        let step = ProbeStep::new(&probed, move |cancel| {
+            let answer = move |folder, cancel: &AtomicBool| {
+                send(
+                    JobEvent::LinkResolved {
                         tab_id,
                         probe_gen,
-                        input_path: path,
-                        resolved_dir,
-                        reveal_key,
-                    });
-                }
+                        folder,
+                    },
+                    cancel,
+                );
+            };
+            let Some(target) = read_shortcut_target(&link) else {
+                answer(None, cancel);
+                return None;
+            };
+            let probed = target.clone();
+            Some(ProbeStep::new(&probed, move |cancel| {
+                let attrs = file_attributes(&target);
+                let is_dir =
+                    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                answer(is_dir.then_some(target), cancel);
+                None
+            }))
+        });
+        self.path_probes.request(ProbeKey::Tab(tab_id), step);
+    }
+
+    /// Runs `find`, which looks at `path` and its parents, and delivers what it returns.
+    pub fn request_tab_probe(
+        &self,
+        tab_id: u64,
+        path: &WidePath,
+        find: impl FnOnce() -> JobEvent + Send + 'static,
+    ) {
+        let send = self.probe_event_sender();
+        let step = ProbeStep::new(path, move |cancel| {
+            send(find(), cancel);
+            None
+        });
+        self.path_probes.request(ProbeKey::Tab(tab_id), step);
+    }
+
+    fn probe_event_sender(&self) -> impl FnOnce(JobEvent, &AtomicBool) + Send + 'static {
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        move |event, cancel| {
+            if send_cancellable(&tx, event, cancel, &sd) {
                 wake_ui(&hw, &wp);
-            });
+            }
+        }
     }
 
     pub fn cancel_address_probe(&self, tab_id: u64) {
-        if let Ok(mut map) = self.active_probe_cancels.lock()
-            && let Some(flag) = map.remove(&tab_id)
-        {
-            flag.store(true, Ordering::Release);
-        }
+        self.path_probes.cancel(ProbeKey::Tab(tab_id));
         if let Ok(mut q) = self.probe_results.lock() {
             q.retain(|r| r.tab_id != tab_id);
         }
@@ -1605,11 +2206,23 @@ impl JobRuntime {
         self.probe_results.lock().ok()?.pop_front()
     }
 
+    /// Remove the tab's queued read from every lane: a tab can move between lanes, and dead
+    /// entries would otherwise push live ones out of a bounded queue.
+    fn remove_queued_reads(&self, tab_id: u64) {
+        for queue in [&self.local_slot, &self.virtual_queue, &self.remote_queue] {
+            queue.remove_where(|t| t.tab_id == tab_id);
+        }
+    }
+
+    /// Cancel the work that belongs to the tab's current listing. Folder sizes are left alone,
+    /// because a refresh of the same folder also comes through here: call `cancel_folder_sizes`
+    /// when the tab leaves the folder or closes.
     pub fn cancel_tab(&self, tab_id: u64) {
         if let Ok(mut map) = self.active_read_cancels.lock()
             && let Some(flag) = map.remove(&tab_id)
         {
             flag.store(true, Ordering::Release);
+            self.read_abort.notify();
         }
         if let Ok(mut map) = self.active_proj_cancels.lock()
             && let Some(flag) = map.remove(&tab_id)
@@ -1618,17 +2231,11 @@ impl JobRuntime {
         }
         self.cancel_search(tab_id);
         self.cancel_address_probe(tab_id);
-        self.cancel_folder_sizes(tab_id);
         if let Ok(mut guard) = self.thumb_cancel.lock()
             && guard.as_ref().is_some_and(|(id, _)| *id == tab_id)
             && let Some((_, flag)) = guard.take()
         {
             flag.store(true, Ordering::Release);
-        }
-        if let Ok(mut guard) = self.thumb_cancel.lock()
-            && let Some((_, f)) = guard.take()
-        {
-            f.store(true, Ordering::Release);
         }
         if let Ok(mut guard) = self.shell_prop_cancel.lock()
             && guard.as_ref().is_some_and(|(id, _)| *id == tab_id)
@@ -1636,7 +2243,7 @@ impl JobRuntime {
         {
             flag.store(true, Ordering::Release);
         }
-        self.local_slot.remove_where(|t| t.tab_id == tab_id);
+        self.remove_queued_reads(tab_id);
         self.proj_slot.remove_where(|t| t.tab_id == tab_id);
     }
 
@@ -1652,29 +2259,25 @@ impl JobRuntime {
             && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
         {
             prev.store(true, Ordering::Release);
+            self.read_abort.notify();
         }
 
-        let is_local = match &location {
-            Location::ThisPc | Location::RecycleBin | Location::Archive { .. } => false,
-            Location::FsPath(wp) => fake_mode.is_none() && is_likely_local_fixed(wp),
+        let queue = match read_lane(&location, fake_mode.as_ref()) {
+            ReadLane::Local => &self.local_slot,
+            ReadLane::Virtual => &self.virtual_queue,
+            ReadLane::Remote => &self.remote_queue,
         };
-
-        let task = ReadTask {
-            tab_id,
-            nav_gen,
-            location,
-            cancel,
-            fake_mode,
-        };
-        if is_local {
-            let _ = self
-                .local_slot
-                .push_collapse(task, |existing| existing.tab_id == tab_id);
-        } else {
-            let _ = self
-                .remote_queue
-                .push_collapse(task, |existing| existing.tab_id == tab_id);
-        }
+        self.remove_queued_reads(tab_id);
+        let _ = queue.push_collapse(
+            ReadTask {
+                tab_id,
+                nav_gen,
+                location,
+                cancel,
+                fake_mode,
+            },
+            |existing| existing.tab_id == tab_id,
+        );
     }
 
     pub fn request_search(&self, task: SearchTask) {
@@ -1920,13 +2523,9 @@ impl JobRuntime {
                 f.store(true, Ordering::Release);
             }
         }
-        if let Ok(mut map) = self.active_probe_cancels.lock() {
-            for (_, f) in map.drain() {
-                f.store(true, Ordering::Release);
-            }
-        }
+        self.path_probes.stop();
         if let Ok(mut map) = self.active_folder_size_cancels.lock() {
-            for (_, f) in map.drain() {
+            for (_, (_, f)) in map.drain() {
                 f.store(true, Ordering::Release);
             }
         }
@@ -1940,7 +2539,11 @@ impl JobRuntime {
         {
             f.store(true, Ordering::Release);
         }
+        self.cancel_archive_preview();
+        self.preview_slot.wake_all();
+        self.read_abort.notify();
         self.local_slot.wake_all();
+        self.virtual_queue.wake_all();
         self.remote_queue.wake_all();
         self.proj_slot.wake_all();
         self.search_slot.wake_all();
@@ -1948,7 +2551,7 @@ impl JobRuntime {
         self.thumb_slot.wake_all();
         self.shell_prop_slot.wake_all();
 
-        let deadline = Instant::now() + Duration::from_millis(800);
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
         let all_exited = {
             let (lock, cv) = &*self.active_workers;
             let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1997,6 +2600,11 @@ fn push_unique_path(list: &Mutex<Vec<WidePath>>, path: &WidePath) {
     {
         g.push(path.clone());
     }
+}
+
+fn file_attributes(path: &WidePath) -> u32 {
+    let ext = path.to_extended_wide_z();
+    unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) }
 }
 
 fn send_cancellable(
@@ -2317,6 +2925,37 @@ fn execute_search_task(
                 wake_ui(hwnd_raw, wake_pending);
             }
         }
+    }
+}
+
+/// A panic on one folder must not end the reader lane, nor leave the tab loading for ever.
+fn read_or_report_panic(
+    task: &ReadTask,
+    tx: &SyncSender<JobEvent>,
+    hwnd_raw: &AtomicU64,
+    wake_pending: &AtomicBool,
+    shutdown: &AtomicBool,
+    metrics: Option<&MetricsSink>,
+) {
+    let done = crash::catch(|| {
+        #[cfg(test)]
+        panic_if_test_tab(task.tab_id);
+        execute_read_task(task, tx, hwnd_raw, wake_pending, shutdown, metrics);
+    });
+    if done.is_none()
+        && send_cancellable(
+            tx,
+            JobEvent::Read(ReadEvent::Failure {
+                tab_id: task.tab_id,
+                nav_gen: task.nav_gen,
+                title: "Unable to show this location".to_string(),
+                detail: "An unexpected error occurred while reading it.".to_string(),
+            }),
+            &task.cancel,
+            shutdown,
+        )
+    {
+        wake_ui(hwnd_raw, wake_pending);
     }
 }
 
@@ -2750,6 +3389,10 @@ fn measure_dir_bytes_no_surrogate(
     Some(total)
 }
 
+fn default_type_name(is_dir: bool) -> String {
+    if is_dir { "File folder" } else { "File" }.to_string()
+}
+
 fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
     let mut sfi = SHFILEINFOW::default();
     let wide: Vec<u16> = req.query_path.encode_utf16().chain(Some(0)).collect();
@@ -2857,10 +3500,8 @@ fn resolve_type_and_icon_off_thread(req: &IconRequest) -> IconTypeInfo {
             .position(|&c| c == 0)
             .unwrap_or(sfi.szTypeName.len());
         String::from_utf16_lossy(&sfi.szTypeName[..len])
-    } else if req.is_dir {
-        "File folder".to_string()
     } else {
-        "File".to_string()
+        default_type_name(req.is_dir)
     };
     IconTypeInfo {
         ext_key: req.cache_key.clone(),
@@ -2932,6 +3573,151 @@ mod tests {
         assert!(rt.drain_watcher_unavailable().is_empty());
 
         watcher.stop();
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_worker_survives_a_panic_and_answers_the_request() {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-job-panic-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        let wp = WidePath::from_os_str(dir.as_os_str());
+        let file = WidePath::from_os_str(dir.join("a.txt").as_os_str());
+        let key = PROPERTYKEY::default();
+
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        let next = |what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(ev) = rt.try_recv() {
+                    return ev;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            panic!("no answer from the worker: {what}");
+        };
+        // First the request that panics, then a normal one on the same worker.
+        for tab_id in [PANIC_TAB, 1] {
+            let panics = tab_id == PANIC_TAB;
+
+            for (location, fake) in [
+                (Location::FsPath(wp.clone()), None),
+                (Location::RecycleBin, None),
+                (Location::FsPath(wp.clone()), Some(FakeMode::Denied)),
+            ] {
+                // More often than any lane has threads.
+                for _ in 0..if panics { 3 } else { 0 } {
+                    rt.request_read(tab_id, 5, location.clone(), fake.clone());
+                    let ev = next("read");
+                    assert!(
+                        matches!(
+                            &ev,
+                            JobEvent::Read(ReadEvent::Failure { tab_id: PANIC_TAB, nav_gen: 5, title, .. })
+                                if title == "Unable to show this location"
+                        ),
+                        "{ev:?}"
+                    );
+                }
+            }
+            if !panics {
+                rt.request_read(tab_id, 5, Location::FsPath(wp.clone()), None);
+                loop {
+                    match next("read") {
+                        JobEvent::Read(ReadEvent::Batch { .. }) => {}
+                        JobEvent::Read(ReadEvent::End { total_raw: 1, .. }) => break,
+                        ev => panic!("{ev:?}"),
+                    }
+                }
+                rt.request_read(
+                    tab_id,
+                    5,
+                    Location::FsPath(wp.clone()),
+                    Some(FakeMode::Denied),
+                );
+                let ev = next("remote read");
+                assert!(
+                    matches!(ev, JobEvent::Read(ReadEvent::Failure { .. })),
+                    "{ev:?}"
+                );
+            }
+
+            rt.request_projection(
+                tab_id,
+                5,
+                6,
+                Arc::new(DirSnapshot::new(Arc::new(wp.clone()))),
+                CompiledQuery::empty(),
+                false,
+                false,
+                SortSpec::default(),
+            );
+            match next("projection") {
+                JobEvent::ProjectionFailed {
+                    tab_id: PANIC_TAB,
+                    nav_gen: 5,
+                    view_rev: 6,
+                } if panics => {}
+                JobEvent::Projection(_) if !panics => {}
+                ev => panic!("{ev:?}"),
+            }
+
+            rt.request_search(SearchTask {
+                tab_id,
+                nav_gen: 5,
+                search_gen: 7,
+                root_dir: wp.clone(),
+                query: CompiledQuery::compile("a", false).unwrap(),
+                show_hidden: false,
+                show_protected_system: false,
+                use_everything: false,
+                everything_mode: EverythingMode::Disabled,
+                limits: StorageLimits::default(),
+            });
+            loop {
+                match next("search") {
+                    JobEvent::Search(SearchEvent::Error { search_gen: 7, .. }) if panics => break,
+                    JobEvent::Search(SearchEvent::End { .. }) if !panics => break,
+                    JobEvent::Search(_) if !panics => {}
+                    ev => panic!("{ev:?}"),
+                }
+            }
+
+            rt.request_icon_type(if panics { "test:panic" } else { ".txt" }, false, 96);
+            match next("icon") {
+                JobEvent::IconResolved(info) if panics => {
+                    assert_eq!((info.icon, info.type_name.as_str()), (0, "File"));
+                }
+                JobEvent::IconResolved(info) => assert_eq!(info.ext_key, ".txt"),
+                ev => panic!("{ev:?}"),
+            }
+
+            // Every item of the batch is answered, not only the first one.
+            let items = |n: usize| (0..n).map(|i| (format!("k{i}"), file.clone(), false));
+            rt.request_thumbnails(tab_id, 5, items(3).collect());
+            for i in 0..3 {
+                match next("thumbnail") {
+                    JobEvent::ThumbnailReady { key, pixels, .. } => {
+                        assert_eq!(key, format!("k{i}"));
+                        assert!(!panics || pixels.is_none());
+                    }
+                    ev => panic!("{ev:?}"),
+                }
+            }
+
+            rt.request_shell_props(tab_id, 5, vec![("P".into(), key)], items(3).collect());
+            match next("properties") {
+                JobEvent::ShellPropsReady { items, .. } => {
+                    assert_eq!(items.len(), 3);
+                    assert_eq!(items[2].1, [("P".to_string(), String::new())]);
+                }
+                ev => panic!("{ev:?}"),
+            }
+        }
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3042,6 +3828,183 @@ mod tests {
 
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_probe_answers_folders_only_and_a_hung_one_does_not_delay_the_shutdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-job-link-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hi").unwrap();
+        let dir_wp = WidePath::from_os_str(dir.as_os_str());
+        let link_to = |target: &std::path::Path| {
+            let target = WidePath::from_os_str(target.as_os_str());
+            crate::shell::file_ops::create_shortcut_lnk(&target, &dir_wp).unwrap()
+        };
+        let to_folder = link_to(&folder);
+        let to_file = link_to(&dir.join("a.txt"));
+        // Fails fast rather than hanging, as the server is this computer.
+        let to_nowhere = link_to(std::path::Path::new(r"\\localhost\lc-no-such-share\x"));
+
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        for (probe_gen, link, is_folder) in [
+            (1, &to_folder, true),
+            (2, &to_file, false),
+            (3, &to_nowhere, false),
+        ] {
+            rt.request_link_probe(1, probe_gen, link.clone());
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let folder = loop {
+                if let Some(JobEvent::LinkResolved {
+                    probe_gen: answered,
+                    folder,
+                    ..
+                }) = rt.try_recv()
+                {
+                    assert_eq!(answered, probe_gen);
+                    break folder;
+                }
+                assert!(Instant::now() < deadline, "no answer for {link:?}");
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(folder.is_some(), is_folder, "{link:?}");
+        }
+
+        let held = hold_lookups(&rt.path_probes(), &dir_wp);
+        rt.request_link_probe(1, 4, to_folder);
+        let started = Instant::now();
+        rt.shutdown();
+        assert!(started.elapsed() < SHUTDOWN_WAIT);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preview_cancelled_before_it_starts_reads_nothing() {
+        let root = unique_test_dir("preview-cancelled");
+        let archive = root.join("a.zip");
+        std::fs::write(&archive, b"x").unwrap();
+        let archive = WidePath::from_os_str(archive.as_os_str());
+
+        let base = root.join("base");
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let worker = PreviewWorker {
+            slot: Arc::new(LatestSlot::new()),
+            temp: Arc::new(ArchiveTemp::new(base.clone())),
+            current: Arc::new(CurrentRead::default()),
+            tx,
+            ui_hwnd: Arc::new(AtomicU64::new(0)),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let task = |cancelled| PreviewTask {
+            request: 1,
+            tab_id: 1,
+            archive: archive.clone(),
+            inner_path: "a.txt".into(),
+            password: None,
+            cancel: Arc::new(AtomicBool::new(cancelled)),
+        };
+        worker.read_item(&task(true));
+        assert!(!base.exists(), "it was started");
+        worker.shutdown.store(true, Ordering::Release);
+        worker.read_item(&task(false));
+        assert!(!base.exists(), "it was started");
+        worker.shutdown.store(false, Ordering::Release);
+        worker.read_item(&task(false));
+        assert!(base.exists(), "this shows that something was started");
+        drop(worker);
+
+        // Without a worker, the request stays where it waits.
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        rt.shutdown();
+        assert!(rt.request_archive_preview(1, archive, "a.txt".into(), None));
+        assert!(rt.preview_slot.state.lock().unwrap().is_some());
+        assert!(rt.cancel_archive_preview());
+        assert!(rt.preview_slot.state.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_newer_archive_preview_stops_the_older_one_and_is_the_only_answer() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!(
+            "lc-job-preview-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("a.zip");
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("big.bin", opts).unwrap();
+        for _ in 0..200 {
+            zw.write_all(&[0u8; 1024 * 1024]).unwrap();
+        }
+        for i in 0..30 {
+            zw.start_file(format!("{i}.txt"), opts).unwrap();
+            zw.write_all(i.to_string().as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        let archive = WidePath::from_os_str(archive.as_os_str());
+
+        let base = ArchiveTemp::default_base();
+        let _ = std::fs::remove_dir_all(&base);
+        let stage_files = || {
+            let owners = std::fs::read_dir(&base).into_iter().flatten().flatten();
+            owners
+                .filter_map(|owner| std::fs::read_dir(owner.path().join("stage")).ok())
+                .map(Iterator::count)
+                .sum::<usize>()
+        };
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        let ask = |name: &str| rt.request_archive_preview(1, archive.clone(), name.into(), None);
+        assert!(ask("big.bin"));
+        assert!(!ask("big.bin"), "it is being read already");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while stage_files() == 0 {
+            assert!(Instant::now() < deadline, "the big item was not started");
+            thread::sleep(Duration::from_millis(1));
+        }
+        for i in 0..30 {
+            assert!(ask(&format!("{i}.txt")));
+        }
+        let mut answers = Vec::new();
+        while answers.last().is_none_or(|name| name != "29.txt") {
+            assert!(Instant::now() < deadline, "no answer: {answers:?}");
+            if let Some(JobEvent::ArchiveTempExtracted {
+                request,
+                inner_paths,
+                result,
+                ..
+            }) = rt.try_recv()
+            {
+                let is_last = inner_paths[0] == "29.txt";
+                assert_eq!(rt.accept_archive_preview(request), is_last);
+                if is_last {
+                    let path = result.unwrap().remove(0);
+                    assert_eq!(std::fs::read(path.to_os_string()).unwrap(), b"29");
+                }
+                answers.extend(inner_paths);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!answers.contains(&"big.bin".to_string()));
+        assert_eq!(stage_files(), 0, "the unfinished file is gone");
+
+        // Nothing is left of an unfinished preview when the app closes.
+        assert!(ask("big.bin"));
+        while stage_files() == 0 {
+            assert!(Instant::now() < deadline, "the big item was not started");
+            thread::sleep(Duration::from_millis(1));
+        }
+        rt.shutdown();
+        assert!(!base.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3381,5 +4344,448 @@ mod tests {
         assert_eq!(got_count, 55, "all 55 siblings (>40) must be returned");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Collect read events until `want` tabs have ended or failed, in completion order.
+    fn finished_reads(rt: &JobRuntime, want: usize, timeout: Duration) -> Vec<(u64, u64)> {
+        let deadline = Instant::now() + timeout;
+        let mut done = Vec::new();
+        while done.len() < want && Instant::now() < deadline {
+            match rt.try_recv() {
+                Some(JobEvent::Read(
+                    ReadEvent::End {
+                        tab_id, nav_gen, ..
+                    }
+                    | ReadEvent::Failure {
+                        tab_id, nav_gen, ..
+                    },
+                )) => done.push((tab_id, nav_gen)),
+                Some(_) => {}
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        done
+    }
+
+    /// Leave no room for results, so any job that has one to deliver waits.
+    fn fill_ui_channel(rt: &JobRuntime) {
+        while rt
+            .ui_tx
+            .try_send(JobEvent::WatcherDirty {
+                path: WidePath::from_str_lossless(r"C:\Fill"),
+            })
+            .is_ok()
+        {}
+    }
+
+    /// Drain events until one matches `pred`.
+    fn saw_event(rt: &JobRuntime, timeout: Duration, pred: impl Fn(&JobEvent) -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match rt.try_recv() {
+                Some(ev) if pred(&ev) => return true,
+                Some(_) => {}
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        false
+    }
+
+    fn wait_until_taken(queue: &BlockingQueue<ReadTask>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !queue.queue.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "readers never took the queued jobs"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-job-{tag}-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A `.tar` that opens but never delivers data: the reader blocks inside a real ReadFile call,
+    /// as it does on a hung share. The path is not on a fixed drive, so it uses the remote lane.
+    struct HungArchive {
+        location: Location,
+        server: std::os::windows::io::OwnedHandle,
+    }
+
+    impl HungArchive {
+        fn new() -> Self {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreateNamedPipeW(
+                    name: *const u16,
+                    open_mode: u32,
+                    pipe_mode: u32,
+                    max_instances: u32,
+                    out_buffer: u32,
+                    in_buffer: u32,
+                    default_timeout: u32,
+                    security: *const std::ffi::c_void,
+                ) -> *mut std::ffi::c_void;
+            }
+            const PIPE_ACCESS_OUTBOUND: u32 = 2;
+            let name = format!(
+                r"\\?\pipe\lc-job-hung-{}-{}.tar",
+                std::process::id(),
+                crate::metrics::qpc_now()
+            );
+            let name_z: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let raw = unsafe {
+                CreateNamedPipeW(
+                    name_z.as_ptr(),
+                    PIPE_ACCESS_OUTBOUND,
+                    0,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!HANDLE(raw).is_invalid(), "create test pipe");
+            Self {
+                location: Location::Archive {
+                    archive: WidePath::from_str_lossless(&name),
+                    inner: String::new(),
+                },
+                server: unsafe { OwnedHandle::from_raw_handle(raw) },
+            }
+        }
+
+        /// Block until the reader has opened the pipe, then let it enter ReadFile.
+        fn wait_until_reading(&self) {
+            use std::os::windows::io::AsRawHandle;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn ConnectNamedPipe(
+                    pipe: *mut std::ffi::c_void,
+                    overlapped: *mut std::ffi::c_void,
+                ) -> i32;
+            }
+            unsafe {
+                ConnectNamedPipe(self.server.as_raw_handle(), std::ptr::null_mut());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn closing_another_tab_keeps_thumbnails_and_closing_their_own_tab_stops_them() {
+        let dir = unique_test_dir("thumbs");
+        let rows = || {
+            let missing = dir.join("missing.png");
+            vec![(
+                "k".to_string(),
+                WidePath::from_os_str(missing.as_os_str()),
+                false,
+            )]
+        };
+        let is_thumb = |ev: &JobEvent| matches!(ev, JobEvent::ThumbnailReady { tab_id: 1, .. });
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+
+        fill_ui_channel(&rt);
+        rt.request_thumbnails(1, 1, rows());
+        rt.cancel_tab(2);
+        let kept = saw_event(&rt, Duration::from_secs(5), is_thumb);
+
+        fill_ui_channel(&rt);
+        rt.request_thumbnails(1, 2, rows());
+        rt.cancel_tab(1);
+        let stopped = !saw_event(&rt, Duration::from_millis(300), is_thumb);
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(kept, "closing tab 2 cancelled tab 1's thumbnails");
+        assert!(stopped, "closing tab 1 left its thumbnails running");
+    }
+
+    #[test]
+    fn refreshing_a_tab_keeps_its_folder_size_run() {
+        let dir = unique_test_dir("sizes");
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        let sub: Vec<u16> = "Sub".encode_utf16().collect();
+        let is_done = |ev: &JobEvent| matches!(ev, JobEvent::FolderSizesDone { tab_id: 1, .. });
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+
+        fill_ui_channel(&rt);
+        rt.request_folder_sizes(1, 7, WidePath::from_os_str(dir.as_os_str()), vec![sub]);
+        // A refresh cancels the tab's read, but the folder being measured is the same.
+        rt.cancel_tab(1);
+        let finished = saw_event(&rt, Duration::from_secs(5), is_done);
+        let accepted = rt.is_current_folder_size_run(1, 7);
+        rt.cancel_folder_sizes(1);
+        let accepted_after_leaving = rt.is_current_folder_size_run(1, 7);
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(finished, "refresh cancelled the folder size run");
+        assert!(accepted);
+        assert!(!accepted_after_leaving);
+    }
+
+    #[test]
+    fn reads_are_routed_by_how_long_they_can_stall() {
+        let system = std::env::var("SystemDrive").unwrap();
+        let archive = |path: &str| Location::Archive {
+            archive: WidePath::from_str_lossless(path),
+            inner: String::new(),
+        };
+        let folder = |path: &str| Location::FsPath(WidePath::from_str_lossless(path));
+        let lane = |loc: Location| read_lane(&loc, None);
+
+        assert_eq!(lane(Location::ThisPc), ReadLane::Virtual);
+        assert_eq!(lane(folder(&format!(r"{system}\Windows"))), ReadLane::Local);
+        assert_eq!(lane(Location::RecycleBin), ReadLane::Virtual);
+        assert_eq!(
+            lane(archive(&format!(r"{system}\a.zip"))),
+            ReadLane::Virtual
+        );
+        assert_eq!(lane(archive(r"\\server\share\a.zip")), ReadLane::Remote);
+        assert_eq!(lane(folder(r"\\server\share")), ReadLane::Remote);
+        assert_eq!(
+            read_lane(&Location::ThisPc, Some(&FakeMode::Denied)),
+            ReadLane::Remote
+        );
+    }
+
+    #[test]
+    fn only_reads_that_can_hang_are_aborted() {
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        let threads = rt.abortable_threads.clone();
+        rt.shutdown();
+        assert_eq!(
+            threads,
+            [
+                "lc-remote-reader-0",
+                "lc-remote-reader-1",
+                "lc-arch-preview"
+            ]
+        );
+
+        // The preview thread serves every kind of archive, so it decides for each one.
+        let system = std::env::var("SystemDrive").unwrap();
+        let current = CurrentRead::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let registers = |path: &str| {
+            let guard = begin_archive_read(&current, &WidePath::from_str_lossless(path), &cancel);
+            let registered = current.0.lock().unwrap().is_some();
+            assert_eq!(guard.is_some(), registered);
+            registered
+        };
+        assert!(!registers(&format!(r"{system}\a.zip")));
+        assert!(!registers(&format!(r"\\?\{system}\a.zip")));
+        assert!(registers(r"\\server\share\a.zip"));
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_longer_for_a_reader_that_is_stuck() {
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        // Stands for a local reader blocked in a driver: a worker that never reports its end.
+        let stuck = WorkerGuard::enter(&rt.active_workers);
+        let t0 = Instant::now();
+        rt.shutdown();
+        let elapsed = t0.elapsed();
+        drop(stuck);
+        assert!(elapsed >= SHUTDOWN_WAIT, "it did not wait: {elapsed:?}");
+        assert!(
+            elapsed < SHUTDOWN_WAIT + Duration::from_millis(700),
+            "shutdown took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn aborting_a_cancelled_read_never_hits_the_next_read_on_the_same_thread() {
+        use std::io::{Read, Write};
+        let (mut rx_a, _tx_a) = std::io::pipe().unwrap();
+        let (mut rx_b, mut tx_b) = std::io::pipe().unwrap();
+        let cancel_a = Arc::new(AtomicBool::new(false));
+        let cancel_b = Arc::new(AtomicBool::new(false));
+        let current = Arc::new(CurrentRead::default());
+        let (started_tx, started_rx) = mpsc::channel();
+
+        let (cur, ca, cb) = (
+            Arc::clone(&current),
+            Arc::clone(&cancel_a),
+            Arc::clone(&cancel_b),
+        );
+        let worker = thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            let first = {
+                let _g = cur.begin(&ca);
+                started_tx.send(()).unwrap();
+                rx_a.read(&mut buf).map_err(|e| e.raw_os_error())
+            };
+            let _g = cur.begin(&cb);
+            started_tx.send(()).unwrap();
+            let second = rx_b.read(&mut buf).map_err(|e| e.raw_os_error());
+            (first, second)
+        });
+        let reader = ReaderThread {
+            name: "test",
+            thread: worker.as_handle().try_clone_to_owned().unwrap(),
+            current,
+        };
+
+        started_rx.recv().unwrap();
+        assert!(!reader.abort_cancelled_read(false), "not cancelled yet");
+        cancel_a.store(true, Ordering::Release);
+        // Keep aborting while the thread finishes read A, starts read B and blocks in it.
+        let mut b_started_at = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b_started_at.is_none_or(|t: Instant| t.elapsed() < Duration::from_millis(150)) {
+            assert!(Instant::now() < deadline, "read A was never aborted");
+            reader.abort_cancelled_read(false);
+            if b_started_at.is_none() && started_rx.try_recv().is_ok() {
+                b_started_at = Some(Instant::now());
+            }
+        }
+        tx_b.write_all(b"b").unwrap();
+        let (first, second) = worker.join().unwrap();
+        const ERROR_OPERATION_ABORTED: i32 = 995;
+        assert_eq!(first, Err(Some(ERROR_OPERATION_ABORTED)));
+        assert_eq!(second, Ok(1));
+    }
+
+    #[test]
+    fn hung_remote_reads_do_not_block_local_virtual_views() {
+        let dir = unique_test_dir("virtual");
+        let zip = dir.join("empty.zip");
+        // Smallest valid ZIP: an end-of-central-directory record with no entries.
+        let mut eocd = b"PK\x05\x06".to_vec();
+        eocd.resize(22, 0);
+        std::fs::write(&zip, eocd).unwrap();
+
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        for tab_id in [1, 2] {
+            rt.request_read(
+                tab_id,
+                1,
+                Location::FsPath(WidePath::from_str_lossless(r"C:\Fake")),
+                Some(FakeMode::SlowMs(60_000)),
+            );
+        }
+        wait_until_taken(&rt.remote_queue);
+        rt.request_read(3, 1, Location::ThisPc, None);
+        rt.request_read(
+            4,
+            1,
+            Location::Archive {
+                archive: WidePath::from_os_str(zip.as_os_str()),
+                inner: String::new(),
+            },
+            None,
+        );
+        let mut done = finished_reads(&rt, 2, Duration::from_secs(5));
+        done.sort_unstable();
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(done, vec![(3, 1), (4, 1)]);
+    }
+
+    #[test]
+    fn stalled_virtual_views_do_not_block_local_folders() {
+        let dir = unique_test_dir("stalled");
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        // Hold both virtual readers by leaving them no room to deliver their results.
+        fill_ui_channel(&rt);
+        for tab_id in [1, 2] {
+            let archive = Location::Archive {
+                archive: WidePath::from_os_str(dir.join("missing.zip").as_os_str()),
+                inner: String::new(),
+            };
+            rt.request_read(tab_id, 1, archive, None);
+        }
+        wait_until_taken(&rt.virtual_queue);
+        rt.request_read(3, 1, Location::ThisPc, None);
+        let folder = Location::FsPath(WidePath::from_os_str(dir.as_os_str()));
+        rt.request_read(4, 1, folder, None);
+        wait_until_taken(&rt.local_slot);
+        let waiting: Vec<u64> = {
+            let queue = rt.virtual_queue.queue.lock().unwrap();
+            queue.iter().map(|t| t.tab_id).collect()
+        };
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(waiting, [3], "This PC waits for a virtual reader");
+    }
+
+    #[test]
+    fn newest_local_read_is_served_first_and_coalesced_per_tab() {
+        let dir = unique_test_dir("newest");
+        let loc = Location::FsPath(WidePath::from_os_str(dir.as_os_str()));
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        // Hold the reader on tab 1 by leaving it no room to deliver its result.
+        fill_ui_channel(&rt);
+        rt.request_read(1, 1, loc.clone(), None);
+        wait_until_taken(&rt.local_slot);
+        rt.request_read(2, 1, loc.clone(), None);
+        rt.request_read(3, 1, loc.clone(), None);
+        rt.request_read(4, 1, loc.clone(), None);
+        rt.request_read(2, 2, loc, None);
+        let done = finished_reads(&rt, 4, Duration::from_secs(5));
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(done, vec![(1, 1), (2, 2), (4, 1), (3, 1)]);
+    }
+
+    #[test]
+    fn cancelling_hung_reads_frees_their_workers_without_reporting_an_error() {
+        let hung = [HungArchive::new(), HungArchive::new()];
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        for (tab_id, h) in (1..).zip(&hung) {
+            rt.request_read(tab_id, 1, h.location.clone(), None);
+        }
+        for h in &hung {
+            h.wait_until_reading();
+        }
+        // One read is cancelled by closing its tab, the other by navigating the tab elsewhere.
+        rt.cancel_tab(1);
+        rt.request_read(
+            2,
+            2,
+            Location::FsPath(WidePath::from_str_lossless(r"C:\Fake")),
+            Some(FakeMode::Denied),
+        );
+        rt.request_read(
+            3,
+            1,
+            Location::FsPath(WidePath::from_str_lossless(r"C:\Fake")),
+            Some(FakeMode::Denied),
+        );
+        let mut done = finished_reads(&rt, 2, Duration::from_secs(3));
+        done.extend(finished_reads(&rt, 1, Duration::from_millis(200)));
+        done.sort_unstable();
+        // Dropping the pipe servers releases the readers even if the cancel did not work.
+        drop(hung);
+        rt.shutdown();
+        assert_eq!(done, vec![(2, 2), (3, 1)]);
+    }
+
+    #[test]
+    fn shutdown_aborts_a_hung_read_instead_of_waiting_for_the_deadline() {
+        let hung = HungArchive::new();
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        rt.request_read(1, 1, hung.location.clone(), None);
+        hung.wait_until_reading();
+        let t0 = Instant::now();
+        rt.shutdown();
+        let elapsed = t0.elapsed();
+        drop(hung);
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "shutdown took {elapsed:?}"
+        );
     }
 }

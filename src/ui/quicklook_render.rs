@@ -1028,7 +1028,9 @@ fn extract_tag_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
         i += 1;
     }
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+        // A stray '>' ends a name below, so it must be skipped here or `i` never advances.
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || matches!(bytes[i], b'/' | b'>'))
+        {
             i += 1;
         }
         let name_start = i;
@@ -1376,7 +1378,8 @@ fn decode_html_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        if let Some(semi) = rest[..rest.len().min(12)].find(';') {
+        // Search bytes: a fixed-length `str` slice can end inside a multi-byte character.
+        if let Some(semi) = rest.bytes().take(12).position(|b| b == b';') {
             let ent = &rest[1..semi];
             let decoded = match ent {
                 "amp" => Some('&'),
@@ -1412,6 +1415,8 @@ fn decode_html_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
 
     #[test]
     fn classifies_formats_pdf_and_video_extensions() {
@@ -1658,5 +1663,162 @@ fn hi() {}
             assert!(rtf.contains(r"\cbpat8"), "shaded blockquote emitted");
             assert!(rtf.contains(r"\brdrb\brdrs"), "width-aware rule emitted");
         }
+    }
+
+    /// Runs `work` on its own thread so a loop that never advances fails the test
+    /// instead of hanging the run. `work` records each input before using it.
+    fn run_bounded(work: impl FnOnce(&dyn Fn(&str)) + Send + 'static) {
+        let current = Arc::new(Mutex::new(String::new()));
+        let seen = Arc::clone(&current);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            work(&|input| *seen.lock().unwrap() = input.to_string());
+            let _ = tx.send(());
+        });
+        if let Err(err) = rx.recv_timeout(Duration::from_secs(20)) {
+            let input = current.lock().unwrap().clone();
+            panic!("renderer panicked or did not finish ({err}) on {input:?}");
+        }
+    }
+
+    #[test]
+    fn html_entities_next_to_multibyte_text_decode_without_panicking() {
+        assert_eq!(decode_html_entities("R&amp;D 日本語"), "R&D 日本語");
+        assert_eq!(decode_html_entities("& 日本語日本語"), "& 日本語日本語");
+        assert_eq!(decode_html_entities("&日;本&#x65E5;"), "&日;本日");
+
+        let html = "<p>R&amp;D 日本語</p>";
+        let rtf = render_text_to_rtf(TextFormatKind::Html, html, &Palette::light(), 10);
+        assert!(rtf.contains("R&D "));
+    }
+
+    #[test]
+    fn stray_tag_characters_in_attributes_do_not_hang() {
+        run_bounded(|begin| {
+            for inner in [
+                "img title=it's",
+                "img title=it's >",
+                "img a>b",
+                "img / > alt=x",
+            ] {
+                begin(inner);
+                let _ = extract_tag_attr(inner, "alt");
+            }
+            assert_eq!(
+                extract_tag_attr("img > alt=\"日本\"", "alt").as_deref(),
+                Some("日本")
+            );
+            // The apostrophe opens a quote, so the tag runs on to a later '>'.
+            let html = "<img title=it's /><p>it's fine</p>";
+            begin(html);
+            let _ = render_text_to_rtf(TextFormatKind::Html, html, &Palette::light(), 10);
+            let xml = "<img title=it's /><p>it's fine</p>";
+            begin(xml);
+            let _ = render_text_to_rtf(TextFormatKind::Xml, xml, &Palette::light(), 10);
+        });
+    }
+
+    #[test]
+    fn malformed_multibyte_documents_always_finish_rendering() {
+        const DOCS: [&str; 4] = [
+            "<!-- é --><h1 class='日'>R&amp;D 日本語</h1><ol><li>a&#x65E5;<li>é</ol>\
+             <img title=it's alt=\"図\" /><pre>x &lt; 😀</pre><script>é</script><p>it's",
+            "<?xml version=\"1.0\"?><!DOCTYPE 日><a xml:space='preserve' é=\"😀\"> 日 \
+             <b/>本</a><![CDATA[ é ]]><c d=it's >語</c>",
+            "# 日本 ##\n\n```é\ncode 😀\n```\n> > 引用 **太*字***\n- [x] ~~é~~ `日`\n\
+             1. ![図](é) [語](u)\n\n|日|é|\n|:--|--:|\n|😀\\||本|\n\n---\nend\\\n語",
+            "{ // é\n \"日\\\"本\": [1.5e-3, true, \"\\é😀\"], /* 語 */ é: {}, 'x': -] }",
+        ];
+        const PIECES: [&str; 48] = [
+            "<",
+            ">",
+            "/",
+            "=",
+            "'",
+            "\"",
+            "&",
+            ";",
+            "#",
+            "&#x",
+            "&amp;",
+            "&#26085;",
+            "<!--",
+            "-->",
+            "<![CDATA[",
+            "]]>",
+            "<img alt=",
+            "<a xml:space=",
+            "</p>",
+            "<li>",
+            "<script",
+            "</script",
+            "<td>",
+            "<?",
+            "`",
+            "```",
+            "~~",
+            "*",
+            "**",
+            "***",
+            "[",
+            "](",
+            ")",
+            "![",
+            "|",
+            "|---|---|",
+            "\n",
+            "  ",
+            "- ",
+            "1. ",
+            "\\",
+            "{",
+            "}",
+            "//",
+            "/*",
+            "日本",
+            "é",
+            "😀",
+        ];
+        const KINDS: [TextFormatKind; 5] = [
+            TextFormatKind::Html,
+            TextFormatKind::Xml,
+            TextFormatKind::Markdown,
+            TextFormatKind::Json,
+            TextFormatKind::Plain,
+        ];
+        run_bounded(|begin| {
+            let palette = Palette::dark();
+            let check = |input: &str| {
+                begin(input);
+                for kind in KINDS {
+                    let rtf = render_text_to_rtf(kind, input, &palette, 10);
+                    assert!(rtf.is_ascii() && rtf.ends_with('}'));
+                }
+                let _ = decode_html_entities(input);
+                let _ = extract_tag_attr(input, "alt");
+            };
+            for doc in DOCS {
+                for (cut, _) in doc.char_indices() {
+                    check(&doc[..cut]);
+                    check(&doc[cut..]);
+                }
+                check(doc);
+            }
+            // Fixed-seed generator, so a failure always reproduces.
+            let mut seed = 0x2545_F491u32;
+            let mut next = |bound: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as usize % bound
+            };
+            for _ in 0..6_000 {
+                let mut input = String::new();
+                for _ in 0..=next(24) {
+                    input.push_str(PIECES[next(PIECES.len())]);
+                }
+                check(&input);
+            }
+        });
     }
 }

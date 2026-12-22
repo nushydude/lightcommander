@@ -1,4 +1,5 @@
 use crate::settings::center_and_clamp_dialog;
+use crate::ui::accessibility::{announce, spoken_text};
 use crate::ui::dpi::DpiMetrics;
 use crate::ui::theme::{
     ThemeKind, ThemeResources, apply_control_theme, apply_immersive_dark_titlebar, make_font,
@@ -93,6 +94,28 @@ fn header_text(mode: PickerDialogMode) -> String {
     }
 }
 
+/// What the text box asks for.
+fn query_cue_text(mode: PickerDialogMode) -> &'static str {
+    match mode {
+        PickerDialogMode::CommandPalette => "Type a command or shortcut…",
+        _ => "Type folder name or paste a path…",
+    }
+}
+
+/// Shown when nothing matches: a headline and a hint.
+fn no_match_text(mode: PickerDialogMode) -> (&'static str, &'static str) {
+    match mode {
+        PickerDialogMode::CommandPalette => (
+            "No matching commands",
+            "Try another word or part of a shortcut",
+        ),
+        _ => (
+            "No matching folders",
+            "Try another name or paste a folder path",
+        ),
+    }
+}
+
 fn footer_hint_text(mode: PickerDialogMode) -> &'static str {
     match mode {
         PickerDialogMode::GoTo => {
@@ -122,6 +145,16 @@ fn format_subtitle_path(item: &PickerDisplayItem) -> String {
     } else {
         item.subtitle.clone()
     }
+}
+
+/// What a screen reader says for a row: everything that is shown in it.
+fn row_accessible_name(item: &PickerDisplayItem) -> String {
+    let path = if item.path_display == item.subtitle {
+        ""
+    } else {
+        &item.path_display
+    };
+    spoken_text(&[&item.title, &item.subtitle, path, &item.badge])
 }
 
 fn reconcile_selection(
@@ -331,7 +364,7 @@ impl DialogGdi {
                 brush_sel: CreateSolidBrush(p.selection),
                 brush_hover: CreateSolidBrush(p.inactive_selection),
                 brush_badge: CreateSolidBrush(p.update_bg),
-                brush_focus: CreateSolidBrush(p.focus),
+                brush_focus: CreateSolidBrush(p.on_highlight(p.focus)),
                 brush_divider: CreateSolidBrush(p.divider),
                 pen_border: CreatePen(PS_SOLID, 1, p.divider),
                 pen_focus: CreatePen(PS_SOLID, 1, p.focus),
@@ -395,15 +428,34 @@ struct PickerDialogState<'a> {
 }
 
 impl<'a> PickerDialogState<'a> {
+    fn selected_id(&self) -> Option<usize> {
+        let items = self.items.borrow();
+        self.selected_index
+            .get()
+            .and_then(|idx| items.get(idx))
+            .map(|item| item.id)
+    }
+
+    /// Runs a keyboard action and speaks the selected row if the action changed it. The
+    /// keyboard focus stays in the text box, so a screen reader does not notice by itself.
+    fn announce_change(&self, dlg: HWND, action: impl FnOnce()) {
+        let before = self.selected_id();
+        action();
+        if self.selected_id() == before {
+            return;
+        }
+        announce(dlg, || {
+            let items = self.items.borrow();
+            match self.selected_index.get().and_then(|idx| items.get(idx)) {
+                Some(item) => row_accessible_name(item),
+                None => "No matches".to_string(),
+            }
+        });
+    }
+
     fn refresh_query(&self, query: &str) {
         let next_items = (self.query_fn)(query);
-        let prev_id = {
-            let items = self.items.borrow();
-            self.selected_index
-                .get()
-                .and_then(|idx| items.get(idx).map(|it| it.id))
-        };
-        let next_sel = reconcile_selection(prev_id, &next_items);
+        let next_sel = reconcile_selection(self.selected_id(), &next_items);
         let next_scroll = adjust_scroll_top(
             self.scroll_top.get(),
             next_sel,
@@ -582,7 +634,7 @@ unsafe extern "system" fn picker_wnd_proc(
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if id == IDC_PICKER_EDIT && code == EN_CHANGE {
                 let text = read_edit_text(state.edit_hwnd);
-                state.refresh_query(&text);
+                state.announce_change(hwnd, || state.refresh_query(&text));
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -796,7 +848,7 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
         0xE711,
         &lay.close_rect,
         if state.hover_close.get() {
-            p.text
+            p.on_highlight(p.text)
         } else {
             p.secondary
         },
@@ -840,6 +892,7 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
 
     // 4. Results list
     if items.is_empty() {
+        let (headline, hint) = no_match_text(state.mode);
         let empty_title_rc = RECT {
             left: lay.list_rect.left + d.scale(16),
             top: lay.list_rect.top + d.scale(36),
@@ -851,7 +904,7 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
             g.font_title,
             p.secondary,
             empty_title_rc,
-            "No matching folders",
+            headline,
             DT_CENTER | DT_VCENTER,
         );
         let empty_sub_rc = RECT {
@@ -865,7 +918,7 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
             g.font_sub,
             p.disabled,
             empty_sub_rc,
-            "Try another name or paste a folder path",
+            hint,
             DT_CENTER | DT_VCENTER,
         );
     } else {
@@ -915,7 +968,12 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
                     bottom: row_rc.bottom - d.scale(2),
                 };
                 unsafe {
-                    FillRect(hdc, &hov_rc, g.brush_hover);
+                    if is_hc {
+                        // The selected row is the filled one.
+                        FrameRect(hdc, &hov_rc, g.brush_divider);
+                    } else {
+                        FillRect(hdc, &hov_rc, g.brush_hover);
+                    }
                 }
             }
 
@@ -1210,7 +1268,7 @@ where
 
     if !edit_hwnd.0.is_null() {
         apply_control_theme(edit_hwnd, p.kind == ThemeKind::Dark);
-        let cue = wide_z("Type folder name or paste a path…");
+        let cue = wide_z(query_cue_text(mode));
         unsafe {
             let _ = SendMessageW(
                 edit_hwnd,
@@ -1296,25 +1354,27 @@ where
                 state.cancel();
                 continue;
             } else if vk == VK_UP.0 {
-                state.move_sel(-1);
+                state.announce_change(dlg, || state.move_sel(-1));
                 unsafe {
                     let _ = InvalidateRect(Some(dlg), None, false);
                 }
                 continue;
             } else if vk == VK_DOWN.0 {
-                state.move_sel(1);
+                state.announce_change(dlg, || state.move_sel(1));
                 unsafe {
                     let _ = InvalidateRect(Some(dlg), None, false);
                 }
                 continue;
             } else if vk == VK_PRIOR.0 {
-                state.move_sel(-(state.layout.visible_rows as isize));
+                let page = state.layout.visible_rows as isize;
+                state.announce_change(dlg, || state.move_sel(-page));
                 unsafe {
                     let _ = InvalidateRect(Some(dlg), None, false);
                 }
                 continue;
             } else if vk == VK_NEXT.0 {
-                state.move_sel(state.layout.visible_rows as isize);
+                let page = state.layout.visible_rows as isize;
+                state.announce_change(dlg, || state.move_sel(page));
                 unsafe {
                     let _ = InvalidateRect(Some(dlg), None, false);
                 }
@@ -1464,5 +1524,140 @@ mod tests {
             header_text(PickerDialogMode::CopyTo { count: 4 }),
             "Copy 4 items to..."
         );
+    }
+
+    #[test]
+    fn row_names_hold_everything_shown_in_the_row() {
+        let mut item = sample_items().remove(0);
+        assert_eq!(
+            row_accessible_name(&item),
+            r"releases, LightCommander, C:\Users\dev\LightCommander\releases, Pinned"
+        );
+        item.subtitle = item.path_display.clone();
+        item.badge.clear();
+        assert_eq!(
+            row_accessible_name(&item),
+            r"releases, C:\Users\dev\LightCommander\releases"
+        );
+    }
+
+    #[test]
+    fn bl088_the_command_palette_does_not_talk_about_folders() {
+        let texts = |mode| {
+            let (headline, hint) = no_match_text(mode);
+            [query_cue_text(mode), headline, hint].map(str::to_lowercase)
+        };
+        for text in texts(PickerDialogMode::CommandPalette) {
+            assert!(!text.contains("folder") && !text.contains("path"), "{text}");
+        }
+        for text in texts(PickerDialogMode::MoveTo { count: 1 }) {
+            assert!(text.contains("folder"), "{text}");
+        }
+    }
+
+    #[test]
+    fn keyboard_moves_in_the_picker_are_spoken_and_mouse_moves_are_not() {
+        use crate::ui::theme::Palette;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+
+        let theme = ThemeResources::new(Palette::light(), 96);
+        let dpi = DpiMetrics::from_dpi(96, false, false);
+        let gdi = DialogGdi::new(&theme, &dpi);
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
+        ensure_picker_class(hinst);
+        // Never shown.
+        let make_window = |class: &str| unsafe {
+            let class = wide_z(class);
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                560,
+                400,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .unwrap()
+        };
+        let (dlg, edit) = (make_window(PICKER_CLASS_NAME), make_window("EDIT"));
+        let query = |text: &str| -> Vec<PickerDisplayItem> {
+            let mut items = sample_items();
+            items.retain(|it| it.title.to_lowercase().contains(text));
+            items
+        };
+        let state = PickerDialogState {
+            mode: PickerDialogMode::GoTo,
+            theme: &theme,
+            dpi: &dpi,
+            gdi: &gdi,
+            layout: PickerLayout::compute(&dpi, 700),
+            dwm_rounded: true,
+            edit_hwnd: edit,
+            query_fn: &query,
+            items: RefCell::new(query("")),
+            selected_index: Cell::new(Some(0)),
+            scroll_top: Cell::new(0),
+            hover_index: Cell::new(None),
+            hover_close: Cell::new(false),
+            pressed_row: Cell::new(None),
+            pressed_close: Cell::new(false),
+            last_mouse_pt: Cell::new(None),
+            done: Cell::new(false),
+            selection: Cell::new(None),
+        };
+        unsafe { SetWindowLongPtrW(dlg, GWLP_USERDATA, &state as *const _ as isize) };
+        let spoken = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&spoken);
+        let _listening = crate::ui::accessibility::testing::listen(move |window, text| {
+            assert_eq!(window, dlg);
+            // As if a screen reader repainted the window from here.
+            unsafe { SendMessageW(window, WM_MOUSEMOVE, None, Some(LPARAM(0))) };
+            log.borrow_mut().push(text);
+        });
+        let heard = || -> Vec<String> {
+            let names = spoken.take();
+            names
+                .iter()
+                .map(|n: &String| n.split(',').next().unwrap().to_string())
+                .collect()
+        };
+        let type_text = |text: &str| unsafe {
+            let text = wide_z(text);
+            SetWindowTextW(edit, PCWSTR(text.as_ptr())).unwrap();
+            let change = WPARAM(IDC_PICKER_EDIT | (EN_CHANGE as usize) << 16);
+            SendMessageW(dlg, WM_COMMAND, Some(change), Some(LPARAM(edit.0 as isize)));
+        };
+
+        state.announce_change(dlg, || state.move_sel(1));
+        assert_eq!(heard(), ["Downloads"]);
+        state.announce_change(dlg, || state.move_sel(-8));
+        assert_eq!(heard(), ["releases"]);
+        state.announce_change(dlg, || state.move_sel(-1));
+        assert!(heard().is_empty(), "already at the first row");
+
+        let row = state.layout.list_rect;
+        let at = (row.left + 20) as isize | ((row.top + state.layout.row_h + 5) as isize) << 16;
+        unsafe { SendMessageW(dlg, WM_MOUSEMOVE, None, Some(LPARAM(at))) };
+        assert_eq!(state.selected_index.get(), Some(1));
+        assert!(heard().is_empty(), "the mouse does not speak");
+
+        type_text("down");
+        assert!(heard().is_empty(), "the selected row stayed");
+        type_text("arch");
+        assert_eq!(heard(), ["Archive"]);
+        type_text("none of them");
+        assert_eq!(heard(), ["No matches"]);
+
+        unsafe {
+            SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+            DestroyWindow(edit).unwrap();
+            DestroyWindow(dlg).unwrap();
+        }
     }
 }

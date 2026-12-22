@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
@@ -27,6 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, WM_NULL,
 };
 use windows::core::{BOOL, HSTRING};
+
+mod launch_test;
 
 const MARKER_FILE: &str = ".lightcommander-fixture-marker.json";
 
@@ -156,11 +160,75 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "launch-test" => {
+            let exe = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r".\target\release\lightcommander.exe"));
+            if let Err(e) = launch_test::run(&exe) {
+                eprintln!("launch-test failed: {e}");
+                std::process::exit(1);
+            }
+        }
         other => {
             eprintln!("Unknown command: {other}");
             std::process::exit(2);
         }
     }
+}
+
+/// Settings file for one launched window, in a temporary folder of its own.
+///
+/// Each launch starts from the default settings, so results do not depend on
+/// the user's settings or on an earlier launch. Keep it alive until the window
+/// has exited: dropping it deletes the folder.
+struct TestSettings {
+    dir: PathBuf,
+}
+
+impl TestSettings {
+    fn new() -> Result<Self, String> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "lc-bench-settings-{}-{ts}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Not create_dir_all: an existing folder is not ours to delete.
+        fs::create_dir(&dir).map_err(|e| format!("Create bench settings folder: {e}"))?;
+        Ok(Self { dir })
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.join("settings.json")
+    }
+}
+
+impl Drop for TestSettings {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The only place that builds a LightCommander command line, so that no launch
+/// can use the user's real settings file.
+fn lc_command(
+    exe: &Path,
+    target: impl AsRef<OsStr>,
+    metrics_file: &Path,
+    settings: &TestSettings,
+) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg(target)
+        .arg("--metrics-out")
+        .arg(metrics_file)
+        .arg("--test-settings")
+        .arg(settings.path());
+    cmd
 }
 
 fn run_stage1_bench(exe: &Path, existing_root: Option<PathBuf>) -> Result<(), String> {
@@ -267,10 +335,8 @@ fn run_ten_tabs_bench(exe: &Path) -> Result<(), String> {
 
 fn run_ten_tabs_inner(exe: &Path, root: &Path) -> Result<(), String> {
     let metrics_file = root.join("ten_tabs.jsonl");
-    let mut cmd = Command::new(exe);
-    cmd.arg(root.join("S"))
-        .arg("--metrics-out")
-        .arg(&metrics_file);
+    let settings = TestSettings::new()?;
+    let mut cmd = lc_command(exe, root.join("S"), &metrics_file, &settings);
     for idx in 2..=10 {
         cmd.arg("--bench-action")
             .arg(format!("newtab:{}", root.join(format!("S{idx}")).display()));
@@ -329,11 +395,9 @@ struct LatencyRun {
 
 fn run_once_latency(exe: &Path, dir: &Path, metrics_file: &Path) -> Result<LatencyRun, String> {
     let _ = fs::remove_file(metrics_file);
+    let settings = TestSettings::new()?;
     let t0 = Instant::now();
-    let mut child = Command::new(exe)
-        .arg(dir)
-        .arg("--metrics-out")
-        .arg(metrics_file)
+    let mut child = lc_command(exe, dir, metrics_file, &settings)
         .arg("--bench-exit-after-settled-ms")
         .arg("0")
         .stdout(Stdio::null())
@@ -395,10 +459,8 @@ fn sample_memory_window(
 ) -> Result<MemWindow, String> {
     let _ = fs::remove_file(metrics_file);
     let total_exit_ms = (wait_after_settled_secs + measure_secs + 1) * 1000;
-    let mut child = Command::new(exe)
-        .arg(dir)
-        .arg("--metrics-out")
-        .arg(metrics_file)
+    let settings = TestSettings::new()?;
+    let mut child = lc_command(exe, dir, metrics_file, &settings)
         .arg("--bench-exit-after-settled-ms")
         .arg(total_exit_ms.to_string())
         .stdout(Stdio::null())
@@ -876,12 +938,9 @@ fn run_s_in_window_nav(exe: &Path, root: &Path) -> Result<Vec<f64>, String> {
     let s1 = root.join("S").display().to_string();
     let s2 = root.join("S2").display().to_string();
 
-    let mut cmd = Command::new(exe);
-    cmd.arg(&s1)
-        .arg("--metrics-out")
-        .arg(&mfile)
-        .arg("--bench-action")
-        .arg("wait_settled");
+    let settings = TestSettings::new()?;
+    let mut cmd = lc_command(exe, &s1, &mfile, &settings);
+    cmd.arg("--bench-action").arg("wait_settled");
     for i in 0..30 {
         let target = if i % 2 == 0 { &s2 } else { &s1 };
         cmd.arg("--bench-action")
@@ -935,12 +994,9 @@ fn run_l_filter_bench(exe: &Path, root: &Path) -> Result<Vec<f64>, String> {
     let mfile = root.join("l_filter_metrics.jsonl");
     let _ = fs::remove_file(&mfile);
     let l_dir = root.join("L");
-    let mut cmd = Command::new(exe);
-    cmd.arg(&l_dir)
-        .arg("--metrics-out")
-        .arg(&mfile)
-        .arg("--bench-action")
-        .arg("wait_settled");
+    let settings = TestSettings::new()?;
+    let mut cmd = lc_command(exe, &l_dir, &mfile, &settings);
+    cmd.arg("--bench-action").arg("wait_settled");
     for i in 0..16 {
         let q = match i % 3 {
             0 => "99",
@@ -1020,10 +1076,8 @@ fn run_l_responsiveness_probe(exe: &Path, root: &Path) -> Result<Vec<f64>, Strin
     let mfile = root.join("l_resp_metrics.jsonl");
     let _ = fs::remove_file(&mfile);
     let l_dir = root.join("L");
-    let mut child = Command::new(exe)
-        .arg(&l_dir)
-        .arg("--metrics-out")
-        .arg(&mfile)
+    let settings = TestSettings::new()?;
+    let mut child = lc_command(exe, &l_dir, &mfile, &settings)
         .arg("--bench-action")
         .arg("wait_settled")
         .arg("--bench-action")
@@ -1085,12 +1139,10 @@ fn run_slow_escape_bench(exe: &Path, root: &Path) -> Result<(Vec<f64>, Vec<f64>)
 
     for _ in 0..10 {
         let _ = fs::remove_file(&mfile);
-        let mut child = Command::new(exe)
-            .arg(r"C:\lc-fake-slow-path")
+        let settings = TestSettings::new()?;
+        let mut child = lc_command(exe, r"C:\lc-fake-slow-path", &mfile, &settings)
             .arg("--test-fake-dir")
             .arg("slow:15000")
-            .arg("--metrics-out")
-            .arg(&mfile)
             .arg("--bench-action")
             .arg(format!("newtab:{s_dir}"))
             .arg("--bench-action")
@@ -1175,8 +1227,8 @@ fn run_slow_escape_bench(exe: &Path, root: &Path) -> Result<(Vec<f64>, Vec<f64>)
 fn sample_ten_tabs_settled(exe: &Path, root: &Path) -> Result<(f64, f64, f64), String> {
     let mfile = root.join("ten_tabs_settled.jsonl");
     let _ = fs::remove_file(&mfile);
-    let mut cmd = Command::new(exe);
-    cmd.arg(root.join("S")).arg("--metrics-out").arg(&mfile);
+    let settings = TestSettings::new()?;
+    let mut cmd = lc_command(exe, root.join("S"), &mfile, &settings);
     for idx in 2..=10 {
         cmd.arg("--bench-action")
             .arg(format!("newtab:{}", root.join(format!("S{idx}")).display()))
@@ -1258,10 +1310,8 @@ fn measure_idle_cpu_60s(exe: &Path, root: &Path) -> Result<f64, String> {
     let mfile = root.join("idle_cpu_metrics.jsonl");
     let _ = fs::remove_file(&mfile);
     println!("Measuring 60 s idle CPU on settled S window...");
-    let mut child = Command::new(exe)
-        .arg(root.join("S"))
-        .arg("--metrics-out")
-        .arg(&mfile)
+    let settings = TestSettings::new()?;
+    let mut child = lc_command(exe, root.join("S"), &mfile, &settings)
         .arg("--bench-exit-after-settled-ms")
         .arg("65000")
         .stdout(Stdio::null())
@@ -1304,12 +1354,9 @@ fn run_l_in_window_nav(exe: &Path, root: &Path) -> Result<Vec<f64>, String> {
     let s_dir = root.join("S").display().to_string();
     let l_dir = root.join("L").display().to_string();
 
-    let mut cmd = Command::new(exe);
-    cmd.arg(&s_dir)
-        .arg("--metrics-out")
-        .arg(&mfile)
-        .arg("--bench-action")
-        .arg("wait_settled");
+    let settings = TestSettings::new()?;
+    let mut cmd = lc_command(exe, &s_dir, &mfile, &settings);
+    cmd.arg("--bench-action").arg("wait_settled");
     for _ in 0..15 {
         cmd.arg("--bench-action")
             .arg(format!("nav:{l_dir}"))
@@ -1409,12 +1456,9 @@ fn run_churn_suite(
     actions.push_str("quit\n");
     fs::write(&afile, actions).map_err(|e| e.to_string())?;
 
-    let mut cmd = Command::new(exe);
-    cmd.arg(&s1)
-        .arg("--metrics-out")
-        .arg(&mfile)
-        .arg("--bench-actions-file")
-        .arg(&afile);
+    let settings = TestSettings::new()?;
+    let mut cmd = lc_command(exe, &s1, &mfile, &settings);
+    cmd.arg("--bench-actions-file").arg(&afile);
 
     let t0 = Instant::now();
     let mut child = cmd
@@ -2593,12 +2637,9 @@ fn run_lc_paired_trial(
     actions.push_str("quit\n");
     fs::write(&afile, &actions).map_err(|e| e.to_string())?;
 
-    let mut cmd = Command::new(exe);
-    cmd.arg(&paths[0])
-        .arg("--metrics-out")
-        .arg(&mfile)
-        .arg("--bench-actions-file")
-        .arg(&afile);
+    let settings = TestSettings::new()?;
+    let mut cmd = lc_command(exe, &paths[0], &mfile, &settings);
+    cmd.arg("--bench-actions-file").arg(&afile);
 
     let t0 = Instant::now();
     let mut child = cmd
@@ -3146,6 +3187,43 @@ fn run_explorer_compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_launch_gets_its_own_temporary_settings_file() {
+        let a = TestSettings::new().unwrap();
+        let b = TestSettings::new().unwrap();
+        assert_ne!(a.path(), b.path());
+        assert!(a.path().starts_with(std::env::temp_dir()));
+        assert!(!a.path().exists(), "a launch must start from defaults");
+
+        let cmd = lc_command(Path::new("lc.exe"), "S", Path::new("m.jsonl"), &a);
+        let args: Vec<PathBuf> = cmd.get_args().map(PathBuf::from).collect();
+        assert_eq!(
+            args,
+            [
+                PathBuf::from("S"),
+                PathBuf::from("--metrics-out"),
+                PathBuf::from("m.jsonl"),
+                PathBuf::from("--test-settings"),
+                a.path(),
+            ]
+        );
+
+        fs::write(a.path(), "{}").unwrap();
+        let (dir_a, dir_b) = (a.dir.clone(), b.dir.clone());
+        drop(a);
+        assert!(!dir_a.exists());
+        assert!(dir_b.exists());
+        drop(b);
+        assert!(!dir_b.exists());
+    }
+
+    #[test]
+    fn only_lc_command_launches_the_app() {
+        let src = include_str!("main.rs");
+        let launch = concat!("Command::new(", "exe)");
+        assert_eq!(src.matches(launch).count(), 1);
+    }
 
     #[test]
     fn signed_delta_preserves_negative_values() {

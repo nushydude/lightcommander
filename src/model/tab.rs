@@ -1,5 +1,5 @@
 use crate::model::entry::{DirSnapshot, EntryKey, INACTIVE_CACHE_MAX_BYTES};
-use crate::model::filter::ProjectionStats;
+use crate::model::filter::{ProjectionInputs, ProjectionStats};
 use crate::model::location::{Location, WidePath, eq_ignore_ascii_case_u16};
 use crate::model::sort::SortSpec;
 use std::collections::{HashSet, VecDeque};
@@ -44,6 +44,15 @@ pub struct InPlaceRefreshState {
     pub keep_focused_visible: bool,
 }
 
+/// What to select and show once an off-screen refresh is swapped in.
+#[derive(Clone, Debug)]
+pub struct PendingReveal {
+    pub state: InPlaceRefreshState,
+    /// The selection when this was requested. If the user selects something else before the swap,
+    /// their selection wins.
+    pub selection_before: HashSet<EntryKey>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ClosedTabRecord {
     pub location: Location,
@@ -78,7 +87,8 @@ pub struct CommittedView {
     pub location: Location,
     pub snapshot: Arc<DirSnapshot>,
     pub ordered_indices: Vec<u32>,
-    pub base_sorted: Option<(SortSpec, bool, Arc<Vec<u32>>)>,
+    /// The rows without a filter, and what they were made for.
+    pub base_sorted: Option<(ProjectionInputs, Arc<Vec<u32>>)>,
     pub stats: ProjectionStats,
     pub sort: SortSpec,
     pub filter_text: String,
@@ -109,6 +119,15 @@ impl CommittedView {
         rows
     }
 
+    /// The entry with this key if it has a row. A filter can hide the entry that has the focus,
+    /// and a command must not act on something that is not shown.
+    pub fn shown_entry(&self, key: &EntryKey) -> Option<usize> {
+        let entry = self.snapshot.find_by_key(key)?;
+        self.ordered_indices
+            .contains(&(entry as u32))
+            .then_some(entry)
+    }
+
     pub fn entry_index_at_row(&self, row: usize) -> Option<usize> {
         self.ordered_indices.get(row).map(|&i| i as usize)
     }
@@ -119,7 +138,7 @@ impl CommittedView {
         let base_sorted_bytes = self
             .base_sorted
             .as_ref()
-            .map_or(0, |(_, _, v)| v.capacity().saturating_mul(4));
+            .map_or(0, |(_, v)| v.capacity().saturating_mul(4));
         let selected_bytes = self
             .selected_keys
             .capacity()
@@ -153,6 +172,8 @@ pub struct TabState {
     pub last_focused_region: FocusRegion,
     pub last_dirty: bool,
     pub pending_refresh: Option<InPlaceRefreshState>,
+    /// From a refresh that a switch to another tab cut short, for the one that makes up for it.
+    pub parked_reveal: Option<PendingReveal>,
     pub dirty_during_pending: bool,
     pub needs_reconcile: bool,
     pub saved_focused_key: Option<EntryKey>,
@@ -196,6 +217,7 @@ impl TabState {
             last_focused_region: FocusRegion::List,
             last_dirty: false,
             pending_refresh: None,
+            parked_reveal: None,
             dirty_during_pending: false,
             needs_reconcile: false,
             saved_focused_key: None,
@@ -487,7 +509,7 @@ impl Default for InactiveViewCache {
 mod tests {
     use super::*;
     use crate::model::entry::{EntryRecord, compute_ext_offset};
-    use crate::model::filter::build_projection;
+    use crate::model::filter::{CompiledQuery, build_projection};
     use crate::model::location::WidePath;
 
     fn make_history_entry(path: &str) -> HistoryEntry {
@@ -564,7 +586,14 @@ mod tests {
         let mut weak_snaps = Vec::new();
         for tab_id in 1..=20u64 {
             let mut view = make_large_committed_view(&format!(r"C:\Big_{tab_id}"), 25_000);
-            view.base_sorted = Some((SortSpec::default(), true, Arc::new(vec![0; 1024])));
+            let made_for = ProjectionInputs::new(
+                &CompiledQuery::empty(),
+                true,
+                false,
+                SortSpec::default(),
+                None,
+            );
+            view.base_sorted = Some((made_for, Arc::new(vec![0; 1024])));
             let expected_bytes = view.memory_bytes();
             assert!(expected_bytes > view.snapshot.memory_bytes());
             weak_snaps.push((tab_id, Arc::downgrade(&view.snapshot)));

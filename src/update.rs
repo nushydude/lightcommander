@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -633,7 +633,13 @@ fn fetch_manifest(
     Ok(Some((info.version.clone(), info)))
 }
 
+/// Never panics: the window allows no new check until this one has answered.
 pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
+    crate::crash::catch(|| find_update(channel))
+        .unwrap_or_else(|| Err("The update check stopped after an unexpected error".into()))
+}
+
+fn find_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
     let mut found = match channel {
         UpdateChannel::Stable => {
             let stable = fetch_manifest(STABLE_UPDATE_ENDPOINT, UpdateChannel::Stable)?;
@@ -655,7 +661,14 @@ pub fn check_for_update(channel: UpdateChannel) -> Result<Option<UpdateInfo>, St
     Ok(found)
 }
 
+/// Never panics: the window allows no new attempt until this one has answered.
 pub fn install_update(info: &UpdateInfo) -> Result<PathBuf, String> {
+    crate::crash::catch(|| download_and_install(info)).unwrap_or_else(|| {
+        Err("The update stopped after an unexpected error and may not be installed".into())
+    })
+}
+
+fn download_and_install(info: &UpdateInfo) -> Result<PathBuf, String> {
     validate_download_url(&info.url)?;
     let bytes = http_get(&info.url, MAX_BINARY_BYTES)?;
     let actual_hash = sha256_hex(&bytes)?;
@@ -695,9 +708,43 @@ pub fn install_update(info: &UpdateInfo) -> Result<PathBuf, String> {
     Ok(current_exe)
 }
 
-pub fn relaunch(exe: &Path) -> Result<(), String> {
+/// Windows takes at most 32767 characters. The rest is for the path of the exe.
+const MAX_RELAUNCH_ARGS_CHARS: usize = 30_000;
+
+/// Arguments that make the new version open `tabs`. Installed versions pass them to newer ones, so
+/// newer versions must keep understanding them. The tabs are not stored in the settings, because
+/// the user may have turned off reopening them. Tabs that do not fit are left out, the active one
+/// last. A session with a settings file of its own passes that on, to stay off the real one.
+pub fn relaunch_args(
+    tabs: &[String],
+    active: usize,
+    settings_override: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args = vec![OsString::from("--relaunch")];
+    if let Some(path) = settings_override {
+        args.push("--test-settings".into());
+        args.push(path.into());
+    }
+    // Two spaces, two quotes and a doubled backslash at the end.
+    let chars = |tab: &String| "--relaunch-active-tab".len() + tab.encode_utf16().count() + 5;
+    let mut left = MAX_RELAUNCH_ARGS_CHARS.saturating_sub(tabs.get(active).map_or(0, chars));
+    for (i, tab) in tabs.iter().enumerate() {
+        if i == active {
+            args.push("--relaunch-active-tab".into());
+        } else if let Some(rest) = left.checked_sub(chars(tab)) {
+            left = rest;
+            args.push("--relaunch-tab".into());
+        } else {
+            continue;
+        }
+        args.push(tab.into());
+    }
+    args
+}
+
+pub fn relaunch(exe: &Path, args: &[OsString]) -> Result<(), String> {
     Command::new(exe)
-        .arg("--relaunch")
+        .args(args)
         .spawn()
         .map_err(|e| format!("Update installed, but couldn't relaunch LightCommander: {e}"))?;
     Ok(())

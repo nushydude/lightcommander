@@ -5,7 +5,7 @@ use crate::model::entry::{
     EntryKey, FILE_ATTR_REPARSE_POINT, is_cloud_placeholder, is_name_surrogate_reparse,
 };
 use crate::model::location::{Location, WidePath};
-use crate::model::sort::{SortColumn, SortDirection, SortSpec, natural_cmp_u16};
+use crate::model::sort::{SortColumn, SortDirection, SortSpec};
 use crate::model::tab::CommittedView;
 use crate::settings::FolderViewMode;
 use crate::shell::columns::{
@@ -13,6 +13,7 @@ use crate::shell::columns::{
     builtin_column_for_canonical, builtin_sort_column, format_file_attributes,
 };
 use crate::ui::theme::{ThemeKind, ThemeResources, apply_control_theme};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use windows::Win32::Foundation::{
     FILETIME, HINSTANCE, HWND, LPARAM, POINT, PROPERTYKEY, RECT, SIZE, SYSTEMTIME, WPARAM,
@@ -20,9 +21,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    ETO_OPAQUE, ExtTextOutW, FrameRect, GetDC, GetTextExtentPoint32W, HGDIOBJ, InvalidateRect,
-    PatBlt, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT, WHITENESS,
+    ETO_OPAQUE, ExtTextOutW, FrameRect, GetDC, GetTextExtentPoint32W, HGDIOBJ, InflateRect,
+    InvalidateRect, PatBlt, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, TRANSPARENT, WHITENESS,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -382,6 +383,8 @@ impl ListViewController {
                     }
                 }
                 std::collections::hash_map::Entry::Vacant(e) => {
+                    // The row was drawn blank until now, so a first value is a change too.
+                    changed |= !v.is_empty();
                     e.insert(v);
                 }
             }
@@ -541,6 +544,22 @@ impl ListViewController {
         if let Some(&idx) = self.icon_indices.get(ext_key) {
             return Some(idx);
         }
+        let idx = self.add_icon(ext_key, icon)?;
+        self.cell_cache.clear();
+        Some(idx)
+    }
+
+    /// Image list index for an icon the icon cache already holds. `rebuild_image_list`
+    /// drops every index while the cache keeps the icons, and nothing requests a cached
+    /// icon again, so it has to be added back here.
+    fn cached_icon_index(&mut self, key: &str, icon: HICON, fallback: i32) -> i32 {
+        if let Some(&idx) = self.icon_indices.get(key) {
+            return idx;
+        }
+        self.add_icon(key, icon).unwrap_or(fallback)
+    }
+
+    fn add_icon(&mut self, key: &str, icon: HICON) -> Option<i32> {
         if self.icon_indices.len() >= 1024 {
             return None;
         }
@@ -551,13 +570,11 @@ impl ListViewController {
             self.row_height,
             self.icon_size,
         );
-        if idx >= 0 {
-            self.icon_indices.insert(ext_key.to_string(), idx);
-            self.cell_cache.clear();
-            Some(idx)
-        } else {
-            None
+        if idx < 0 {
+            return None;
         }
+        self.icon_indices.insert(key.to_string(), idx);
+        Some(idx)
     }
 
     pub fn apply_theme(&self, theme: &ThemeResources) {
@@ -1482,13 +1499,11 @@ impl ListViewController {
                 } else {
                     theme.palette.inactive_selection
                 };
-                cd.clrText = if is_cut || is_hidden {
+                cd.clrText = theme.palette.on_highlight(if is_cut || is_hidden {
                     theme.palette.secondary
-                } else if list_has_focus {
-                    theme.palette.selection_text
                 } else {
                     theme.palette.text
-                };
+                });
             } else {
                 cd.clrTextBk = theme.palette.page;
                 cd.clrText = if is_cut {
@@ -1515,10 +1530,19 @@ impl ListViewController {
             let is_focused = (state & LVIS_FOCUSED.0) != 0;
             let is_selected = (state & LVIS_SELECTED.0) != 0;
             if is_focused && list_has_focus {
-                let rc = cd.nmcd.rc;
+                let mut rc = cd.nmcd.rc;
+                let brush = if is_selected {
+                    if theme.palette.is_high_contrast() {
+                        // At the very edge the frame would merge with the page.
+                        let _ = unsafe { InflateRect(&mut rc, -2, -2) };
+                    }
+                    theme.brush_focus_on_highlight
+                } else {
+                    theme.brush_focus
+                };
                 if rc.right > rc.left && rc.bottom > rc.top {
                     unsafe {
-                        let _ = FrameRect(cd.nmcd.hdc, &rc, theme.brush_focus);
+                        let _ = FrameRect(cd.nmcd.hdc, &rc, brush);
                     }
                 }
             }
@@ -1548,7 +1572,12 @@ impl ListViewController {
                             None,
                         );
                         let old = SelectObject(cd.nmcd.hdc, HGDIOBJ(theme.font_icon.0));
-                        SetTextColor(cd.nmcd.hdc, theme.palette.warm_accent);
+                        let glyph_color = if is_selected {
+                            theme.palette.on_highlight(theme.palette.warm_accent)
+                        } else {
+                            theme.palette.warm_accent
+                        };
+                        SetTextColor(cd.nmcd.hdc, glyph_color);
                         SetBkMode(cd.nmcd.hdc, TRANSPARENT);
                         let mut buf = [0xE8FBu16];
                         let mut text_rc = button;
@@ -1633,12 +1662,8 @@ impl ListViewController {
                 format!("{drive_str}\\")
             };
             let cache_key = format!("path:{}", drive_root.to_ascii_lowercase());
-            if let Some((tname, _)) = icon_cache.get(&cache_key, dpi) {
-                let icon_i = self
-                    .icon_indices
-                    .get(&cache_key)
-                    .copied()
-                    .unwrap_or(self.folder_icon_idx);
+            if let Some((tname, hicon)) = icon_cache.get(&cache_key, dpi) {
+                let icon_i = self.cached_icon_index(&cache_key, hicon, self.folder_icon_idx);
                 let t = if tname.is_empty() {
                     "Local Disk"
                 } else {
@@ -1661,12 +1686,8 @@ impl ListViewController {
             if is_custom_dir && matches!(view.location, Location::FsPath(_)) {
                 let full_path = view.snapshot.entry_full_path(ei).to_string_lossy();
                 let cache_key = format!("path:{}", full_path.to_ascii_lowercase());
-                if let Some((tname, _)) = icon_cache.get(&cache_key, dpi) {
-                    let icon_i = self
-                        .icon_indices
-                        .get(&cache_key)
-                        .copied()
-                        .unwrap_or(self.folder_icon_idx);
+                if let Some((tname, hicon)) = icon_cache.get(&cache_key, dpi) {
+                    let icon_i = self.cached_icon_index(&cache_key, hicon, self.folder_icon_idx);
                     (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
                 } else {
                     jobs.request_icon_path(&cache_key, &full_path, true, dpi);
@@ -1675,12 +1696,8 @@ impl ListViewController {
                         self.folder_icon_idx,
                     )
                 }
-            } else if let Some((tname, _)) = icon_cache.get("<DIR>", dpi) {
-                let icon_i = self
-                    .icon_indices
-                    .get("<DIR>")
-                    .copied()
-                    .unwrap_or(self.folder_icon_idx);
+            } else if let Some((tname, hicon)) = icon_cache.get("<DIR>", dpi) {
+                let icon_i = self.cached_icon_index("<DIR>", hicon, self.folder_icon_idx);
                 (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
             } else {
                 jobs.request_icon_type("<DIR>", true, dpi);
@@ -1703,12 +1720,8 @@ impl ListViewController {
             } else {
                 (ext_lower.clone(), None)
             };
-            if let Some((tname, _)) = icon_cache.get(&lookup_key, dpi) {
-                let icon_i = self
-                    .icon_indices
-                    .get(&lookup_key)
-                    .copied()
-                    .unwrap_or(self.file_icon_idx);
+            if let Some((tname, hicon)) = icon_cache.get(&lookup_key, dpi) {
+                let icon_i = self.cached_icon_index(&lookup_key, hicon, self.file_icon_idx);
                 (tname.encode_utf16().chain(Some(0)).collect(), icon_i)
             } else {
                 if let Some(full_path) = real_path {
@@ -1906,6 +1919,12 @@ impl Drop for ListViewController {
             }
         }
     }
+}
+
+/// Whether the running shell property batch still serves the visible rows. A new batch
+/// cancels it, so it is left to finish unless rows it was asked for were scrolled away.
+pub fn shell_prop_batch_is_current(pending: &HashSet<String>, missing: &HashSet<String>) -> bool {
+    !pending.is_empty() && pending.is_subset(missing)
 }
 
 pub fn thumb_cache_key(view: &CommittedView, entry_index: usize) -> String {
@@ -2147,7 +2166,6 @@ fn starts_with_icase_u16(hay: &[u16], prefix: &[u16]) -> bool {
     if hay.len() < prefix.len() {
         return false;
     }
-    let _ = natural_cmp_u16;
     hay[..prefix.len()]
         .iter()
         .zip(prefix.iter())
@@ -2572,6 +2590,19 @@ fn reset_listview_scroll_origin(hwnd: HWND) {
     }
 }
 
+/// How to select `rows` (in order) of a list without a selection: whether to select all rows at
+/// once first, and then the rows to change one by one. The control needs a message for each single
+/// row, but only one for all rows.
+fn selection_steps(rows: &[usize], total: usize) -> (bool, Cow<'_, [usize]>) {
+    let in_order = rows.is_sorted_by(|a, b| a < b) && rows.last().is_none_or(|&r| r < total);
+    if !in_order || rows.len() * 2 <= total {
+        return (false, Cow::Borrowed(rows));
+    }
+    let mut selected = rows.iter().peekable();
+    let others = (0..total).filter(|row| selected.next_if_eq(&row).is_none());
+    (true, Cow::Owned(others.collect()))
+}
+
 pub fn apply_selection_sync_plan(hwnd: HWND, plan: &SelectionSyncPlan) {
     unsafe {
         let clear_item = LVITEMW {
@@ -2591,22 +2622,28 @@ pub fn apply_selection_sync_plan(hwnd: HWND, plan: &SelectionSyncPlan) {
             state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0),
             ..Default::default()
         };
-        if plan.select_all {
+        let total = SendMessageW(hwnd, LVM_GETITEMCOUNT, None, None).0.max(0) as usize;
+        let (all_first, rows) = if plan.select_all {
+            (true, Cow::default())
+        } else {
+            selection_steps(&plan.selected_rows, total)
+        };
+        if all_first {
             SendMessageW(
                 hwnd,
                 LVM_SETITEMSTATE,
                 Some(WPARAM(usize::MAX)),
                 Some(LPARAM(&sel_item as *const _ as isize)),
             );
-        } else {
-            for &row_idx in &plan.selected_rows {
-                SendMessageW(
-                    hwnd,
-                    LVM_SETITEMSTATE,
-                    Some(WPARAM(row_idx)),
-                    Some(LPARAM(&sel_item as *const _ as isize)),
-                );
-            }
+        }
+        let row_item = if all_first { &clear_item } else { &sel_item };
+        for &row_idx in rows.iter() {
+            SendMessageW(
+                hwnd,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(row_idx)),
+                Some(LPARAM(row_item as *const _ as isize)),
+            );
         }
 
         if let Some(foc_row) = plan.focused_row {
@@ -3051,6 +3088,39 @@ mod tests {
     }
 
     #[test]
+    fn a_large_selection_is_set_by_changing_only_the_other_rows() {
+        let host = LiveListViewHarness::new(640, 360);
+        let hwnd = host.ctrl.hwnd;
+        let total = 500usize;
+        let mut view = make_numbered_view(total);
+        apply_virtual_count_and_selection(hwnd, total, true, true, None);
+        let all_but = |out: &[usize]| (0..total).filter(|r| !out.contains(r)).collect::<Vec<_>>();
+        for (rows, steps) in [
+            (all_but(&[499]), 1),
+            (all_but(&[0, 7, 8, 250]), 4),
+            (all_but(&[]), 0),
+            ((0..251).collect(), 249),
+            ((0..250).collect(), 250),
+            (vec![3], 1),
+            (vec![], 0),
+        ] {
+            assert_eq!(selection_steps(&rows, total).1.len(), steps);
+            view.selected_keys = rows.iter().map(|&r| view.snapshot.entry_key(r)).collect();
+            view.focused_key = Some(view.snapshot.entry_key(7));
+            let want = view.selected_keys.clone();
+            let plan = build_selection_only_plan(&view);
+            apply_virtual_count_and_selection(hwnd, total, true, false, Some(&plan));
+            host.ctrl.read_selected_rows_into_model(&mut view);
+            assert_eq!(view.selected_keys, want);
+            assert_eq!(host.ctrl.focused_row(), Some(7));
+        }
+        // Rows in another order, or beyond the end, are set one by one as they are.
+        for rows in [vec![2, 1, 0], vec![0, 1, 1], vec![0, 1, 3]] {
+            assert_eq!(selection_steps(&rows, 3), (false, Cow::Borrowed(&rows[..])));
+        }
+    }
+
+    #[test]
     fn live_listview_shrunk_viewport_keeps_focused_row_visible_and_respects_scrolled_away_focus() {
         use windows::Win32::UI::WindowsAndMessaging::MoveWindow;
 
@@ -3176,5 +3246,62 @@ mod tests {
         assert_eq!(host.ctrl.column_sort_at(0), Some(SortColumn::Name));
         assert_eq!(host.ctrl.column_sort_at(1), Some(SortColumn::DateCreated));
         assert_eq!(host.ctrl.column_sort_at(2), Some(SortColumn::Attributes));
+    }
+
+    #[test]
+    fn first_shell_property_values_refresh_cached_rows() {
+        let mut host = LiveListViewHarness::new(800, 320);
+        let blank_row = || CachedRowDisplay {
+            cells: vec![vec![0]],
+            icon_idx: 0,
+        };
+        let vals = |v: &str| vec![("System.Author".to_string(), v.to_string())];
+
+        host.ctrl.cell_cache.insert(0, blank_row());
+        assert!(host.ctrl.install_shell_props("k1", vals("Ann")));
+        assert!(host.ctrl.cell_cache.is_empty());
+
+        // Values that leave the cells as they are drawn do not cost a repaint.
+        host.ctrl.cell_cache.insert(0, blank_row());
+        assert!(!host.ctrl.install_shell_props("k1", vals("Ann")));
+        assert!(!host.ctrl.install_shell_props("k2", vals("")));
+        assert_eq!(host.ctrl.cell_cache.len(), 1);
+    }
+
+    #[test]
+    fn shell_prop_batch_is_replaced_once_its_rows_leave_the_view() {
+        let set = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<HashSet<_>>();
+        // Nothing running: rows left over from a cancelled batch must be asked for again.
+        assert!(!shell_prop_batch_is_current(&set(&[]), &set(&["a"])));
+        assert!(shell_prop_batch_is_current(
+            &set(&["a", "b"]),
+            &set(&["a", "b", "c"])
+        ));
+        assert!(!shell_prop_batch_is_current(
+            &set(&["a", "b"]),
+            &set(&["b", "c"])
+        ));
+    }
+
+    #[test]
+    fn rebuilt_image_list_keeps_resolved_icons() {
+        use windows::Win32::UI::WindowsAndMessaging::{CopyIcon, IDI_APPLICATION, LoadIconW};
+        let mut host = LiveListViewHarness::new(800, 320);
+        let jobs = JobRuntime::start(HWND::default(), None);
+        let view = make_numbered_view(2);
+        let icon = unsafe { CopyIcon(LoadIconW(None, IDI_APPLICATION).unwrap()).unwrap() };
+        let mut icons = IconCache::new();
+        host.ctrl.register_resolved_icon("<DIR>", icon);
+        icons.insert("<DIR>".to_string(), 96, "File folder".to_string(), icon);
+        host.ctrl.ensure_row_cached(0, &view, &icons, &jobs, 96);
+        assert_ne!(host.ctrl.cell_cache[&0].icon_idx, host.ctrl.folder_icon_idx);
+
+        host.ctrl.rebuild_image_list(24, 96);
+        host.ctrl.ensure_row_cached(0, &view, &icons, &jobs, 96);
+        host.ctrl.ensure_row_cached(1, &view, &icons, &jobs, 96);
+        let idx = host.ctrl.cell_cache[&0].icon_idx;
+        assert_ne!(idx, host.ctrl.folder_icon_idx);
+        assert_eq!(host.ctrl.cell_cache[&1].icon_idx, idx);
+        assert_eq!(host.ctrl.icon_indices.len(), 1);
     }
 }

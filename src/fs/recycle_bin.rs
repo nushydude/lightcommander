@@ -4,12 +4,15 @@ use crate::model::entry::{
     EntryRecord, FILE_ATTR_DIRECTORY, RawBatch, RecycleItemMeta, compute_ext_offset,
 };
 use crate::model::location::WidePath;
-use crate::shell::file_ops::strip_extended_prefix_string;
+use crate::shell::file_ops::{query_file_identity, strip_extended_prefix_string};
 use crate::shell::ops_sta::{ItemOutcome, ItemStatus};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, PROPERTYKEY, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, HWND,
+    PROPERTYKEY, S_OK,
+};
 use windows::Win32::Security::{
     GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
     TOKEN_QUERY, TOKEN_USER, TokenUser,
@@ -922,6 +925,39 @@ fn path_exists_on_disk(path: &WidePath) -> bool {
     attrs != INVALID_FILE_ATTRS
 }
 
+/// The item is not in the Recycle Bin any more, so it can never be restored.
+pub const ITEM_NOT_IN_BIN: ItemStatus = ItemStatus::Failed(ERROR_NOT_FOUND.0 as i32);
+
+/// The status of an item that the shell does not list in the Recycle Bin.
+fn not_found_in_bin(path: &WidePath) -> ItemStatus {
+    match query_file_identity(path) {
+        Err(e)
+            if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+        {
+            ITEM_NOT_IN_BIN
+        }
+        _ => ItemStatus::Failed(-1),
+    }
+}
+
+/// The outcomes of items without a readable bin record. A search that was cancelled proves nothing.
+fn unresolved_outcomes<'a>(
+    paths: impl Iterator<Item = &'a WidePath>,
+    is_cancelled: bool,
+) -> Vec<ItemOutcome> {
+    paths
+        .map(|p| ItemOutcome {
+            source: p.to_string_lossy(),
+            destination: None,
+            status: match is_cancelled {
+                true => ItemStatus::Failed(-1),
+                false => not_found_in_bin(p),
+            },
+        })
+        .collect()
+}
+
 pub fn restore_recycle_items_sta(
     input_paths: &[WidePath],
     owner: HWND,
@@ -943,12 +979,13 @@ pub fn restore_recycle_items_sta(
     // Resolve any original paths (from Undo fallback when `$R...` path wasn't captured)
     // on this STA thread rather than ever enumerating the Recycle Bin on the UI thread.
     let mut recycle_paths: Vec<WidePath> = Vec::with_capacity(input_paths.len());
-    let mut unresolved_originals: Vec<String> = Vec::new();
+    let mut unresolved_originals: Vec<(&WidePath, String)> = Vec::new();
+    let mut gone: Vec<ItemOutcome> = Vec::new();
     for p in input_paths {
         if read_companion_i_meta(p).is_some() {
             recycle_paths.push(p.clone());
         } else {
-            unresolved_originals.push(strip_extended_prefix_string(p).to_ascii_lowercase());
+            unresolved_originals.push((p, strip_extended_prefix_string(p).to_ascii_lowercase()));
         }
     }
     if !unresolved_originals.is_empty() {
@@ -975,12 +1012,14 @@ pub fn restore_recycle_items_sta(
                             })
                             .or_insert_with(|| (ts, m.recycle_path.clone()));
                     }
-                    for want_orig in &unresolved_originals {
-                        if let Some((_, rp)) = latest_by_orig.get(want_orig) {
-                            recycle_paths.push(rp.clone());
-                        }
-                    }
+                    unresolved_originals.retain(|(_, want_orig)| {
+                        let found = latest_by_orig.get(want_orig);
+                        recycle_paths.extend(found.map(|(_, rp)| rp.clone()));
+                        found.is_none()
+                    });
                 }
+                let not_found = unresolved_originals.iter().map(|(p, _)| *p);
+                gone = unresolved_outcomes(not_found, cancel.load(Ordering::Acquire));
             }
             Err(msg) => {
                 let outcomes = input_paths
@@ -1001,7 +1040,10 @@ pub fn restore_recycle_items_sta(
             .map(|p| ItemOutcome {
                 source: p.to_string_lossy(),
                 destination: None,
-                status: ItemStatus::Failed(-1),
+                status: match cancel.load(Ordering::Acquire) {
+                    true => ItemStatus::Failed(-1),
+                    false => ITEM_NOT_IN_BIN,
+                },
             })
             .collect();
         return (
@@ -1035,6 +1077,7 @@ pub fn restore_recycle_items_sta(
                     destination: None,
                     status: ItemStatus::Failed(-1),
                 })
+                .chain(gone)
                 .collect();
             return (outcomes, affected_dirs, Some(msg));
         }
@@ -1050,6 +1093,7 @@ pub fn restore_recycle_items_sta(
                     destination: None,
                     status: ItemStatus::Failed(-1),
                 })
+                .chain(gone)
                 .collect();
             return (outcomes, affected_dirs, Some(msg));
         }
@@ -1061,8 +1105,9 @@ pub fn restore_recycle_items_sta(
             .map(|p| ItemOutcome {
                 source: p.to_string_lossy(),
                 destination: None,
-                status: ItemStatus::Failed(-1),
+                status: not_found_in_bin(p),
             })
+            .chain(gone)
             .collect();
         return (
             outcomes,
@@ -1116,7 +1161,7 @@ pub fn restore_recycle_items_sta(
             .and_then(|d| d.as_ref())
             .map(|d| d.to_string_lossy());
         let status = if !matched_set.contains(&key) {
-            ItemStatus::Failed(-1)
+            not_found_in_bin(rp)
         } else if invoke_res.is_ok() && !path_exists_on_disk(rp) {
             ItemStatus::Completed
         } else if let Err(ref e) = invoke_res {
@@ -1131,6 +1176,7 @@ pub fn restore_recycle_items_sta(
         });
     }
 
+    outcomes.extend(gone);
     (outcomes, affected_dirs, err_msg)
 }
 
@@ -1364,6 +1410,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bl067_an_unlisted_item_is_only_given_up_when_it_is_gone() {
+        let dir = std::env::temp_dir().join(format!("lc-bl067-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let there = not_found_in_bin(&WidePath::from_os_str(dir.as_os_str()));
+        let gone = not_found_in_bin(&WidePath::from_os_str(dir.join("$R1.txt").as_os_str()));
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!((there, gone), (ItemStatus::Failed(-1), ITEM_NOT_IN_BIN));
+    }
+
+    #[test]
+    fn bl080_every_item_without_a_bin_record_gets_an_outcome() {
+        let dir = std::env::temp_dir().join(format!("lc-bl080-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let there = WidePath::from_os_str(dir.as_os_str());
+        let gone = WidePath::from_os_str(dir.join("$R1.txt").as_os_str());
+        let of = |is_cancelled| -> Vec<_> {
+            unresolved_outcomes([&there, &gone].into_iter(), is_cancelled)
+                .into_iter()
+                .map(|o| (o.source, o.status))
+                .collect()
+        };
+        let (searched, cancelled) = (of(false), of(true));
+        std::fs::remove_dir(&dir).unwrap();
+        let unknown = ItemStatus::Failed(-1);
+        let [there, gone] = [there, gone].map(|p| p.to_string_lossy());
+        let want = [(there.clone(), unknown), (gone.clone(), ITEM_NOT_IN_BIN)];
+        assert_eq!(searched, want);
+        assert_eq!(cancelled, [(there, unknown), (gone, unknown)]);
+    }
+
+    #[test]
     fn parses_recycle_i_v1_and_v2_headers_and_companion_path() {
         let rp = WidePath::from_str_lossless(r"C:\$Recycle.Bin\S-1-5-21-1000\$RABC123.txt");
         let ip = companion_i_path(&rp).expect("companion $I path");
@@ -1497,7 +1574,7 @@ mod tests {
 
     #[test]
     fn live_recycle_enumerate_restore_and_delete_round_trip() {
-        use crate::shell::ops_sta::{OpsStaHost, WriteVerb};
+        use crate::shell::ops_sta::{OpsStaHost, OwnBinItems, WriteVerb};
         use std::time::{Duration, Instant};
 
         let root = std::env::temp_dir().join(format!(
@@ -1530,7 +1607,8 @@ mod tests {
         .expect("submit recycle");
 
         let wait_op = || {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            // Only ends a hang: the shell can be slow on a busy machine.
+            let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
                 if !host.is_busy()
                     && let Some(r) = host.pop_result()
@@ -1543,6 +1621,8 @@ mod tests {
         };
 
         let rec_res = wait_op();
+        // Restoring or deleting through the app leaves the `$I` records behind.
+        let _bin_items = OwnBinItems::new(&rec_res);
         assert_eq!(rec_res.summary_counts().0, 2);
         assert!(!f_restore.exists());
         assert!(!f_delete.exists());

@@ -1,3 +1,4 @@
+use crate::jobs::{PathProbes, ProbeKey, ProbeStep};
 use crate::model::entry::is_name_surrogate_reparse;
 use crate::model::location::WidePath;
 use crate::settings::center_and_clamp_dialog;
@@ -24,8 +25,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DeleteObject, FONT_CHARSET,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ, SetBkColor,
-    SetTextColor,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, SetBkColor, SetTextColor,
 };
 use windows::Win32::Security::Cryptography::{
     BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
@@ -44,21 +45,28 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_READONLY, GWLP_USERDATA, GetClientRect,
-    GetDlgCtrlID, GetMessageW, GetWindowLongPtrW, HMENU, IDC_ARROW, IDCANCEL, IDOK,
-    IsDialogMessageW, IsWindow, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_READONLY, GW_CHILD, GWLP_USERDATA,
+    GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, HMENU, IDC_ARROW, IDCANCEL, IDOK, IsChild, IsDialogMessageW, IsWindow,
+    IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
+    WM_SETFONT, WM_SETREDRAW, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
 const WM_APP_PROPS_SIZE: u32 = WM_APP + 61;
 const WM_APP_PROPS_HASH: u32 = WM_APP + 62;
+const WM_APP_PROPS_INFO: u32 = WM_APP + 63;
+
+const LOADING: &str = "Loading…";
 
 const ID_PROPS_SUBTITLE: i32 = 1902;
 const ID_PROPS_PATH_EDIT: i32 = 1904;
@@ -79,8 +87,9 @@ const BM_SETCHECK_MSG: u32 = 0x00F1;
 const BST_CHECKED_VAL: isize = 1;
 const BST_UNCHECKED_VAL: isize = 0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PropertiesDialogAction {
+    #[default]
     Closed,
     OpenInLightPad,
     OpenInLightFrame,
@@ -101,10 +110,28 @@ struct HashSnapshot {
     result: Option<Result<String, String>>,
 }
 
-struct PropsDialogState {
-    palette: Palette,
-    paper_brush: HBRUSH,
-    input_brush: HBRUSH,
+/// What the disk says about the item. Reading it may take long, so the dialog opens without it.
+#[derive(Clone, Default)]
+struct PropsInfo {
+    has_info: bool,
+    data: WIN32_FILE_ATTRIBUTE_DATA,
+    is_name_surrogate: bool,
+    drive_label: String,
+    drive_fs: String,
+    drive_space: Option<(u64, u64)>,
+}
+
+/// Answers on their way to the dialog.
+#[derive(Default)]
+struct PropsAnswers {
+    info: Option<PropsInfo>,
+    /// Where a link leads, or that it could not be followed.
+    link_target: Option<Option<String>>,
+}
+
+/// The controls and what they were filled with. Replaced when the item has been read.
+#[derive(Clone, Copy, Default)]
+struct PropsControls {
     path_edit: HWND,
     target_edit: HWND,
     hash_edit: HWND,
@@ -114,11 +141,26 @@ struct PropsDialogState {
     close_btn: HWND,
     chk_readonly: HWND,
     chk_hidden: HWND,
-    target_path: WidePath,
-    full_path: String,
     initial_attrs: u32,
     can_edit_attrs: bool,
     companion_action: PropertiesDialogAction,
+}
+
+struct PropsDialogState {
+    owner: HWND,
+    palette: Palette,
+    paper_brush: HBRUSH,
+    input_brush: HBRUSH,
+    title_font: HFONT,
+    body_font: HFONT,
+    dpi: u32,
+    lightpad_available: bool,
+    lightframe_available: bool,
+    placed: Cell<RECT>,
+    controls: Cell<PropsControls>,
+    target_path: WidePath,
+    full_path: String,
+    answers: Arc<Mutex<PropsAnswers>>,
     dir_size: Arc<Mutex<DirSizeSnapshot>>,
     hash_state: Arc<Mutex<HashSnapshot>>,
     cancel_workers: Arc<AtomicBool>,
@@ -437,21 +479,22 @@ fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
 }
 
 fn checkboxes_dirty(state: &PropsDialogState) -> Option<u32> {
-    if !state.can_edit_attrs {
+    let controls = state.controls.get();
+    if !controls.can_edit_attrs {
         return None;
     }
-    let ro_now = !state.chk_readonly.0.is_null()
-        && unsafe { SendMessageW(state.chk_readonly, BM_GETCHECK_MSG, None, None).0 }
+    let ro_now = !controls.chk_readonly.0.is_null()
+        && unsafe { SendMessageW(controls.chk_readonly, BM_GETCHECK_MSG, None, None).0 }
             == BST_CHECKED_VAL;
-    let hid_now = !state.chk_hidden.0.is_null()
-        && unsafe { SendMessageW(state.chk_hidden, BM_GETCHECK_MSG, None, None).0 }
+    let hid_now = !controls.chk_hidden.0.is_null()
+        && unsafe { SendMessageW(controls.chk_hidden, BM_GETCHECK_MSG, None, None).0 }
             == BST_CHECKED_VAL;
-    let ro_init = (state.initial_attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
-    let hid_init = (state.initial_attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+    let ro_init = (controls.initial_attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
+    let hid_init = (controls.initial_attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
     if ro_now == ro_init && hid_now == hid_init {
         return None;
     }
-    let mut new_attrs = state.initial_attrs;
+    let mut new_attrs = controls.initial_attrs;
     if ro_now {
         new_attrs |= FILE_ATTRIBUTE_READONLY.0;
     } else {
@@ -466,7 +509,8 @@ fn checkboxes_dirty(state: &PropsDialogState) -> Option<u32> {
 }
 
 fn update_close_btn_label(state: &PropsDialogState) {
-    if state.close_btn.0.is_null() {
+    let controls = state.controls.get();
+    if controls.close_btn.0.is_null() {
         return;
     }
     let label = if checkboxes_dirty(state).is_some() {
@@ -476,7 +520,7 @@ fn update_close_btn_label(state: &PropsDialogState) {
     };
     let w = wide_z(label);
     unsafe {
-        let _ = SetWindowTextW(state.close_btn, PCWSTR(w.as_ptr()));
+        let _ = SetWindowTextW(controls.close_btn, PCWSTR(w.as_ptr()));
     }
 }
 
@@ -491,6 +535,7 @@ unsafe extern "system" fn props_dialog_proc(
         return unsafe { DefWindowProcW(hwnd, msg, w, l) };
     }
     let state = unsafe { &*ptr };
+    let controls = state.controls.get();
     match msg {
         WM_ERASEBKGND => {
             let mut rc = RECT::default();
@@ -503,9 +548,9 @@ unsafe extern "system" fn props_dialog_proc(
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let hdc = HDC(w.0 as *mut _);
             let ctrl = HWND(l.0 as *mut _);
-            if ctrl == state.path_edit
-                || (!state.target_edit.0.is_null() && ctrl == state.target_edit)
-                || (!state.hash_edit.0.is_null() && ctrl == state.hash_edit)
+            if ctrl == controls.path_edit
+                || (!controls.target_edit.0.is_null() && ctrl == controls.target_edit)
+                || (!controls.hash_edit.0.is_null() && ctrl == controls.hash_edit)
             {
                 unsafe {
                     SetTextColor(hdc, state.palette.text);
@@ -534,6 +579,24 @@ unsafe extern "system" fn props_dialog_proc(
             }
             windows::Win32::Foundation::LRESULT(state.paper_brush.0 as isize)
         }
+        WM_APP_PROPS_INFO => {
+            let answers = state
+                .answers
+                .lock()
+                .map(|mut a| std::mem::take(&mut *a))
+                .unwrap_or_default();
+            if let Some(info) = answers.info {
+                fill_dialog(hwnd, state, &info);
+            }
+            if let Some(target) = answers.link_target {
+                let text = wide_z(target.as_deref().unwrap_or("Unavailable"));
+                let target_edit = state.controls.get().target_edit;
+                unsafe {
+                    let _ = SetWindowTextW(target_edit, PCWSTR(text.as_ptr()));
+                }
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
         WM_APP_PROPS_SIZE => {
             if let Ok(snap) = state.dir_size.lock() {
                 let status = if snap.done {
@@ -553,7 +616,7 @@ unsafe extern "system" fn props_dialog_proc(
                 };
                 let wz = wide_z(&status);
                 unsafe {
-                    let _ = SetWindowTextW(state.size_label, PCWSTR(wz.as_ptr()));
+                    let _ = SetWindowTextW(controls.size_label, PCWSTR(wz.as_ptr()));
                 }
             }
             windows::Win32::Foundation::LRESULT(0)
@@ -570,18 +633,18 @@ unsafe extern "system" fn props_dialog_proc(
                         let hw = wide_z(&hex);
                         let bw = wide_z("Copy SHA-256");
                         unsafe {
-                            let _ = SetWindowTextW(state.hash_edit, PCWSTR(hw.as_ptr()));
-                            let _ = SetWindowTextW(state.hash_btn, PCWSTR(bw.as_ptr()));
-                            let _ = EnableWindow(state.hash_btn, true);
+                            let _ = SetWindowTextW(controls.hash_edit, PCWSTR(hw.as_ptr()));
+                            let _ = SetWindowTextW(controls.hash_btn, PCWSTR(bw.as_ptr()));
+                            let _ = EnableWindow(controls.hash_btn, true);
                         }
                     }
                     Err(err) => {
                         let ew = wide_z(&format!("Failed: {err}"));
                         let bw = wide_z("SHA-256");
                         unsafe {
-                            let _ = SetWindowTextW(state.hash_edit, PCWSTR(ew.as_ptr()));
-                            let _ = SetWindowTextW(state.hash_btn, PCWSTR(bw.as_ptr()));
-                            let _ = EnableWindow(state.hash_btn, true);
+                            let _ = SetWindowTextW(controls.hash_edit, PCWSTR(ew.as_ptr()));
+                            let _ = SetWindowTextW(controls.hash_btn, PCWSTR(bw.as_ptr()));
+                            let _ = EnableWindow(controls.hash_btn, true);
                         }
                     }
                 }
@@ -634,7 +697,7 @@ unsafe extern "system" fn props_dialog_proc(
                 if copy_text_to_clipboard(hwnd, &state.full_path) {
                     let copied = wide_z("Copied!");
                     unsafe {
-                        let _ = SetWindowTextW(state.copy_btn, PCWSTR(copied.as_ptr()));
+                        let _ = SetWindowTextW(controls.copy_btn, PCWSTR(copied.as_ptr()));
                     }
                 }
                 return windows::Win32::Foundation::LRESULT(0);
@@ -645,7 +708,7 @@ unsafe extern "system" fn props_dialog_proc(
                 state.done.set(true);
                 return windows::Win32::Foundation::LRESULT(0);
             } else if id == ID_PROPS_COMPANION_BTN as i32 {
-                state.chosen_action.set(state.companion_action);
+                state.chosen_action.set(controls.companion_action);
                 state.done.set(true);
                 return windows::Win32::Foundation::LRESULT(0);
             } else if id == ID_PROPS_HASH_BTN as i32 {
@@ -653,7 +716,7 @@ unsafe extern "system" fn props_dialog_proc(
                     if copy_text_to_clipboard(hwnd, existing) {
                         let copied = wide_z("Hash Copied!");
                         unsafe {
-                            let _ = SetWindowTextW(state.hash_btn, PCWSTR(copied.as_ptr()));
+                            let _ = SetWindowTextW(controls.hash_btn, PCWSTR(copied.as_ptr()));
                         }
                     }
                     return windows::Win32::Foundation::LRESULT(0);
@@ -670,8 +733,8 @@ unsafe extern "system" fn props_dialog_proc(
                 if !already_running {
                     let calc_w = wide_z("Computing SHA-256…");
                     unsafe {
-                        let _ = SetWindowTextW(state.hash_edit, PCWSTR(calc_w.as_ptr()));
-                        let _ = EnableWindow(state.hash_btn, false);
+                        let _ = SetWindowTextW(controls.hash_edit, PCWSTR(calc_w.as_ptr()));
+                        let _ = EnableWindow(controls.hash_btn, false);
                     }
                     let path_clone = state.target_path.clone();
                     let cancel_clone = Arc::clone(&state.cancel_workers);
@@ -733,64 +796,101 @@ fn create_dialog_font(face: &str, height: i32, weight: i32) -> HFONT {
     }
 }
 
-pub fn show_properties_dialog(
-    owner: HWND,
+/// Reads what the dialog shows. The target of a link is looked up in a step of its own: it may be
+/// offline although the link is not.
+fn read_props_step(
     path: &WidePath,
-    palette: &Palette,
-    lightpad_available: bool,
-    lightframe_available: bool,
-) -> PropertiesDialogAction {
-    static REGISTER: Once = Once::new();
-    let instance: HINSTANCE = unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
-    let class_name = wide_z("LightCommanderPropertiesDialog");
-    REGISTER.call_once(|| {
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(props_dialog_proc),
-            hInstance: instance,
-            hIcon: load_app_icon(false),
-            hIconSm: load_app_icon(true),
-            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-            ..Default::default()
-        };
-        unsafe {
-            RegisterClassExW(&wc);
+    dlg: HWND,
+    answers: Arc<Mutex<PropsAnswers>>,
+    closed: Arc<AtomicBool>,
+) -> ProbeStep {
+    let path = path.clone();
+    let probed = path.clone();
+    let dlg_raw = dlg.0 as isize;
+    let deliver = move |fill: &dyn Fn(&mut PropsAnswers)| {
+        if closed.load(Ordering::Acquire) {
+            return;
         }
-    });
+        if let Ok(mut answers) = answers.lock() {
+            fill(&mut answers);
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(dlg_raw as *mut _)),
+                WM_APP_PROPS_INFO,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    };
+    ProbeStep::new(&probed, move |_| {
+        let info = read_props_info(&path);
+        deliver(&|answers| answers.info = Some(info.clone()));
+        if !info.is_name_surrogate {
+            return None;
+        }
+        let link = path.clone();
+        Some(ProbeStep::through_link(&link, move |_| {
+            let target = resolve_reparse_target(&path);
+            deliver(&|answers| answers.link_target = Some(target.clone()));
+            None
+        }))
+    })
+}
 
+fn read_props_info(path: &WidePath) -> PropsInfo {
     let is_drive = is_drive_root(path);
     let ext = path.to_extended_wide_z();
-    let mut fad = WIN32_FILE_ATTRIBUTE_DATA::default();
+    let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
     let has_info = unsafe {
         GetFileAttributesExW(
             PCWSTR(ext.as_ptr()),
             GetFileExInfoStandard,
-            &mut fad as *mut _ as *mut _,
+            &mut data as *mut _ as *mut _,
         )
         .is_ok()
     };
-    let attrs = if has_info { fad.dwFileAttributes } else { 0 };
-    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 || is_drive;
-    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-    let reparse_tag = if is_reparse && !is_drive {
-        query_reparse_tag(path)
-    } else {
-        0
-    };
-    let is_name_surrogate = is_reparse && is_name_surrogate_reparse(reparse_tag);
-    let reparse_target = if is_name_surrogate {
-        resolve_reparse_target(path)
-    } else {
-        None
-    };
-    let file_size = ((fad.nFileSizeHigh as u64) << 32) | (fad.nFileSizeLow as u64);
-
+    let is_reparse = has_info && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
     let (drive_label, drive_fs, drive_space) = if is_drive {
         query_drive_volume_info(path)
     } else {
-        (String::new(), String::new(), None)
+        Default::default()
     };
+    PropsInfo {
+        has_info,
+        data,
+        is_name_surrogate: is_reparse
+            && !is_drive
+            && is_name_surrogate_reparse(query_reparse_tag(path)),
+        drive_label,
+        drive_fs,
+        drive_space,
+    }
+}
+
+/// Creates the controls, with placeholders while `info` is `None`, and sizes the window for them.
+fn build_controls(dlg: HWND, state: &PropsDialogState, info: Option<&PropsInfo>) {
+    let instance: HINSTANCE = unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
+    let path = &state.target_path;
+    let palette = &state.palette;
+    let loading = info.is_none();
+    let (unknown, unavailable) = if loading {
+        (LOADING, LOADING)
+    } else {
+        ("—", "Unavailable")
+    };
+    let info = info.cloned().unwrap_or_default();
+    let has_info = info.has_info;
+    let is_name_surrogate = info.is_name_surrogate;
+    let is_drive = is_drive_root(path);
+    let attrs = if has_info {
+        info.data.dwFileAttributes
+    } else {
+        0
+    };
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 || is_drive;
+    let file_size = ((info.data.nFileSizeHigh as u64) << 32) | (info.data.nFileSizeLow as u64);
+    let (drive_label, drive_fs, drive_space) = (info.drive_label, info.drive_fs, info.drive_space);
 
     let name = if is_drive && !drive_label.is_empty() {
         format!(
@@ -800,14 +900,15 @@ pub fn show_properties_dialog(
     } else {
         path.display_name()
     };
-    let full_path = path.to_string_lossy();
     let location = path
         .parent()
         .map(|p| p.to_string_lossy())
         .unwrap_or_else(|| "This PC".to_string());
 
     let ext_lower = file_ext_lower(path);
-    let type_desc = if is_drive {
+    let type_desc = if loading {
+        LOADING.to_string()
+    } else if is_drive {
         if drive_fs.is_empty() {
             "Local Disk".to_string()
         } else {
@@ -825,10 +926,10 @@ pub fn show_properties_dialog(
         format!("{} File (.{})", ext_lower.to_ascii_uppercase(), ext_lower)
     };
 
-    let (companion_action, companion_label) = if is_drive {
+    let (companion_action, companion_label) = if is_drive || loading {
         (PropertiesDialogAction::Closed, None)
     } else if !is_dir && is_lightframe_image_ext(&ext_lower) {
-        if lightframe_available {
+        if state.lightframe_available {
             (
                 PropertiesDialogAction::OpenInLightFrame,
                 Some("Open in LightFrame"),
@@ -837,7 +938,7 @@ pub fn show_properties_dialog(
             (PropertiesDialogAction::Closed, None)
         }
     } else if !is_dir && is_lightpad_candidate_path(path) {
-        if lightpad_available {
+        if state.lightpad_available {
             (
                 PropertiesDialogAction::OpenInLightPad,
                 Some("Open in LightPad"),
@@ -845,7 +946,7 @@ pub fn show_properties_dialog(
         } else {
             (PropertiesDialogAction::Closed, None)
         }
-    } else if is_dir && lightframe_available && is_lightframe_folder_allowed(path) {
+    } else if is_dir && state.lightframe_available && is_lightframe_folder_allowed(path) {
         (
             PropertiesDialogAction::OpenInLightFrame,
             Some("Open folder in LightFrame"),
@@ -854,55 +955,42 @@ pub fn show_properties_dialog(
         (PropertiesDialogAction::Closed, None)
     };
 
-    let dpi = if !owner.0.is_null() {
-        let d = unsafe { GetDpiForWindow(owner) };
-        if d > 0 { d } else { 96 }
-    } else {
-        96
-    };
-    let text_scale = read_text_scale_factor();
+    let dpi = state.dpi;
     let s = |v: i32| ((v * dpi as i32 + 48) / 96).max(1);
-    let sf = |v: i32| ((s(v) * text_scale as i32 + 50) / 100).max(1);
 
     let show_hash_row = !is_dir && has_info;
-    let show_target_row = reparse_target.is_some();
+    let show_target_row = is_name_surrogate;
     let base_h_dip = if is_drive {
         372
     } else {
         412 + if show_target_row { 34 } else { 0 } + if show_hash_row { 36 } else { 0 }
     };
-    let win_w = s(560);
-    let win_h = s(base_h_dip);
-
-    let placed = center_and_clamp_dialog(owner, win_w, win_h);
+    let placed = center_and_clamp_dialog(state.owner, s(560), s(base_h_dip));
     let title_w = wide_z(&format!("{name} Properties"));
-    let Ok(dlg) = (unsafe {
-        CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            PCWSTR(class_name.as_ptr()),
-            PCWSTR(title_w.as_ptr()),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+    unsafe {
+        let _ = SetWindowTextW(dlg, PCWSTR(title_w.as_ptr()));
+        let mut now = RECT::default();
+        let _ = GetWindowRect(dlg, &mut now);
+        let last = state.placed.replace(placed);
+        let moved_by_user = (now.left, now.top) != (last.left, last.top);
+        let _ = SetWindowPos(
+            dlg,
+            None,
             placed.left,
             placed.top,
             placed.right - placed.left,
             placed.bottom - placed.top,
-            Some(owner),
-            None,
-            Some(instance),
-            None,
-        )
-    }) else {
-        return PropertiesDialogAction::Closed;
-    };
+            SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | if moved_by_user {
+                    SWP_NOMOVE
+                } else {
+                    Default::default()
+                },
+        );
+    }
 
     let dark = palette.kind == ThemeKind::Dark;
-    let paper_brush = unsafe { CreateSolidBrush(palette.page) };
-    let input_brush = unsafe { CreateSolidBrush(palette.input_bg) };
-    let title_font = create_dialog_font("Segoe UI", sf(17), 600);
-    let body_font = create_dialog_font("Segoe UI", sf(13), 400);
-
-    apply_immersive_dark_titlebar(dlg, palette);
-
     let mut client = RECT::default();
     unsafe {
         let _ = GetClientRect(dlg, &mut client);
@@ -968,7 +1056,7 @@ pub fn show_properties_dialog(
 
     // Path edit row (selectable / copyable)
     let path_lbl_txt = wide_z("Full path:");
-    let path_val_txt = wide_z(&full_path);
+    let path_val_txt = wide_z(&state.full_path);
     let lbl_path = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -1017,9 +1105,9 @@ pub fn show_properties_dialog(
     y_cur += s(34);
 
     let mut target_edit = HWND::default();
-    if let Some(ref target_str) = reparse_target {
+    if show_target_row {
         let t_lbl_txt = wide_z("Target:");
-        let t_val_txt = wide_z(target_str);
+        let t_val_txt = wide_z(LOADING);
         let lbl_t = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -1077,20 +1165,20 @@ pub fn show_properties_dialog(
     if is_drive {
         let cap_str = drive_space
             .map(|(_, t)| format_exact_size(t))
-            .unwrap_or_else(|| "Unavailable".to_string());
+            .unwrap_or_else(|| unavailable.to_string());
         let used_str = drive_space
             .map(|(f, t)| format_exact_size(t.saturating_sub(f)))
-            .unwrap_or_else(|| "Unavailable".to_string());
+            .unwrap_or_else(|| unavailable.to_string());
         let free_str = drive_space
             .map(|(f, _)| format_exact_size(f))
-            .unwrap_or_else(|| "Unavailable".to_string());
+            .unwrap_or_else(|| unavailable.to_string());
         let lbl_display = if drive_label.is_empty() {
-            "—"
+            unknown
         } else {
             drive_label.as_str()
         };
         let fs_display = if drive_fs.is_empty() {
-            "—"
+            unknown
         } else {
             drive_fs.as_str()
         };
@@ -1149,7 +1237,7 @@ pub fn show_properties_dialog(
         }
     } else {
         let initial_size_str = if !has_info {
-            "Unavailable".to_string()
+            unavailable.to_string()
         } else if is_dir && is_name_surrogate {
             "Directory junction / symlink (target not traversed)".to_string()
         } else if is_dir {
@@ -1158,19 +1246,19 @@ pub fn show_properties_dialog(
             format_exact_size(file_size)
         };
         let created_str = if has_info {
-            format_filetime_local(fad.ftCreationTime)
+            format_filetime_local(info.data.ftCreationTime)
         } else {
-            "—".to_string()
+            unknown.to_string()
         };
         let modified_str = if has_info {
-            format_filetime_local(fad.ftLastWriteTime)
+            format_filetime_local(info.data.ftLastWriteTime)
         } else {
-            "—".to_string()
+            unknown.to_string()
         };
         let accessed_str = if has_info {
-            format_filetime_local(fad.ftLastAccessTime)
+            format_filetime_local(info.data.ftLastAccessTime)
         } else {
-            "—".to_string()
+            unknown.to_string()
         };
 
         let rows: [(&str, &str, i32); 5] = [
@@ -1527,7 +1615,7 @@ pub fn show_properties_dialog(
             let _ = SendMessageW(
                 title_lbl,
                 WM_SETFONT,
-                Some(WPARAM(title_font.0 as usize)),
+                Some(WPARAM(state.title_font.0 as usize)),
                 Some(LPARAM(0)),
             );
         }
@@ -1536,7 +1624,7 @@ pub fn show_properties_dialog(
                 let _ = SendMessageW(
                     ctrl,
                     WM_SETFONT,
-                    Some(WPARAM(body_font.0 as usize)),
+                    Some(WPARAM(state.body_font.0 as usize)),
                     Some(LPARAM(0)),
                 );
                 if palette.kind != ThemeKind::HighContrast {
@@ -1569,42 +1657,7 @@ pub fn show_properties_dialog(
             );
         }
     }
-
-    let dir_size = Arc::new(Mutex::new(DirSizeSnapshot::default()));
-    let hash_state = Arc::new(Mutex::new(HashSnapshot::default()));
-    let cancel_workers = Arc::new(AtomicBool::new(false));
-
-    // Only measure ordinary non-drive, non-surrogate directories (never walk drive roots).
-    if has_info && !is_drive && is_dir && !is_name_surrogate {
-        let dir_clone = path.clone();
-        let cancel_clone = Arc::clone(&cancel_workers);
-        let size_clone = Arc::clone(&dir_size);
-        let dlg_raw = dlg.0 as isize;
-        let _ = thread::Builder::new()
-            .name("lc-props-size".into())
-            .spawn(move || {
-                let mut last = std::time::Instant::now();
-                measure_dir_no_follow(&dir_clone, &cancel_clone, &size_clone, dlg_raw, &mut last);
-                if !cancel_clone.load(Ordering::Relaxed) {
-                    if let Ok(mut snap) = size_clone.lock() {
-                        snap.done = true;
-                    }
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(dlg_raw as *mut _)),
-                            WM_APP_PROPS_SIZE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
-    }
-
-    let state = PropsDialogState {
-        palette: *palette,
-        paper_brush,
-        input_brush,
+    state.controls.set(PropsControls {
         path_edit,
         target_edit,
         hash_edit,
@@ -1614,25 +1667,231 @@ pub fn show_properties_dialog(
         close_btn,
         chk_readonly,
         chk_hidden,
-        target_path: path.clone(),
-        full_path,
         initial_attrs: attrs,
         can_edit_attrs: !is_drive && has_info,
         companion_action,
-        dir_size,
-        hash_state,
-        cancel_workers: Arc::clone(&cancel_workers),
-        computed_hash: RefCell::new(None),
-        done: Cell::new(false),
-        chosen_action: Cell::new(PropertiesDialogAction::Closed),
-    };
+    });
+}
+
+/// Replaces the placeholders by what was read.
+fn fill_dialog(dlg: HWND, state: &PropsDialogState, info: &PropsInfo) {
+    let visible = unsafe { IsWindowVisible(dlg) }.as_bool();
     unsafe {
-        SetWindowLongPtrW(
-            dlg,
-            GWLP_USERDATA,
-            &state as *const PropsDialogState as isize,
-        );
+        let focused = GetFocus();
+        let had_focus = IsChild(dlg, focused).as_bool();
+        let focused_id = GetDlgCtrlID(focused);
+        if visible {
+            let _ = SendMessageW(dlg, WM_SETREDRAW, Some(WPARAM(0)), None);
+        }
+        while let Ok(child) = GetWindow(dlg, GW_CHILD) {
+            if DestroyWindow(child).is_err() {
+                break;
+            }
+        }
+        build_controls(dlg, state, Some(info));
+        if visible {
+            let _ = SendMessageW(dlg, WM_SETREDRAW, Some(WPARAM(1)), None);
+            let _ = RedrawWindow(
+                Some(dlg),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+        if had_focus {
+            let same = GetDlgItem(Some(dlg), focused_id).unwrap_or(state.controls.get().close_btn);
+            let _ = SetFocus(Some(same));
+        }
     }
+
+    let is_dir = (info.data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    // Only measure ordinary non-drive, non-surrogate directories (never walk drive roots).
+    if info.has_info && is_dir && !info.is_name_surrogate && !is_drive_root(&state.target_path) {
+        start_dir_size(dlg, state);
+    }
+}
+
+fn start_dir_size(dlg: HWND, state: &PropsDialogState) {
+    let dir_clone = state.target_path.clone();
+    let cancel_clone = Arc::clone(&state.cancel_workers);
+    let size_clone = Arc::clone(&state.dir_size);
+    let dlg_raw = dlg.0 as isize;
+    let _ = thread::Builder::new()
+        .name("lc-props-size".into())
+        .spawn(move || {
+            let mut last = std::time::Instant::now();
+            measure_dir_no_follow(&dir_clone, &cancel_clone, &size_clone, dlg_raw, &mut last);
+            if !cancel_clone.load(Ordering::Relaxed) {
+                if let Ok(mut snap) = size_clone.lock() {
+                    snap.done = true;
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(dlg_raw as *mut _)),
+                        WM_APP_PROPS_SIZE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+}
+
+struct PropsDialog {
+    dlg: HWND,
+    state: Box<PropsDialogState>,
+    probes: Arc<PathProbes>,
+}
+
+impl PropsDialog {
+    /// Creates the dialog, still hidden, and starts to read what it shows.
+    fn open(
+        owner: HWND,
+        path: &WidePath,
+        palette: &Palette,
+        lightpad_available: bool,
+        lightframe_available: bool,
+        probes: &Arc<PathProbes>,
+    ) -> Option<Self> {
+        static REGISTER: Once = Once::new();
+        let instance: HINSTANCE =
+            unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() };
+        let class_name = wide_z("LightCommanderPropertiesDialog");
+        REGISTER.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(props_dialog_proc),
+                hInstance: instance,
+                hIcon: load_app_icon(false),
+                hIconSm: load_app_icon(true),
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                RegisterClassExW(&wc);
+            }
+        });
+
+        let dpi = if !owner.0.is_null() {
+            let d = unsafe { GetDpiForWindow(owner) };
+            if d > 0 { d } else { 96 }
+        } else {
+            96
+        };
+        let text_scale = read_text_scale_factor();
+        let font_px = |dip: i32| {
+            let px = ((dip * dpi as i32 + 48) / 96).max(1);
+            ((px * text_scale as i32 + 50) / 100).max(1)
+        };
+        let dlg = unsafe {
+            CreateWindowExW(
+                WS_EX_DLGMODALFRAME,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                0,
+                0,
+                0,
+                0,
+                Some(owner),
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .ok()?;
+        let mut created = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(dlg, &mut created);
+        }
+        let state = Box::new(PropsDialogState {
+            owner,
+            palette: *palette,
+            paper_brush: unsafe { CreateSolidBrush(palette.page) },
+            input_brush: unsafe { CreateSolidBrush(palette.input_bg) },
+            title_font: create_dialog_font("Segoe UI", font_px(17), 600),
+            body_font: create_dialog_font("Segoe UI", font_px(13), 400),
+            dpi,
+            lightpad_available,
+            lightframe_available,
+            placed: Cell::new(created),
+            controls: Cell::default(),
+            target_path: path.clone(),
+            full_path: path.to_string_lossy(),
+            answers: Arc::default(),
+            dir_size: Arc::default(),
+            hash_state: Arc::default(),
+            cancel_workers: Arc::default(),
+            computed_hash: RefCell::new(None),
+            done: Cell::new(false),
+            chosen_action: Cell::new(PropertiesDialogAction::Closed),
+        });
+        apply_immersive_dark_titlebar(dlg, palette);
+        build_controls(dlg, &state, None);
+        unsafe {
+            SetWindowLongPtrW(
+                dlg,
+                GWLP_USERDATA,
+                &*state as *const PropsDialogState as isize,
+            );
+        }
+        let step = read_props_step(
+            path,
+            dlg,
+            Arc::clone(&state.answers),
+            Arc::clone(&state.cancel_workers),
+        );
+        probes.request(ProbeKey::Properties, step);
+        Some(Self {
+            dlg,
+            state,
+            probes: Arc::clone(probes),
+        })
+    }
+}
+
+impl Drop for PropsDialog {
+    fn drop(&mut self) {
+        // Signal cancel and detach background threads — never block the UI thread with join()!
+        self.state.cancel_workers.store(true, Ordering::Release);
+        self.probes.cancel(ProbeKey::Properties);
+        unsafe {
+            SetWindowLongPtrW(self.dlg, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.dlg);
+            for obj in [
+                HGDIOBJ(self.state.paper_brush.0),
+                HGDIOBJ(self.state.input_brush.0),
+                HGDIOBJ(self.state.title_font.0),
+                HGDIOBJ(self.state.body_font.0),
+            ] {
+                if !obj.0.is_null() {
+                    let _ = DeleteObject(obj);
+                }
+            }
+        }
+    }
+}
+
+pub fn show_properties_dialog(
+    owner: HWND,
+    path: &WidePath,
+    palette: &Palette,
+    lightpad_available: bool,
+    lightframe_available: bool,
+    probes: &Arc<PathProbes>,
+) -> PropertiesDialogAction {
+    let Some(dialog) = PropsDialog::open(
+        owner,
+        path,
+        palette,
+        lightpad_available,
+        lightframe_available,
+        probes,
+    ) else {
+        return PropertiesDialogAction::Closed;
+    };
+    let (dlg, state) = (dialog.dlg, &dialog.state);
 
     let was_enabled = !owner.0.is_null() && unsafe { IsWindowEnabled(owner).as_bool() };
     if !owner.0.is_null() {
@@ -1643,6 +1902,7 @@ pub fn show_properties_dialog(
     unsafe {
         let _ = ShowWindow(dlg, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(dlg);
+        let close_btn = state.controls.get().close_btn;
         if !close_btn.0.is_null() {
             let _ = SetFocus(Some(close_btn));
         }
@@ -1667,30 +1927,157 @@ pub fn show_properties_dialog(
         }
     }
 
-    // Signal cancel and detach background threads — never block the UI thread with join()!
-    cancel_workers.store(true, Ordering::Release);
     let chosen = state.chosen_action.get();
     if was_enabled {
         unsafe {
             let _ = EnableWindow(owner, true);
         }
     }
+    drop(dialog);
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
-        let _ = DestroyWindow(dlg);
         if !owner.0.is_null() && IsWindow(Some(owner)).as_bool() {
             let _ = SetForegroundWindow(owner);
         }
-        for obj in [
-            HGDIOBJ(paper_brush.0),
-            HGDIOBJ(input_brush.0),
-            HGDIOBJ(title_font.0),
-            HGDIOBJ(body_font.0),
-        ] {
-            if !obj.0.is_null() {
-                let _ = DeleteObject(obj);
-            }
-        }
     }
     chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::hold_lookups;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, PM_REMOVE, PeekMessageW};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-props-{tag}-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open(path: &Path, probes: &Arc<PathProbes>) -> PropsDialog {
+        let path = WidePath::from_os_str(path.as_os_str());
+        PropsDialog::open(
+            HWND::default(),
+            &path,
+            &Palette::light(),
+            true,
+            true,
+            probes,
+        )
+        .unwrap()
+    }
+
+    fn text(dialog: &PropsDialog, id: i32) -> Option<String> {
+        let ctrl = unsafe { GetDlgItem(Some(dialog.dlg), id) }.ok()?;
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetWindowTextW(ctrl, &mut buf) } as usize;
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    fn pump_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&msg) };
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn height(dialog: &PropsDialog) -> i32 {
+        let mut rc = RECT::default();
+        unsafe { GetWindowRect(dialog.dlg, &mut rc) }.unwrap();
+        rc.bottom - rc.top
+    }
+
+    #[test]
+    fn opens_with_placeholders_and_fills_them_in_when_the_disk_answers() {
+        let dir = temp_dir("fill");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let probes = Arc::new(PathProbes::default());
+
+        let held = hold_lookups(&probes, &WidePath::from_os_str(file.as_os_str()));
+        let dialog = open(&file, &probes);
+        let small = height(&dialog);
+        assert_eq!(text(&dialog, ID_PROPS_SIZE_VAL).as_deref(), Some(LOADING));
+        assert_eq!(text(&dialog, ID_PROPS_SUBTITLE).as_deref(), Some(LOADING));
+        assert_eq!(text(&dialog, ID_PROPS_HASH_BTN as i32), None);
+        assert_eq!(text(&dialog, ID_PROPS_CHK_READONLY), None);
+        assert_eq!(checkboxes_dirty(&dialog.state), None);
+        assert_eq!(text(&dialog, IDOK.0).as_deref(), Some("Close"));
+
+        drop(held);
+        pump_until("the size", || {
+            text(&dialog, ID_PROPS_SIZE_VAL).as_deref() == Some("5 bytes")
+        });
+        assert_eq!(
+            text(&dialog, ID_PROPS_SUBTITLE).as_deref(),
+            Some("TXT File (.txt)")
+        );
+        assert!(text(&dialog, ID_PROPS_HASH_BTN as i32).is_some());
+        assert!(text(&dialog, ID_PROPS_CHK_READONLY).is_some());
+        assert!(text(&dialog, ID_PROPS_COMPANION_BTN as i32).is_some());
+        assert!(height(&dialog) > small);
+        drop(dialog);
+
+        let dialog = open(&dir, &probes);
+        pump_until("the folder size", || {
+            text(&dialog, ID_PROPS_SIZE_VAL).is_some_and(|t| t.contains("1 files"))
+        });
+        assert_eq!(height(&dialog), small);
+        drop(dialog);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_answer_for_a_closed_dialog_does_not_reach_the_next_one() {
+        let dir = temp_dir("late");
+        let probes = Arc::new(PathProbes::default());
+        let held = hold_lookups(&probes, &WidePath::from_os_str(dir.as_os_str()));
+        let closed = open(&dir, &probes);
+        let answers = Arc::clone(&closed.state.answers);
+        drop(closed);
+        let missing = open(&dir.join("missing.txt"), &probes);
+        drop(held);
+        pump_until("the second answer", || {
+            text(&missing, ID_PROPS_SIZE_VAL).as_deref() == Some("Unavailable")
+        });
+        assert!(answers.lock().unwrap().info.is_none());
+        drop(missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_shows_at_once_and_its_target_when_that_is_known() {
+        let dir = temp_dir("link");
+        let target = dir.join("target");
+        let link = dir.join("link");
+        std::fs::create_dir(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &target])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let dialog = open(&link, &Arc::new(PathProbes::default()));
+        pump_until("the target", || {
+            text(&dialog, ID_PROPS_TARGET_EDIT)
+                .is_some_and(|t| t.to_lowercase().ends_with("\\target"))
+        });
+        let size = text(&dialog, ID_PROPS_SIZE_VAL).unwrap();
+        assert!(size.contains("not traversed"), "{size}");
+        drop(dialog);
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

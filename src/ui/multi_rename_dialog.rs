@@ -1,8 +1,9 @@
+#[cfg(test)]
 use crate::model::location::WidePath;
 use crate::settings::center_and_clamp_dialog;
-use crate::shell::file_ops::{
-    FileIdentity, capture_file_identity, rename_item_safe, validate_entry_name,
-};
+#[cfg(test)]
+use crate::shell::batch_rename::*;
+use crate::shell::file_ops::validate_entry_name;
 use crate::ui::theme::{
     Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
     read_text_scale_factor,
@@ -251,7 +252,6 @@ pub fn compute_multi_rename_plan(
         );
         let prefix = spec.prefix.replace("[N]", &counter_str);
         let suffix = spec.suffix.replace("[N]", &counter_str);
-        let replace = spec.replace.replace("[N]", &counter_str);
 
         let (base_part, ext_part) = if spec.apply_to_extension {
             (item.name.as_str(), "")
@@ -262,8 +262,21 @@ pub fn compute_multi_rename_plan(
         let replaced_base = if spec.find.is_empty() {
             base_part.to_string()
         } else if let Some(ref re) = compiled_regex {
-            re.replace_all(base_part, replace.as_str()).into_owned()
+            // The parts around a counter are expanded one by one. In one piece, the digits of the
+            // counter would belong to a group reference in front of it: "$1[N]" to "$101".
+            re.replace_all(base_part, |caps: &regex_lite::Captures| {
+                let mut out = String::new();
+                for (i, part) in spec.replace.split("[N]").enumerate() {
+                    if i > 0 {
+                        out.push_str(&counter_str);
+                    }
+                    caps.expand(part, &mut out);
+                }
+                out
+            })
+            .into_owned()
         } else {
+            let replace = spec.replace.replace("[N]", &counter_str);
             replace_literal(base_part, &spec.find, &replace, spec.case_sensitive)
         };
 
@@ -332,183 +345,6 @@ pub fn compute_multi_rename_plan(
         regex_error: None,
         changed_count,
         error_count,
-    }
-}
-
-/// Convert validated `(old_name, new_name)` batch pairs into safe sequential rename steps.
-/// When any target overlaps another source in the batch (e.g. swap `a->b, b->a` or shift `1->2, 2->3`),
-/// routes colliding sources through unique temporary names first so no step fails mid-batch.
-#[cfg(test)]
-pub fn plan_safe_rename_steps(pairs: &[(String, String)]) -> Vec<(String, String)> {
-    plan_safe_rename_steps_indexed(pairs)
-        .into_iter()
-        .map(|(_, from, to)| (from, to))
-        .collect()
-}
-
-/// Same as `plan_safe_rename_steps`, tagging each step with its source item index in `pairs`.
-pub fn plan_safe_rename_steps_indexed(pairs: &[(String, String)]) -> Vec<(usize, String, String)> {
-    let old_set: HashSet<String> = pairs.iter().map(|(o, _)| o.to_lowercase()).collect();
-    let needs_hop = pairs.iter().any(|(o, n)| {
-        let lo = o.to_lowercase();
-        let ln = n.to_lowercase();
-        lo != ln && old_set.contains(&ln)
-    });
-    if !needs_hop {
-        return pairs
-            .iter()
-            .enumerate()
-            .map(|(i, (o, n))| (i, o.clone(), n.clone()))
-            .collect();
-    }
-
-    let mut used: HashSet<String> = old_set;
-    for (_, n) in pairs {
-        used.insert(n.to_lowercase());
-    }
-
-    let mut phase1 = Vec::with_capacity(pairs.len());
-    let mut phase2 = Vec::with_capacity(pairs.len());
-    for (idx, (old_name, new_name)) in pairs.iter().enumerate() {
-        let mut salt = 0u32;
-        let tmp = loop {
-            let candidate = if salt == 0 {
-                format!(".__lc_mr_{idx}_{old_name}")
-            } else {
-                format!(".__lc_mr_{idx}_{salt}_{old_name}")
-            };
-            let lower = candidate.to_lowercase();
-            if !used.contains(&lower) {
-                used.insert(lower);
-                break candidate;
-            }
-            salt += 1;
-        };
-        phase1.push((idx, old_name.clone(), tmp.clone()));
-        phase2.push((idx, tmp, new_name.clone()));
-    }
-    phase1.extend(phase2);
-    phase1
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BatchRenameOutcome {
-    Completed {
-        count: usize,
-        identities: Vec<Option<FileIdentity>>,
-    },
-    Failed {
-        error: String,
-        rolled_back: usize,
-        /// `(current_name_on_disk, intended_original_name, rollback_error)`
-        unresolved: Vec<(String, String, String)>,
-    },
-}
-
-impl BatchRenameOutcome {
-    pub fn format_error(&self) -> Option<String> {
-        let BatchRenameOutcome::Failed {
-            error,
-            rolled_back,
-            unresolved,
-        } = self
-        else {
-            return None;
-        };
-        if unresolved.is_empty() {
-            if *rolled_back > 0 {
-                Some(format!(
-                    "{error}\n\nRolled back {rolled_back} completed rename step(s) to restore original names."
-                ))
-            } else {
-                Some(error.clone())
-            }
-        } else {
-            let mut msg = format!(
-                "{error}\n\nSome items could not be automatically restored ({} unresolved):",
-                unresolved.len()
-            );
-            for (cur, orig, rb_err) in unresolved.iter().take(8) {
-                msg.push_str(&format!("\n• '{cur}' → '{orig}': {rb_err}"));
-            }
-            if unresolved.len() > 8 {
-                msg.push_str(&format!("\n… and {} more.", unresolved.len() - 8));
-            }
-            Some(msg)
-        }
-    }
-}
-
-/// Execute a batch rename with `FileIdentity` tracking and automatic reverse-order rollback
-/// if any step (including temporary hop steps) fails mid-batch.
-pub fn execute_batch_rename(
-    dir: &WidePath,
-    pairs: &[(String, String)],
-    expected_ids: Option<&[Option<FileIdentity>]>,
-) -> BatchRenameOutcome {
-    let mut identities: Vec<Option<FileIdentity>> = Vec::with_capacity(pairs.len());
-    for (idx, (old_name, _)) in pairs.iter().enumerate() {
-        let old_u16: Vec<u16> = old_name.encode_utf16().collect();
-        let path = dir.join_child(&old_u16);
-        let current_id = capture_file_identity(&path);
-        if let Some(exp_slice) = expected_ids
-            && let Some(Some(exp)) = exp_slice.get(idx)
-            && current_id != Some(*exp)
-        {
-            return BatchRenameOutcome::Failed {
-                error: format!(
-                    "Item '{old_name}' changed or was replaced since the original rename."
-                ),
-                rolled_back: 0,
-                unresolved: Vec::new(),
-            };
-        }
-        identities.push(current_id);
-    }
-
-    execute_batch_rename_with(pairs, &identities, |from_n, to_n, expected_id| {
-        let from_u16: Vec<u16> = from_n.encode_utf16().collect();
-        rename_item_safe(dir, &from_u16, to_n, expected_id).map(|_| ())
-    })
-}
-
-fn execute_batch_rename_with<F>(
-    pairs: &[(String, String)],
-    identities: &[Option<FileIdentity>],
-    mut rename_fn: F,
-) -> BatchRenameOutcome
-where
-    F: FnMut(&str, &str, Option<FileIdentity>) -> Result<(), String>,
-{
-    let steps = plan_safe_rename_steps_indexed(pairs);
-    let mut completed: Vec<(usize, String, String)> = Vec::with_capacity(steps.len());
-
-    for (item_idx, from_n, to_n) in steps {
-        let item_id = identities.get(item_idx).copied().flatten();
-        match rename_fn(&from_n, &to_n, item_id) {
-            Ok(()) => completed.push((item_idx, from_n, to_n)),
-            Err(err) => {
-                let mut rolled_back = 0usize;
-                let mut unresolved = Vec::new();
-                for (rb_idx, orig_from, moved_to) in completed.into_iter().rev() {
-                    let rb_id = identities.get(rb_idx).copied().flatten();
-                    match rename_fn(&moved_to, &orig_from, rb_id) {
-                        Ok(()) => rolled_back += 1,
-                        Err(rb_err) => unresolved.push((moved_to, orig_from, rb_err)),
-                    }
-                }
-                return BatchRenameOutcome::Failed {
-                    error: err,
-                    rolled_back,
-                    unresolved,
-                };
-            }
-        }
-    }
-
-    BatchRenameOutcome::Completed {
-        count: pairs.len(),
-        identities: identities.to_vec(),
     }
 }
 
@@ -1532,6 +1368,36 @@ mod tests {
         let bad_plan = compute_multi_rename_plan(&items, &existing, &bad_spec);
         assert!(bad_plan.regex_error.is_some());
         assert!(!bad_plan.can_apply());
+    }
+
+    #[test]
+    fn bl088_a_counter_next_to_a_regex_group_stays_apart_from_it() {
+        let renamed = |name: &str, find: &str, replace: &str| {
+            let spec = MultiRenameSpec {
+                find: find.into(),
+                replace: replace.into(),
+                use_regex: true,
+                ..Default::default()
+            };
+            let plan = compute_multi_rename_plan(&[file(name)], &[name.to_string()], &spec);
+            plan.entries[0].new_name.clone()
+        };
+        let n = format_counter(
+            MultiRenameSpec::default().counter_start,
+            1,
+            0,
+            MultiRenameSpec::default().counter_digits,
+        );
+        assert_eq!(renamed("abc.txt", "(b)", "$1[N]"), format!("ab{n}c.txt"));
+        assert_eq!(
+            renamed("abc.txt", "(?<x>b)", "$x[N]-${x}[N]"),
+            format!("ab{n}-b{n}c.txt")
+        );
+        assert_eq!(renamed("abc.txt", "(b)", "[N]$1"), format!("a{n}bc.txt"));
+        assert_eq!(renamed("abc.txt", "(b)", "$[N]"), format!("a${n}c.txt"));
+        assert_eq!(renamed("abc.txt", "(b)", "$$[N]"), format!("a${n}c.txt"));
+        // Text from the file name is never read as a group or a counter.
+        assert_eq!(renamed("a$1[N].txt", "^(a)(.*)$", "$2$1"), "$1[N]a.txt");
     }
 
     #[test]

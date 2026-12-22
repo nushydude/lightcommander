@@ -52,6 +52,8 @@ pub enum MessageButtons {
     YesNo,
     OkCancel,
     RetrySkipAllCancel,
+    /// `MessageResult::Skip` stands for going on.
+    RetryContinueCancel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,6 +457,14 @@ fn button_defs(
         MessageButtons::OkCancel => (
             vec![
                 (IDOK.0, "OK", MessageResult::Ok),
+                (IDCANCEL.0, "Cancel", MessageResult::Cancel),
+            ],
+            MessageResult::Cancel,
+        ),
+        MessageButtons::RetryContinueCancel => (
+            vec![
+                (ID_BTN_RETRY, "Try Again", MessageResult::Retry),
+                (ID_BTN_SKIP, "Continue", MessageResult::Skip),
                 (IDCANCEL.0, "Cancel", MessageResult::Cancel),
             ],
             MessageResult::Cancel,
@@ -1088,6 +1098,11 @@ mod tests {
         assert_eq!(rsac[2].1, "Skip All");
         assert_eq!(rsac[2].2, MessageResult::SkipAll);
         assert_eq!(rsac[3].1, "Cancel");
+        assert_eq!(cancel, MessageResult::Cancel);
+
+        let (rcc, cancel) = button_defs(MessageButtons::RetryContinueCancel);
+        assert_eq!(rcc[1].1, "Continue");
+        assert_eq!(rcc[1].2, MessageResult::Skip);
         assert_eq!(cancel, MessageResult::Cancel);
     }
 

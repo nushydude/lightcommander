@@ -1,3 +1,4 @@
+use crate::crash;
 use crate::fs::thumbs::create_wic_factory;
 use crate::model::location::WidePath;
 use crate::shell::file_ops::strip_extended_prefix_string;
@@ -25,6 +26,10 @@ use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, w};
 
 const PDF_PAGE_CACHE_CAP: usize = 6;
+const PDF_PANIC_MESSAGE: &str = "An unexpected error occurred while building the preview.";
+/// Requests of this size panic, to test that the thread survives.
+#[cfg(test)]
+const PANIC_EDGE: u32 = 777;
 
 #[derive(Clone)]
 pub struct PdfRenderedPage {
@@ -103,7 +108,9 @@ impl PdfSession {
                     }
                 };
 
-                let (doc, page_count) = match open_pdf_document_mta(&path) {
+                let opened = crash::catch(|| open_pdf_document_mta(&path))
+                    .unwrap_or_else(|| Err(PDF_PANIC_MESSAGE.to_string()));
+                let (doc, page_count) = match opened {
                     Ok(pair) => pair,
                     Err(e) => {
                         on_ready(PdfRenderResult {
@@ -146,7 +153,12 @@ impl PdfSession {
                         let result = if let Some(cached) = cache_get(&mut cache, idx, max_edge) {
                             Ok(cached)
                         } else {
-                            let res = render_page_with_doc(&doc, &wic, idx, page_count, max_edge);
+                            let res = crash::catch(|| {
+                                #[cfg(test)]
+                                assert!(max_edge != PANIC_EDGE, "test panic in the PDF thread");
+                                render_page_with_doc(&doc, &wic, idx, page_count, max_edge)
+                            })
+                            .unwrap_or_else(|| Err(PDF_PANIC_MESSAGE.to_string()));
                             if let Ok(ref page) = res {
                                 cache_insert(&mut cache, idx, max_edge, page.clone());
                             }
@@ -162,10 +174,16 @@ impl PdfSession {
                     } else if let Some((cur, max_edge)) = last_served
                         && let Some(pf_idx) =
                             next_prefetch_candidate(cur, page_count, max_edge, &cache)
-                        && let Ok(page) =
-                            render_page_with_doc(&doc, &wic, pf_idx, page_count, max_edge)
                     {
-                        cache_insert(&mut cache, pf_idx, max_edge, page);
+                        let page = crash::catch(|| {
+                            render_page_with_doc(&doc, &wic, pf_idx, page_count, max_edge)
+                        });
+                        if let Some(Ok(page)) = page {
+                            cache_insert(&mut cache, pf_idx, max_edge, page);
+                        } else {
+                            // Trying the same page again at once would never end.
+                            last_served = None;
+                        }
                     }
                 }
             });
@@ -636,6 +654,17 @@ mod tests {
         assert_eq!(p1.page_index, 1);
         assert_eq!(p1.page_count, 2);
         assert_eq!(p1.bgra.len(), (p1.width * p1.height * 4) as usize);
+
+        // A panic on one page is an error for that page only.
+        for (generation, edge) in [(3, PANIC_EDGE), (4, 640)] {
+            gen_counter.store(generation, Ordering::Release);
+            session.request_page(generation, 0, edge);
+            let res = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("no answer after a panic");
+            assert_eq!(res.generation, generation);
+            assert_eq!(res.result.is_err(), edge == PANIC_EDGE);
+        }
 
         session.shutdown();
         let _ = std::fs::remove_file(&pdf_path);

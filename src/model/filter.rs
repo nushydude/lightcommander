@@ -1,7 +1,7 @@
 use crate::model::entry::{DirSnapshot, EntryKey};
-use crate::model::sort::{SortContext, SortSpec, sort_indices_with_context};
+use crate::model::sort::{SortColumn, SortContext, SortSpec, sort_indices_cancellable};
 use regex_lite::{Regex, RegexBuilder};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,11 +45,45 @@ impl SizePredicate {
     }
 }
 
+/// What a list of rows was made for. If the tab wants something else, it must be made again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionInputs {
+    pub sort: SortSpec,
+    pub filter: String,
+    pub use_regex: bool,
+    pub show_hidden: bool,
+    pub show_protected: bool,
+    /// Sorted by size with calculated folder sizes, which can be forgotten later.
+    pub by_folder_sizes: bool,
+}
+
+impl ProjectionInputs {
+    pub fn new(
+        query: &CompiledQuery,
+        show_hidden: bool,
+        show_protected: bool,
+        sort: SortSpec,
+        folder_sizes: Option<&HashMap<EntryKey, u64>>,
+    ) -> Self {
+        Self {
+            sort,
+            filter: query.raw_pattern().to_string(),
+            use_regex: !query.is_empty() && query.mode() == SearchMatchMode::Regex,
+            show_hidden,
+            show_protected,
+            by_folder_sizes: sort.column == SortColumn::Size
+                && folder_sizes.is_some_and(|sizes| !sizes.is_empty()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProjectionStats {
     pub total_visible: usize,
     pub hidden_only_count: usize,
     pub matched_count: usize,
+    /// `None` if the rows are not known to match any settings, such as while they are arriving.
+    pub made_for: Option<ProjectionInputs>,
 }
 
 #[derive(Clone, Debug)]
@@ -608,15 +642,26 @@ pub(crate) fn filter_sorted_indices_query_cancellable(
 }
 
 /// Prunes `selected_keys` to entries present in `ordered_indices`.
-/// When no visible entries were filtered out (`ordered_indices.len() == total_visible`), skips
-/// the O(N) `EntryKey` allocation pass completely.
+/// `listing_changed` says that the selection may come from another listing of the folder, so it can
+/// name deleted items. Otherwise nothing can be missing while no visible entry is filtered out
+/// (`ordered_indices.len() == total_visible`), and the O(N) pass is skipped completely.
 pub(crate) fn prune_selected_keys_to_visible(
     snap: &DirSnapshot,
     ordered_indices: &[u32],
     total_visible: usize,
+    listing_changed: bool,
     selected_keys: &mut HashSet<EntryKey>,
 ) {
-    if selected_keys.is_empty() || ordered_indices.len() == total_visible {
+    if selected_keys.is_empty() || (!listing_changed && ordered_indices.len() == total_visible) {
+        return;
+    }
+    // Usually every item is still there, which ends the pass at the last selected row.
+    let all_present = ordered_indices
+        .iter()
+        .filter(|&&ei| snap.is_idx_in_key_set(ei as usize, selected_keys))
+        .nth(selected_keys.len() - 1)
+        .is_some();
+    if all_present {
         return;
     }
     let mut visible_sel = HashSet::with_capacity(selected_keys.len().min(ordered_indices.len()));
@@ -656,10 +701,13 @@ pub fn build_projection_query(
         show_protected_system,
         sort,
         SortContext::default(),
+        &AtomicBool::new(false),
     )
+    .unwrap_or_default()
 }
 
 /// Build filtered & sorted projection indices with optional folder-size & type-name sort context.
+/// Returns `None` when `cancel` was set before the work finished.
 pub fn build_projection_query_with_context(
     snap: &DirSnapshot,
     query: &CompiledQuery,
@@ -667,8 +715,18 @@ pub fn build_projection_query_with_context(
     show_protected_system: bool,
     sort: SortSpec,
     sort_ctx: SortContext<'_>,
-) -> (Vec<u32>, ProjectionStats) {
-    let mut stats = ProjectionStats::default();
+    cancel: &AtomicBool,
+) -> Option<(Vec<u32>, ProjectionStats)> {
+    let mut stats = ProjectionStats {
+        made_for: Some(ProjectionInputs::new(
+            query,
+            show_hidden,
+            show_protected_system,
+            sort,
+            sort_ctx.folder_sizes,
+        )),
+        ..Default::default()
+    };
 
     let mut out = Vec::with_capacity(if query.is_empty() {
         snap.entries.len()
@@ -677,6 +735,9 @@ pub fn build_projection_query_with_context(
     });
 
     for (idx, rec) in snap.entries.iter().enumerate() {
+        if (idx & 2047) == 0 && cancel.load(Ordering::Acquire) {
+            return None;
+        }
         if rec.is_protected_system() {
             if !show_protected_system {
                 continue;
@@ -693,8 +754,7 @@ pub fn build_projection_query_with_context(
     }
 
     stats.matched_count = out.len();
-    sort_indices_with_context(snap, &mut out, sort, sort_ctx);
-    (out, stats)
+    sort_indices_cancellable(snap, &mut out, sort, sort_ctx, cancel).then_some((out, stats))
 }
 
 /// Build filtered projection indices for an entry sub-range without sorting (for streaming batches).
@@ -727,6 +787,7 @@ pub fn build_projection_range_query(
 }
 
 /// Build filtered & sorted projection indices for `snap` (literal/wildcard mode, protected OS hidden).
+#[allow(dead_code)]
 pub fn build_projection(
     snap: &DirSnapshot,
     filter_text: &str,
@@ -1130,14 +1191,33 @@ mod tests {
         assert!(
             filter_sorted_indices_query_cancellable(&snap, &base_sorted, &regex, &cancel).is_none()
         );
+        assert!(
+            build_projection_query_with_context(
+                &snap,
+                &CompiledQuery::empty(),
+                true,
+                true,
+                SortSpec::default(),
+                SortContext::default(),
+                &cancel,
+            )
+            .is_none()
+        );
 
         // Selection pruning skips work when unfiltered and prunes accurately when filtered
         let mut sel: HashSet<EntryKey> =
             [snap.entry_key(0), snap.entry_key(1)].into_iter().collect();
-        prune_selected_keys_to_visible(&snap, &base_sorted, count, &mut sel);
+        prune_selected_keys_to_visible(&snap, &base_sorted, count, false, &mut sel);
         assert_eq!(sel.len(), 2);
 
-        prune_selected_keys_to_visible(&snap, &sync_res, count, &mut sel);
+        // A deleted item is dropped even though nothing is filtered out
+        let deleted = EntryKey::from_slice(&[b'g' as u16]);
+        sel.insert(deleted.clone());
+        prune_selected_keys_to_visible(&snap, &base_sorted, count, true, &mut sel);
+        assert_eq!(sel.len(), 2);
+        assert!(!sel.contains(&deleted));
+
+        prune_selected_keys_to_visible(&snap, &sync_res, count, false, &mut sel);
         assert_eq!(sel.len(), 1);
         assert!(sel.contains(&snap.entry_key(0)));
         assert!(!sel.contains(&snap.entry_key(1)));

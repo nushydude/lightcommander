@@ -25,8 +25,8 @@ jobs:
       deps: ${{ github.event_name == 'push' || steps.filter.outputs.deps == 'true' }}
       meta: ${{ github.event_name == 'push' || steps.filter.outputs.meta == 'true' || steps.filter.outputs.rust == 'true' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
           filters: |
@@ -58,10 +58,10 @@ jobs:
       checks: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Audit Cargo.lock against RustSec
-        uses: rustsec/audit-check@v2.0.0
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -72,10 +72,10 @@ jobs:
     runs-on: windows-2025
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
 
@@ -85,18 +85,24 @@ jobs:
       - name: Verify backlog
         run: node scripts/backlog.js check
 
+      # Needed by the screenshot script, which one of the tests loads.
+      - name: Install Pillow
+        run: python -m pip install --disable-pip-version-check --only-binary pillow "pillow>=11,<13"
+
       - name: Run Node helper tests
-        run: node --test test/backlog.test.js test/agent-context.test.js
+        run: node --test "test/**/*.{js,mjs,cjs}"
 
       - name: Install Rust stable
         if: needs.changes.outputs.rust == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        # Its stable branch is rewritten, so pin its master branch and name the toolchain.
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
       - name: Cache Rust build artifacts
         if: needs.changes.outputs.rust == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check Rust formatting
         if: needs.changes.outputs.rust == 'true'
@@ -113,3 +119,11 @@ jobs:
       - name: Build release executable
         if: needs.changes.outputs.rust == 'true'
         run: cargo build --release --workspace --locked
+
+      - name: Check that the executable starts
+        if: needs.changes.outputs.rust == 'true'
+        run: target/release/lc-bench.exe launch-test target/release/lightcommander.exe
+
+      - name: Check performance
+        if: needs.changes.outputs.rust == 'true'
+        run: target/release/perf-gate.exe

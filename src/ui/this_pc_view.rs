@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
     DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
-    InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    InflateRect, InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Controls::SetScrollInfo;
@@ -246,6 +246,7 @@ struct ThisPcPaintResources {
     brush_page: HBRUSH,
     brush_sel: HBRUSH,
     brush_inactive_sel: HBRUSH,
+    brush_sel_text: HBRUSH,
     brush_hover: HBRUSH,
     brush_bar_border: HBRUSH,
     brush_bar_track: HBRUSH,
@@ -285,11 +286,12 @@ impl ThisPcPaintResources {
                 ),
                 ThemeKind::HighContrast => (
                     palette.text,
-                    palette.inactive_selection,
+                    // Only a selected tile is filled; a hovered one gets an outline.
+                    palette.page,
                     palette.divider,
                     palette.divider,
                     palette.bar,
-                    palette.focus,
+                    palette.selection,
                     palette.danger,
                 ),
             };
@@ -303,6 +305,7 @@ impl ThisPcPaintResources {
                 font_icon_sm: make_font("Segoe Fluent Icons", -scale_dip(10, dpi), 400),
                 brush_page: CreateSolidBrush(palette.page),
                 brush_sel: CreateSolidBrush(palette.selection),
+                brush_sel_text: CreateSolidBrush(palette.selection_text),
                 brush_inactive_sel: CreateSolidBrush(palette.inactive_selection),
                 brush_hover: CreateSolidBrush(hover_fill),
                 brush_bar_border: CreateSolidBrush(bar_border),
@@ -328,6 +331,7 @@ impl Drop for ThisPcPaintResources {
                 HGDIOBJ(self.brush_page.0),
                 HGDIOBJ(self.brush_sel.0),
                 HGDIOBJ(self.brush_inactive_sel.0),
+                HGDIOBJ(self.brush_sel_text.0),
                 HGDIOBJ(self.brush_hover.0),
                 HGDIOBJ(self.brush_bar_border.0),
                 HGDIOBJ(self.brush_bar_track.0),
@@ -575,6 +579,13 @@ impl ThisPcInner {
                         );
                         SelectObject(draw_dc, old_pen);
                         SelectObject(draw_dc, old_br);
+                        if self.res.palette.is_high_contrast() && item.focused && active_focus {
+                            // An outline at the edge of the fill would merge with the page.
+                            let inset = -scale_dip(3, self.dpi);
+                            let mut mark = rc;
+                            let _ = InflateRect(&mut mark, inset, inset);
+                            let _ = FrameRect(draw_dc, &mark, self.res.brush_sel_text);
+                        }
                     } else if is_hovered {
                         let old_pen = SelectObject(draw_dc, HGDIOBJ(self.res.pen_hover.0));
                         let old_br = SelectObject(draw_dc, HGDIOBJ(self.res.brush_hover.0));
@@ -592,6 +603,14 @@ impl ThisPcInner {
                         SelectObject(draw_dc, old_pen);
                         SelectObject(draw_dc, old_br);
                     }
+
+                    let ink = |normal: COLORREF| {
+                        if item.selected {
+                            self.res.palette.on_highlight(normal)
+                        } else {
+                            normal
+                        }
+                    };
 
                     // Icon
                     if !item.icon.0.is_null() {
@@ -613,12 +632,7 @@ impl ThisPcInner {
 
                     // Line 1: Drive title
                     let old_font = SelectObject(draw_dc, HGDIOBJ(self.res.font_secondary.0));
-                    let title_color = if item.selected && active_focus {
-                        self.res.palette.selection_text
-                    } else {
-                        self.res.palette.text
-                    };
-                    SetTextColor(draw_dc, title_color);
+                    SetTextColor(draw_dc, ink(self.res.palette.text));
                     let mut title_rc = RECT {
                         left: col_left,
                         top: rc.top + scale_dip(3, self.dpi),
@@ -673,7 +687,7 @@ impl ThisPcInner {
                         let _ = FrameRect(draw_dc, &bar_rc, self.res.brush_bar_border);
 
                         if !item.subtitle.is_empty() {
-                            SetTextColor(draw_dc, self.res.palette.secondary);
+                            SetTextColor(draw_dc, ink(self.res.palette.secondary));
                             let mut sub_rc = RECT {
                                 left: col_left,
                                 top: rc.top + scale_dip(36, self.dpi),
@@ -693,7 +707,7 @@ impl ThisPcInner {
                             );
                         }
                     } else if !item.subtitle.is_empty() {
-                        SetTextColor(draw_dc, self.res.palette.secondary);
+                        SetTextColor(draw_dc, ink(self.res.palette.secondary));
                         let mut sub_rc = RECT {
                             left: col_left,
                             top: rc.top + scale_dip(22, self.dpi),
@@ -713,7 +727,7 @@ impl ThisPcInner {
                     if show_eject {
                         let ej_rc = eject_tile_rect(&rc, self.dpi);
                         SelectObject(draw_dc, HGDIOBJ(self.res.font_icon.0));
-                        SetTextColor(draw_dc, self.res.palette.warm_accent);
+                        SetTextColor(draw_dc, ink(self.res.palette.warm_accent));
                         let mut ej_buf = [0xE8FBu16];
                         let mut ej_draw = ej_rc;
                         let _ = DrawTextW(

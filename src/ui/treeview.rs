@@ -966,11 +966,11 @@ impl TreeViewController {
                 return (CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT) as isize;
             }
             if is_active {
-                cd.clrText = if is_hidden {
+                cd.clrText = theme.palette.on_highlight(if is_hidden {
                     theme.palette.secondary
                 } else {
                     theme.palette.text
-                };
+                });
                 cd.clrTextBk = theme.palette.selection;
             } else {
                 cd.clrText = if is_hidden {
@@ -1001,21 +1001,22 @@ impl TreeViewController {
             if have_rect && is_active {
                 let accent = active_accent_rect(&item_rc);
                 unsafe {
-                    FillRect(cd.nmcd.hdc, &accent, theme.brush_focus);
+                    FillRect(cd.nmcd.hdc, &accent, theme.brush_focus_on_highlight);
                 }
             }
             if have_rect && is_pin {
                 let glyph = pin_glyph_rect(&item_rc);
                 if glyph.right > glyph.left + 8 && glyph.left > item_rc.left + 24 {
-                    let brush = if is_active {
-                        theme.brush_sel
+                    let warm = theme.palette.warm_accent;
+                    let (brush, glyph_color) = if is_active {
+                        (theme.brush_sel, theme.palette.on_highlight(warm))
                     } else {
-                        theme.brush_tree
+                        (theme.brush_tree, warm)
                     };
                     unsafe {
                         FillRect(cd.nmcd.hdc, &glyph, brush);
                         let old = SelectObject(cd.nmcd.hdc, HGDIOBJ(theme.font_icon.0));
-                        SetTextColor(cd.nmcd.hdc, theme.palette.warm_accent);
+                        SetTextColor(cd.nmcd.hdc, glyph_color);
                         SetBkMode(cd.nmcd.hdc, TRANSPARENT);
                         let mut buf = [0xE718u16];
                         let mut text_rc = glyph;

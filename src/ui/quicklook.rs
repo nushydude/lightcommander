@@ -2,10 +2,12 @@ use crate::fs::thumbs::{
     create_wic_factory, decode_image_preview_with_factory, decode_shell_thumbnail,
     is_cloud_or_offline_attrs, is_raster_thumbnail_ext,
 };
+use crate::jobs::{PathProbes, ProbeKey, ProbeStep};
 use crate::model::location::WidePath;
 use crate::settings::{center_and_clamp_dialog, center_and_clamp_dialog_in_work_area};
 use crate::shell::companions::{file_ext_lower, is_lightpad_text_ext};
 use crate::shell::file_ops::strip_extended_prefix_string;
+use crate::ui::accessibility::focus_next_control;
 use crate::ui::listview::format_thousands;
 use crate::ui::quicklook_media::{PdfRenderResult, PdfSession, VideoPlayer};
 use crate::ui::quicklook_render::{
@@ -16,8 +18,9 @@ use crate::ui::theme::{
     Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
     read_text_scale_factor,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
@@ -52,20 +55,20 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SPACE, VK_UP,
+    EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
     DestroyWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IsIconic, IsZoomed, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassExW, SB_ENDSCROLL, SB_TOP, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    GetDlgCtrlID, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IsIconic, IsZoomed,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SB_ENDSCROLL, SB_TOP, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND, WM_HSCROLL, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER,
+    WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -76,6 +79,7 @@ const WM_APP_QUICKLOOK_READY: u32 = WM_APP + 70;
 pub const WM_APP_QUICKLOOK_STEP: u32 = WM_APP + 71;
 pub const WM_APP_QUICKLOOK_OPEN: u32 = WM_APP + 72;
 pub const WM_APP_QUICKLOOK_CLOSE: u32 = WM_APP + 73;
+const WM_APP_QUICKLOOK_PDF_META: u32 = WM_APP + 74;
 
 const ID_QL_TEXT: usize = 2601;
 const ID_QL_OPEN: u16 = 2602;
@@ -455,6 +459,13 @@ enum PreviewContent {
     Text {
         body: String,
         format: TextFormatKind,
+        /// Rendered view of `body` in the request's palette; empty for plain text.
+        rtf: String,
+        style_rev: u64,
+    },
+    /// New rendered view of the text already on screen, after a palette or text-scale change.
+    RestyledText {
+        rtf: String,
     },
     Video {
         path: WidePath,
@@ -476,6 +487,8 @@ struct QuickLookInner {
     hwnd: HWND,
     owner: HWND,
     palette: Palette,
+    /// Bumped with every palette change, so RTF built for an older palette is recognised.
+    style_rev: u64,
     dpi: u32,
     font_ui: HFONT,
     font_title: HFONT,
@@ -504,8 +517,12 @@ struct QuickLookInner {
     zoom_actual_size: bool,
     current_text_active: bool,
     text_raw: String,
+    text_rtf: String,
     text_format: TextFormatKind,
     text_rendered_mode: bool,
+    probes: Arc<PathProbes>,
+    /// Answer of the lookup for the PDF of that generation.
+    pdf_meta: PdfMetaSlot,
     pdf_path: Option<WidePath>,
     pdf_page_index: u32,
     pdf_page_count: u32,
@@ -809,8 +826,6 @@ impl QuickLookInner {
             && self.hwnd_rich.is_some();
         let show_toggle = self.text_format != TextFormatKind::Plain && self.hwnd_rich.is_some();
         if show_rendered && let Some(hrich) = self.hwnd_rich {
-            let base_pt = (10 * read_text_scale_factor() as i32 + 50) / 100;
-            let rtf = render_text_to_rtf(self.text_format, &self.text_raw, &self.palette, base_pt);
             unsafe {
                 let _ = SendMessageW(
                     hrich,
@@ -819,7 +834,7 @@ impl QuickLookInner {
                     Some(LPARAM(self.palette.input_bg.0 as isize)),
                 );
             }
-            stream_rtf_into_richedit(hrich, &rtf);
+            stream_rtf_into_richedit(hrich, &self.text_rtf);
             unsafe {
                 let _ = SendMessageW(hrich, EM_SETSEL_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
                 let _ = SendMessageW(hrich, WM_VSCROLL, Some(WPARAM(SB_TOP.0 as usize)), None);
@@ -854,6 +869,24 @@ impl QuickLookInner {
         }
     }
 
+    /// Rebuild the rendered view of the current text in the worker. The new generation
+    /// drops any older rebuild still in flight.
+    fn request_restyle(&self) {
+        let generation = self.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        self.worker.submit(QuickLookRequest {
+            gen_counter: Arc::clone(&self.gen_counter),
+            pending_payload: Arc::clone(&self.pending_payload),
+            hwnd_raw: self.hwnd.0 as isize,
+            generation,
+            palette: self.palette,
+            style_rev: self.style_rev,
+            job: QuickLookJob::Restyle {
+                body: self.text_raw.clone(),
+                format: self.text_format,
+            },
+        });
+    }
+
     fn hide_all_mode_controls(&self, keep_pdf_nav: bool) {
         unsafe {
             let _ = ShowWindow(self.hwnd_text, SW_HIDE);
@@ -875,6 +908,13 @@ impl QuickLookInner {
     fn apply_payload(&mut self, payload: QuickLookPayload) -> bool {
         if payload.generation != self.gen_counter.load(Ordering::Acquire) {
             return false;
+        }
+        if let PreviewContent::RestyledText { rtf } = payload.content {
+            self.text_rtf = rtf;
+            if self.text_rendered_mode {
+                self.sync_text_view();
+            }
+            return true;
         }
         self.loading = false;
         self.footer_text = payload.footer;
@@ -938,16 +978,28 @@ impl QuickLookInner {
                     }
                 }
             }
-            PreviewContent::Text { body, format } => {
+            // Handled above, before the current view is torn down.
+            PreviewContent::RestyledText { .. } => {}
+            PreviewContent::Text {
+                body,
+                format,
+                rtf,
+                style_rev,
+            } => {
                 self.current_text_active = true;
                 self.pdf_page_count = 0;
                 self.text_raw = body;
+                self.text_rtf = rtf;
                 self.text_format = format;
                 self.text_rendered_mode =
                     format != TextFormatKind::Plain && self.hwnd_rich.is_some();
                 self.headline.clear();
                 self.subline.clear();
                 self.sync_text_view();
+                // The palette changed while this preview was loading.
+                if format != TextFormatKind::Plain && style_rev != self.style_rev {
+                    self.request_restyle();
+                }
             }
             PreviewContent::Video { path } => {
                 self.current_text_active = false;
@@ -1067,10 +1119,22 @@ fn stream_rtf_into_richedit(hwnd_rich: HWND, rtf: &str) {
 pub struct QuickLookWindow {
     hwnd: HWND,
     inner: Rc<RefCell<QuickLookInner>>,
+    /// The control that the Tab key gave the focus to last.
+    tabbed_to: Cell<Option<HWND>>,
 }
 
 impl QuickLookWindow {
-    pub fn create(owner: HWND, palette: Palette) -> Result<Self, String> {
+    pub fn create(owner: HWND, palette: Palette, probes: Arc<PathProbes>) -> Result<Self, String> {
+        let window = Self::create_hidden(owner, palette)?;
+        window.inner.borrow_mut().probes = probes;
+        unsafe {
+            let _ = ShowWindow(window.hwnd, SW_SHOWNORMAL);
+            let _ = SetFocus(Some(window.hwnd));
+        }
+        Ok(window)
+    }
+
+    fn create_hidden(owner: HWND, palette: Palette) -> Result<Self, String> {
         register_quicklook_class();
         register_video_host_class();
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
@@ -1245,13 +1309,8 @@ impl QuickLookWindow {
             Ok(b)
         };
 
-        let btn_open = make_btn(ID_QL_OPEN, "Open", true, true)?;
-        let btn_close = make_btn(ID_QL_CLOSE, "Close", false, true)?;
-        let btn_toggle_view = make_btn(ID_QL_TOGGLE_VIEW, "Raw (R)", false, false)?;
-        let btn_pdf_prev = make_btn(ID_QL_PDF_PREV, "◀ Prev", false, false)?;
-        let btn_pdf_next = make_btn(ID_QL_PDF_NEXT, "Next ▶", false, false)?;
+        // Tab follows the order in which the controls are created.
         let btn_video_play = make_btn(ID_QL_VIDEO_PLAY, "Pause", false, false)?;
-        let btn_video_mute = make_btn(ID_QL_VIDEO_MUTE, "Mute", false, false)?;
 
         let hwnd_video_scrub = unsafe {
             CreateWindowExW(
@@ -1273,12 +1332,19 @@ impl QuickLookWindow {
             .map_err(|e| format!("Failed to create Quick Look scrub bar: {e}"))?
         };
         apply_control_theme(hwnd_video_scrub, palette.kind == ThemeKind::Dark);
+        let btn_video_mute = make_btn(ID_QL_VIDEO_MUTE, "Mute", false, false)?;
+        let btn_toggle_view = make_btn(ID_QL_TOGGLE_VIEW, "Raw (R)", false, false)?;
+        let btn_pdf_prev = make_btn(ID_QL_PDF_PREV, "◀ Prev", false, false)?;
+        let btn_pdf_next = make_btn(ID_QL_PDF_NEXT, "Next ▶", false, false)?;
+        let btn_open = make_btn(ID_QL_OPEN, "Open", true, true)?;
+        let btn_close = make_btn(ID_QL_CLOSE, "Close", false, true)?;
 
         let inner = unsafe {
             Rc::new(RefCell::new(QuickLookInner {
                 hwnd,
                 owner,
                 palette,
+                style_rev: 0,
                 dpi,
                 font_ui: HFONT::default(),
                 font_title: HFONT::default(),
@@ -1307,8 +1373,11 @@ impl QuickLookWindow {
                 zoom_actual_size: false,
                 current_text_active: false,
                 text_raw: String::new(),
+                text_rtf: String::new(),
                 text_format: TextFormatKind::Plain,
                 text_rendered_mode: false,
+                probes: Arc::default(),
+                pdf_meta: Arc::default(),
                 pdf_path: None,
                 pdf_page_index: 0,
                 pdf_page_count: 0,
@@ -1333,11 +1402,13 @@ impl QuickLookWindow {
         let ptr = Rc::into_raw(Rc::clone(&inner));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-            let _ = SetFocus(Some(hwnd));
         }
 
-        Ok(Self { hwnd, inner })
+        Ok(Self {
+            hwnd,
+            inner,
+            tabbed_to: Cell::new(None),
+        })
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -1347,6 +1418,7 @@ impl QuickLookWindow {
     pub fn update_theme(&self, palette: Palette) {
         let mut st = self.inner.borrow_mut();
         st.palette = palette;
+        st.style_rev += 1;
         unsafe {
             for b in [
                 st.brush_page,
@@ -1380,28 +1452,49 @@ impl QuickLookWindow {
         }
         if let Some(hrich) = st.hwnd_rich {
             apply_control_theme(hrich, dark);
-            unsafe {
-                let _ = SendMessageW(
-                    hrich,
-                    EM_SETBKGNDCOLOR,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(palette.input_bg.0 as isize)),
-                );
-            }
         }
+        // The background colour changes together with the new RTF, in `sync_text_view`,
+        // so the old text colours are never shown on the new background.
         if st.current_text_active && st.text_format != TextFormatKind::Plain {
-            st.sync_text_view();
+            st.request_restyle();
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
-    pub fn show_item(&self, path: &WidePath, is_dir: bool, open_label: &str) {
-        let title_w = wide_z(&format!("{} — Quick Look", path.display_name()));
+    /// What is shown now: nothing yet, or the text, the headline and the detail.
+    #[cfg(test)]
+    pub fn shown_text(&self) -> Option<String> {
+        let st = self.inner.borrow();
+        (!st.loading).then(|| format!("{}{} {}", st.text_raw, st.headline, st.subline))
+    }
+
+    /// Shows that `name` is on its way. What was shown before is gone, and so are its late results.
+    pub fn show_loading(&self, name: &str) {
+        self.begin_item(name, String::new(), "Open", None);
+    }
+
+    /// Shows a message in place of a preview of `name`.
+    pub fn show_message(&self, name: &str, headline: &str, detail: &str) {
+        self.begin_item(name, String::new(), "Open", None);
+        let mut st = self.inner.borrow_mut();
+        st.loading = false;
+        st.headline = headline.to_string();
+        st.subline = detail.to_string();
+    }
+
+    /// Clears the window for another item and returns the generation that its results need.
+    fn begin_item(
+        &self,
+        name: &str,
+        footer: String,
+        open_label: &str,
+        pdf_path: Option<WidePath>,
+    ) -> u64 {
+        let title_w = wide_z(&format!("{name} — Quick Look"));
         let open_w = wide_z(open_label);
-        let kind = classify_quicklook_kind(path, is_dir);
-        let (btn_open, generation, gen_arc, pending_arc, hwnd_raw, render_edge) = {
+        let (btn_open, generation) = {
             let mut st = self.inner.borrow_mut();
             let next_gen = st.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
             st.loading = true;
@@ -1414,138 +1507,109 @@ impl QuickLookWindow {
             st.preview_is_shell_thumb = false;
             st.current_text_active = false;
             st.text_raw.clear();
+            st.text_rtf.clear();
             st.text_format = TextFormatKind::Plain;
             st.text_rendered_mode = false;
-            st.pdf_path = if kind == QuickLookKind::Pdf {
-                Some(path.clone())
-            } else {
-                None
-            };
+            st.pdf_path = pdf_path;
             st.pdf_page_index = 0;
             st.pdf_page_count = 0;
             st.headline.clear();
             st.subline.clear();
-            st.footer_text = strip_extended_prefix_string(path);
-            let edge = st.pdf_render_edge();
-            (
-                st.btn_open,
-                next_gen,
-                Arc::clone(&st.gen_counter),
-                Arc::clone(&st.pending_payload),
-                self.hwnd.0 as isize,
-                edge,
-            )
+            st.footer_text = footer;
+            (st.btn_open, next_gen)
         };
         unsafe {
             let _ = SetWindowTextW(self.hwnd, PCWSTR(title_w.as_ptr()));
             let _ = SetWindowTextW(btn_open, PCWSTR(open_w.as_ptr()));
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
+        generation
+    }
+
+    pub fn show_item(&self, path: &WidePath, is_dir: bool, open_label: &str) {
+        let kind = classify_quicklook_kind(path, is_dir);
+        let generation = self.begin_item(
+            &path.display_name(),
+            strip_extended_prefix_string(path),
+            open_label,
+            (kind == QuickLookKind::Pdf).then(|| path.clone()),
+        );
+        let (gen_arc, pending_arc) = {
+            let st = self.inner.borrow();
+            (Arc::clone(&st.gen_counter), Arc::clone(&st.pending_payload))
+        };
+        let hwnd_raw = self.hwnd.0 as isize;
 
         if kind == QuickLookKind::Pdf {
-            let meta_info = query_file_meta(path);
-            let cloud = meta_info
-                .as_ref()
-                .is_some_and(|m| is_cloud_or_offline_attrs(m.attrs));
-            let size_bytes = meta_info.as_ref().map_or(0, |m| m.size);
-            let date_str = meta_info
-                .as_ref()
-                .map(|m| format_filetime_display(m.modified_ft))
-                .unwrap_or_default();
-
-            if cloud {
-                let payload = QuickLookPayload {
-                    generation,
-                    footer: format!("PDF   |   {}", format_human_bytes(size_bytes)),
-                    content: PreviewContent::Info {
-                        headline: path.display_name(),
-                        subline: "Online-only cloud PDF — open to download and view.".to_string(),
-                    },
-                };
-                if publish_latest_payload(&pending_arc, &gen_arc, payload) {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_raw as *mut _)),
-                            WM_APP_QUICKLOOK_READY,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+            let (probes, slot) = {
+                let st = self.inner.borrow();
+                (Arc::clone(&st.probes), Arc::clone(&st.pdf_meta))
+            };
+            let pdf = path.clone();
+            let step = ProbeStep::new(path, move |cancel| {
+                let meta = query_file_meta(&pdf);
+                if cancel.load(Ordering::Acquire) || gen_arc.load(Ordering::Acquire) != generation {
+                    return None;
                 }
-                return;
-            }
-
-            let doc_name = path.display_name();
-            let pending_cb = Arc::clone(&pending_arc);
-            let gen_cb = Arc::clone(&gen_arc);
-            let session = PdfSession::start(
-                path.clone(),
-                generation,
-                render_edge,
-                Arc::clone(&gen_arc),
-                move |outcome: PdfRenderResult| {
-                    let payload = match outcome.result {
-                        Ok(page) => {
-                            let mut parts = vec![
-                                format!("Page {} / {}", page.page_index + 1, page.page_count),
-                                format_human_bytes(size_bytes),
-                            ];
-                            if !date_str.is_empty() {
-                                parts.push(date_str.clone());
-                            }
-                            QuickLookPayload {
-                                generation: outcome.generation,
-                                footer: parts.join("   |   "),
-                                content: PreviewContent::PdfPage {
-                                    page_index: page.page_index,
-                                    page_count: page.page_count,
-                                    width: page.width,
-                                    height: page.height,
-                                    bgra: page.bgra,
-                                },
-                            }
-                        }
-                        Err(msg) => QuickLookPayload {
-                            generation: outcome.generation,
-                            footer: format!("PDF   |   {}", format_human_bytes(size_bytes)),
-                            content: PreviewContent::Info {
-                                headline: doc_name.clone(),
-                                subline: msg,
-                            },
-                        },
-                    };
-                    if publish_latest_payload(&pending_cb, &gen_cb, payload) {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_raw as *mut _)),
-                                WM_APP_QUICKLOOK_READY,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    }
-                },
-            );
-            let mut st = self.inner.borrow_mut();
-            if st.gen_counter.load(Ordering::Acquire) == generation {
-                st.pdf_session = Some(session);
-            } else {
-                session.shutdown();
-            }
+                if let Ok(mut slot) = slot.lock()
+                    && slot.as_ref().is_none_or(|(newest, _)| *newest < generation)
+                {
+                    *slot = Some((generation, meta));
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_QUICKLOOK_PDF_META,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                None
+            });
+            probes.request(ProbeKey::QuickLook, step);
             return;
         }
 
-        self.inner.borrow().worker.submit(QuickLookRequest {
+        let st = self.inner.borrow();
+        st.worker.submit(QuickLookRequest {
             gen_counter: gen_arc,
             pending_payload: pending_arc,
             hwnd_raw,
             generation,
-            path: path.clone(),
-            is_dir,
+            palette: st.palette,
+            style_rev: st.style_rev,
+            job: QuickLookJob::Load {
+                path: path.clone(),
+                is_dir,
+            },
         });
     }
 
     pub fn handle_keydown(&self, msg_hwnd: HWND, vk: u16) -> bool {
+        let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
+        if vk == VK_TAB.0 && !is_down(VK_CONTROL) {
+            let to = focus_next_control(self.hwnd, msg_hwnd, is_down(VK_SHIFT));
+            self.tabbed_to.set(to);
+            return true;
+        }
+        // Enter, Space and the arrow keys belong to a control only if the user went there with
+        // Tab. After a mouse click they still open, close and step.
+        if self.tabbed_to.get() == Some(msg_hwnd) {
+            let id = unsafe { GetDlgCtrlID(msg_hwnd) } as u16;
+            if id == ID_QL_VIDEO_SCRUB as u16 {
+                let moves = [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT];
+                if moves.iter().any(|key| key.0 == vk) {
+                    return false;
+                }
+            } else if ![ID_QL_TEXT as u16, ID_QL_RICH as u16].contains(&id)
+                && (vk == VK_RETURN.0 || vk == VK_SPACE.0)
+            {
+                let clicked = WPARAM(id as usize | (BN_CLICKED as usize) << 16);
+                let button = LPARAM(msg_hwnd.0 as isize);
+                unsafe { SendMessageW(self.hwnd, WM_COMMAND, Some(clicked), Some(button)) };
+                return true;
+            }
+        }
         let (
             owner,
             hwnd_text,
@@ -1666,6 +1730,7 @@ impl QuickLookWindow {
         {
             let mut st = self.inner.borrow_mut();
             st.gen_counter.fetch_add(1, Ordering::AcqRel);
+            st.probes.cancel(ProbeKey::QuickLook);
             st.worker.shutdown();
             st.stop_pdf();
             st.stop_video();
@@ -1676,13 +1741,27 @@ impl QuickLookWindow {
     }
 }
 
+enum QuickLookJob {
+    Load {
+        path: WidePath,
+        is_dir: bool,
+    },
+    Restyle {
+        body: String,
+        format: TextFormatKind,
+    },
+    #[cfg(test)]
+    Panic,
+}
+
 struct QuickLookRequest {
     gen_counter: Arc<AtomicU64>,
     pending_payload: Arc<Mutex<Option<QuickLookPayload>>>,
     hwnd_raw: isize,
     generation: u64,
-    path: WidePath,
-    is_dir: bool,
+    palette: Palette,
+    style_rev: u64,
+    job: QuickLookJob,
 }
 
 #[derive(Default)]
@@ -1728,7 +1807,7 @@ impl QuickLookWorker {
                     if req.gen_counter.load(Ordering::Acquire) != req.generation {
                         continue;
                     }
-                    let payload = build_quicklook_payload(req.generation, &req.path, req.is_dir);
+                    let payload = run_quicklook_job(&req);
                     if publish_latest_payload(&req.pending_payload, &req.gen_counter, payload)
                         && req.hwnd_raw != 0
                     {
@@ -1769,6 +1848,52 @@ impl Drop for QuickLookWorker {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Build the payload for `req`. A panic on one item becomes an error preview, so the
+/// worker survives to preview the next item.
+fn run_quicklook_job(req: &QuickLookRequest) -> QuickLookPayload {
+    catch_unwind(AssertUnwindSafe(|| match &req.job {
+        QuickLookJob::Load { path, is_dir } => {
+            let mut payload = build_quicklook_payload(req.generation, path, *is_dir);
+            if let PreviewContent::Text {
+                body,
+                format,
+                rtf,
+                style_rev,
+            } = &mut payload.content
+            {
+                *rtf = build_text_rtf(*format, body, &req.palette);
+                *style_rev = req.style_rev;
+            }
+            payload
+        }
+        QuickLookJob::Restyle { body, format } => QuickLookPayload {
+            generation: req.generation,
+            footer: String::new(),
+            content: PreviewContent::RestyledText {
+                rtf: build_text_rtf(*format, body, &req.palette),
+            },
+        },
+        #[cfg(test)]
+        QuickLookJob::Panic => panic!("test panic in the Quick Look worker"),
+    }))
+    .unwrap_or_else(|_| QuickLookPayload {
+        generation: req.generation,
+        footer: "Preview failed".to_string(),
+        content: PreviewContent::Info {
+            headline: "Unable to preview this file".to_string(),
+            subline: "An unexpected error occurred while building the preview.".to_string(),
+        },
+    })
+}
+
+fn build_text_rtf(format: TextFormatKind, body: &str, palette: &Palette) -> String {
+    if format == TextFormatKind::Plain {
+        return String::new();
+    }
+    let base_pt = (10 * read_text_scale_factor() as i32 + 50) / 100;
+    render_text_to_rtf(format, body, palette, base_pt)
 }
 
 /// Publish `payload` only if it still matches `gen_counter` and is not older than
@@ -1812,6 +1937,117 @@ pub fn format_zoom_footer(
         format!("{base_footer}   |   Preview 1:1 ({preview_w}×{preview_h} of {ow}×{oh}, Z to fit)")
     } else {
         format!("{base_footer}   |   1:1 (Z to fit)")
+    }
+}
+
+/// Starts to render the PDF that `show_item` was called for, now that its size and date are known.
+fn start_pdf_session(cell: &RefCell<QuickLookInner>, hwnd: HWND) {
+    let (path, generation, meta_info, gen_arc, pending_arc, render_edge) = {
+        let st = cell.borrow();
+        let answer = st.pdf_meta.lock().ok().and_then(|mut slot| slot.take());
+        let (Some((generation, meta)), Some(path)) = (answer, st.pdf_path.clone()) else {
+            return;
+        };
+        if st.gen_counter.load(Ordering::Acquire) != generation {
+            return;
+        }
+        (
+            path,
+            generation,
+            meta,
+            Arc::clone(&st.gen_counter),
+            Arc::clone(&st.pending_payload),
+            st.pdf_render_edge(),
+        )
+    };
+    let hwnd_raw = hwnd.0 as isize;
+    let cloud = meta_info
+        .as_ref()
+        .is_some_and(|m| is_cloud_or_offline_attrs(m.attrs));
+    let size_bytes = meta_info.as_ref().map_or(0, |m| m.size);
+    let date_str = meta_info
+        .as_ref()
+        .map(|m| format_filetime_display(m.modified_ft))
+        .unwrap_or_default();
+
+    if cloud {
+        let payload = QuickLookPayload {
+            generation,
+            footer: format!("PDF   |   {}", format_human_bytes(size_bytes)),
+            content: PreviewContent::Info {
+                headline: path.display_name(),
+                subline: "Online-only cloud PDF — open to download and view.".to_string(),
+            },
+        };
+        if publish_latest_payload(&pending_arc, &gen_arc, payload) {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_QUICKLOOK_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        return;
+    }
+
+    let doc_name = path.display_name();
+    let pending_cb = Arc::clone(&pending_arc);
+    let gen_cb = Arc::clone(&gen_arc);
+    let session = PdfSession::start(
+        path.clone(),
+        generation,
+        render_edge,
+        Arc::clone(&gen_arc),
+        move |outcome: PdfRenderResult| {
+            let payload = match outcome.result {
+                Ok(page) => {
+                    let mut parts = vec![
+                        format!("Page {} / {}", page.page_index + 1, page.page_count),
+                        format_human_bytes(size_bytes),
+                    ];
+                    if !date_str.is_empty() {
+                        parts.push(date_str.clone());
+                    }
+                    QuickLookPayload {
+                        generation: outcome.generation,
+                        footer: parts.join("   |   "),
+                        content: PreviewContent::PdfPage {
+                            page_index: page.page_index,
+                            page_count: page.page_count,
+                            width: page.width,
+                            height: page.height,
+                            bgra: page.bgra,
+                        },
+                    }
+                }
+                Err(msg) => QuickLookPayload {
+                    generation: outcome.generation,
+                    footer: format!("PDF   |   {}", format_human_bytes(size_bytes)),
+                    content: PreviewContent::Info {
+                        headline: doc_name.clone(),
+                        subline: msg,
+                    },
+                },
+            };
+            if publish_latest_payload(&pending_cb, &gen_cb, payload) {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_QUICKLOOK_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        },
+    );
+    let mut st = cell.borrow_mut();
+    if st.gen_counter.load(Ordering::Acquire) == generation {
+        st.pdf_session = Some(session);
+    } else {
+        session.shutdown();
     }
 }
 
@@ -2003,7 +2239,12 @@ fn build_quicklook_payload(generation: u64, path: &WidePath, is_dir: bool) -> Qu
                     return QuickLookPayload {
                         generation,
                         footer,
-                        content: PreviewContent::Text { body, format },
+                        content: PreviewContent::Text {
+                            body,
+                            format,
+                            rtf: String::new(),
+                            style_rev: 0,
+                        },
                     };
                 }
             }
@@ -2095,6 +2336,8 @@ fn fallback_other_payload(
         },
     }
 }
+
+type PdfMetaSlot = Arc<Mutex<Option<(u64, Option<FileMetaInfo>)>>>;
 
 struct FileMetaInfo {
     size: u64,
@@ -2353,6 +2596,13 @@ unsafe extern "system" fn quicklook_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        quicklook_wndproc_inner(hwnd, msg, wparam, lparam)
+    }));
+    res.unwrap_or(LRESULT(0))
+}
+
+unsafe fn quicklook_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<QuickLookInner>;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -2438,6 +2688,10 @@ unsafe extern "system" fn quicklook_wndproc(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            LRESULT(0)
+        }
+        WM_APP_QUICKLOOK_PDF_META => {
+            start_pdf_session(state, hwnd);
             LRESULT(0)
         }
         WM_APP_QUICKLOOK_READY => {
@@ -2915,12 +3169,15 @@ unsafe extern "system" fn quicklook_wndproc(
                     st.footer_text.clone()
                 };
                 let mut fw: Vec<u16> = footer_display.encode_utf16().collect();
-                DrawTextW(
-                    hdc,
-                    &mut fw,
-                    &mut frc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+                // DrawTextW reads the first character even if there is none.
+                if !fw.is_empty() {
+                    DrawTextW(
+                        hdc,
+                        &mut fw,
+                        &mut frc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
                 let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             }
             LRESULT(0)
@@ -3141,8 +3398,12 @@ mod tests {
                 pending_payload: Arc::clone(&pending),
                 hwnd_raw: 0,
                 generation: i,
-                path: WidePath::from_os_str(last_file.as_os_str()),
-                is_dir: false,
+                palette: Palette::light(),
+                style_rev: 0,
+                job: QuickLookJob::Load {
+                    path: WidePath::from_os_str(last_file.as_os_str()),
+                    is_dir: false,
+                },
             });
         }
 
@@ -3162,6 +3423,235 @@ mod tests {
         assert_eq!(got.generation, 20);
         worker.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worker_shows_an_error_preview_and_keeps_running_after_a_panic() {
+        let worker = QuickLookWorker::start();
+        let gen_counter = Arc::new(AtomicU64::new(0));
+        let pending = Arc::new(Mutex::new(None));
+        let run = |generation: u64, job: QuickLookJob| {
+            gen_counter.store(generation, Ordering::Release);
+            worker.submit(QuickLookRequest {
+                gen_counter: Arc::clone(&gen_counter),
+                pending_payload: Arc::clone(&pending),
+                hwnd_raw: 0,
+                generation,
+                palette: Palette::light(),
+                style_rev: 0,
+                job,
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(p) = pending.lock().unwrap().take() {
+                    break p;
+                }
+                assert!(std::time::Instant::now() < deadline, "worker stopped");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let failed = run(1, QuickLookJob::Panic);
+        assert_eq!(failed.generation, 1);
+        assert!(matches!(failed.content, PreviewContent::Info { .. }));
+
+        let next = run(
+            2,
+            QuickLookJob::Restyle {
+                body: "# Next".into(),
+                format: TextFormatKind::Markdown,
+            },
+        );
+        assert!(
+            matches!(next.content, PreviewContent::RestyledText { rtf } if rtf.contains("Next"))
+        );
+    }
+
+    /// Dispatches this thread's messages until `done`, or fails after five seconds.
+    fn pump_until(ql: &QuickLookWindow, done: impl Fn(&QuickLookInner) -> bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done(&ql.inner.borrow()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Quick Look did not reach the expected state"
+            );
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn rendered_text_follows_the_palette_even_when_it_changes_while_loading() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-ql-theme-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("note.md");
+        std::fs::write(&file, "# Title\n\nR&D 日本語").unwrap();
+        let path = WidePath::from_os_str(file.as_os_str());
+        let expected = |palette: &Palette| {
+            build_text_rtf(TextFormatKind::Markdown, "# Title\n\nR&D 日本語", palette)
+        };
+        let (light, dark) = (Palette::light(), Palette::dark());
+        assert_ne!(expected(&light), expected(&dark));
+
+        let ql = QuickLookWindow::create_hidden(HWND::default(), light).unwrap();
+        ql.show_item(&path, false, "Open");
+        // No message has been dispatched, so the light preview is not applied yet.
+        ql.update_theme(dark);
+        pump_until(&ql, |st| st.text_rtf == expected(&dark));
+
+        // Back-to-back changes while the text is on screen settle on the last one.
+        ql.update_theme(light);
+        ql.update_theme(dark);
+        ql.update_theme(light);
+        pump_until(&ql, |st| st.text_rtf == expected(&light));
+        assert!(ql.inner.borrow().current_text_active);
+
+        ql.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pdf_waits_for_the_disk_without_blocking_and_only_while_it_is_shown() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-ql-pdf-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = |name: &str| {
+            std::fs::write(root.join(name), b"no real pdf").unwrap();
+            WidePath::from_os_str(root.join(name).as_os_str())
+        };
+        let (first, second) = (file("a.pdf"), file("b.pdf"));
+        let ql = QuickLookWindow::create_hidden(HWND::default(), Palette::light()).unwrap();
+        let probes = Arc::clone(&ql.inner.borrow().probes);
+
+        let held = crate::jobs::hold_lookups(&probes, &first);
+        ql.show_item(&first, false, "Open");
+        ql.show_item(&second, false, "Open");
+        assert!(ql.inner.borrow().loading);
+        drop(held);
+        pump_until(&ql, |st| !st.loading);
+        assert_eq!(ql.inner.borrow().headline, "b.pdf");
+        assert!(ql.inner.borrow().pdf_session.is_some());
+
+        // The answer has arrived but is about something that is no longer shown.
+        *ql.inner.borrow().pdf_meta.lock().unwrap() = Some((1, None));
+        ql.show_item(&first, false, "Open");
+        *ql.inner.borrow().pdf_meta.lock().unwrap() = Some((2, None));
+        start_pdf_session(&ql.inner, ql.hwnd());
+        assert!(ql.inner.borrow().pdf_session.is_none());
+        ql.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_preview_without_a_file_yet_is_painted() {
+        let ql =
+            QuickLookWindow::create(HWND::default(), Palette::light(), Arc::default()).unwrap();
+        let paint = || unsafe {
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(ql.hwnd());
+        };
+        ql.show_loading("a.txt");
+        paint();
+        assert_eq!(ql.shown_text(), None);
+        ql.show_message("a.txt", "No preview available", "Too large");
+        paint();
+        assert!(ql.shown_text().unwrap().contains("Too large"));
+        ql.close();
+    }
+
+    #[test]
+    fn bl088_tab_reaches_every_visible_control_and_shows_where_it_is() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::{UISF_HIDEFOCUS, WM_QUERYUISTATE};
+        let ql =
+            QuickLookWindow::create(HWND::default(), Palette::light(), Arc::default()).unwrap();
+        let (text, toggle, open, close, scrub) = {
+            let st = ql.inner.borrow();
+            for shown in [st.hwnd_text, st.btn_toggle_view] {
+                unsafe {
+                    let _ = ShowWindow(shown, SW_SHOW);
+                }
+            }
+            (
+                st.hwnd_text,
+                st.btn_toggle_view,
+                st.btn_open,
+                st.btn_close,
+                st.hwnd_video_scrub,
+            )
+        };
+        let focus = || unsafe { GetFocus() };
+        let press = |vk: VIRTUAL_KEY| ql.handle_keydown(focus(), vk.0);
+
+        // The order on screen, and also out of the text box, which would like to keep the key.
+        for want in [text, toggle, open, close, text] {
+            assert!(press(VK_TAB));
+            assert_eq!(focus(), want);
+        }
+        let ui_state = unsafe { SendMessageW(open, WM_QUERYUISTATE, None, None) }.0 as u32;
+        assert_eq!(ui_state & UISF_HIDEFOCUS, 0, "the focus must be visible");
+        for want in [close, open, toggle] {
+            assert_eq!(focus_next_control(ql.hwnd, focus(), true), Some(want));
+            assert_eq!(focus(), want);
+        }
+
+        // Enter and Space work a button only if Tab led there. Without an owner window the
+        // messages for opening and closing come to this thread.
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+        let sent = || {
+            let (mut msg, mut found) = (MSG::default(), Vec::new());
+            let (first, last) = (WM_APP_QUICKLOOK_OPEN, WM_APP_QUICKLOOK_CLOSE);
+            let (first, last) = (first.min(last), first.max(last));
+            while unsafe { PeekMessageW(&mut msg, None, first, last, PM_REMOVE) }.as_bool() {
+                found.push(msg.message);
+            }
+            found
+        };
+        sent();
+        assert!(ql.handle_keydown(close, VK_RETURN.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_OPEN]);
+        ql.tabbed_to.set(Some(close));
+        assert!(ql.handle_keydown(close, VK_RETURN.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_CLOSE]);
+        ql.tabbed_to.set(Some(open));
+        assert!(ql.handle_keydown(open, VK_SPACE.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_OPEN]);
+        assert!(ql.handle_keydown(open, VK_ESCAPE.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_CLOSE]);
+        ql.tabbed_to.set(Some(text));
+        assert!(ql.handle_keydown(text, VK_SPACE.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_CLOSE]);
+
+        assert!(ql.handle_keydown(scrub, VK_LEFT.0), "steps to another item");
+        ql.tabbed_to.set(Some(scrub));
+        assert!(!ql.handle_keydown(scrub, VK_LEFT.0), "moves the slider");
+        ql.close();
+    }
+
+    #[test]
+    fn a_panic_in_the_window_procedure_does_not_end_the_process() {
+        let ql = QuickLookWindow::create_hidden(HWND::default(), Palette::light()).unwrap();
+        {
+            // WM_CLOSE borrows the state, which panics while it is mutably borrowed.
+            let _busy = ql.inner.borrow_mut();
+            let res = unsafe { SendMessageW(ql.hwnd, WM_CLOSE, None, None) };
+            assert_eq!(res, LRESULT(0));
+        }
+        ql.close();
     }
 
     #[test]
