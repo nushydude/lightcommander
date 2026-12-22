@@ -6962,19 +6962,20 @@ impl WindowInner {
             return;
         }
         let now = |k: &EntryKey| renamed.get(k).unwrap_or(k).clone();
-        // The user may have selected something else in the meantime.
-        let is_known = |k: &EntryKey| kept.selected.contains(k);
-        if !view.selected_keys.iter().all(is_known) {
-            return;
-        }
-        let selected: HashSet<EntryKey> = if kept.selected.is_empty() {
-            came_back
+        // A refresh drops the old names from the selection. With any other difference the user has
+        // changed it in the meantime, and then nothing is selected that is not selected now.
+        let current = &view.selected_keys;
+        let mut without_renamed = kept.selected.clone();
+        without_renamed.retain(|k| !renamed.contains_key(k));
+        let is_unchanged = *current == kept.selected || *current == without_renamed;
+        let (selected, focused): (HashSet<EntryKey>, _) = if !is_unchanged {
+            let focused = view.focused_key.as_ref().or(current.iter().next());
+            (current.iter().map(now).collect(), focused.map(now))
+        } else if kept.selected.is_empty() {
+            (came_back, first_back)
         } else {
-            kept.selected.iter().map(now).collect()
-        };
-        let focused = match kept.focused {
-            Some(ref k) if !kept.selected.is_empty() => Some(now(k)),
-            _ => first_back,
+            let focused = kept.focused.as_ref().map_or(first_back, |k| Some(now(k)));
+            (kept.selected.iter().map(now).collect(), focused)
         };
         let Some(focused) = focused.filter(|_| selected != view.selected_keys) else {
             return;
@@ -8749,6 +8750,7 @@ impl WindowInner {
                 || fail > 0
                 || unk > 0
                 || res.error_message.is_some()
+                || step.as_ref().is_some_and(|s| s.problem.is_some())
             {
                 // Also for a step of a history that was cleared while the step ran.
                 if step.is_none()
@@ -20627,6 +20629,98 @@ mod window_helper_tests {
         assert_eq!(t.read("dest\\item_0001.txt").as_deref(), Some("foreign"));
         assert_eq!(t.undo(&mut inner), None);
         assert_eq!(t.read("work\\item_0001.txt").as_deref(), Some("foreign"));
+    }
+
+    /// Delete would act on items that are selected again behind the user's back.
+    #[test]
+    fn bl080_items_deselected_while_a_step_waits_are_not_selected_again() {
+        let t = RefreshTestApp::new("undo-deselect", 4);
+        let act = |what: &dyn Fn(&mut WindowInner), selected_meanwhile: &[&str]| {
+            let mut inner = t.app.state.borrow_mut();
+            what(&mut inner);
+            let idx = inner.active_tab;
+            let view = inner.tabs[idx].committed.as_mut().unwrap();
+            view.selected_keys = selected_meanwhile.iter().map(|n| key(n)).collect();
+            inner.sync_active_view_to_listview(true, false);
+            assert_eq!(t.finish_ops(&mut inner), None);
+        };
+        let settle = |what: &str, renamed: &str, want: &[&str]| {
+            t.pump_until(what, |inner| {
+                assert!(inner.deferred_ui.is_none());
+                refresh_is_over(inner)
+                    && inner.pending_op_meta.is_empty()
+                    && shown(inner).snapshot.find_by_key(&key(renamed)).is_some()
+            });
+            assert_eq!(selection(&t.app.state.borrow()), want, "{what}");
+        };
+        let (old, new) = ("item_0000.txt", "new_0000.txt");
+        let others = ["item_0001.txt", "item_0002.txt"];
+        let pairs = [(old.to_string(), new.to_string())];
+        let chosen = ChosenItems::read(vec![t.wide("work\\item_0000.txt")]);
+        act(
+            &|inner| inner.dispatch_multi_rename(&t.work_path(), &pairs, chosen.clone()),
+            &[],
+        );
+        settle("the rename", new, &[]);
+
+        t.select(&[others[0], others[1], new]);
+        act(&|inner| inner.perform_undo(), &[new]);
+        settle("only the renamed item is left", old, &[old]);
+
+        t.select(&[old, others[0], others[1]]);
+        act(&|inner| inner.perform_redo(), &[others[0]]);
+        settle("only another item is left", new, &[others[0]]);
+
+        // The old name is dropped by a refresh, not by the user.
+        t.select(&[others[0], others[1], new]);
+        act(&|inner| inner.perform_undo(), &others);
+        settle("a refresh came first", old, &[old, others[0], others[1]]);
+    }
+
+    /// The worker reports the item that it restored, and nothing about the other one.
+    #[test]
+    fn bl080_a_problem_of_a_step_is_shown_whatever_the_totals_say() {
+        let t = RefreshTestApp::new("undo-silent", 0);
+        let mut inner = t.app.state.borrow_mut();
+        let ops = inner.ensure_ops_sta();
+        let in_bin = |n: &str| WidePath::from_str_lossless(&format!(r"C:\nobin\{n}"));
+        let pairs = vec![
+            (t.wide("work\\a.txt"), in_bin("$R1.txt")),
+            (t.wide("work\\b.txt"), in_bin("$R2.txt")),
+        ];
+        let undo = PendingUndoTransition::Undo(UndoOp::Recycle {
+            pairs,
+            identities: vec![None; 2],
+        });
+        let meta = PendingOpMeta {
+            sources: vec![in_bin("$R1.txt"), in_bin("$R2.txt")],
+            dest: None,
+            suppress_undo: true,
+            undo_transition: Some(undo),
+            kept_selection: None,
+        };
+        inner.pending_op_meta.insert(901, meta);
+        ops.push_result(crate::shell::ops_sta::WriteResult {
+            operation_id: 901,
+            verb: WriteVerb::RestoreRecycle,
+            outcomes: vec![ItemOutcome {
+                source: in_bin("$R1.txt").to_string_lossy(),
+                destination: Some(t.wide("work\\a.txt").to_string_lossy()),
+                status: ItemStatus::Completed,
+            }],
+            aborted: false,
+            affected_locations: Vec::new(),
+            error_message: None,
+            completed_pairs: Vec::new(),
+            identities: Vec::new(),
+            archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
+            merged_into_existing: false,
+            child_problems: Default::default(),
+            refusal: None,
+        });
+        let msg = t.finish_ops(&mut inner).expect("the user must be told");
+        assert!(msg.contains("b.txt") && !msg.contains("a.txt"), "{msg}");
     }
 
     #[test]

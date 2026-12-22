@@ -46,6 +46,7 @@ LightCommander separates the Win32 UI thread from all filesystem, projection, ic
   - Clipboard `CF_HDROP` + `CFSTR_PREFERREDDROPEFFECT` with listener-contention retry (`open_clipboard_retry`), target loop prevention (`validate_transfer_targets`), and OLE `CFSTR_PERFORMEDDROPEFFECT` / `CFSTR_PASTESUCCEEDED` handoff.
   - `IFileOperation` Recycle Bin (`FOFX_RECYCLEONDELETE`) validates non-null `PostDeleteItem` shell items so permanent-delete policy fallbacks cannot happen silently. Explicit `Shift+Delete` or user-confirmed policy fallback runs `delete_paths_permanently_no_follow` using Win32 APIs without recursing into junctions/symlinks.
   - Before recycling, the ops worker compares each item's size with the Recycle Bin capacity of its volume, and the progress sink stops any delete the shell would make permanent. A delete the user confirms afterwards checks that each item is still the one they were asked about.
+  - Multi-rename and all multi-item undo and redo steps run on the ops worker, which checks `FileIdentity` directly before each action, and again after a question, and returns the new identities in `WriteResult`.
   - Copy, move and replace compare real file identity, not path text, so a junction, `subst` drive or share name cannot make an item replace itself or go into its own subfolder. A move flushes each copy to another volume, then opens the source without sharing writes, checks its identity, size and modification time, and deletes it through that same handle.
 
 ## Self-Contained Integrations & Native Updater

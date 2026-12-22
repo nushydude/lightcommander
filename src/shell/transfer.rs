@@ -177,6 +177,9 @@ pub struct TransferControl {
     /// Treat the destination as another volume.
     #[cfg(test)]
     other_volume: AtomicBool,
+    /// As if every item is on another volume, without its own name conflict question.
+    #[cfg(test)]
+    no_native_move: AtomicBool,
     #[cfg(test)]
     flushes: AtomicUsize,
     #[cfg(test)]
@@ -212,6 +215,8 @@ impl TransferControl {
             drop_streams: AtomicBool::new(false),
             #[cfg(test)]
             other_volume: AtomicBool::new(false),
+            #[cfg(test)]
+            no_native_move: AtomicBool::new(false),
             #[cfg(test)]
             flushes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1386,6 +1391,8 @@ struct TransferCtx<'a> {
     can_rename: bool,
     /// Exact path for the current top-level source, instead of its own name in the destination.
     exact_target: Option<WidePath>,
+    /// The current top-level source and the identity it must have, if that has to be checked.
+    expected_source: Option<(WidePath, Option<FileIdentity>)>,
     /// Something of the current item is at the destination while its source is still there.
     in_both_places: bool,
     /// Files and bytes that the scan counted for each folder below such a source, itself included.
@@ -1436,6 +1443,7 @@ impl<'a> TransferCtx<'a> {
             flush_copies: false,
             can_rename: false,
             exact_target: None,
+            expected_source: None,
             in_both_places: false,
             scanned_folders: HashMap::new(),
             buf: vec![0u8; buf_cap],
@@ -1605,6 +1613,27 @@ impl<'a> TransferCtx<'a> {
             }
             other => Some(other),
         }
+    }
+
+    /// Checks the item being copied or moved again, because a question can stay open for a long
+    /// time. Says nothing about the content of a folder.
+    fn refuse_replaced_source(
+        &self,
+        src: &WidePath,
+    ) -> Option<(ItemStatus, Option<WidePath>, Option<String>)> {
+        let (item, expected) = self.expected_source.as_ref()?;
+        if item != src {
+            return None;
+        }
+        let status = check_item_identity(src, *expected).err()?;
+        let why = match status {
+            ITEM_REPLACED => "it was replaced while a question was open".to_string(),
+            ITEM_MISSING => "it is no longer there".to_string(),
+            ItemStatus::Failed(code) => format_win32_error(code as u32),
+            _ => "it could not be checked".to_string(),
+        };
+        let detail = format!("Left out '{}': {why}.", src.display_name());
+        Some((status, None, Some(detail)))
     }
 
     fn is_dest_to_find(&self, dir: &WidePath) -> bool {
@@ -2240,7 +2269,10 @@ impl<'a> TransferCtx<'a> {
             attrs: src_attrs,
             times: has_times.then_some([ft_create, ft_access, ft_write]),
         };
-        // A conflict question may have been open for long.
+        // A question may have been open for long, and the copy goes by path.
+        if let Some(refused) = self.refuse_replaced_source(src) {
+            return refused;
+        }
         self.copied_src = handle_stamp(src_h.0);
         self.keep_source = None;
         let mut staged = self.stage_with_copyfile2(&src_ext, dest_dir, &name, &source);
@@ -2668,7 +2700,15 @@ impl<'a> TransferCtx<'a> {
                 && is_top_level
                 && !top_level_replace_approved
             {
-                match self.resolve_conflict(src, &target_dir, true) {
+                let choice = self.resolve_conflict(src, &target_dir, true);
+                if matches!(
+                    choice,
+                    ConflictResolution::Replace | ConflictResolution::KeepBoth
+                ) && let Some(refused) = self.refuse_replaced_source(src)
+                {
+                    return refused;
+                }
+                match choice {
                     ConflictResolution::Replace => {
                         // Merge children with per-file conflict handling without deleting existing dir.
                         created_ok = true;
@@ -2872,7 +2912,12 @@ impl<'a> TransferCtx<'a> {
                         let code = e.code().0;
                         if let Some(choice) = self.ask_retry_if_locked(src, code) {
                             match choice {
-                                LockedFileResolution::Retry => continue,
+                                LockedFileResolution::Retry => {
+                                    if let Some(refused) = self.refuse_replaced_source(src) {
+                                        return refused;
+                                    }
+                                    continue;
+                                }
                                 LockedFileResolution::Skip | LockedFileResolution::SkipAll => {
                                     return (ItemStatus::Skipped, None, None);
                                 }
@@ -3083,7 +3128,9 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             let move_res = loop {
                 // `execute_exact_moves` leaves only moves to another volume to this function.
                 #[cfg(test)]
-                if !req.targets.is_empty() && control.other_volume.load(Ordering::Acquire) {
+                if control.no_native_move.load(Ordering::Acquire)
+                    || !req.targets.is_empty() && control.other_volume.load(Ordering::Acquire)
+                {
                     break Err(Ok(ERROR_NOT_SAME_DEVICE.to_hresult().into()));
                 }
                 if let Some(refused) = refuse_unexpected_source(req, index) {
@@ -3242,7 +3289,21 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                                                         ctx.ask_retry_if_locked(&dst_path, code)
                                                 {
                                                     match choice {
-                                                        LockedFileResolution::Retry => continue,
+                                                        LockedFileResolution::Retry => {
+                                                            let Some(status) =
+                                                                refuse_unexpected_source(
+                                                                    req, index,
+                                                                )
+                                                            else {
+                                                                continue;
+                                                            };
+                                                            outcomes.push(ItemOutcome {
+                                                                source: src.to_string_lossy(),
+                                                                destination: None,
+                                                                status,
+                                                            });
+                                                            break;
+                                                        }
                                                         LockedFileResolution::Skip
                                                         | LockedFileResolution::SkipAll => {
                                                             outcomes.push(ItemOutcome {
@@ -3461,6 +3522,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 continue;
             }
             ctx.exact_target = req.targets.get(*index).cloned();
+            ctx.expected_source = expected_source(req, *index).map(|id| (src.clone(), id));
             ctx.rename_on_collision = *auto_rename;
             ctx.depth_limit = depth_limits[i];
             ctx.merged_into_existing = false;
@@ -3576,11 +3638,14 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
 /// Why source `index` must not be touched: it is gone, or no longer the item the request was made
 /// for. Undo and Redo (with `targets`) also refuse items whose identity was never known.
 fn refuse_unexpected_source(req: &WriteRequest, index: usize) -> Option<ItemStatus> {
+    check_item_identity(&req.sources[index], expected_source(req, index)?).err()
+}
+
+/// The identity that source `index` must have. `None` when it need not be checked.
+fn expected_source(req: &WriteRequest, index: usize) -> Option<Option<FileIdentity>> {
     let expected = req.expected_ids.as_ref()?.get(index).copied().flatten();
-    if req.targets.is_empty() && !expected.as_ref().is_some_and(is_usable) {
-        return None;
-    }
-    check_item_identity(&req.sources[index], expected).err()
+    let is_strict = !req.targets.is_empty();
+    (is_strict || expected.as_ref().is_some_and(is_usable)).then_some(expected)
 }
 
 /// Check that `path` is still the item with the identity `expected`. An item whose identity was
@@ -6337,6 +6402,131 @@ mod tests {
             assert_eq!(read("a.txt"), "foreign", "{resolution:?}");
             assert_eq!(read("dest/a.txt"), "existing", "{resolution:?}");
             assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Copies do not check the item in the move path, and neither does a move to another volume.
+    #[test]
+    fn bl080_an_item_that_is_replaced_during_a_question_is_not_copied_or_merged() {
+        let root = std::env::temp_dir().join(format!("lc-bl080-merge-{}", std::process::id()));
+        for (verb, resolution, item) in [WriteVerb::Copy, WriteVerb::Move]
+            .into_iter()
+            .flat_map(|v| {
+                [ConflictResolution::Replace, ConflictResolution::KeepBoth].map(|r| (v, r))
+            })
+            .flat_map(|(v, r)| ["F", "a.txt"].map(|i| (v, r, i)))
+        {
+            let tag = format!("{verb:?} {resolution:?} {item}");
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("F")).unwrap();
+            std::fs::create_dir_all(root.join("dest/F")).unwrap();
+            for f in ["F/a.txt", "a.txt", "dest/F/old.txt", "dest/a.txt"] {
+                std::fs::write(root.join(f), "original").unwrap();
+            }
+            let from = wp(&root.join(item));
+            let dest = root.join("dest");
+            let ctrl = TransferControl::new(verb, String::new(), String::new());
+            ctrl.no_native_move.store(true, Ordering::Release);
+            let mut req = make_req(verb, vec![from.clone()], &dest, false);
+            req.expected_ids = Some(vec![capture_file_identity(&from)]);
+            req.owner_hwnd = 1;
+            let worker = {
+                let ctrl = Arc::clone(&ctrl);
+                std::thread::spawn(move || execute_native_transfer(&req, &ctrl))
+            };
+            while ctrl.take_pending_conflict().is_none() {
+                assert!(!worker.is_finished(), "expected a question: {tag}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::fs::rename(root.join(item), root.join("kept")).unwrap();
+            let foreign = if item == "F" { "F/foreign.txt" } else { item };
+            std::fs::create_dir_all(root.join("F")).unwrap();
+            std::fs::write(root.join(foreign), "foreign").unwrap();
+            ctrl.resolve_conflict(ConflictDecision {
+                resolution,
+                apply_all: false,
+            });
+            let res = worker.join().unwrap();
+            let read = |n: &str| std::fs::read_to_string(root.join(n)).unwrap_or_default();
+            assert_eq!(res.outcomes[0].status, ITEM_REPLACED, "{tag}");
+            let why = res.error_message.unwrap_or_default();
+            assert!(why.contains("was replaced while"), "{tag}: {why}");
+            assert_eq!(read(foreign), "foreign", "{tag}");
+            assert_eq!(read("dest/a.txt"), "original", "{tag}");
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2, "{tag}");
+            assert_eq!(std::fs::read_dir(dest.join("F")).unwrap().count(), 1);
+            assert!(!res.merged_into_existing && res.completed_pairs.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The question about a file in use can stay open just as long.
+    #[test]
+    fn bl080_an_item_that_is_replaced_while_a_file_is_in_use_is_not_touched() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("lc-bl080-busy-{}", std::process::id()));
+        // In use are the file to copy, a file that is to replace another one, and the source folder
+        // once all of it was moved.
+        for (verb, item) in [
+            (WriteVerb::Copy, "a.txt"),
+            (WriteVerb::Move, "b.txt"),
+            (WriteVerb::Move, "F"),
+        ] {
+            let tag = format!("{verb:?} {item}");
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("F")).unwrap();
+            std::fs::create_dir_all(root.join("dest")).unwrap();
+            for f in ["F/child.txt", "a.txt", "b.txt", "dest/b.txt"] {
+                std::fs::write(root.join(f), "original").unwrap();
+            }
+            let from = wp(&root.join(item));
+            let dest = root.join("dest");
+            let ctrl = TransferControl::new(verb, String::new(), String::new());
+            ctrl.no_native_move.store(item == "F", Ordering::Release);
+            let mut req = make_req(verb, vec![from.clone()], &dest, false);
+            req.expected_ids = Some(vec![capture_file_identity(&from)]);
+            req.owner_hwnd = 1;
+            let open = || {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(if item == "F" { 3 } else { 0 })
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                    .open(root.join(item))
+                    .unwrap()
+            };
+            let mut in_use = (item != "b.txt").then(open);
+            let worker = {
+                let ctrl = Arc::clone(&ctrl);
+                std::thread::spawn(move || execute_native_transfer(&req, &ctrl))
+            };
+            while ctrl.take_pending_locked_file().is_none() {
+                assert!(!worker.is_finished(), "expected a question: {tag}");
+                if ctrl.take_pending_conflict().is_some() {
+                    in_use = Some(open());
+                    ctrl.resolve_conflict(ConflictDecision {
+                        resolution: ConflictResolution::Replace,
+                        apply_all: false,
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(in_use);
+            std::fs::rename(root.join(item), root.join("kept")).unwrap();
+            if item == "F" {
+                std::fs::create_dir(root.join("F")).unwrap();
+            } else {
+                std::fs::write(root.join(item), "foreign").unwrap();
+            }
+            ctrl.resolve_locked_file(LockedFileResolution::Retry);
+            let res = worker.join().unwrap();
+            let read = |n: &str| std::fs::read_to_string(root.join(n)).unwrap_or_default();
+            assert_eq!(res.outcomes[0].status, ITEM_REPLACED, "{tag}");
+            assert!(root.join(item).exists(), "{tag}");
+            assert!(item == "F" || read(item) == "foreign", "{tag}");
+            assert!(!dest.join("a.txt").exists(), "{tag}");
+            assert_eq!(read("dest/b.txt"), "original", "{tag}");
+            assert!(res.completed_pairs.is_empty(), "{tag}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

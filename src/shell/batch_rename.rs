@@ -6,7 +6,9 @@ use crate::shell::file_ops::{FileIdentity, UndoRefusal, capture_file_identity, r
 use crate::shell::ops_sta::{
     ChildProblems, ItemOutcome, ItemStatus, StepCheck, WriteRequest, WriteResult,
 };
-use crate::shell::transfer::{TransferControl, TransferPhase, check_item_identity};
+use crate::shell::transfer::{
+    TransferControl, TransferPhase, check_item_identity, usable_identity_no_follow,
+};
 use std::collections::HashSet;
 
 /// Convert validated `(old_name, new_name)` batch pairs into safe sequential rename steps.
@@ -154,7 +156,7 @@ fn execute_batch_rename_while(
     }
 
     let mut rolling_back = false;
-    execute_batch_rename_with(pairs, &identities, |from_n, to_n, expected_id| {
+    run_rename_steps(pairs, identities, |from_n, to_n, expected_id| {
         if !rolling_back && !go_on(from_n) {
             rolling_back = true;
             return Err("The rename was cancelled.".to_string());
@@ -163,10 +165,11 @@ fn execute_batch_rename_while(
         let renamed = rename_item_safe(dir, &from_u16, to_n, expected_id);
         // The first failure ends the batch. Everything after it is the way back.
         rolling_back |= renamed.is_err();
-        renamed.map(|_| ())
+        renamed.map(|path| usable_identity_no_follow(&path))
     })
 }
 
+#[cfg(test)]
 pub fn execute_batch_rename_with<F>(
     pairs: &[(String, String)],
     identities: &[Option<FileIdentity>],
@@ -175,20 +178,46 @@ pub fn execute_batch_rename_with<F>(
 where
     F: FnMut(&str, &str, Option<FileIdentity>) -> Result<(), String>,
 {
+    run_rename_steps(pairs, identities.to_vec(), |from, to, id| {
+        rename_fn(from, to, id).map(|()| None)
+    })
+}
+
+/// `rename_fn` returns the identity that the item has under its new name, if it can be read. On
+/// FAT and exFAT a rename can change it, and the later steps must still know the item. It went to
+/// exactly that name on the same volume, so it is the same item.
+fn run_rename_steps<F>(
+    pairs: &[(String, String)],
+    mut identities: Vec<Option<FileIdentity>>,
+    mut rename_fn: F,
+) -> BatchRenameOutcome
+where
+    F: FnMut(&str, &str, Option<FileIdentity>) -> Result<Option<FileIdentity>, String>,
+{
     let steps = plan_safe_rename_steps_indexed(pairs);
     let mut completed: Vec<(usize, String, String)> = Vec::with_capacity(steps.len());
 
     for (item_idx, from_n, to_n) in steps {
         let item_id = identities.get(item_idx).copied().flatten();
         match rename_fn(&from_n, &to_n, item_id) {
-            Ok(()) => completed.push((item_idx, from_n, to_n)),
+            Ok(now) => {
+                if now.is_some() {
+                    identities[item_idx] = now;
+                }
+                completed.push((item_idx, from_n, to_n));
+            }
             Err(err) => {
                 let mut rolled_back = 0usize;
                 let mut unresolved = Vec::new();
                 for (rb_idx, orig_from, moved_to) in completed.into_iter().rev() {
                     let rb_id = identities.get(rb_idx).copied().flatten();
                     match rename_fn(&moved_to, &orig_from, rb_id) {
-                        Ok(()) => rolled_back += 1,
+                        Ok(now) => {
+                            if now.is_some() {
+                                identities[rb_idx] = now;
+                            }
+                            rolled_back += 1;
+                        }
                         Err(rb_err) => unresolved.push((moved_to, orig_from, rb_err)),
                     }
                 }
@@ -203,7 +232,7 @@ where
 
     BatchRenameOutcome::Completed {
         count: pairs.len(),
-        identities: identities.to_vec(),
+        identities,
     }
 }
 
@@ -410,6 +439,60 @@ mod tests {
         assert_eq!(res.outcomes[0].status, ItemStatus::Cancelled);
         assert!(res.aborted && res.refusal.is_none() && res.completed_pairs.is_empty());
         assert_eq!(dir.files(), before);
+    }
+
+    /// As on FAT and exFAT, where each rename can change the identity.
+    #[test]
+    fn bl080_a_rename_that_changes_the_identity_of_an_item_can_go_on_and_back() {
+        let id = |n: u32| FileIdentity {
+            volume_serial: 1,
+            index_high: 0,
+            index_low: n,
+        };
+        // A swap needs temporary names, so there are four steps.
+        let pairs = [("a", "b"), ("b", "a")].map(|(a, b)| (a.to_string(), b.to_string()));
+        let steps = plan_safe_rename_steps_indexed(&pairs).len();
+        assert_eq!(steps, 4);
+        for (fail_at, is_readable) in (0..=steps).flat_map(|f| [(f, true), (f, false)]) {
+            let start = [("a".to_string(), id(1)), ("b".to_string(), id(2))];
+            let mut on_disk = std::collections::HashMap::from(start.clone());
+            let mut calls = 0;
+            let outcome =
+                run_rename_steps(&pairs, vec![Some(id(1)), Some(id(2))], |from, to, e| {
+                    calls += 1;
+                    if calls == fail_at + 1 {
+                        return Err("failed".to_string());
+                    }
+                    let now = on_disk[from];
+                    if e != Some(now) {
+                        return Err(format!("{from} was replaced"));
+                    }
+                    on_disk.remove(from);
+                    // Without a readable identity, the old one is all there is.
+                    let new = if is_readable {
+                        id(100 + calls as u32)
+                    } else {
+                        now
+                    };
+                    on_disk.insert(to.to_string(), new);
+                    Ok(is_readable.then_some(new))
+                });
+            match outcome {
+                BatchRenameOutcome::Completed { identities, .. } => {
+                    assert_eq!(fail_at, steps);
+                    assert_eq!(identities, ["b", "a"].map(|n| Some(on_disk[n])));
+                }
+                BatchRenameOutcome::Failed {
+                    unresolved,
+                    rolled_back,
+                    ..
+                } => {
+                    assert!(unresolved.is_empty(), "at {fail_at}: {unresolved:?}");
+                    assert_eq!(rolled_back, fail_at);
+                    assert!(on_disk.len() == 2 && on_disk.contains_key("a"));
+                }
+            }
+        }
     }
 
     #[test]

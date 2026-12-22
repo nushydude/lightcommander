@@ -22,6 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use windows::Win32::Foundation::{E_ABORT, HWND, LPARAM, S_OK, WPARAM};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{
@@ -112,9 +113,11 @@ pub enum StepCheck {
     Chosen(ChosenItems),
 }
 
+type ItemIdentities = HashMap<WidePath, Option<FileIdentity>>;
+
 /// What the items were that the user chose, read on a thread of its own while a dialog is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChosenItems(Arc<OnceLock<HashMap<WidePath, Option<FileIdentity>>>>);
+pub struct ChosenItems(Arc<OnceLock<ItemIdentities>>);
 
 impl ChosenItems {
     pub fn read(paths: Vec<WidePath>) -> Self {
@@ -141,9 +144,23 @@ impl ChosenItems {
         items
     }
 
-    /// Waits until all items were read, so not for the UI thread.
+    /// Waits until all items were read, so not for the UI thread. An offline share can take very
+    /// long, so this ends with `None` when `is_cancelled` does.
+    fn wait(&self, is_cancelled: &dyn Fn() -> bool) -> Option<&ItemIdentities> {
+        loop {
+            if let Some(ids) = self.0.get() {
+                return Some(ids);
+            }
+            if is_cancelled() {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(test)]
     pub fn identity(&self, path: &WidePath) -> Option<FileIdentity> {
-        self.0.wait().get(path).copied().flatten()
+        self.wait(&|| false)?.get(path).copied().flatten()
     }
 }
 
@@ -1672,25 +1689,30 @@ fn execute_on_sta_with_control(
             cancel_requested.load(Ordering::Acquire)
                 || transfer_control.as_ref().is_some_and(|c| c.is_cancelled())
         };
-        if let Err(refusal) = check_chosen(req, items, &is_cancelled) {
-            return WriteResult {
-                operation_id: req.operation_id,
-                verb: req.verb,
-                outcomes: untouched(req, ItemStatus::Skipped),
-                aborted: false,
-                affected_locations: Vec::new(),
-                error_message: None,
-                completed_pairs: Vec::new(),
-                identities: Vec::new(),
-                archive_password_needed: None,
-                recycle_vetoed: Vec::new(),
-                merged_into_existing: false,
-                child_problems: ChildProblems::default(),
-                refusal: Some(refusal),
-            };
+        let not_started = |status, refusal| WriteResult {
+            operation_id: req.operation_id,
+            verb: req.verb,
+            outcomes: untouched(req, status),
+            aborted: status == ItemStatus::Cancelled,
+            affected_locations: Vec::new(),
+            error_message: None,
+            completed_pairs: Vec::new(),
+            identities: Vec::new(),
+            archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
+            merged_into_existing: false,
+            child_problems: ChildProblems::default(),
+            refusal,
+        };
+        let Some(chosen) = items.wait(&is_cancelled) else {
+            return not_started(ItemStatus::Cancelled, None);
+        };
+        if let Err(refusal) = check_chosen(req, chosen, &is_cancelled) {
+            return not_started(ItemStatus::Skipped, Some(refusal));
         }
         // Each item is checked again directly before it is touched.
-        let ids = req.sources.iter().map(|p| items.identity(p)).collect();
+        let id_of = |p| chosen.get(p).copied().flatten();
+        let ids = req.sources.iter().map(id_of).collect();
         let req = WriteRequest {
             expected_ids: Some(ids),
             check: StepCheck::None,
@@ -2214,7 +2236,7 @@ fn leave_out_unexpected(
 /// Check that all items are still what the user chose.
 fn check_chosen(
     req: &WriteRequest,
-    items: &ChosenItems,
+    chosen: &ItemIdentities,
     is_cancelled: &dyn Fn() -> bool,
 ) -> std::result::Result<(), UndoRefusal> {
     for src in &req.sources {
@@ -2222,7 +2244,7 @@ fn check_chosen(
             // The operation reports the cancelling itself.
             break;
         }
-        let chosen = items.identity(src);
+        let chosen = chosen.get(src).copied().flatten();
         let why = match capture_file_identity(src) {
             None => "is no longer available",
             Some(now) if chosen.is_some_and(|id| id != now) => "was replaced after selection",
@@ -2657,7 +2679,7 @@ impl Drop for OwnBinItems {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     fn wait_for_result(host: &OpsStaHost) -> WriteResult {
         let start = Instant::now();
@@ -2670,6 +2692,58 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for OpsStaHost result");
+    }
+
+    /// A share that is offline can take minutes to answer.
+    #[test]
+    fn bl080_waiting_for_the_chosen_items_can_be_cancelled() {
+        let root = std::env::temp_dir().join(format!("lc-bl080-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let path = |n: &str| WidePath::from_os_str(root.join(n).as_os_str());
+        for verb in [WriteVerb::Move, WriteVerb::Copy, WriteVerb::Rename] {
+            let req = WriteRequest {
+                operation_id: 1,
+                verb,
+                sources: vec![path("a.txt")],
+                destination: Some(path("dest")),
+                rename_on_collision: false,
+                owner_hwnd: 0,
+                password: None,
+                expected_ids: None,
+                targets: match verb {
+                    WriteVerb::Rename => vec![path("b.txt")],
+                    _ => Vec::new(),
+                },
+                // Never read.
+                check: StepCheck::Chosen(ChosenItems(Arc::default())),
+            };
+            // The Cancel button of the transfer window, or closing the main window.
+            for by_window in [true, false] {
+                let ctrl = TransferControl::new(verb, String::new(), String::new());
+                let closing = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let worker = (req.clone(), Arc::clone(&closing), Arc::clone(&ctrl));
+                thread::spawn(move || {
+                    let (req, closing, ctrl) = worker;
+                    let _ = tx.send(execute_on_sta_with_control(&req, &closing, Some(ctrl)));
+                });
+                let early = rx.recv_timeout(Duration::from_millis(50));
+                assert!(early.is_err(), "nothing may start unchecked");
+                match by_window {
+                    true => ctrl.request_cancel(),
+                    false => closing.store(true, Ordering::Release),
+                }
+                let res = rx.recv_timeout(Duration::from_secs(5)).expect("cancelled");
+                assert_eq!(res.outcomes[0].status, ItemStatus::Cancelled);
+                assert!(res.aborted && res.refusal.is_none());
+                assert!(res.completed_pairs.is_empty());
+                assert!(root.join("a.txt").exists() && !root.join("b.txt").exists());
+                assert_eq!(std::fs::read_dir(root.join("dest")).unwrap().count(), 0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
