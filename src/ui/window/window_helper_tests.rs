@@ -1,5 +1,6 @@
 //! Tests of the helpers in the main window module.
 
+use super::deferred::{ModalPromptGuard, apply_recycle_veto, build_delete_confirm_options};
 use super::inline_edit::{compute_inline_rename_rect, measure_font_height};
 use super::menus::{
     IDM_CMD_OPEN, IDM_CMD_OPEN_TAB, IDM_CMD_OPEN_WIN, IDM_CMD_RUN, IDM_CMD_RUN_AS_ADMIN,
