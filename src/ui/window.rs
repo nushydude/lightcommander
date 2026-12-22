@@ -85,9 +85,9 @@ use crate::shell::everything::{launch_everything_for_dir_with_query, resolve_eve
 use crate::shell::file_ops::{
     FileIdentity, capture_file_identity, capture_file_stamp, check_recycle_safety,
     compute_relative_path, create_new_folder, create_new_text_file, create_shortcut_lnk,
-    extension_changed, open_multi_shell_properties, open_shell_context_menu, open_shell_properties,
-    open_terminal_at, open_with_default_verb, open_with_dialog, remove_created_folder,
-    rename_item_safe, rename_stem_selection, resolve_shortcut_target_dir, run_as_administrator,
+    extension_changed, is_shortcut_file, open_multi_shell_properties, open_shell_context_menu,
+    open_shell_properties, open_terminal_at, open_with_default_verb, open_with_dialog,
+    remove_created_folder, rename_item_safe, rename_stem_selection, run_as_administrator,
     show_in_file_explorer, suggest_unique_folder_name, validate_entry_name,
 };
 use crate::shell::ops_sta::{
@@ -777,6 +777,24 @@ struct UpdateCheckEvent {
     result: Result<Option<UpdateInfo>, String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkOpenIn {
+    /// Also opens a shortcut that does not lead to a folder, as a file.
+    ThisTab,
+    NewTab,
+    NewWindow,
+}
+
+/// A shortcut the user opened, whose target is being looked up.
+struct PendingLinkOpen {
+    probe_gen: u64,
+    link: WidePath,
+    how: LinkOpenIn,
+    /// What had the focus, to notice that the user has moved on to something else.
+    focused: Option<WidePath>,
+    address_editing: bool,
+}
+
 enum DeferredUiAction {
     PopupMenu {
         items: Vec<PopupMenuEntry>,
@@ -951,6 +969,9 @@ struct WindowInner {
     drag_hover_tab_id: Option<u64>,
     next_probe_gen: u64,
     pending_probes: HashMap<u64, u64>,
+    link_open: Option<PendingLinkOpen>,
+    /// Navigations of reopened tabs, by tab. If one fails, the nearest folder left is opened.
+    reopened: HashMap<u64, u64>,
     icon_cache: IconCache,
     jobs: Rc<JobRuntime>,
     ops_sta: Option<Arc<OpsStaHost>>,
@@ -1308,6 +1329,8 @@ impl AppWindow {
             drag_hover_tab_id: None,
             next_probe_gen: 0,
             pending_probes: HashMap::new(),
+            link_open: None,
+            reopened: HashMap::new(),
             icon_cache: IconCache::new(),
             jobs,
             ops_sta: None,
@@ -2175,9 +2198,7 @@ impl AppWindow {
                 inner.set_address_editing(false);
                 let active = inner.active_tab;
                 let tab_id = inner.tabs[active].tab_id;
-                inner.next_probe_gen = inner.next_probe_gen.saturating_add(1);
-                let probe_gen = inner.next_probe_gen;
-                inner.pending_probes.insert(tab_id, probe_gen);
+                let probe_gen = inner.begin_tab_probe(tab_id);
                 inner.jobs.request_address_probe(tab_id, probe_gen, wp);
             }
             Err(err) => {
@@ -2622,6 +2643,131 @@ impl WindowInner {
     fn cancel_tab_address_probe(&mut self, tab_id: u64) {
         self.pending_probes.remove(&tab_id);
         self.jobs.cancel_address_probe(tab_id);
+        self.pending_sync.repaint_main = true;
+    }
+
+    fn begin_tab_probe(&mut self, tab_id: u64) -> u64 {
+        self.next_probe_gen = self.next_probe_gen.saturating_add(1);
+        self.pending_probes.insert(tab_id, self.next_probe_gen);
+        self.next_probe_gen
+    }
+
+    /// False if the tab has been closed or has gone elsewhere since the lookup was started.
+    fn end_tab_probe(&mut self, tab_id: u64, probe_gen: u64) -> bool {
+        let current = self.pending_probes.get(&tab_id) == Some(&probe_gen);
+        if current {
+            self.pending_probes.remove(&tab_id);
+        }
+        current
+    }
+
+    fn open_shortcut(&mut self, link: WidePath, how: LinkOpenIn) {
+        let tab_id = self.active_tab().tab_id;
+        let probe_gen = self.begin_tab_probe(tab_id);
+        self.link_open = Some(PendingLinkOpen {
+            probe_gen,
+            link: link.clone(),
+            how,
+            focused: self.focused_row_target().map(|(_, path)| path),
+            address_editing: self.address_editing,
+        });
+        self.jobs.request_link_probe(tab_id, probe_gen, link);
+        self.pending_sync.repaint_main = true;
+    }
+
+    fn is_opening_shortcut(&self) -> bool {
+        let current = self.pending_probes.get(&self.active_tab().tab_id);
+        self.link_open
+            .as_ref()
+            .is_some_and(|open| current == Some(&open.probe_gen))
+    }
+
+    fn handle_link_resolved(&mut self, tab_id: u64, probe_gen: u64, folder: Option<WidePath>) {
+        if !self.end_tab_probe(tab_id, probe_gen) {
+            return;
+        }
+        let Some(open) = self.link_open.take_if(|o| o.probe_gen == probe_gen) else {
+            return;
+        };
+        self.pending_sync.repaint_main = true;
+        let moved_on = self.active_tab().tab_id != tab_id
+            || self.in_modal_prompt
+            || self.inline_mode.is_some()
+            || (self.address_editing && !open.address_editing)
+            || self.focused_row_target().map(|(_, path)| path) != open.focused;
+        if moved_on {
+            return;
+        }
+        match (folder.map(Location::FsPath), open.how) {
+            (Some(folder), LinkOpenIn::ThisTab) => {
+                self.start_navigation(self.active_tab, folder, None, None);
+            }
+            (Some(folder), LinkOpenIn::NewTab) => self.open_tab(folder, false),
+            (Some(folder), LinkOpenIn::NewWindow) => launch_new_window_at(&folder),
+            (None, LinkOpenIn::ThisTab) => self.open_file_smart(&open.link, false),
+            (None, LinkOpenIn::NewTab | LinkOpenIn::NewWindow) => {
+                self.status_banner_notice = Some(format!(
+                    "\"{}\" does not lead to an available folder.",
+                    open.link.display_name()
+                ));
+            }
+        }
+    }
+
+    /// The place a reopened tab had could not be read: look for the nearest folder that is left.
+    fn find_reopen_fallback(&mut self, tab_idx: usize) {
+        let tab_id = self.tabs[tab_idx].tab_id;
+        let original = self.tabs[tab_idx].logical_location.clone();
+        let (Location::FsPath(path) | Location::Archive { archive: path, .. }) = &original else {
+            return;
+        };
+        let path = path.clone();
+        let probe_gen = self.begin_tab_probe(tab_id);
+        self.jobs.request_tab_probe(tab_id, &path, move || {
+            let (resolved, notice) = resolve_reopen_location(&original);
+            JobEvent::ReopenResolved {
+                tab_id,
+                probe_gen,
+                original,
+                resolved,
+                notice,
+            }
+        });
+    }
+
+    fn handle_reopen_resolved(
+        &mut self,
+        tab_id: u64,
+        probe_gen: u64,
+        original: &Location,
+        resolved: Location,
+        notice: Option<String>,
+    ) {
+        if !self.end_tab_probe(tab_id, probe_gen) || resolved == *original {
+            return;
+        }
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.tab_id == tab_id) else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_idx];
+        tab.saved_filter.clear();
+        tab.saved_focused_key = None;
+        let refresh = InPlaceRefreshState {
+            history_cursor: None,
+            filter_text: String::new(),
+            sort: tab.saved_sort,
+            selected_keys: HashSet::new(),
+            focused_key: None,
+            top_anchor_key: None,
+            keep_focused_visible: true,
+        };
+        if tab_idx == self.active_tab {
+            self.suppress_edit_change = true;
+            set_window_text_str(self.edit_filter, "");
+            self.suppress_edit_change = false;
+            self.status_banner_notice = notice;
+        }
+        self.start_navigation_inner(tab_idx, resolved, None, None, Some(refresh), true);
     }
 
     fn handle_address_probe_result(&mut self, probe: AddressProbeResult) {
@@ -3440,6 +3586,18 @@ impl WindowInner {
                     }
                 }
             }
+            JobEvent::LinkResolved {
+                tab_id,
+                probe_gen,
+                folder,
+            } => self.handle_link_resolved(tab_id, probe_gen, folder),
+            JobEvent::ReopenResolved {
+                tab_id,
+                probe_gen,
+                original,
+                resolved,
+                notice,
+            } => self.handle_reopen_resolved(tab_id, probe_gen, &original, resolved, notice),
             JobEvent::BreadcrumbChildrenLoaded {
                 req_gen,
                 parent_dir,
@@ -4042,6 +4200,11 @@ impl WindowInner {
             self.watched_dir = None;
             let tab_id = self.active_tab().tab_id;
             let nav_gen = self.active_tab().nav_gen;
+            if self.active_tab().committed.is_none() && self.reopened.get(&tab_id) == Some(&nav_gen)
+            {
+                // The failed read looks for another folder, and also drops the tab's old filter.
+                return;
+            }
             self.jobs
                 .spawn_folder_recovery_probe(tab_id, nav_gen, path.clone());
         }
@@ -4509,6 +4672,9 @@ impl WindowInner {
                 if tab_idx == self.active_tab {
                     self.refresh_chrome_and_overlays();
                     announce_accessibility(self.hwnd);
+                }
+                if self.reopened.get(&tab_id) == Some(&nav_gen) && !after_partial {
+                    self.find_reopen_fallback(tab_idx);
                 }
             }
         }
@@ -5633,6 +5799,7 @@ impl WindowInner {
 
         let closed_id = self.tabs[idx].tab_id;
         self.pending_probes.remove(&closed_id);
+        self.reopened.remove(&closed_id);
         self.folder_sizes.remove(&closed_id);
         self.jobs.cancel_tab(closed_id);
         self.jobs.cancel_folder_sizes(closed_id);
@@ -6071,13 +6238,8 @@ impl WindowInner {
                             None,
                             None,
                         );
-                    } else if let Some(dir_target) = resolve_shortcut_target_dir(&target) {
-                        self.start_navigation(
-                            self.active_tab,
-                            Location::FsPath(dir_target),
-                            None,
-                            None,
-                        );
+                    } else if is_shortcut_file(&target) {
+                        self.open_shortcut(target, LinkOpenIn::ThisTab);
                     } else if is_archive_path(&target).is_some() {
                         self.start_navigation(
                             self.active_tab,
@@ -6099,8 +6261,8 @@ impl WindowInner {
                 } else if let Some((is_dir, target)) = self.focused_row_target() {
                     if is_dir {
                         self.open_tab(Location::FsPath(target), false);
-                    } else if let Some(dir_target) = resolve_shortcut_target_dir(&target) {
-                        self.open_tab(Location::FsPath(dir_target), false);
+                    } else if is_shortcut_file(&target) {
+                        self.open_shortcut(target, LinkOpenIn::NewTab);
                     } else if is_archive_path(&target).is_some() {
                         self.open_tab(
                             Location::Archive {
@@ -6116,8 +6278,8 @@ impl WindowInner {
                 if let Some((is_dir, target)) = self.focused_row_target() {
                     if is_dir {
                         launch_new_window_at(&Location::FsPath(target));
-                    } else if let Some(dir_target) = resolve_shortcut_target_dir(&target) {
-                        launch_new_window_at(&Location::FsPath(dir_target));
+                    } else if is_shortcut_file(&target) {
+                        self.open_shortcut(target, LinkOpenIn::NewWindow);
                     }
                 }
             }
@@ -9673,17 +9835,9 @@ impl WindowInner {
         let Some(rec) = self.closed_tabs.pop_back() else {
             return;
         };
-        let (target_loc, fallback_notice) = resolve_reopen_location(&rec.location);
-        let fell_back = fallback_notice.is_some();
-        if let Some(msg) = fallback_notice {
-            self.status_banner_notice = Some(msg);
-        }
-        let filter_txt = if fell_back {
-            String::new()
-        } else {
-            rec.filter_text
-        };
-        let focused_key = if fell_back { None } else { rec.focused_key };
+        let target_loc = rec.location;
+        let filter_txt = rec.filter_text;
+        let focused_key = rec.focused_key;
         let old_idx = self.active_tab;
         self.park_tab_in_inactive_cache(old_idx);
 
@@ -9710,6 +9864,7 @@ impl WindowInner {
             keep_focused_visible: true,
         };
         self.start_navigation_inner(new_idx, target_loc, None, None, Some(refresh), true);
+        self.reopened.insert(id, self.tabs[new_idx].nav_gen);
         self.pending_sync.focus_target = Some(self.listview.hwnd);
     }
 
@@ -11457,7 +11612,9 @@ impl WindowInner {
                                 .into(),
                         );
                     }
-                    if resolve_shortcut_target_dir(fp).is_some() {
+                    // Whether it leads to a folder is only looked up when one of these is chosen:
+                    // the menu must not wait for a target that may be offline.
+                    if is_shortcut_file(fp) {
                         items.push(
                             PopupMenuItem::new(IDM_CMD_OPEN_TAB, "Open folder in new tab")
                                 .glyph(0xE710)
@@ -13242,6 +13399,8 @@ impl WindowInner {
         let status_ctx = StatusBarContext {
             notice: if self.refresh.as_ref().is_some_and(|r| r.show_status) {
                 Some("Refreshing… Press Esc to stop.")
+            } else if self.is_opening_shortcut() {
+                Some("Opening the shortcut… Press Esc to stop.")
             } else {
                 self.status_banner_notice.as_deref()
             },
@@ -14483,13 +14642,14 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
             }
             DeferredUiAction::ShowProperties(path) => {
                 let _guard = ModalPromptGuard::enter(state);
-                let (palette, lp_avail, lf_avail) = {
+                let (palette, lp_avail, lf_avail, probes) = {
                     let mut inner = state.borrow_mut();
                     let lp = inner.is_companion_available(CompanionApp::LightPad);
                     let lf = inner.is_companion_available(CompanionApp::LightFrame);
-                    (inner.theme.palette, lp, lf)
+                    (inner.theme.palette, lp, lf, inner.jobs.path_probes())
                 };
-                let action_res = show_properties_dialog(hwnd, &path, &palette, lp_avail, lf_avail);
+                let action_res =
+                    show_properties_dialog(hwnd, &path, &palette, lp_avail, lf_avail, &probes);
                 drop(_guard);
                 match action_res {
                     PropertiesDialogAction::OpenInLightPad => {
@@ -14829,8 +14989,11 @@ fn drain_deferred_ui(state: &Rc<RefCell<WindowInner>>) {
                 is_dir,
                 label,
             } => {
-                let palette = state.borrow().theme.palette;
-                match QuickLookWindow::create(hwnd, palette) {
+                let (palette, probes) = {
+                    let inner = state.borrow();
+                    (inner.theme.palette, inner.jobs.path_probes())
+                };
+                match QuickLookWindow::create(hwnd, palette, probes) {
                     Ok(ql) => {
                         ql.show_item(&target, is_dir, label);
                         let prev = {
@@ -17573,13 +17736,19 @@ pub fn try_handle_listview_middle_click(app: &AppWindow, msg_hwnd: HWND, lparam:
             } else {
                 middle_click_folder_location(&view.location, view.snapshot.name_slice(ei))
             }
-        } else if !matches!(view.location, Location::Archive { .. })
-            && let Some(dir_target) =
-                resolve_shortcut_target_dir(&view.snapshot.entry_full_path(ei))
-        {
-            Location::FsPath(dir_target)
         } else {
-            return false;
+            let path = view.snapshot.entry_full_path(ei);
+            if matches!(view.location, Location::Archive { .. }) || !is_shortcut_file(&path) {
+                return false;
+            }
+            drop(inner);
+            let mut inner = app.state.borrow_mut();
+            if inner.finish_inline_edit() {
+                inner.open_shortcut(path, LinkOpenIn::NewTab);
+            }
+            drop(inner);
+            drain_deferred_ui(&app.state);
+            return true;
         }
     };
     app.state.borrow_mut().open_tab(target, false);
@@ -19285,6 +19454,198 @@ mod window_helper_tests {
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// Keeps every path lookup on the drive of the test folder waiting until the result is dropped.
+    fn hold_disk(t: &RefreshTestApp) -> Vec<std::sync::mpsc::Sender<()>> {
+        let probes = t.app.state.borrow().jobs.path_probes();
+        crate::jobs::hold_lookups(&probes, &t.work_path())
+    }
+
+    fn work_link(t: &RefreshTestApp, target: &std::path::Path) -> String {
+        let target = WidePath::from_os_str(target.as_os_str());
+        let link = create_shortcut_lnk(&target, &t.work_path()).unwrap();
+        String::from_utf16_lossy(link.file_name_u16())
+    }
+
+    /// Two shortcuts, to a folder and to a file, in the folder that is shown.
+    fn app_with_links(tag: &str) -> (RefreshTestApp, String, String) {
+        let t = RefreshTestApp::new(tag, 2);
+        std::fs::create_dir(t.root.join("target")).unwrap();
+        let to_folder = work_link(&t, &t.root.join("target"));
+        let to_file = work_link(&t, &t.work.join("item_0000.txt"));
+        t.app.state.borrow_mut().start_in_place_refresh(0, true);
+        t.pump_until("the shortcuts", |inner| {
+            let view = inner.active_tab().committed.as_ref().unwrap();
+            view.ordered_indices.len() == 4 && inner.refresh.is_none() && !inner.proj_pending
+        });
+        (t, to_folder, to_file)
+    }
+
+    fn no_lookup(inner: &WindowInner) -> bool {
+        inner.pending_probes.is_empty()
+    }
+
+    #[test]
+    fn shortcuts_open_as_before_once_their_target_is_known() {
+        let (t, to_folder, to_file) = app_with_links("link-open");
+        let target = t.root.join("target").to_string_lossy().to_lowercase();
+        let is_target = |tab: &TabState| {
+            tab.visible_location()
+                .as_fs_path()
+                .is_some_and(|p| p.to_string_lossy().to_lowercase() == target)
+        };
+
+        t.select(&[&to_file]);
+        {
+            let mut inner = t.app.state.borrow_mut();
+            inner.execute_command(Command::OpenFocused);
+            t.handle_results_until("the file", &mut inner, no_lookup);
+            // Taken before it can start anything.
+            assert!(matches!(
+                inner.deferred_ui.take(),
+                Some(DeferredUiAction::OpenFileViaShell(p)) if p.to_string_lossy().ends_with(&to_file)
+            ));
+
+            // The menu offers this for every shortcut, but nothing else is started by it.
+            inner.execute_command(Command::OpenFocusedFolderInNewTab);
+            t.handle_results_until("no folder", &mut inner, no_lookup);
+            assert!(inner.deferred_ui.is_none());
+            assert_eq!(inner.tabs.len(), 1);
+            assert!(inner.status_banner_notice.take().is_some());
+        }
+
+        t.select(&[&to_folder]);
+        let mut inner = t.app.state.borrow_mut();
+        inner.execute_command(Command::OpenFocusedFolderInNewTab);
+        t.handle_results_until("the new tab", &mut inner, no_lookup);
+        assert_eq!((inner.tabs.len(), inner.active_tab), (2, 0));
+        assert!(is_target(&inner.tabs[1]));
+        inner.execute_command(Command::OpenFocused);
+        t.handle_results_until("the folder", &mut inner, no_lookup);
+        assert!(is_target(&inner.tabs[0]));
+        assert!(inner.deferred_ui.is_none());
+    }
+
+    #[test]
+    fn a_menu_for_a_shortcut_opens_while_its_target_hangs() {
+        let (t, _, to_file) = app_with_links("link-menu");
+        t.select(&[&to_file]);
+        let _held = hold_disk(&t);
+        let mut inner = t.app.state.borrow_mut();
+        inner.prepare_list_context_menu(POINT::default());
+        let Some(DeferredUiAction::PopupMenu { items, .. }) = inner.deferred_ui.take() else {
+            panic!("no menu");
+        };
+        for id in [IDM_CMD_OPEN, IDM_CMD_OPEN_TAB, IDM_CMD_OPEN_WIN] {
+            let offered = |e: &PopupMenuEntry| matches!(e, PopupMenuEntry::Item(i) if i.id == id);
+            assert!(items.iter().any(offered), "{id}");
+        }
+        assert!(no_lookup(&inner));
+    }
+
+    #[test]
+    fn a_late_answer_about_a_shortcut_does_nothing_after_the_user_moved_on() {
+        let (t, to_folder, to_file) = app_with_links("link-late");
+        open_other_tab(&t, 1);
+        type MoveOn = fn(&mut WindowInner);
+        let ways: [(&str, MoveOn); 4] = [
+            ("Esc", |inner| inner.execute_command(Command::CancelPending)),
+            ("another tab", |inner| inner.switch_to_tab(1)),
+            ("a dialog", |inner| inner.in_modal_prompt = true),
+            ("another item", |inner| {
+                let idx = inner.active_tab;
+                let view = inner.tabs[idx].committed.as_mut().unwrap();
+                view.focused_key = Some(key("item_0001.txt"));
+            }),
+        ];
+        for link in [&to_folder, &to_file] {
+            for (way, move_on) in ways {
+                t.app.state.borrow_mut().switch_to_tab(0);
+                flush_win_sync(&t.app.state);
+                t.pump_until("the first tab", |inner| {
+                    inner.active_tab().pending.is_none() && inner.refresh.is_none()
+                });
+                t.select(&[link]);
+                let held = hold_disk(&t);
+                let mut inner = t.app.state.borrow_mut();
+                let shown = inner.tabs[0].visible_location().clone();
+                inner.execute_command(Command::OpenFocused);
+                assert!(inner.is_opening_shortcut(), "{way}");
+                move_on(&mut inner);
+                assert!(!inner.is_opening_shortcut() || way == "a dialog" || way == "another item");
+                drop(held);
+                t.handle_results_until("the answer", &mut inner, no_lookup);
+                assert!(inner.deferred_ui.is_none(), "{way}");
+                assert_eq!(*inner.tabs[0].visible_location(), shown, "{way}");
+                assert_eq!(inner.tabs.len(), 2);
+                inner.in_modal_prompt = false;
+            }
+        }
+    }
+
+    #[test]
+    fn reopening_a_tab_does_not_wait_for_the_disk() {
+        let t = RefreshTestApp::new("reopen", 2);
+        let gone = t.root.join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        let gone_wp = WidePath::from_os_str(gone.as_os_str());
+        let close_gone_tab = || {
+            let mut inner = t.app.state.borrow_mut();
+            inner.closed_tabs.push_back(ClosedTabRecord {
+                location: Location::FsPath(gone_wp.clone()),
+                sort: SortSpec::default(),
+                filter_text: "x".into(),
+                show_hidden: false,
+                focused_key: None,
+            });
+        };
+        let is_at = |tab: &TabState, path: &std::path::Path| {
+            tab.visible_location().as_fs_path() == Some(&WidePath::from_os_str(path.as_os_str()))
+        };
+
+        close_gone_tab();
+        t.app.state.borrow_mut().reopen_closed_tab();
+        t.pump_until("the folder", |inner| inner.active_tab().committed.is_some());
+        {
+            let mut inner = t.app.state.borrow_mut();
+            assert!(is_at(inner.active_tab(), &gone));
+            assert_eq!(inner.active_tab().saved_filter, "x");
+            inner.close_tab(1);
+            inner.closed_tabs.clear();
+        }
+        std::fs::remove_dir(&gone).unwrap();
+
+        // A missing folder still leads to the nearest one that is left, without its filter.
+        close_gone_tab();
+        t.app.state.borrow_mut().reopen_closed_tab();
+        t.pump_until("the parent", |inner| {
+            inner.active_tab().committed.is_some() && is_at(inner.active_tab(), &t.root)
+        });
+        {
+            let mut inner = t.app.state.borrow_mut();
+            let notice = inner.status_banner_notice.take();
+            assert!(notice.is_some_and(|n| n.contains("Original folder missing")));
+            assert_eq!(inner.active_tab().saved_filter, "");
+            inner.close_tab(1);
+            inner.closed_tabs.clear();
+        }
+
+        // An answer that comes after the user went elsewhere in that tab changes nothing.
+        let held = hold_disk(&t);
+        close_gone_tab();
+        t.app.state.borrow_mut().reopen_closed_tab();
+        t.pump_until("the error", |inner| inner.active_tab().error.is_some());
+        let mut inner = t.app.state.borrow_mut();
+        assert_eq!(inner.pending_probes.len(), 1);
+        let active = inner.active_tab;
+        inner.start_navigation(active, Location::FsPath(t.work_path()), None, None);
+        drop(held);
+        t.handle_results_until("the other folder", &mut inner, |inner| {
+            inner.active_tab().committed.is_some()
+        });
+        assert!(is_at(inner.active_tab(), &t.work));
+        assert!(inner.status_banner_notice.is_none());
     }
 
     fn send(t: &RefreshTestApp, msg: u32, wparam: usize) -> isize {

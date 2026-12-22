@@ -1132,10 +1132,15 @@ pub fn create_shortcut_lnk(target: &WidePath, dest_dir: &WidePath) -> Result<Wid
     Ok(lnk_path)
 }
 
-/// Resolve a Windows `.lnk` shortcut whose target is an existing directory.
-/// Returns `None` for non-`.lnk` files, broken targets, or shortcuts to regular files/URLs.
-pub fn resolve_shortcut_target_dir(lnk_path: &WidePath) -> Option<WidePath> {
-    if crate::shell::companions::file_ext_lower(lnk_path) != "lnk" {
+pub fn is_shortcut_file(path: &WidePath) -> bool {
+    crate::shell::companions::file_ext_lower(path) == "lnk"
+}
+
+/// The path stored in a Windows `.lnk` shortcut, which need not exist. Reads only the shortcut
+/// itself, but must still not run on the UI thread.
+/// Returns `None` for non-`.lnk` files and shortcuts to something other than a path.
+pub fn read_shortcut_target(lnk_path: &WidePath) -> Option<WidePath> {
+    if !is_shortcut_file(lnk_path) {
         return None;
     }
     let _com = ComStaGuard::enter();
@@ -1190,14 +1195,7 @@ pub fn resolve_shortcut_target_dir(lnk_path: &WidePath) -> Option<WidePath> {
     while clean_target.len() > 3 && clean_target.ends_with('\\') {
         clean_target.pop();
     }
-    let candidate = WidePath::from_str_lossless(&clean_target);
-    let ext_z = candidate.to_extended_wide_z();
-    let attrs = unsafe { GetFileAttributesW(PCWSTR(ext_z.as_ptr())) };
-    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-        Some(candidate)
-    } else {
-        None
-    }
+    Some(WidePath::from_str_lossless(&clean_target))
 }
 
 fn parse_path_to_pidl(path: &WidePath) -> Option<*mut ITEMIDLIST> {
@@ -2049,7 +2047,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_shortcut_target_dir_resolves_folders_and_ignores_files() {
+    fn read_shortcut_target_reads_shortcuts_only_and_not_what_they_lead_to() {
         let base = std::env::temp_dir().join(format!(
             "lc-fops-lnk-resolve-{}-{}",
             std::process::id(),
@@ -2068,14 +2066,16 @@ mod tests {
         let dir_lnk = create_shortcut_lnk(&dir_wp, &base_wp).unwrap();
         let file_lnk = create_shortcut_lnk(&file_wp, &base_wp).unwrap();
 
-        let resolved =
-            resolve_shortcut_target_dir(&dir_lnk).expect("folder shortcut should resolve");
-        assert_eq!(
-            std::fs::canonicalize(resolved.to_string_lossy()).unwrap(),
-            std::fs::canonicalize(&sub_dir).unwrap()
-        );
-        assert_eq!(resolve_shortcut_target_dir(&file_lnk), None);
-        assert_eq!(resolve_shortcut_target_dir(&file_wp), None);
+        for (lnk, target) in [(&dir_lnk, &sub_dir), (&file_lnk, &file_path)] {
+            let resolved = read_shortcut_target(lnk).expect("the shortcut has a target");
+            assert_eq!(
+                std::fs::canonicalize(resolved.to_string_lossy()).unwrap(),
+                std::fs::canonicalize(target).unwrap()
+            );
+        }
+        assert_eq!(read_shortcut_target(&file_wp), None);
+        std::fs::remove_dir(&sub_dir).unwrap();
+        assert!(read_shortcut_target(&dir_lnk).is_some());
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1,3 +1,5 @@
+mod path_probes;
+
 use crate::crash;
 use crate::fs::archive::{ArchiveError, extract_archive_entry_to_temp_with_password};
 use crate::fs::drives::{
@@ -33,6 +35,10 @@ use crate::shell::columns::{
 use crate::shell::everything_ipc::{
     EverythingIpcClient, EverythingIpcError, EverythingMatchMode, EverythingQuery,
 };
+use crate::shell::file_ops::read_shortcut_target;
+#[cfg(test)]
+pub use path_probes::hold_lookups;
+pub use path_probes::{PathProbes, ProbeKey, ProbeStep};
 use std::collections::{HashMap, VecDeque};
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::rc::Rc;
@@ -225,6 +231,20 @@ pub enum JobEvent {
         nav_gen: u64,
         original_path: WidePath,
         target: Option<Location>,
+    },
+    /// `folder` is the shortcut's target if that is an existing folder.
+    LinkResolved {
+        tab_id: u64,
+        probe_gen: u64,
+        folder: Option<WidePath>,
+    },
+    /// Where a reopened tab goes instead of `original`, which could not be read.
+    ReopenResolved {
+        tab_id: u64,
+        probe_gen: u64,
+        original: Location,
+        resolved: Location,
+        notice: Option<String>,
     },
     BreadcrumbChildrenLoaded {
         req_gen: u64,
@@ -800,7 +820,7 @@ pub struct JobRuntime {
     active_read_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_proj_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     active_search_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
-    active_probe_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    path_probes: Arc<PathProbes>,
     active_folder_size_cancels: Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>,
     probe_results: Arc<Mutex<VecDeque<AddressProbeResult>>>,
     sticky_dirty_paths: Arc<Mutex<Vec<WidePath>>>,
@@ -1172,7 +1192,7 @@ impl JobRuntime {
             active_read_cancels: Mutex::new(HashMap::new()),
             active_proj_cancels: Mutex::new(HashMap::new()),
             active_search_cancels: Mutex::new(HashMap::new()),
-            active_probe_cancels: Mutex::new(HashMap::new()),
+            path_probes: Arc::new(PathProbes::default()),
             active_folder_size_cancels: Mutex::new(HashMap::new()),
             probe_results: Arc::new(Mutex::new(VecDeque::new())),
             sticky_dirty_paths: Arc::new(Mutex::new(Vec::new())),
@@ -1765,59 +1785,105 @@ impl JobRuntime {
             .unwrap_or_default()
     }
 
-    pub fn request_address_probe(&self, tab_id: u64, probe_gen: u64, path: WidePath) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        if let Ok(mut map) = self.active_probe_cancels.lock()
-            && let Some(prev) = map.insert(tab_id, Arc::clone(&cancel))
-        {
-            prev.store(true, Ordering::Release);
-        }
+    pub fn path_probes(&self) -> Arc<PathProbes> {
+        Arc::clone(&self.path_probes)
+    }
 
+    pub fn request_address_probe(&self, tab_id: u64, probe_gen: u64, path: WidePath) {
         let results = Arc::clone(&self.probe_results);
         let hw = Arc::clone(&self.ui_hwnd);
         let wp = Arc::clone(&self.wake_pending);
-        let sd = Arc::clone(&self.shutdown);
-        let wg = WorkerGuard::enter(&self.active_workers);
-        let _ = thread::Builder::new()
-            .name("lc-addr-probe".into())
-            .spawn(move || {
-                let _wg = wg;
-                if cancel.load(Ordering::Acquire) || sd.load(Ordering::Acquire) {
-                    return;
-                }
-                let ext = path.to_extended_wide_z();
-                let attrs = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
-                if cancel.load(Ordering::Acquire) || sd.load(Ordering::Acquire) {
-                    return;
-                }
-                let (resolved_dir, reveal_key) = if attrs != INVALID_FILE_ATTRIBUTES
-                    && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
-                    && let Some(parent) = path.parent()
-                {
-                    (parent, Some(EntryKey::from_slice(path.file_name_u16())))
-                } else {
-                    (path.clone(), None)
-                };
-                if let Ok(mut q) = results.lock() {
-                    q.retain(|r| r.tab_id != tab_id);
-                    q.push_back(AddressProbeResult {
+        let probed = path.clone();
+        let step = ProbeStep::new(&probed, move |cancel| {
+            let attrs = file_attributes(&path);
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            let (resolved_dir, reveal_key) = if attrs != INVALID_FILE_ATTRIBUTES
+                && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+                && let Some(parent) = path.parent()
+            {
+                (parent, Some(EntryKey::from_slice(path.file_name_u16())))
+            } else {
+                (path.clone(), None)
+            };
+            if let Ok(mut q) = results.lock() {
+                q.retain(|r| r.tab_id != tab_id);
+                q.push_back(AddressProbeResult {
+                    tab_id,
+                    probe_gen,
+                    input_path: path,
+                    resolved_dir,
+                    reveal_key,
+                });
+            }
+            wake_ui(&hw, &wp);
+            None
+        });
+        self.path_probes.request(ProbeKey::Tab(tab_id), step);
+    }
+
+    /// Finds out whether the shortcut `link` leads to a folder. It is read first, and its target
+    /// is then looked up as a path of its own: that may be the only one that is offline.
+    pub fn request_link_probe(&self, tab_id: u64, probe_gen: u64, link: WidePath) {
+        let send = self.probe_event_sender();
+        let probed = link.clone();
+        let step = ProbeStep::new(&probed, move |cancel| {
+            let answer = move |folder, cancel: &AtomicBool| {
+                send(
+                    JobEvent::LinkResolved {
                         tab_id,
                         probe_gen,
-                        input_path: path,
-                        resolved_dir,
-                        reveal_key,
-                    });
-                }
+                        folder,
+                    },
+                    cancel,
+                );
+            };
+            let Some(target) = read_shortcut_target(&link) else {
+                answer(None, cancel);
+                return None;
+            };
+            let probed = target.clone();
+            Some(ProbeStep::new(&probed, move |cancel| {
+                let attrs = file_attributes(&target);
+                let is_dir =
+                    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                answer(is_dir.then_some(target), cancel);
+                None
+            }))
+        });
+        self.path_probes.request(ProbeKey::Tab(tab_id), step);
+    }
+
+    /// Runs `find`, which looks at `path` and its parents, and delivers what it returns.
+    pub fn request_tab_probe(
+        &self,
+        tab_id: u64,
+        path: &WidePath,
+        find: impl FnOnce() -> JobEvent + Send + 'static,
+    ) {
+        let send = self.probe_event_sender();
+        let step = ProbeStep::new(path, move |cancel| {
+            send(find(), cancel);
+            None
+        });
+        self.path_probes.request(ProbeKey::Tab(tab_id), step);
+    }
+
+    fn probe_event_sender(&self) -> impl FnOnce(JobEvent, &AtomicBool) + Send + 'static {
+        let tx = self.ui_tx.clone();
+        let hw = Arc::clone(&self.ui_hwnd);
+        let wp = Arc::clone(&self.wake_pending);
+        let sd = Arc::clone(&self.shutdown);
+        move |event, cancel| {
+            if send_cancellable(&tx, event, cancel, &sd) {
                 wake_ui(&hw, &wp);
-            });
+            }
+        }
     }
 
     pub fn cancel_address_probe(&self, tab_id: u64) {
-        if let Ok(mut map) = self.active_probe_cancels.lock()
-            && let Some(flag) = map.remove(&tab_id)
-        {
-            flag.store(true, Ordering::Release);
-        }
+        self.path_probes.cancel(ProbeKey::Tab(tab_id));
         if let Ok(mut q) = self.probe_results.lock() {
             q.retain(|r| r.tab_id != tab_id);
         }
@@ -2144,11 +2210,7 @@ impl JobRuntime {
                 f.store(true, Ordering::Release);
             }
         }
-        if let Ok(mut map) = self.active_probe_cancels.lock() {
-            for (_, f) in map.drain() {
-                f.store(true, Ordering::Release);
-            }
-        }
+        self.path_probes.stop();
         if let Ok(mut map) = self.active_folder_size_cancels.lock() {
             for (_, (_, f)) in map.drain() {
                 f.store(true, Ordering::Release);
@@ -2223,6 +2285,11 @@ fn push_unique_path(list: &Mutex<Vec<WidePath>>, path: &WidePath) {
     {
         g.push(path.clone());
     }
+}
+
+fn file_attributes(path: &WidePath) -> u32 {
+    let ext = path.to_extended_wide_z();
+    unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) }
 }
 
 fn send_cancellable(
@@ -3445,6 +3512,59 @@ mod tests {
         assert!(rt.pop_address_probe().is_none());
 
         rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_probe_answers_folders_only_and_a_hung_one_does_not_delay_the_shutdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-job-link-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hi").unwrap();
+        let dir_wp = WidePath::from_os_str(dir.as_os_str());
+        let link_to = |target: &std::path::Path| {
+            let target = WidePath::from_os_str(target.as_os_str());
+            crate::shell::file_ops::create_shortcut_lnk(&target, &dir_wp).unwrap()
+        };
+        let to_folder = link_to(&folder);
+        let to_file = link_to(&dir.join("a.txt"));
+        // Fails fast rather than hanging, as the server is this computer.
+        let to_nowhere = link_to(std::path::Path::new(r"\\localhost\lc-no-such-share\x"));
+
+        let rt = JobRuntime::start(HWND(std::ptr::null_mut()), None);
+        for (probe_gen, link, is_folder) in [
+            (1, &to_folder, true),
+            (2, &to_file, false),
+            (3, &to_nowhere, false),
+        ] {
+            rt.request_link_probe(1, probe_gen, link.clone());
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let folder = loop {
+                if let Some(JobEvent::LinkResolved {
+                    probe_gen: answered,
+                    folder,
+                    ..
+                }) = rt.try_recv()
+                {
+                    assert_eq!(answered, probe_gen);
+                    break folder;
+                }
+                assert!(Instant::now() < deadline, "no answer for {link:?}");
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(folder.is_some(), is_folder, "{link:?}");
+        }
+
+        let held = hold_lookups(&rt.path_probes(), &dir_wp);
+        rt.request_link_probe(1, 4, to_folder);
+        let started = Instant::now();
+        rt.shutdown();
+        assert!(started.elapsed() < SHUTDOWN_WAIT);
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
