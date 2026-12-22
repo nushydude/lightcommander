@@ -13,7 +13,7 @@ mod update;
 use crate::fs::fake_provider::FakeMode;
 use crate::metrics::{MetricsSink, qpc_now};
 use crate::model::entry::{EntryKey, StorageLimits};
-use crate::model::location::{Location, resolve_cli_path};
+use crate::model::location::{Location, parse_address_input, resolve_cli_path};
 use crate::settings::load_settings;
 use crate::shell::default_explorer::{
     DefaultExplorerOptions, ShellOpenDecision, classify_shell_open_target,
@@ -22,8 +22,8 @@ use crate::shell::default_explorer::{
 };
 use crate::ui::theme::ThemeKind;
 use crate::ui::window::{
-    AppWindow, LaunchOptions, try_handle_ctrl_mousewheel, try_handle_listview_middle_click,
-    try_handle_treeview_middle_click,
+    AppWindow, LaunchOptions, RelaunchTabs, try_handle_ctrl_mousewheel,
+    try_handle_listview_middle_click, try_handle_treeview_middle_click,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,7 +58,7 @@ fn main() {
     crash::install(crash::log_path(&args));
     update::cleanup_old_binary();
     let opts = match parse_args(&args, start_qpc) {
-        Ok(CliAction::Launch(o)) => o,
+        Ok(CliAction::Launch(o)) => *o,
         Ok(CliAction::ExitOk) => std::process::exit(0),
         Err(msg) => {
             show_cli_error(&msg);
@@ -149,7 +149,7 @@ fn main() {
 }
 
 enum CliAction {
-    Launch(LaunchOptions),
+    Launch(Box<LaunchOptions>),
     ExitOk,
 }
 
@@ -164,7 +164,7 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
     let mut settings_override: Option<PathBuf> = None;
     let mut theme_override: Option<ThemeKind> = None;
     let mut size_override: Option<(i32, i32)> = None;
-    let mut relaunch = false;
+    let mut relaunch_tabs = RelaunchTabs::default();
     let mut positional: Option<String> = None;
     let mut register_default = false;
     let mut restore_default = false;
@@ -178,8 +178,18 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
     while i < args.len() {
         let a = &args[i];
         match a.as_str() {
-            "--relaunch" => {
-                relaunch = true;
+            // Only says why the app starts. Older versions pass nothing else.
+            "--relaunch" => {}
+            "--relaunch-tab" | "--relaunch-active-tab" => {
+                i += 1;
+                let tab = args.get(i).ok_or("A relaunch tab requires a path")?;
+                // Reads no disk, and a tab that makes no sense must not stop the start.
+                if let Ok(location) = parse_address_input(tab, None) {
+                    if a == "--relaunch-active-tab" {
+                        relaunch_tabs.active = relaunch_tabs.tabs.len();
+                    }
+                    relaunch_tabs.tabs.push(location);
+                }
             }
             "--register-default-explorer" => {
                 register_default = true;
@@ -422,7 +432,7 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
         && settings_override.is_none()
         && fake_mode.is_none();
 
-    Ok(CliAction::Launch(LaunchOptions {
+    Ok(CliAction::Launch(Box::new(LaunchOptions {
         initial_location,
         select_entry,
         limits,
@@ -433,9 +443,9 @@ fn parse_args(args: &[String], start_qpc: u64) -> Result<CliAction, String> {
         settings_override,
         theme_override,
         size_override,
-        relaunch,
+        relaunch_tabs,
         shell_integrations,
-    }))
+    })))
 }
 
 struct HeadlessComGuard(bool);
@@ -504,5 +514,64 @@ fn show_cli_error(msg: &str) {
             windows::Win32::UI::WindowsAndMessaging::MB_OK
                 | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relaunched(tabs: &[&str], active: usize) -> Box<LaunchOptions> {
+        let tabs: Vec<String> = tabs.iter().map(|t| t.to_string()).collect();
+        let settings = PathBuf::from(r"C:\t t\s.json");
+        let args: Vec<String> = update::relaunch_args(&tabs, active, Some(&settings))
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        match parse_args(&args, 0) {
+            Ok(CliAction::Launch(opts)) => {
+                assert_eq!(opts.settings_override, Some(settings));
+                opts
+            }
+            _ => panic!("{args:?} did not start the app"),
+        }
+    }
+
+    fn opened(opts: &LaunchOptions) -> Vec<String> {
+        let tabs = &opts.relaunch_tabs.tabs;
+        tabs.iter().map(|t| t.edit_string()).collect()
+    }
+
+    #[test]
+    fn relaunch_arguments_open_the_same_tabs() {
+        let tabs = [
+            r"C:\",
+            "This PC",
+            r"\\server\share\a b",
+            "Recycle Bin",
+            r"C:\x\b.zip\in",
+        ];
+        let opts = relaunched(&tabs, 2);
+        assert_eq!(opened(&opts), tabs);
+        assert_eq!(opts.relaunch_tabs.active, 2);
+
+        // A tab that cannot be read must not stop the start or shift the active one.
+        let opts = relaunched(&["shell:x", r"C:\a", r"C:\b"], 1);
+        assert_eq!(opened(&opts), [r"C:\a", r"C:\b"]);
+        assert_eq!(opts.relaunch_tabs.active, 0);
+    }
+
+    #[test]
+    fn relaunch_arguments_fit_a_command_line_and_keep_the_active_tab() {
+        let long: Vec<String> = (0..300)
+            .map(|i| format!(r"C:\{}{i:03}", "x".repeat(200)))
+            .collect();
+        let refs: Vec<&str> = long.iter().map(String::as_str).collect();
+        let opts = relaunched(&refs, 299);
+        let open = opened(&opts);
+        assert!((100..300).contains(&open.len()));
+        assert_eq!(open[opts.relaunch_tabs.active], long[299]);
+        let chars: usize = open.iter().map(|t| t.len() + 25).sum();
+        assert!(chars <= 30_000, "{chars}");
     }
 }

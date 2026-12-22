@@ -166,6 +166,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{DROPEFFECT_MOVE, RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Controls::{
     HDI_ORDER, HDN_BEGINDRAG, HDN_ENDDRAG, HDN_ENDTRACKW, LVHITTESTINFO, LVHT_ONITEMLABEL,
@@ -202,14 +203,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow,
     SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED,
-    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_VISIBLE,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{PCWSTR, PWSTR, w};
 
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const EM_SETMARGINS_MSG: u32 = 0x00D3;
@@ -236,6 +238,10 @@ const WM_APP_SAVE_SETTINGS: u32 = WM_APP + 21;
 const SETTINGS_SAVE_FAILED: usize = 1;
 /// How long closing or updating the app may wait for a slow disk to take the settings.
 const SETTINGS_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+/// The same when the Windows session ends. Windows takes a window for hung after 5 seconds.
+const SESSION_END_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+const SHUTDOWN_BLOCK_REASON: PCWSTR = w!("A file operation is still running.");
 
 const MAX_RECENT_DESTINATIONS: usize = 32;
 
@@ -437,6 +443,13 @@ const APPCOMMAND_BROWSER_BACKWARD: usize = 1;
 const APPCOMMAND_BROWSER_FORWARD: usize = 2;
 const EN_KILLFOCUS_CODE: u32 = 0x0200;
 
+/// The tabs of the window that installed an update.
+#[derive(Clone, Default)]
+pub struct RelaunchTabs {
+    pub tabs: Vec<Location>,
+    pub active: usize,
+}
+
 #[derive(Clone)]
 pub struct LaunchOptions {
     pub initial_location: Option<Location>,
@@ -449,7 +462,7 @@ pub struct LaunchOptions {
     pub settings_override: Option<PathBuf>,
     pub theme_override: Option<ThemeKind>,
     pub size_override: Option<(i32, i32)>,
-    pub relaunch: bool,
+    pub relaunch_tabs: RelaunchTabs,
     pub shell_integrations: bool,
 }
 
@@ -975,6 +988,8 @@ struct WindowInner {
     settings: Settings,
     /// Saves to the settings file in the background. `None` when the session must not save.
     settings_saver: Option<Rc<SettingsSaver>>,
+    /// The settings file given with `--test-settings`.
+    settings_override: Option<PathBuf>,
     /// Changes not yet handed to `settings_saver`, which keeps them until they are on disk.
     dirty_settings: DirtyFields,
     settings_save_posted: bool,
@@ -1131,19 +1146,28 @@ impl AppWindow {
 
         let jobs = JobRuntime::start(hwnd, opts.metrics.clone());
         let is_bench_or_test_session = opts.is_bench_or_test_session();
-        let restored_tabs: Vec<Location> = if opts.initial_location.is_none()
-            && !is_bench_or_test_session
-            && settings.reopen_previous_tabs
-            && !settings.last_session_tabs.is_empty()
-        {
-            settings
-                .last_session_tabs
-                .iter()
-                .filter_map(|raw| parse_address_input(raw, None).ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // An update did not close the tabs by the user's choice, so they come back whatever the
+        // setting for reopening tabs says.
+        let RelaunchTabs {
+            tabs: relaunch_tabs,
+            active: relaunch_active,
+        } = opts.relaunch_tabs;
+        let restored_tabs: Vec<Location> =
+            if opts.initial_location.is_none() && !relaunch_tabs.is_empty() {
+                relaunch_tabs
+            } else if opts.initial_location.is_none()
+                && !is_bench_or_test_session
+                && settings.reopen_previous_tabs
+                && !settings.last_session_tabs.is_empty()
+            {
+                settings
+                    .last_session_tabs
+                    .iter()
+                    .filter_map(|raw| parse_address_input(raw, None).ok())
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let (initial_loc, extra_startup_tabs) = if !restored_tabs.is_empty() {
             let mut it = restored_tabs.into_iter();
             let first = it.next().unwrap();
@@ -1233,7 +1257,7 @@ impl AppWindow {
             }
         }
         let initial_channel = settings.update_channel;
-        let _relaunch = opts.relaunch;
+        let settings_override = opts.settings_override.clone();
 
         let state = Rc::new(RefCell::new(WindowInner {
             hwnd,
@@ -1317,6 +1341,7 @@ impl AppWindow {
             metrics: opts.metrics,
             settings,
             settings_saver,
+            settings_override,
             dirty_settings: DirtyFields::default(),
             settings_save_posted: false,
             cut_paths: HashSet::new(),
@@ -1366,6 +1391,7 @@ impl AppWindow {
             for extra_loc in extra_startup_tabs {
                 inner.open_tab(extra_loc, false);
             }
+            inner.switch_to_tab(relaunch_active);
             if !inner.bench_actions.is_empty() {
                 unsafe {
                     SetTimer(Some(hwnd), IDT_BENCH_STEP, 50, None);
@@ -2212,7 +2238,7 @@ impl AppWindow {
             inner.capture_window_placement();
             (Rc::clone(&inner.jobs), inner.ops_sta.clone())
         };
-        flush_settings_outside(&self.state);
+        flush_settings_outside(&self.state, SETTINGS_FLUSH_TIMEOUT);
         jobs.shutdown();
         if let Some(ops) = ops_sta {
             ops.shutdown();
@@ -2245,6 +2271,13 @@ impl WindowInner {
         let started = OpsStaHost::start();
         self.ops_sta = Some(Arc::clone(&started));
         started
+    }
+
+    fn tab_strings(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .map(|t| t.visible_location().edit_string())
+            .collect()
     }
 
     fn active_tab(&self) -> &TabState {
@@ -15360,15 +15393,26 @@ fn submit_settings(inner: &mut WindowInner, now: bool) {
     }
 }
 
+/// Hand the window's placement, and its tabs if they are to be reopened, to the background saver.
+fn save_session(inner: &mut WindowInner) {
+    inner.capture_window_placement();
+    if inner.settings.reopen_previous_tabs {
+        inner.settings.last_session_tabs = inner.tab_strings();
+        inner.dirty_settings.session_tabs = true;
+    }
+    inner.settings_save_posted = false;
+    submit_settings(inner, true);
+}
+
 /// Wait, for a limited time, until all settings are on disk. Only for the ways out of the app.
-fn flush_settings_outside(state: &Rc<RefCell<WindowInner>>) {
+fn flush_settings_outside(state: &Rc<RefCell<WindowInner>>, timeout: Duration) {
     let saver = {
         let mut inner = state.borrow_mut();
         submit_settings(&mut inner, true);
         inner.settings_saver.clone()
     };
     if let Some(saver) = saver {
-        let _ = saver.flush(SETTINGS_FLUSH_TIMEOUT);
+        let _ = saver.flush(timeout);
     }
 }
 
@@ -16832,6 +16876,12 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_APP_OPS_DONE => {
             state.borrow_mut().handle_ops_done();
+            if !state.borrow().ops_is_busy() {
+                // Lets a shutdown that waited for the operation go on.
+                unsafe {
+                    let _ = ShutdownBlockReasonDestroy(hwnd);
+                }
+            }
             drain_deferred_ui(&state);
             return LRESULT(0);
         }
@@ -16875,13 +16925,18 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_APP_UPDATE_INSTALLED => {
             let relaunch_exe = state.borrow_mut().handle_update_install_events();
             if let Some(exe) = relaunch_exe {
-                {
+                let args = {
                     let mut inner = state.borrow_mut();
-                    inner.capture_window_placement();
-                    inner.settings_save_posted = false;
-                }
-                flush_settings_outside(&state);
-                match update::relaunch(&exe) {
+                    save_session(&mut inner);
+                    update::relaunch_args(
+                        &inner.tab_strings(),
+                        inner.active_tab,
+                        inner.settings_override.as_deref(),
+                    )
+                };
+                // The new window reads its placement from the settings.
+                flush_settings_outside(&state, SETTINGS_FLUSH_TIMEOUT);
+                match update::relaunch(&exe, &args) {
                     Ok(()) => unsafe {
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     },
@@ -16929,21 +16984,36 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 drain_deferred_ui(&state);
                 return LRESULT(0);
             }
-            {
-                let mut inner = state.borrow_mut();
-                inner.capture_window_placement();
-                if inner.settings.reopen_previous_tabs {
-                    inner.settings.last_session_tabs = inner
-                        .tabs
-                        .iter()
-                        .map(|t| t.visible_location().edit_string())
-                        .collect();
-                    inner.dirty_settings.session_tabs = true;
+            // Starts saving now. `shutdown` waits for it once the window is gone.
+            save_session(&mut state.borrow_mut());
+        }
+        WM_QUERYENDSESSION => {
+            // Windows can ask from inside one of our own calls, and a panic here would answer
+            // "no" and hold up the shutdown.
+            if state.try_borrow().is_ok_and(|inner| inner.ops_is_busy()) {
+                unsafe {
+                    let _ = ShutdownBlockReasonCreate(hwnd, SHUTDOWN_BLOCK_REASON);
                 }
-                inner.settings_save_posted = false;
-                // Start saving now. `shutdown` waits for it once the window is gone.
-                submit_settings(&mut inner, true);
+                return LRESULT(0);
             }
+            return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            unsafe {
+                let _ = ShutdownBlockReasonDestroy(hwnd);
+            }
+            // Zero means that the shutdown was cancelled, and the app goes on as before.
+            // Otherwise Windows ends the process at any time after this returns.
+            if wparam.0 != 0 {
+                let saving = state
+                    .try_borrow_mut()
+                    .map(|mut inner| save_session(&mut inner))
+                    .is_ok();
+                if saving {
+                    flush_settings_outside(&state, SESSION_END_FLUSH_TIMEOUT);
+                }
+            }
+            return LRESULT(0);
         }
         WM_DESTROY => {
             let (
@@ -18932,7 +19002,7 @@ mod window_helper_tests {
             settings_override: Some(root.join("settings.json")),
             theme_override: Some(ThemeKind::Light),
             size_override: Some((900, 600)),
-            relaunch: false,
+            relaunch_tabs: RelaunchTabs::default(),
             shell_integrations: false,
         })
         .unwrap();
@@ -19039,7 +19109,7 @@ mod window_helper_tests {
             settings_override: Some(root.join("settings.json")),
             theme_override: Some(ThemeKind::Light),
             size_override: Some((900, 600)),
-            relaunch: false,
+            relaunch_tabs: RelaunchTabs::default(),
             shell_integrations: false,
         })
         .unwrap();
@@ -19128,7 +19198,7 @@ mod window_helper_tests {
                 settings_override: Some(root.join("settings.json")),
                 theme_override: Some(ThemeKind::Light),
                 size_override: Some((900, 600)),
-                relaunch: false,
+                relaunch_tabs: RelaunchTabs::default(),
                 shell_integrations: false,
             })
             .unwrap();
@@ -19215,6 +19285,181 @@ mod window_helper_tests {
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    fn send(t: &RefreshTestApp, msg: u32, wparam: usize) -> isize {
+        unsafe { SendMessageW(t.app.hwnd(), msg, Some(WPARAM(wparam)), Some(LPARAM(0))) }.0
+    }
+
+    fn saved_settings(t: &RefreshTestApp) -> Settings {
+        load_settings(Some(t.root.join("settings.json"))).settings
+    }
+
+    fn open_top_and_reopen_tabs(t: &RefreshTestApp, reopen: bool) -> Vec<String> {
+        let mut inner = t.app.state.borrow_mut();
+        inner.settings.reopen_previous_tabs = reopen;
+        inner.open_tab(
+            Location::FsPath(WidePath::from_os_str(t.root.as_os_str())),
+            false,
+        );
+        [&t.work, &t.root]
+            .map(|p| p.to_string_lossy().into_owned())
+            .to_vec()
+    }
+
+    #[test]
+    fn session_end_saves_tabs_and_placement() {
+        let t = RefreshTestApp::new("session-end", 2);
+        let tabs = open_top_and_reopen_tabs(&t, true);
+
+        assert_eq!(send(&t, WM_QUERYENDSESSION, 0), 1);
+        send(&t, WM_ENDSESSION, 0);
+        assert!(!t.root.join("settings.json").exists());
+        t.pump_until("the other tab", |inner| inner.tabs[1].committed.is_some());
+
+        send(&t, WM_ENDSESSION, 1);
+        let saved = saved_settings(&t);
+        assert_eq!(saved.last_session_tabs, tabs);
+        assert_ne!(saved.placement.x, i32::MIN);
+    }
+
+    fn shutdown_block_reason(t: &RefreshTestApp) -> Option<String> {
+        use windows::Win32::System::Shutdown::ShutdownBlockReasonQuery;
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        unsafe { ShutdownBlockReasonQuery(t.app.hwnd(), Some(PWSTR(buf.as_mut_ptr())), &mut len) }
+            .ok()
+            .map(|()| String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap()]))
+    }
+
+    #[test]
+    fn running_file_operation_blocks_the_session_end() {
+        let t = RefreshTestApp::new("session-busy", 1);
+        let dest = t.root.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("item_0000.txt"), b"old").unwrap();
+        // Waits for an answer about the name, which this test never gives.
+        let ops = t.app.state.borrow_mut().ensure_ops_sta();
+        ops.submit(
+            WriteVerb::Copy,
+            vec![WidePath::from_os_str(
+                t.work.join("item_0000.txt").as_os_str(),
+            )],
+            Some(WidePath::from_os_str(dest.as_os_str())),
+            false,
+            t.app.hwnd(),
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(send(&t, WM_QUERYENDSESSION, 0), 0);
+            assert!(shutdown_block_reason(&t).is_some_and(|r| r.contains("file operation")));
+            // The user kept Windows running.
+            send(&t, WM_ENDSESSION, 0);
+            assert_eq!(shutdown_block_reason(&t), None);
+            assert!(ops.is_busy());
+        }
+
+        assert_eq!(send(&t, WM_QUERYENDSESSION, 0), 0);
+        ops.request_cancel();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while ops.is_busy() {
+            assert!(Instant::now() < deadline, "the copy did not stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Its summary would open a dialog.
+        assert!(ops.pop_result().is_some());
+        send(&t, WM_APP_OPS_DONE, 0);
+        assert_eq!(shutdown_block_reason(&t), None);
+        assert_eq!(send(&t, WM_QUERYENDSESSION, 0), 1);
+        assert_eq!(std::fs::read(dest.join("item_0000.txt")).unwrap(), b"old");
+        ops.shutdown();
+    }
+
+    /// The stand-in for the new version only writes down its arguments.
+    #[test]
+    fn update_relaunch_passes_the_tabs_on_without_saving_them() {
+        let t = RefreshTestApp::new("relaunch", 2);
+        let tabs = open_top_and_reopen_tabs(&t, false);
+        t.app.state.borrow_mut().switch_to_tab(1);
+        let exe = t.root.join("new.cmd");
+        std::fs::write(
+            &exe,
+            "@echo %*> \"%~dp0args.part\"\r\n@ren \"%~dp0args.part\" args.txt\r\n",
+        )
+        .unwrap();
+
+        let events = Arc::clone(&t.app.state.borrow().install_events);
+        events.lock().unwrap().push_back(Ok(exe));
+        send(&t, WM_APP_UPDATE_INSTALLED, 0);
+
+        let out = t.root.join("args.txt");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !out.exists() {
+            assert!(Instant::now() < deadline, "nothing was started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let args = std::fs::read_to_string(&out).unwrap().replace('"', "");
+        let settings = t.root.join("settings.json");
+        assert_eq!(
+            args.trim(),
+            format!(
+                "--relaunch --test-settings {} --relaunch-tab {} --relaunch-active-tab {}",
+                settings.display(),
+                tabs[0],
+                tabs[1]
+            )
+        );
+        let saved = saved_settings(&t);
+        assert!(saved.last_session_tabs.is_empty());
+        assert_ne!(saved.placement.x, i32::MIN);
+    }
+
+    #[test]
+    fn relaunch_opens_the_tabs_even_if_a_folder_is_gone() {
+        let root = std::env::temp_dir().join(format!(
+            "lc-relaunch-tabs-{}-{}",
+            std::process::id(),
+            crate::metrics::qpc_now()
+        ));
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let tabs = [&root, &root.join("gone"), &work]
+            .map(|p| Location::FsPath(WidePath::from_os_str(p.as_os_str())))
+            .to_vec();
+        let app = AppWindow::create_and_show(LaunchOptions {
+            initial_location: None,
+            select_entry: None,
+            limits: crate::model::entry::StorageLimits::default(),
+            fake_mode: None,
+            bench_actions: Vec::new(),
+            bench_exit_after_settled_ms: None,
+            metrics: None,
+            settings_override: Some(root.join("settings.json")),
+            theme_override: Some(ThemeKind::Light),
+            size_override: Some((900, 600)),
+            relaunch_tabs: RelaunchTabs {
+                tabs: tabs.clone(),
+                active: 2,
+            },
+            shell_integrations: false,
+        })
+        .unwrap();
+        let t = RefreshTestApp { app, root, work };
+        t.pump_until("all tabs", |inner| {
+            inner.tabs.iter().all(|tab| tab.pending.is_none())
+        });
+        let inner = t.app.state.borrow();
+        let open: Vec<Location> = inner
+            .tabs
+            .iter()
+            .map(|tab| tab.visible_location().clone())
+            .collect();
+        assert_eq!(open, tabs);
+        assert_eq!(inner.active_tab, 2);
+        assert!(inner.tabs[1].error.is_some());
+        assert!(inner.tabs[0].committed.is_some() && inner.tabs[2].committed.is_some());
+        drop(inner);
     }
 
     fn key(name: &str) -> EntryKey {
@@ -21471,7 +21716,7 @@ mod window_helper_tests {
             settings_override: None,
             theme_override: None,
             size_override: None,
-            relaunch: false,
+            relaunch_tabs: RelaunchTabs::default(),
             shell_integrations: true,
         };
         assert!(!normal.is_bench_or_test_session());
