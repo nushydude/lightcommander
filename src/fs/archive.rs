@@ -1452,7 +1452,7 @@ fn extract_entries_into(
                         && extracted_slots[slot].is_none()
                     {
                         let target = &planned[slot].1;
-                        save(target, &mut reader.by_ref().take(hdr.size))
+                        save(target, &mut TarMember::new(&mut reader, hdr.size))
                             .map_err(|e| member_error(e, "Failed to extract TAR entry"))?;
                         let pad = tar_padding(hdr.size);
                         if pad > 0 {
@@ -1529,6 +1529,32 @@ fn tar_reader<'a>(
     };
     // Outside the decoder as well: a little input can stand for a lot of data to skip.
     CancelRead::new(reader, cancel)
+}
+
+/// The data of a TAR member. TAR has no checksum for it, so only the size in the header can tell
+/// that the archive ends too early.
+struct TarMember<R> {
+    data: io::Take<R>,
+}
+
+impl<R: Read> TarMember<R> {
+    fn new(reader: R, size: u64) -> Self {
+        Self {
+            data: reader.take(size),
+        }
+    }
+}
+
+impl<R: Read> Read for TarMember<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.data.read(buf)?;
+        if n == 0 && !buf.is_empty() && self.data.limit() > 0 {
+            return Err(io::Error::other(ArchiveError::Other(
+                "The archive is damaged: it ends in the middle of this item.".to_string(),
+            )));
+        }
+        Ok(n)
+    }
 }
 
 /// Receives the size of the member according to the archive, and its data.
@@ -1611,7 +1637,7 @@ fn extract_single_entry(
                     && sanitize_archive_member_path(&hdr.name)
                         .is_some_and(|segs| segs_eq_ci(&segs, target_segs));
                 if matched {
-                    return sink(hdr.size, &mut reader.take(hdr.size))
+                    return sink(hdr.size, &mut TarMember::new(reader, hdr.size))
                         .map_err(|e| member_error(e, "Failed to extract TAR entry"));
                 }
                 if hdr.size > 0 {
@@ -5903,6 +5929,59 @@ mod tests {
             assert_eq!(result, Err(ArchiveError::Cancelled), "{archive:?}");
             drop(temp);
             fs::remove_dir_all(&base).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tar_item_that_is_cut_short_is_reported_and_not_handed_out() {
+        let root = make_temp_test_dir("lc_tar_cut");
+        // With and without padding after the data.
+        for size in [4096usize, 5000] {
+            let data = vec![b'x'; size];
+            let whole =
+                build_ustar_bytes(&[("whole.txt", false, b"w", 0), ("cut.bin", false, &data, 0)]);
+            // Header and data of the first item, header of the second, then 1000 bytes.
+            let cut = &whole[..3 * 512 + 1000];
+            let tar = root.join("cut.tar");
+            fs::write(&tar, cut).unwrap();
+            let tgz = root.join("cut.tar.gz");
+            let mut enc = flate2::write::GzEncoder::new(
+                File::create(&tgz).unwrap(),
+                flate2::Compression::default(),
+            );
+            enc.write_all(cut).unwrap();
+            enc.finish().unwrap();
+
+            for archive in [&tar, &tgz] {
+                let base = root.join("lc-temp");
+                let temp = ArchiveTemp::new(base.clone());
+                let a = wp(archive);
+                let copy = |names: &[&str]| {
+                    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+                    extract_archive_entries_for_clipboard(&temp, &a, &names, None, &NOT_CANCELLED)
+                };
+                let results = [
+                    preview(&temp, archive, "cut.bin", u64::MAX, &NOT_CANCELLED).map(|p| vec![p]),
+                    extract_archive_entry_for_open(&temp, &a, "cut.bin", None, &NOT_CANCELLED)
+                        .map(|p| vec![p]),
+                    copy(&["cut.bin"]),
+                    copy(&["whole.txt", "cut.bin"]),
+                ];
+                for (i, result) in results.into_iter().enumerate() {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains("damaged"), "{archive:?}, {size}, {i}: {err}");
+                }
+                let left: Vec<_> = files_below(&base)
+                    .into_iter()
+                    .filter(|p| p.extension().is_none_or(|e| e != "lock"))
+                    .collect();
+                assert!(left.is_empty(), "{archive:?}, {size}: {left:?}");
+                let read = copy(&["whole.txt"]).unwrap();
+                assert_eq!(fs::read(read[0].to_os_string()).unwrap(), b"w");
+                drop(temp);
+                fs::remove_dir_all(&base).unwrap();
+            }
         }
         let _ = fs::remove_dir_all(&root);
     }
