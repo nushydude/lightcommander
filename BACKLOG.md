@@ -86,6 +86,9 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 | BL-132 | P3 | bug | shell | M | open | Close the gaps in the check for operations that use the same files | src/shell/ops_sta.rs InFlightOpsSnapshot. Found during BL-093 by reading. It compares path text only, so junctions, subst drives and 8.3 names are not recognised, and a running restore from the Recycle Bin does not show the folders it restores to. Restoring a folder also never reports a merge, so older undo steps stay. |
 | BL-134 | P3 | cleanup | fs | S | open | Remove the old LightCommander-ArchivePreview temp folder | BL-082 moved archive temp files to LightCommander-ArchiveItems. Files in the old folder stay for good, since nothing tells whether another program still uses them. |
 | BL-135 | P3 | bug | fs | S | open | Keep undo steps for deleted items on a drive that is unplugged | src/fs/recycle_bin.rs not_found_in_bin treats a missing path as gone, so undoing a delete while its drive is not connected removes the step for good. Found during BL-080 by reading. |
+| BL-136 | P3 | ux | ui | S | open | Show which toolbar button has the focus after F6 | src/ui/window.rs cycle_focus_region sets focused_chrome_idx but not hover_target, so nothing is marked until an arrow key is pressed. Found during BL-085. |
+| BL-137 | P3 | bug | ui | S | open | Let Right enter a submenu that the mouse has opened | src/ui/popup_menu.rs. Right does nothing then, only Down enters it. Found during BL-085. |
+| BL-138 | P3 | bug | ui | S | open | Raise the folder-loaded accessibility event without a borrow | src/ui/window.rs announce_accessibility calls NotifyWinEvent while the window state is borrowed. An in-process listener could re-enter the window procedure. Found during BL-085 by reading. |
 
 ## Completed
 
