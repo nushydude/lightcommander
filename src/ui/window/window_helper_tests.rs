@@ -1,5 +1,6 @@
 //! Tests of the helpers in the main window module.
 
+use super::undo::{MAX_RECENT_OP_DETAIL_CHARS, MAX_RECENT_OP_REVEAL_KEYS};
 use super::*;
 use crate::model::entry::{DirSnapshot, EntryRecord, compute_ext_offset};
 use crate::model::filter::build_projection;
