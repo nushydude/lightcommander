@@ -1,7 +1,7 @@
 use crate::model::location::{WidePath, eq_ordinal_ignore_case};
 use crate::shell::file_ops::{
     FileIdentity, FileStamp, capture_file_identity, find_locking_processes, format_win32_error,
-    stamp_from_info,
+    query_file_identity, stamp_from_info,
 };
 use crate::shell::ops_sta::{
     ChildProblems, ItemOutcome, ItemStatus, WriteRequest, WriteResult, WriteVerb,
@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_EXISTS,
     ERROR_FILE_INVALID, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
-    ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, FILETIME, GetLastError, HANDLE,
-    HWND, LPARAM, WIN32_ERROR, WPARAM,
+    ERROR_NO_MORE_FILES, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
+    FILETIME, GetLastError, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
@@ -58,6 +58,9 @@ const INTO_ITSELF: ItemStatus = ItemStatus::Failed(ERROR_INVALID_PARAMETER.0 as 
 /// Outcome for something LightCommander itself refuses to do, such as following a reparse point.
 /// Must not look like "access denied": administrator rights do not make it safe.
 const REFUSED: ItemStatus = ItemStatus::Failed(ERROR_NOT_SUPPORTED.0 as i32);
+/// Outcomes of `check_item_identity`. Trying again cannot help, so Undo gives up on such an item.
+pub const ITEM_MISSING: ItemStatus = ItemStatus::Failed(ERROR_FILE_NOT_FOUND.0 as i32);
+pub const ITEM_REPLACED: ItemStatus = ItemStatus::Failed(ERROR_FILE_INVALID.0 as i32);
 const ERROR_SHARING_VIOLATION_CODE: u32 = 32;
 const ERROR_LOCK_VIOLATION_CODE: u32 = 33;
 const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(25);
@@ -1376,6 +1379,8 @@ struct TransferCtx<'a> {
     /// Set for a folder that is merged into another one on the same volume: what does not exist
     /// there yet is renamed instead of copied and deleted.
     can_rename: bool,
+    /// Exact path for the current top-level source, instead of its own name in the destination.
+    exact_target: Option<WidePath>,
     /// Files and bytes that the scan counted for each folder below such a source, itself included.
     /// A renamed folder is never listed, so progress needs its totals.
     scanned_folders: HashMap<WidePath, (u64, u64)>,
@@ -1423,6 +1428,7 @@ impl<'a> TransferCtx<'a> {
             keep_source: None,
             flush_copies: false,
             can_rename: false,
+            exact_target: None,
             scanned_folders: HashMap::new(),
             buf: vec![0u8; buf_cap],
             active_started: now,
@@ -2521,8 +2527,10 @@ impl<'a> TransferCtx<'a> {
             return (INTO_ITSELF, None, Some(into_itself_message(src)));
         }
 
-        let leaf_u16 = src.file_name_u16();
-        let default_dst = dest_dir.join_child(leaf_u16);
+        let default_dst = match &self.exact_target {
+            Some(target) if is_top_level => target.clone(),
+            _ => dest_dir.join_child(src.file_name_u16()),
+        };
 
         if self.can_rename
             && !is_top_level
@@ -2917,6 +2925,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     }
 
@@ -2942,6 +2951,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     };
 
@@ -2969,22 +2979,28 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     }
 
     let owner = HWND(req.owner_hwnd as *mut _);
     let mut ctx = TransferCtx::new(control, owner, req.rename_on_collision);
+    if !req.targets.is_empty() {
+        // An exact move never asks, replaces, merges or picks another name.
+        ctx.remembered_file_conflict = Some(ConflictResolution::Skip);
+        ctx.remembered_folder_conflict = Some(ConflictResolution::Skip);
+    }
     let mut outcomes: Vec<ItemOutcome> = Vec::with_capacity(req.sources.len());
     let mut completed_pairs: Vec<(WidePath, WidePath)> = Vec::new();
     let mut merged_into_existing = false;
-    // (source, attributes, replace already approved, copy under a new name)
-    let mut cross_or_copy_sources: Vec<(WidePath, u32, bool, bool)> = Vec::new();
+    // (source, attributes, replace already approved, copy under a new name, index in the request)
+    let mut cross_or_copy_sources: Vec<(WidePath, u32, bool, bool, usize)> = Vec::new();
     // The UI compares path text only; junctions, subst drives and shares need real identities.
     let mut dest_chain = DestinationChain::open(dest_dir);
     let mut last_parent: Option<(WidePath, bool)> = None;
     let mut first_error: Option<String> = None;
 
-    for src in &req.sources {
+    for (index, src) in req.sources.iter().enumerate() {
         if ctx.wait_pause_or_cancel() {
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
@@ -3041,12 +3057,23 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
 
         if req.verb == WriteVerb::Move && !req.rename_on_collision {
             let leaf_u16 = src.file_name_u16();
-            let dst_path = dest_dir.join_child(leaf_u16);
+            let dst_path = match req.targets.get(index) {
+                Some(target) => target.clone(),
+                None => dest_dir.join_child(leaf_u16),
+            };
             let dst_ext = dst_path.to_extended_wide_z();
             let is_dir = (src_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
             let is_surrogate = is_name_surrogate_path(src, src_attrs);
 
             let move_res = loop {
+                // `execute_exact_moves` leaves only moves to another volume to this function.
+                #[cfg(test)]
+                if !req.targets.is_empty() && control.other_volume.load(Ordering::Acquire) {
+                    break Err(Ok(ERROR_NOT_SAME_DEVICE.to_hresult().into()));
+                }
+                if let Some(refused) = refuse_unexpected_source(req, index) {
+                    break Err(Err(refused));
+                }
                 match unsafe {
                     MoveFileExW(
                         PCWSTR(src_ext.as_ptr()),
@@ -3242,7 +3269,13 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                                 }
 
                                 // Directory merge/replace falls through to recursive merge-move.
-                                cross_or_copy_sources.push((src.clone(), src_attrs, true, false));
+                                cross_or_copy_sources.push((
+                                    src.clone(),
+                                    src_attrs,
+                                    true,
+                                    false,
+                                    index,
+                                ));
                                 continue;
                             }
                             ConflictResolution::KeepBoth => {
@@ -3300,7 +3333,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                             }
                         }
                     } else if win_err.0 == ERROR_NOT_SAME_DEVICE_CODE {
-                        cross_or_copy_sources.push((src.clone(), src_attrs, false, false));
+                        cross_or_copy_sources.push((src.clone(), src_attrs, false, false, index));
                         continue;
                     }
                     if first_error.is_none() {
@@ -3316,7 +3349,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         } else {
             // Copying within one folder always means "keep both", whatever name it was reached by.
             let auto_rename = req.rename_on_collision || already_in_dest;
-            cross_or_copy_sources.push((src.clone(), src_attrs, false, auto_rename));
+            cross_or_copy_sources.push((src.clone(), src_attrs, false, auto_rename, index));
         }
     }
 
@@ -3344,7 +3377,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         }
         let mut contains_dest = vec![false; cross_or_copy_sources.len()];
         let mut depth_limits = vec![None; cross_or_copy_sources.len()];
-        for (i, (src, attrs, top_level_replace, _)) in cross_or_copy_sources.iter().enumerate() {
+        for (i, (src, attrs, top_level_replace, ..)) in cross_or_copy_sources.iter().enumerate() {
             ctx.max_depth = 0;
             ctx.can_rename = is_move && *top_level_replace;
             let scanned = ctx.scan_entry(src, *attrs);
@@ -3370,7 +3403,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         }
         ctx.publish_progress(TransferPhase::Transferring, "", 0, 0, true);
 
-        for (i, (src, _, top_level_replace, auto_rename)) in
+        for (i, (src, _, top_level_replace, auto_rename, index)) in
             cross_or_copy_sources.iter().enumerate()
         {
             if control.is_cancelled() {
@@ -3390,6 +3423,15 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
                 });
                 continue;
             }
+            if let Some(status) = refuse_unexpected_source(req, *index) {
+                outcomes.push(ItemOutcome {
+                    source: src.to_string_lossy(),
+                    destination: None,
+                    status,
+                });
+                continue;
+            }
+            ctx.exact_target = req.targets.get(*index).cloned();
             ctx.rename_on_collision = *auto_rename;
             ctx.depth_limit = depth_limits[i];
             ctx.merged_into_existing = false;
@@ -3449,7 +3491,7 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
             });
         }
     } else if !cross_or_copy_sources.is_empty() && control.is_cancelled() {
-        for (src, _, _, _) in &cross_or_copy_sources {
+        for (src, ..) in &cross_or_copy_sources {
             outcomes.push(ItemOutcome {
                 source: src.to_string_lossy(),
                 destination: None,
@@ -3490,6 +3532,181 @@ pub fn execute_native_transfer(req: &WriteRequest, control: &Arc<TransferControl
         recycle_vetoed: Vec::new(),
         merged_into_existing,
         child_problems: ctx.child_problems,
+        identities: Vec::new(),
+    }
+}
+
+/// Why source `index` must not be touched: it is gone, or no longer the item the request was made
+/// for. Only requests with `targets` are checked here.
+fn refuse_unexpected_source(req: &WriteRequest, index: usize) -> Option<ItemStatus> {
+    if req.targets.is_empty() {
+        return None;
+    }
+    let expected = req.expected_ids.as_ref()?.get(index).copied().flatten();
+    check_item_identity(&req.sources[index], expected).err()
+}
+
+/// Check that `path` is still the item with the identity `expected`. An item whose identity was
+/// never known cannot be told apart from a replacement, so it is refused as well.
+pub fn check_item_identity(
+    path: &WidePath,
+    expected: Option<FileIdentity>,
+) -> std::result::Result<(), ItemStatus> {
+    match query_file_identity(path) {
+        Ok(id) if is_usable(&id) && Some(id) == expected => Ok(()),
+        Ok(_) => Err(ITEM_REPLACED),
+        Err(e) if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].contains(&win32_error(&e)) => {
+            Err(ITEM_MISSING)
+        }
+        Err(e) => Err(ItemStatus::Failed(win32_error(&e).0 as i32)),
+    }
+}
+
+/// Move each source to exactly `req.targets` at the same position, for Undo and Redo. An item is
+/// only moved while it is the one in `req.expected_ids`, and never onto something that exists.
+/// `outcomes` has one entry per source, in the order of the request.
+pub fn execute_exact_moves(req: &WriteRequest, control: &Arc<TransferControl>) -> WriteResult {
+    let mut ctx = TransferCtx::new_without_buffer(control, HWND(req.owner_hwnd as *mut _));
+    ctx.files_total = req.sources.len() as u64;
+    let mut affected: Vec<WidePath> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in req
+        .sources
+        .iter()
+        .chain(&req.targets)
+        .filter_map(|p| p.parent())
+    {
+        if seen.insert(dir.clone()) {
+            affected.push(dir);
+        }
+    }
+    let mut statuses = vec![ItemStatus::Skipped; req.sources.len()];
+    // Items for another volume, by destination folder.
+    let mut other_volume: Vec<(WidePath, Vec<usize>)> = Vec::new();
+    for (i, (src, target)) in req.sources.iter().zip(&req.targets).enumerate() {
+        ctx.publish_progress(
+            TransferPhase::Transferring,
+            &src.display_name(),
+            0,
+            0,
+            false,
+        );
+        statuses[i] = loop {
+            if ctx.wait_pause_or_cancel() {
+                break ItemStatus::Cancelled;
+            }
+            if let Some(refused) = refuse_unexpected_source(req, i) {
+                break refused;
+            }
+            let (from, to) = (src.to_extended_wide_z(), target.to_extended_wide_z());
+            #[cfg(test)]
+            let same_volume = !control.other_volume.load(Ordering::Acquire);
+            #[cfg(not(test))]
+            let same_volume = true;
+            let moved = if same_volume {
+                unsafe {
+                    MoveFileExW(
+                        PCWSTR(from.as_ptr()),
+                        PCWSTR(to.as_ptr()),
+                        MOVE_FILE_FLAGS(0),
+                    )
+                }
+            } else {
+                Err(ERROR_NOT_SAME_DEVICE.to_hresult().into())
+            };
+            let Err(e) = moved else {
+                break ItemStatus::Completed;
+            };
+            let code = win32_error(&e);
+            if code == ERROR_NOT_SAME_DEVICE
+                && let Some(dir) = target.parent()
+            {
+                if path_exists_any(target) {
+                    break ItemStatus::Failed(ERROR_ALREADY_EXISTS.0 as i32);
+                }
+                match other_volume.iter_mut().find(|(d, _)| *d == dir) {
+                    Some((_, items)) => items.push(i),
+                    None => other_volume.push((dir, vec![i])),
+                }
+                break ItemStatus::Skipped;
+            }
+            match ctx.ask_retry_if_locked(src, code.0 as i32) {
+                Some(LockedFileResolution::Retry) => continue,
+                Some(LockedFileResolution::Cancel) => break ItemStatus::Cancelled,
+                Some(_) => break ItemStatus::Skipped,
+                // The source was there a moment ago.
+                None if code == ERROR_FILE_NOT_FOUND => {
+                    break ItemStatus::Failed(ERROR_PATH_NOT_FOUND.0 as i32);
+                }
+                None => break ItemStatus::Failed(code.0 as i32),
+            }
+        };
+        ctx.files_done += 1;
+    }
+    let mut error_message = None;
+    let mut child_problems = ChildProblems::default();
+    let pick = |all: &[WidePath], items: &[usize]| items.iter().map(|&i| all[i].clone()).collect();
+    for (dir, items) in other_volume {
+        let part = WriteRequest {
+            sources: pick(&req.sources, &items),
+            targets: pick(&req.targets, &items),
+            expected_ids: req.expected_ids.as_ref().map(|ids| {
+                items
+                    .iter()
+                    .map(|&i| ids.get(i).copied().flatten())
+                    .collect()
+            }),
+            destination: Some(dir),
+            ..req.clone()
+        };
+        let res = execute_native_transfer(&part, control);
+        // Its outcomes are in another order.
+        let done: HashMap<String, ItemStatus> = res
+            .outcomes
+            .into_iter()
+            .map(|o| (o.source, o.status))
+            .collect();
+        for i in items {
+            if let Some(status) = done.get(&req.sources[i].to_string_lossy()) {
+                statuses[i] = *status;
+            }
+        }
+        error_message = error_message.or(res.error_message);
+        child_problems.failed += res.child_problems.failed;
+        child_problems.skipped += res.child_problems.skipped;
+        child_problems.items.extend(res.child_problems.items);
+        child_problems.items.truncate(ChildProblems::MAX_ITEMS);
+    }
+    control.update_state(|s| s.phase = TransferPhase::Done);
+    let moved = |i: &usize| statuses[*i] == ItemStatus::Completed;
+    let completed: Vec<usize> = (0..statuses.len()).filter(moved).collect();
+    WriteResult {
+        operation_id: req.operation_id,
+        verb: req.verb,
+        outcomes: std::iter::zip(&req.sources, &req.targets)
+            .zip(&statuses)
+            .map(|((src, target), status)| ItemOutcome {
+                source: src.to_string_lossy(),
+                destination: (*status == ItemStatus::Completed).then(|| target.to_string_lossy()),
+                status: *status,
+            })
+            .collect(),
+        aborted: control.is_cancelled(),
+        affected_locations: affected,
+        error_message,
+        // A copy on another volume has a new identity.
+        identities: completed
+            .iter()
+            .map(|&i| usable_identity_no_follow(&req.targets[i]))
+            .collect(),
+        completed_pairs: completed
+            .iter()
+            .map(|&i| (req.sources[i].clone(), req.targets[i].clone()))
+            .collect(),
+        archive_password_needed: None,
+        recycle_vetoed: Vec::new(),
+        merged_into_existing: false,
+        child_problems,
     }
 }
 
@@ -3817,6 +4034,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     }
 
@@ -3900,6 +4118,7 @@ pub fn execute_permanent_delete(req: &WriteRequest, control: &Arc<TransferContro
         recycle_vetoed: Vec::new(),
         merged_into_existing: false,
         child_problems: ChildProblems::default(),
+        identities: Vec::new(),
     }
 }
 
@@ -4500,6 +4719,7 @@ pub fn execute_empty_recycle_bin(
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     }
 
@@ -4547,6 +4767,7 @@ pub fn execute_empty_recycle_bin(
         recycle_vetoed: Vec::new(),
         merged_into_existing: false,
         child_problems: ChildProblems::default(),
+        identities: Vec::new(),
     }
 }
 
@@ -4572,6 +4793,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     }
 
@@ -4609,6 +4831,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     }
 
@@ -4860,6 +5083,7 @@ pub fn execute_empty_recycle_bin_in_dirs(
         recycle_vetoed: Vec::new(),
         merged_into_existing: false,
         child_problems: ChildProblems::default(),
+        identities: Vec::new(),
     }
 }
 
@@ -4883,6 +5107,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         }
     }
 
@@ -5688,6 +5913,7 @@ mod tests {
             owner_hwnd: 1,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let ctrl_w = Arc::clone(&ctrl);
         let h = std::thread::spawn(move || execute_permanent_delete(&req, &ctrl_w));
@@ -5760,6 +5986,7 @@ mod tests {
             owner_hwnd: 1,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let ctrl_w = Arc::clone(&ctrl);
         let h = std::thread::spawn(move || execute_permanent_delete(&req, &ctrl_w));
@@ -5879,6 +6106,199 @@ mod tests {
             res.completed_pairs,
             [(plain, WidePath::from_os_str(dst.join("plain").as_os_str()))]
         );
+    }
+
+    /// Runs one Undo or Redo of a move as the window does.
+    fn replay_move(
+        stack: &mut crate::model::undo::UndoStack,
+        is_undo: bool,
+        other_volume: bool,
+    ) -> (crate::model::undo::StepReport, WriteResult) {
+        use crate::model::undo::{PendingUndoTransition, UndoOp};
+        let op = if is_undo {
+            stack.pop_undo()
+        } else {
+            stack.pop_redo()
+        }
+        .unwrap();
+        let UndoOp::Move { items, identities } = op.clone() else {
+            panic!("not a move");
+        };
+        let (old, new): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        let (sources, targets) = if is_undo { (new, old) } else { (old, new) };
+        let ctrl = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+        ctrl.other_volume.store(other_volume, Ordering::Release);
+        let mut req = make_req(WriteVerb::Move, sources, Path::new(""), false);
+        req.targets = targets;
+        req.expected_ids = Some(identities);
+        let res = execute_exact_moves(&req, &ctrl);
+        let transition = match is_undo {
+            true => PendingUndoTransition::Undo(op),
+            false => PendingUndoTransition::Redo(op),
+        };
+        (stack.settle(transition, &res), res)
+    }
+
+    /// Two folders `n` and two files `f.txt` were moved to one place under different names. The
+    /// other volume is simulated, so items are copied and deleted.
+    #[test]
+    fn bl067_items_of_one_name_go_back_to_their_own_folders_and_can_be_redone() {
+        use crate::model::undo::{UndoOp, UndoStack};
+        for other_volume in [false, true] {
+            let root = std::env::temp_dir().join(format!("lc-bl067-same-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for d in ["x", "y", "D/n", "D/n - Copy"] {
+                std::fs::create_dir_all(root.join(d)).unwrap();
+            }
+            let files = [
+                ("x/n/in.txt", "D/n/in.txt"),
+                ("y/n/in.txt", "D/n - Copy/in.txt"),
+                ("x/f.txt", "D/f.txt"),
+                ("y/f.txt", "D/f - Copy.txt"),
+            ];
+            for (from, to) in files {
+                std::fs::write(root.join(to), from).unwrap();
+            }
+            let pairs = [
+                ("x/n", "D/n"),
+                ("y/n", "D/n - Copy"),
+                ("x/f.txt", "D/f.txt"),
+                ("y/f.txt", "D/f - Copy.txt"),
+            ];
+            let at = |rel: &str| wp(&root.join(rel.replace('/', "\\")));
+            let mut stack = UndoStack::new();
+            stack.push(UndoOp::Move {
+                items: pairs.iter().map(|(a, b)| (at(a), at(b))).collect(),
+                identities: pairs
+                    .iter()
+                    .map(|(_, b)| capture_file_identity(&at(b)))
+                    .collect(),
+            });
+            // Twice, because a copy has a new identity each time.
+            for round in 0..2 {
+                for is_undo in [true, false] {
+                    let (report, res) = replay_move(&mut stack, is_undo, other_volume);
+                    let tag = format!("other {other_volume} round {round} undo {is_undo} {res:?}");
+                    assert_eq!((report.done, report.problem), (4, None), "{tag}");
+                    for (from, to) in files {
+                        let (here, gone) = if is_undo { (from, to) } else { (to, from) };
+                        assert_eq!(
+                            std::fs::read_to_string(root.join(here)).unwrap(),
+                            from,
+                            "{tag}"
+                        );
+                        assert!(!root.join(gone).exists(), "{tag}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn bl067_an_exact_move_never_replaces_merges_or_takes_another_item() {
+        use crate::model::undo::{UndoOp, UndoStack};
+        for other_volume in [false, true] {
+            let root = std::env::temp_dir().join(format!("lc-bl067-safe-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for d in ["x/dir", "D/dir"] {
+                std::fs::create_dir_all(root.join(d)).unwrap();
+            }
+            for f in ["x/taken.txt", "x/dir/old.txt"] {
+                std::fs::write(root.join(f), "existing").unwrap();
+            }
+            for f in [
+                "D/taken.txt",
+                "D/dir/new.txt",
+                "D/swapped.txt",
+                "D/unknown.txt",
+                "D/lost.txt",
+            ] {
+                std::fs::write(root.join(f), "moved").unwrap();
+            }
+            let names = ["taken.txt", "dir", "swapped.txt", "unknown.txt", "lost.txt"];
+            let at = |dir: &str, name: &str| wp(&root.join(dir).join(name));
+            let mut identities: Vec<_> = names
+                .iter()
+                .map(|n| capture_file_identity(&at("D", n)))
+                .collect();
+            identities[3] = None;
+            std::fs::rename(root.join("D/swapped.txt"), root.join("D/elsewhere.txt")).unwrap();
+            std::fs::write(root.join("D/swapped.txt"), "foreign").unwrap();
+            let mut items: Vec<_> = names.iter().map(|n| (at("x", n), at("D", n))).collect();
+            items[4].0 = at("no such folder", "lost.txt");
+            let mut stack = UndoStack::new();
+            stack.push(UndoOp::Move { items, identities });
+
+            let (report, res) = replay_move(&mut stack, true, other_volume);
+            let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_default();
+            let kept = [
+                read("x/taken.txt") == "existing" && read("D/taken.txt") == "moved",
+                read("x/dir/old.txt") == "existing" && read("D/dir/new.txt") == "moved",
+                !root.join("x/dir/new.txt").exists(),
+                read("D/swapped.txt") == "foreign" && !root.join("x/swapped.txt").exists(),
+                read("D/unknown.txt") == "moved" && !root.join("x/unknown.txt").exists(),
+                read("D/lost.txt") == "moved" && !root.join("no such folder").exists(),
+            ];
+            let left_over = std::fs::read_dir(root.join("x")).unwrap().count();
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(kept, [true; 6], "other {other_volume} {res:?}");
+            assert_eq!(left_over, 2, "no staged copy may stay behind");
+            assert_eq!(report.done, 0);
+            assert!(!res.merged_into_existing);
+            // Replaced and unknown items are given up, the others may work later.
+            let Some(UndoOp::Move { items, .. }) = stack.pop_undo() else {
+                panic!("the step is gone");
+            };
+            assert_eq!(items.len(), 3);
+        }
+    }
+
+    /// The place is taken after the first check, while the item is being copied.
+    #[test]
+    fn bl067_a_place_taken_during_the_copy_is_not_replaced() {
+        let root = std::env::temp_dir().join(format!("lc-bl067-race-{}", std::process::id()));
+        for cancel in [false, true] {
+            let _ = std::fs::remove_dir_all(&root);
+            for d in ["x", "D"] {
+                std::fs::create_dir_all(root.join(d)).unwrap();
+            }
+            let (from, to) = (root.join("D/f - Copy.txt"), root.join("x/f.txt"));
+            std::fs::write(&from, "moved").unwrap();
+            let ctrl = TransferControl::new(WriteVerb::Move, String::new(), String::new());
+            ctrl.other_volume.store(true, Ordering::Release);
+            ctrl.pause_before_commit.store(true, Ordering::Release);
+            let mut req = make_req(WriteVerb::Move, vec![wp(&from)], Path::new(""), false);
+            req.targets = vec![wp(&to)];
+            req.expected_ids = Some(vec![capture_file_identity(&wp(&from))]);
+            let worker = {
+                let ctrl = Arc::clone(&ctrl);
+                std::thread::spawn(move || execute_exact_moves(&req, &ctrl))
+            };
+            while !ctrl.is_paused() && !worker.is_finished() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if cancel {
+                ctrl.request_cancel();
+            } else {
+                std::fs::write(&to, "newer").unwrap();
+                ctrl.set_paused(false);
+            }
+            let res = worker.join().unwrap();
+            let state = (
+                std::fs::read_to_string(&from).unwrap(),
+                std::fs::read_to_string(&to).ok(),
+                std::fs::read_dir(root.join("x")).unwrap().count(),
+            );
+            let _ = std::fs::remove_dir_all(&root);
+            if cancel {
+                assert_eq!(res.outcomes[0].status, ItemStatus::Cancelled);
+                assert_eq!(state, ("moved".to_string(), None, 0));
+            } else {
+                assert_eq!(res.outcomes[0].status, ItemStatus::Skipped);
+                assert_eq!(state, ("moved".to_string(), Some("newer".to_string()), 1));
+            }
+        }
     }
 
     /// Every way to merge into a folder that older steps refer to must leave nothing to undo.
@@ -7313,6 +7733,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let rb_dirs = vec![
             WidePath::from_os_str(rb1.as_os_str()),
@@ -7373,6 +7794,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let res_pre = execute_empty_recycle_bin_in_dirs(&req_pre, &ctrl_pre, &rb_dirs, false);
         assert!(res_pre.aborted);
@@ -7396,6 +7818,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let ctrl_w = Arc::clone(&ctrl_pause);
         let rb_dirs_w = rb_dirs.clone();
@@ -7443,6 +7866,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let res = execute_empty_recycle_bin_in_dirs(
             &req,
@@ -7505,6 +7929,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let res = execute_empty_recycle_bin_in_dirs(
             &req,
@@ -7582,6 +8007,7 @@ mod tests {
             owner_hwnd: 1,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let ctrl_w = Arc::clone(&ctrl);
         let rb_dirs = vec![WidePath::from_os_str(rb.as_os_str())];

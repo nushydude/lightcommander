@@ -9,8 +9,9 @@ pub use crate::shell::transfer::{
     WM_APP_OPS_LOCKED,
 };
 use crate::shell::transfer::{
-    TransferPhase, execute_empty_recycle_bin, execute_native_transfer, execute_permanent_delete,
-    measure_size_no_follow, usable_identity_no_follow,
+    TransferPhase, check_item_identity, execute_empty_recycle_bin, execute_exact_moves,
+    execute_native_transfer, execute_permanent_delete, measure_size_no_follow,
+    usable_identity_no_follow,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -80,8 +81,11 @@ pub struct WriteRequest {
     pub owner_hwnd: isize,
     pub password: Option<String>,
     /// For a permanent delete that was confirmed some time after the items were looked at: what
-    /// each source was then. Anything else found in its place is kept.
+    /// each source was then. For Undo and Redo: what the history says it is. Anything else found in
+    /// its place is kept.
     pub expected_ids: Option<Vec<Option<FileIdentity>>>,
+    /// For Undo and Redo of a move: the exact path for each source. Nothing there is replaced.
+    pub targets: Vec<WidePath>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +124,8 @@ pub struct WriteResult {
     pub affected_locations: Vec<WidePath>,
     pub error_message: Option<String>,
     pub completed_pairs: Vec<(WidePath, WidePath)>,
+    /// What each destination in `completed_pairs` is, where the operation looked. Can be empty.
+    pub identities: Vec<Option<FileIdentity>>,
     pub archive_password_needed: Option<bool>,
     /// Sources that were not recycled and were left in place. The UI must ask before deleting them.
     pub recycle_vetoed: Vec<RefusedItem>,
@@ -1002,6 +1008,19 @@ impl InFlightOpsSnapshot {
     }
 }
 
+impl From<&WriteRequest> for InFlightOp {
+    fn from(req: &WriteRequest) -> Self {
+        // An exact move leaves one set of paths and takes the other, so both are in use. It has no
+        // destination folder that receives items under their own names.
+        let exact = !req.targets.is_empty();
+        Self {
+            verb: req.verb,
+            sources: req.sources.iter().chain(&req.targets).cloned().collect(),
+            destination: req.destination.clone().filter(|_| !exact),
+        }
+    }
+}
+
 type QueuedWrite = (WriteRequest, Arc<TransferControl>);
 
 pub struct OpsStaHost {
@@ -1253,19 +1272,9 @@ impl OpsStaHost {
             if let Ok(g) = self.active_request.lock()
                 && let Some(ref req) = *g
             {
-                ops.push(InFlightOp {
-                    verb: req.verb,
-                    sources: req.sources.clone(),
-                    destination: req.destination.clone(),
-                });
+                ops.push(req.into());
             }
-            for (req, _) in q.iter() {
-                ops.push(InFlightOp {
-                    verb: req.verb,
-                    sources: req.sources.clone(),
-                    destination: req.destination.clone(),
-                });
-            }
+            ops.extend(q.iter().map(|(req, _)| req.into()));
         }
         InFlightOpsSnapshot { ops }
     }
@@ -1315,6 +1324,7 @@ impl OpsStaHost {
             owner_hwnd: owner.0 as isize,
             password,
             expected_ids: None,
+            targets: Vec::new(),
         })
     }
 
@@ -1335,6 +1345,50 @@ impl OpsStaHost {
             owner_hwnd: owner.0 as isize,
             password: None,
             expected_ids: Some(identities),
+            targets: Vec::new(),
+        })
+    }
+
+    /// Move each source to the exact target at the same position, for Undo and Redo. Items that are
+    /// no longer what `identities` says stay where they are, and nothing at a target is replaced.
+    pub fn submit_exact_moves(
+        &self,
+        sources: Vec<WidePath>,
+        targets: Vec<WidePath>,
+        identities: Vec<Option<FileIdentity>>,
+        owner: HWND,
+    ) -> Result<u64> {
+        debug_assert!(sources.len() == targets.len() && sources.len() == identities.len());
+        self.enqueue(WriteRequest {
+            operation_id: 0,
+            verb: WriteVerb::Move,
+            destination: targets.first().and_then(|t| t.parent()),
+            sources,
+            rename_on_collision: false,
+            owner_hwnd: owner.0 as isize,
+            password: None,
+            expected_ids: Some(identities),
+            targets,
+        })
+    }
+
+    /// Recycle items again, for Redo. Items that are no longer what `identities` says are kept.
+    pub fn submit_redo_recycle(
+        &self,
+        sources: Vec<WidePath>,
+        identities: Vec<Option<FileIdentity>>,
+        owner: HWND,
+    ) -> Result<u64> {
+        self.enqueue(WriteRequest {
+            operation_id: 0,
+            verb: WriteVerb::Recycle,
+            sources,
+            destination: None,
+            rename_on_collision: false,
+            owner_hwnd: owner.0 as isize,
+            password: None,
+            expected_ids: Some(identities),
+            targets: Vec::new(),
         })
     }
 
@@ -1440,8 +1494,10 @@ fn unknown_outcome(req: &WriteRequest) -> WriteResult {
         archive_password_needed: None,
         recycle_vetoed: Vec::new(),
         // It may have merged, and then older undo steps are not safe to replay.
-        merged_into_existing: matches!(req.verb, WriteVerb::Copy | WriteVerb::Move),
+        merged_into_existing: matches!(req.verb, WriteVerb::Copy | WriteVerb::Move)
+            && req.targets.is_empty(),
         child_problems: ChildProblems::default(),
+        identities: Vec::new(),
     }
 }
 
@@ -1473,7 +1529,11 @@ fn execute_on_sta_with_control(
         if cancel_requested.load(Ordering::Acquire) {
             ctrl.request_cancel();
         }
-        return execute_native_transfer(req, &ctrl);
+        return if req.targets.is_empty() {
+            execute_native_transfer(req, &ctrl)
+        } else {
+            execute_exact_moves(req, &ctrl)
+        };
     }
 
     if req.verb == WriteVerb::PermanentDelete {
@@ -1511,6 +1571,7 @@ fn execute_on_sta_with_control(
                 recycle_vetoed: Vec::new(),
                 merged_into_existing: false,
                 child_problems: ChildProblems::default(),
+                identities: Vec::new(),
             };
         };
         let ctrl = transfer_control.unwrap_or_else(|| {
@@ -1539,6 +1600,7 @@ fn execute_on_sta_with_control(
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     }
 
@@ -1557,6 +1619,7 @@ fn execute_on_sta_with_control(
                 recycle_vetoed: Vec::new(),
                 merged_into_existing: false,
                 child_problems: ChildProblems::default(),
+                identities: Vec::new(),
             };
         };
         let inner_filter: Vec<String> = req
@@ -1602,6 +1665,7 @@ fn execute_on_sta_with_control(
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     }
 
@@ -1617,8 +1681,20 @@ fn execute_on_sta_with_control(
                 s.current_item = "Restoring items…".to_string();
             });
         }
+        // Restoring keeps the identity. It is read before that, because the shell may put the item
+        // under another name if its place is taken.
+        let before: std::collections::HashMap<String, Option<FileIdentity>> = req
+            .sources
+            .iter()
+            .map(|p| (normalize_conflict_path(p), usable_identity_no_follow(p)))
+            .collect();
         let (outcomes, affected_locations, error_message) =
             restore_recycle_items_sta(&req.sources, owner, cancel_requested);
+        let completed_pairs = completed_pairs(&outcomes);
+        let identities = completed_pairs
+            .iter()
+            .map(|(bin, _)| before.get(&normalize_conflict_path(bin)).copied().flatten())
+            .collect();
         if let Some(ref ctrl) = transfer_control {
             ctrl.update_state(|s| {
                 s.phase = TransferPhase::Done;
@@ -1633,11 +1709,12 @@ fn execute_on_sta_with_control(
                 || transfer_control.as_ref().is_some_and(|c| c.is_cancelled()),
             affected_locations,
             error_message,
-            completed_pairs: Vec::new(),
+            completed_pairs,
             archive_password_needed: None,
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities,
         };
     }
 
@@ -1674,6 +1751,7 @@ fn execute_on_sta_with_control(
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
     }
 
@@ -1723,13 +1801,31 @@ fn execute_on_sta_with_control(
             });
         }
     };
-    let (sources, refused) = split_by_bin_fit(
+    let (mut sources, refused) = split_by_bin_fit(
         &req.sources,
         &recycle_bin_capacity,
         &|src| set_progress(TransferPhase::Scanning, src.display_name()),
         &|| sink_obj.is_cancelled(),
     );
     set_progress(TransferPhase::Transferring, String::new());
+    // After measuring, which can take long for large folders.
+    let mut unexpected: Vec<ItemOutcome> = Vec::new();
+    if let Some(ids) = &req.expected_ids {
+        let expected: std::collections::HashMap<&WidePath, _> =
+            req.sources.iter().zip(ids.iter().copied()).collect();
+        sources.retain(|src| {
+            let id = expected.get(src).copied().flatten();
+            let Err(status) = check_item_identity(src, id) else {
+                return true;
+            };
+            unexpected.push(ItemOutcome {
+                source: src.to_string_lossy(),
+                destination: None,
+                status,
+            });
+            false
+        });
+    }
     let mut recycle_vetoed = refused.clone();
     let reported = || sink_obj.outcomes.lock().map_or(0, |g| g.len());
     let mut next = 0usize;
@@ -1822,6 +1918,7 @@ fn execute_on_sta_with_control(
             },
         }));
     }
+    outcomes.extend(unexpected);
     outcomes.extend(refused.into_iter().map(|item| ItemOutcome {
         source: item.path.to_string_lossy(),
         destination: None,
@@ -1831,24 +1928,7 @@ fn execute_on_sta_with_control(
         }),
     }));
 
-    let completed_pairs: Vec<(WidePath, WidePath)> = outcomes
-        .iter()
-        .filter_map(|o| {
-            if o.status == ItemStatus::Completed
-                && !o.source.is_empty()
-                && let Some(ref dst) = o.destination
-                && !dst.is_empty()
-            {
-                Some((
-                    WidePath::from_str_lossless(&o.source),
-                    WidePath::from_str_lossless(dst),
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
-
+    let completed_pairs = completed_pairs(&outcomes);
     WriteResult {
         operation_id: req.operation_id,
         verb: req.verb,
@@ -1861,7 +1941,22 @@ fn execute_on_sta_with_control(
         recycle_vetoed,
         merged_into_existing: false,
         child_problems: ChildProblems::default(),
+        identities: Vec::new(),
     }
+}
+
+fn completed_pairs(outcomes: &[ItemOutcome]) -> Vec<(WidePath, WidePath)> {
+    outcomes
+        .iter()
+        .filter(|o| o.status == ItemStatus::Completed && !o.source.is_empty())
+        .filter_map(|o| {
+            let dst = o.destination.as_deref().filter(|d| !d.is_empty())?;
+            Some((
+                WidePath::from_str_lossless(&o.source),
+                WidePath::from_str_lossless(dst),
+            ))
+        })
+        .collect()
 }
 
 unsafe fn run_ifileop(
@@ -2356,6 +2451,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let res = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -2378,6 +2474,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         let res_missing = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -2473,6 +2570,7 @@ mod tests {
             recycle_vetoed: Vec::new(),
             merged_into_existing: false,
             child_problems: ChildProblems::default(),
+            identities: Vec::new(),
         };
 
         assert!(should_acknowledge_ole_move(&mk(
@@ -2705,6 +2803,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: None,
+            targets: Vec::new(),
         };
         TEST_NOT_RECYCLABLE
             .with(|l| *l.borrow_mut() = not_recyclable.iter().map(|s| s.to_string()).collect());
@@ -2713,6 +2812,37 @@ mod tests {
         unsafe { CoUninitialize() };
         TEST_NOT_RECYCLABLE.with(|l| l.borrow_mut().clear());
         res
+    }
+
+    /// Nothing is recycled here: every item is refused before the shell is called.
+    #[test]
+    fn bl067_redo_of_a_delete_keeps_items_that_were_replaced_or_are_unknown() {
+        let root = std::env::temp_dir().join(format!("lc-bl067-redo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths: Vec<WidePath> = ["replaced", "unknown", "missing"]
+            .iter()
+            .map(|n| WidePath::from_os_str(root.join(n).as_os_str()))
+            .collect();
+        std::fs::write(root.join("replaced"), b"old").unwrap();
+        std::fs::write(root.join("unknown"), b"x").unwrap();
+        let old = usable_identity_no_follow(&paths[0]);
+        std::fs::rename(root.join("replaced"), root.join("old")).unwrap();
+        std::fs::write(root.join("replaced"), b"foreign").unwrap();
+        let host = OpsStaHost::start();
+        host.submit_redo_recycle(paths, vec![old, None, old], HWND::default())
+            .unwrap();
+        let res = wait_for_result(&host);
+        host.shutdown();
+        let kept = std::fs::read(root.join("replaced")).unwrap();
+        let unknown_kept = root.join("unknown").exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(kept, b"foreign");
+        assert!(unknown_kept);
+        assert!(res.completed_pairs.is_empty() && res.recycle_vetoed.is_empty());
+        let statuses: Vec<ItemStatus> = res.outcomes.iter().map(|o| o.status).collect();
+        use crate::shell::transfer::{ITEM_MISSING, ITEM_REPLACED};
+        assert_eq!(statuses, [ITEM_REPLACED, ITEM_REPLACED, ITEM_MISSING]);
     }
 
     #[test]
@@ -2876,6 +3006,7 @@ mod tests {
             owner_hwnd: 0,
             password: None,
             expected_ids: Some(expected),
+            targets: Vec::new(),
         };
         let res = execute_on_sta(&req, &Arc::new(AtomicBool::new(false)));
         let left = names.map(|n| root.join(n).exists());
@@ -2949,6 +3080,7 @@ mod tests {
                     .collect(),
                 merged_into_existing: false,
                 child_problems: ChildProblems::default(),
+                identities: Vec::new(),
             }
             .recycle_veto_prompt()
         };

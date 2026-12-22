@@ -177,9 +177,12 @@ fn identity_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> FileIdentity {
     }
 }
 
+pub fn query_file_identity(path: &WidePath) -> windows::core::Result<FileIdentity> {
+    query_file_info(path).map(|(info, _)| identity_from_info(&info))
+}
+
 pub fn capture_file_identity(path: &WidePath) -> Option<FileIdentity> {
-    let (info, _) = query_file_info(path).ok()?;
-    Some(identity_from_info(&info))
+    query_file_identity(path).ok()
 }
 
 /// Identity, size and last-write time of a file, used to tell whether it was edited since.
@@ -224,6 +227,13 @@ impl UndoRefusal {
         Self {
             message,
             permanent: true,
+        }
+    }
+
+    pub fn temporary(message: String) -> Self {
+        Self {
+            message,
+            permanent: false,
         }
     }
 

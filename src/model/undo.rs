@@ -1,12 +1,18 @@
 use crate::model::location::WidePath;
 use crate::shell::file_ops::{
-    FileIdentity, FileStamp, UndoRefusal, capture_file_identity, capture_file_stamp,
-    check_created_file_unchanged, check_recycle_safety,
+    FileIdentity, FileStamp, UndoRefusal, capture_file_stamp, check_created_file_unchanged,
+    check_recycle_safety, format_win32_error,
 };
-use std::collections::VecDeque;
+use crate::shell::ops_sta::{ItemStatus, WriteResult, normalize_conflict_path};
+use crate::shell::transfer::{ITEM_MISSING, ITEM_REPLACED, check_item_identity};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_PATH_NOT_FOUND};
+use windows::Win32::UI::Shell::{
+    COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG,
+};
 
 /// Maximum number of reversible file operations retained in memory.
 /// Intentionally bounded and never persisted to `settings.json`.
@@ -50,6 +56,8 @@ pub enum UndoOp {
     Recycle {
         /// Exact `(original_path, recycle_path)` pairs that completed.
         pairs: Vec<(WidePath, WidePath)>,
+        /// Set by Undo: what each restored item is, so that Redo deletes nothing else.
+        identities: Vec<Option<FileIdentity>>,
     },
 }
 
@@ -91,7 +99,7 @@ impl UndoOp {
             UndoOp::NewFile { path, .. } => {
                 format!("New file '{}'", leaf_name(path))
             }
-            UndoOp::Recycle { pairs } => {
+            UndoOp::Recycle { pairs, .. } => {
                 if pairs.len() == 1 {
                     format!("Delete '{}'", leaf_name(&pairs[0].0))
                 } else {
@@ -116,6 +124,17 @@ fn leaf_name(path: &WidePath) -> String {
 pub struct UndoStack {
     undo: VecDeque<UndoOp>,
     redo: VecDeque<UndoOp>,
+    /// The step that was refused last although it may work later. See `refuse`.
+    refused: Option<UndoOp>,
+}
+
+/// What a queued Undo or Redo step did, for the user.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StepReport {
+    pub is_undo: bool,
+    pub done: usize,
+    /// Set when something was not done, unless the user cancelled.
+    pub problem: Option<String>,
 }
 
 impl UndoStack {
@@ -158,6 +177,10 @@ impl UndoStack {
         self.redo.pop_back()
     }
 
+    pub fn peek_undo(&self) -> Option<&UndoOp> {
+        self.undo.back()
+    }
+
     pub fn peek_undo_label(&self) -> Option<String> {
         self.undo.back().map(UndoOp::label)
     }
@@ -193,6 +216,9 @@ impl UndoStack {
         succeeded: bool,
         completed_pairs: &[(WidePath, WidePath)],
     ) {
+        if succeeded {
+            self.refused = None;
+        }
         match (transition, succeeded) {
             (PendingUndoTransition::Undo(op), true) => {
                 self.push_redo(op);
@@ -201,7 +227,7 @@ impl UndoStack {
                 self.push_undo_keep_redo(op);
             }
             (PendingUndoTransition::Redo(mut op), true) => {
-                if let UndoOp::Recycle { ref mut pairs } = op
+                if let UndoOp::Recycle { ref mut pairs, .. } = op
                     && !completed_pairs.is_empty()
                 {
                     *pairs = completed_pairs.to_vec();
@@ -211,6 +237,156 @@ impl UndoStack {
             (PendingUndoTransition::Redo(op), false) => {
                 self.push_redo(op);
             }
+        }
+    }
+
+    /// Deal with a step that was refused, and return the message for the user. If trying again may
+    /// help, the step stays in the history, but only once: a step that fails twice in a row is
+    /// dropped, so that it cannot block the older ones for good.
+    pub fn refuse(&mut self, transition: PendingUndoTransition, refusal: UndoRefusal) -> String {
+        let UndoRefusal { message, permanent } = refusal;
+        if permanent {
+            return message;
+        }
+        let (PendingUndoTransition::Undo(op) | PendingUndoTransition::Redo(op)) = &transition;
+        if self.refused.take().as_ref() == Some(op) {
+            return format!(
+                "{message}\n\nThis step failed twice and was removed from the history, so that \
+                 other steps can be used again."
+            );
+        }
+        self.refused = Some(op.clone());
+        self.apply_queued_outcome(transition, false, &[]);
+        format!("{message}\n\nYou can try again. If this step fails once more, it is removed.")
+    }
+
+    /// Update the history after a queued Undo or Redo step. Items that were done go to the other
+    /// side, items that may work later stay, and items that never will are dropped.
+    pub fn settle(&mut self, transition: PendingUndoTransition, res: &WriteResult) -> StepReport {
+        let is_undo = matches!(transition, PendingUndoTransition::Undo(_));
+        let wrap = |op| match is_undo {
+            true => PendingUndoTransition::Undo(op),
+            false => PendingUndoTransition::Redo(op),
+        };
+        let (PendingUndoTransition::Undo(op) | PendingUndoTransition::Redo(op)) = transition;
+        let status_of: HashMap<String, ItemStatus> = res
+            .outcomes
+            .iter()
+            .map(|o| {
+                let source = WidePath::from_str_lossless(&o.source);
+                (normalize_conflict_path(&source), o.status)
+            })
+            .collect();
+        // Where each completed item went, and what it is there.
+        let went: HashMap<String, (&WidePath, Option<FileIdentity>)> = res
+            .completed_pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (from, to))| {
+                let id = res.identities.get(i).copied().flatten();
+                (normalize_conflict_path(from), (to, id))
+            })
+            .collect();
+        let mut done = 0;
+        let mut problems: Vec<(WidePath, ItemStatus)> = Vec::new();
+        let mut take = |from: &WidePath| {
+            let key = normalize_conflict_path(from);
+            let status = status_of.get(&key).copied().unwrap_or(ItemStatus::Unknown);
+            match status {
+                ItemStatus::Completed => done += 1,
+                ItemStatus::Cancelled => {}
+                _ => problems.push((from.clone(), status)),
+            }
+            (status, went.get(&key).copied())
+        };
+        let (finished, retry) = match op {
+            UndoOp::Move { items, identities } => {
+                let (mut finished, mut finished_ids) = (Vec::new(), Vec::new());
+                let (mut retry, mut retry_ids) = (Vec::new(), Vec::new());
+                for (i, item) in items.into_iter().enumerate() {
+                    let (status, now) = take(if is_undo { &item.1 } else { &item.0 });
+                    if status == ItemStatus::Completed {
+                        finished.push(item);
+                        finished_ids.push(now.and_then(|(_, id)| id));
+                    } else if !is_hopeless(status) {
+                        retry.push(item);
+                        retry_ids.push(identities.get(i).copied().flatten());
+                    }
+                }
+                let step = |items: Vec<_>, identities| {
+                    (!items.is_empty()).then_some(UndoOp::Move { items, identities })
+                };
+                (step(finished, finished_ids), step(retry, retry_ids))
+            }
+            UndoOp::Recycle { pairs, identities } => {
+                let (mut finished, mut finished_ids) = (Vec::new(), Vec::new());
+                let (mut retry, mut retry_ids) = (Vec::new(), Vec::new());
+                for (i, (original, in_bin)) in pairs.into_iter().enumerate() {
+                    let (status, now) = take(if is_undo { &in_bin } else { &original });
+                    match (status, now) {
+                        (ItemStatus::Completed, Some((_, id))) if is_undo => {
+                            finished.push((original, in_bin));
+                            finished_ids.push(id);
+                        }
+                        (ItemStatus::Completed, Some((new_in_bin, _))) => {
+                            finished.push((original, new_in_bin.clone()));
+                        }
+                        // Done, but it is not known where the item is now.
+                        (ItemStatus::Completed, None) => {}
+                        _ if is_hopeless(status) => {}
+                        _ => {
+                            retry.push((original, in_bin));
+                            retry_ids.extend(identities.get(i));
+                        }
+                    }
+                }
+                let step = |pairs: Vec<_>, identities| {
+                    (!pairs.is_empty()).then_some(UndoOp::Recycle { pairs, identities })
+                };
+                (step(finished, finished_ids), step(retry, retry_ids))
+            }
+            // Recycling a new file. The other steps are not queued.
+            op => {
+                let item = match &op {
+                    UndoOp::NewFile { path, .. } => take(path).0,
+                    _ => ItemStatus::Unknown,
+                };
+                match item {
+                    ItemStatus::Completed => (Some(op), None),
+                    status if is_hopeless(status) => (None, None),
+                    _ => (None, Some(op)),
+                }
+            }
+        };
+        if let Some(op) = finished {
+            self.apply_queued_outcome(wrap(op), true, &[]);
+        }
+        let mut problem = (!problems.is_empty()).then(|| {
+            let mut lines = vec![match done {
+                0 => "Nothing was changed.".to_string(),
+                _ => format!("{done} item(s) were done, {} were not.", problems.len()),
+            }];
+            lines.extend(problem_lines(&problems));
+            lines.extend(
+                res.error_message
+                    .clone()
+                    .filter(|_| done == 0 && problems.len() == 1),
+            );
+            lines.join("\n")
+        });
+        if let Some(op) = retry {
+            match problem.take() {
+                Some(message) => {
+                    problem = Some(self.refuse(wrap(op), UndoRefusal::temporary(message)));
+                }
+                // The user cancelled, which says nothing about the step.
+                None => self.apply_queued_outcome(wrap(op), false, &[]),
+            }
+        }
+        StepReport {
+            is_undo,
+            done,
+            problem,
         }
     }
 
@@ -233,22 +409,109 @@ impl UndoStack {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.refused = None;
     }
 }
 
-/// Verify that `path` still refers to the same filesystem object as `expected`.
-pub fn verify_undo_identity(path: &WidePath, expected: Option<FileIdentity>) -> Result<(), String> {
-    let Some(expected_id) = expected else {
-        return Ok(());
-    };
-    let current = capture_file_identity(path);
-    if current != Some(expected_id) {
-        return Err(format!(
-            "'{}' changed or was replaced since the original operation.",
-            path.display_name()
-        ));
+/// Whether an item that ended like this can never be undone or redone.
+fn is_hopeless(status: ItemStatus) -> bool {
+    [
+        ITEM_MISSING,
+        ITEM_REPLACED,
+        ItemStatus::Failed(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG.0),
+        ItemStatus::Failed(COPYENGINE_E_RECYCLE_FORCE_NUKE.0),
+    ]
+    .contains(&status)
+}
+
+/// One line for each of the first items that a step left alone.
+fn problem_lines(problems: &[(WidePath, ItemStatus)]) -> Vec<String> {
+    const MAX_LINES: usize = 8;
+    let mut lines: Vec<String> = problems
+        .iter()
+        .take(MAX_LINES)
+        .map(|(path, status)| {
+            let why = match *status {
+                ITEM_MISSING => "it no longer exists.".to_string(),
+                ITEM_REPLACED => "it was changed or replaced, or cannot be identified.".to_string(),
+                ItemStatus::Failed(c) if c == ERROR_PATH_NOT_FOUND.0 as i32 => {
+                    "the folder it belongs in no longer exists.".to_string()
+                }
+                ItemStatus::Failed(c)
+                    if [ERROR_ALREADY_EXISTS.0 as i32, ERROR_FILE_EXISTS.0 as i32].contains(&c) =>
+                {
+                    "an item with that name already exists there.".to_string()
+                }
+                ItemStatus::Failed(c) => format_win32_error(c as u32),
+                ItemStatus::Skipped => "it was skipped.".to_string(),
+                _ => "it is not known whether this worked.".to_string(),
+            };
+            format!("'{}': {why}", path.display_name())
+        })
+        .collect();
+    if problems.len() > MAX_LINES {
+        lines.push(format!("and {} more", problems.len() - MAX_LINES));
     }
-    Ok(())
+    lines
+}
+
+/// The items of a rename step that can still be renamed, and a message about the others.
+pub struct RenameCheck {
+    pub items: Vec<(String, String)>,
+    pub identities: Vec<Option<FileIdentity>>,
+    pub dropped: Option<String>,
+}
+
+/// Leave out the items of a rename step that are gone or were replaced, so that they do not block
+/// the rest. Any other problem refuses the whole step, which may then work later.
+pub fn check_rename_items(
+    dir: &WidePath,
+    items: &[(String, String)],
+    identities: &[Option<FileIdentity>],
+    is_undo: bool,
+) -> Result<RenameCheck, UndoRefusal> {
+    let mut check = RenameCheck {
+        items: Vec::with_capacity(items.len()),
+        identities: Vec::with_capacity(items.len()),
+        dropped: None,
+    };
+    let mut problems = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let now = if is_undo { &item.1 } else { &item.0 };
+        let path = dir.join_child(&now.encode_utf16().collect::<Vec<u16>>());
+        let expected = identities.get(i).copied().flatten();
+        match check_item_identity(&path, expected) {
+            Ok(()) => {
+                check.items.push(item.clone());
+                check.identities.push(expected);
+            }
+            Err(status) if is_hopeless(status) => problems.push((path, status)),
+            Err(status) => {
+                return Err(UndoRefusal::temporary(
+                    problem_lines(&[(path, status)]).join("\n"),
+                ));
+            }
+        }
+    }
+    if !problems.is_empty() {
+        let message = format!("Not renamed:\n{}", problem_lines(&problems).join("\n"));
+        if check.items.is_empty() {
+            return Err(UndoRefusal::permanent(message));
+        }
+        check.dropped = Some(message);
+    }
+    Ok(check)
+}
+
+/// Verify that `path` still refers to the same filesystem object as `expected`.
+pub fn verify_undo_identity(
+    path: &WidePath,
+    expected: Option<FileIdentity>,
+) -> Result<(), UndoRefusal> {
+    check_item_identity(path, expected).map_err(|status| UndoRefusal {
+        message: problem_lines(&[(path.clone(), status)]).join("\n"),
+        permanent: is_hopeless(status),
+    })
 }
 
 /// Check that undoing the creation of `path` may recycle it: it must be the same file, unedited, on
@@ -330,6 +593,7 @@ pub fn write_new_file_exclusive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::file_ops::capture_file_identity;
 
     fn wp(s: &str) -> WidePath {
         WidePath::from_str_lossless(s)
@@ -481,6 +745,7 @@ mod tests {
         assert_eq!(
             UndoOp::Recycle {
                 pairs: vec![(wp(r"C:\A\old.log"), wp(r"C:\$Recycle.Bin\R1.log"))],
+                identities: Vec::new(),
             }
             .label(),
             "Delete 'old.log'"
@@ -492,6 +757,7 @@ mod tests {
                     (wp(r"C:\A\2.log"), wp(r"C:\$Recycle.Bin\R2.log")),
                     (wp(r"C:\A\3.log"), wp(r"C:\$Recycle.Bin\R3.log")),
                 ],
+                identities: Vec::new(),
             }
             .label(),
             "Delete 3 items"
@@ -503,6 +769,7 @@ mod tests {
         let mut stack = UndoStack::new();
         let recycle_op = UndoOp::Recycle {
             pairs: vec![(wp(r"C:\Work\a.txt"), wp(r"C:\$Recycle.Bin\R1.txt"))],
+            identities: Vec::new(),
         };
         stack.push(recycle_op.clone());
 
@@ -530,7 +797,13 @@ mod tests {
         stack.apply_queued_outcome(PendingUndoTransition::Redo(popped_redo), true, &new_pairs);
         assert_eq!(stack.undo_len(), 1);
         assert_eq!(stack.redo_len(), 0);
-        assert_eq!(stack.pop_undo(), Some(UndoOp::Recycle { pairs: new_pairs }));
+        assert_eq!(
+            stack.pop_undo(),
+            Some(UndoOp::Recycle {
+                pairs: new_pairs,
+                identities: Vec::new()
+            })
+        );
     }
 
     #[test]
@@ -656,5 +929,122 @@ mod tests {
         assert_eq!(std::fs::read(&lnk_path).unwrap(), lnk_bytes);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bl067_a_partly_repeated_delete_can_be_undone_for_what_was_deleted() {
+        use crate::shell::ops_sta::{ItemOutcome, WriteVerb};
+        let names = ["a", "b", "c", "d"];
+        let original = |n: &str| wp(&format!(r"C:\Work\{n}.txt"));
+        let bin = |n: &str, i: u32| wp(&format!(r"C:\$Recycle.Bin\S-1\$R{i}{n}.txt"));
+        let id = |n: u32| {
+            Some(FileIdentity {
+                volume_serial: 1,
+                index_high: 1,
+                index_low: n,
+            })
+        };
+        let result = |outcomes: Vec<(WidePath, ItemStatus)>, pairs, identities| WriteResult {
+            operation_id: 1,
+            verb: WriteVerb::Recycle,
+            outcomes: outcomes
+                .into_iter()
+                .map(|(path, status)| ItemOutcome {
+                    source: path.to_string_lossy(),
+                    destination: None,
+                    status,
+                })
+                .collect(),
+            aborted: false,
+            affected_locations: Vec::new(),
+            error_message: None,
+            completed_pairs: pairs,
+            identities,
+            archive_password_needed: None,
+            recycle_vetoed: Vec::new(),
+            merged_into_existing: false,
+            child_problems: Default::default(),
+        };
+        let mut stack = UndoStack::new();
+        let step = UndoOp::Recycle {
+            pairs: names.iter().map(|n| (original(n), bin(n, 1))).collect(),
+            identities: Vec::new(),
+        };
+        // Undo restores "a" to "c". "d" is not found this time.
+        let restored = names[..3]
+            .iter()
+            .map(|n| (bin(n, 1), original(n)))
+            .collect();
+        let mut outcomes: Vec<_> = names
+            .iter()
+            .map(|n| (bin(n, 1), ItemStatus::Completed))
+            .collect();
+        outcomes[3].1 = ItemStatus::Failed(-1);
+        let report = stack.settle(
+            PendingUndoTransition::Undo(step),
+            &result(outcomes, restored, vec![id(1), id(2), id(3)]),
+        );
+        assert_eq!(report.done, 3);
+        assert!(report.problem.unwrap().contains("try again"));
+        assert_eq!(stack.undo_len(), 1);
+        let redo = stack.pop_redo().unwrap();
+        let UndoOp::Recycle { pairs, identities } = &redo else {
+            panic!("not a delete");
+        };
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(*identities, [id(1), id(2), id(3)]);
+
+        // Redo deletes "a", refuses the replaced "b", and "c" is in use.
+        let outcomes = vec![
+            (original("a"), ItemStatus::Completed),
+            (original("b"), ITEM_REPLACED),
+            (original("c"), ItemStatus::Failed(32)),
+        ];
+        let report = stack.settle(
+            PendingUndoTransition::Redo(redo),
+            &result(outcomes, vec![(original("a"), bin("a", 2))], Vec::new()),
+        );
+        assert_eq!(report.done, 1);
+        assert_eq!(
+            stack.pop_undo(),
+            Some(UndoOp::Recycle {
+                pairs: vec![(original("a"), bin("a", 2))],
+                identities: Vec::new(),
+            })
+        );
+        assert_eq!(
+            stack.pop_redo(),
+            Some(UndoOp::Recycle {
+                pairs: vec![(original("c"), bin("c", 1))],
+                identities: vec![id(3)],
+            })
+        );
+    }
+
+    #[test]
+    fn bl067_only_two_failures_in_a_row_remove_a_step() {
+        let step = || UndoOp::NewFolder {
+            path: wp(r"C:\Work\A"),
+            identity: None,
+        };
+        let refuse = |stack: &mut UndoStack| {
+            let op = stack.pop_undo().unwrap();
+            stack.refuse(
+                PendingUndoTransition::Undo(op),
+                UndoRefusal::temporary("in use".to_string()),
+            )
+        };
+        let mut stack = UndoStack::new();
+        stack.push(step());
+        assert!(refuse(&mut stack).contains("try again"));
+        assert_eq!(stack.undo_len(), 1);
+        // Undone and redone in between: the next failure is a first one again.
+        let op = stack.pop_undo().unwrap();
+        stack.apply_queued_outcome(PendingUndoTransition::Undo(op), true, &[]);
+        let op = stack.pop_redo().unwrap();
+        stack.apply_queued_outcome(PendingUndoTransition::Redo(op), true, &[]);
+        assert!(refuse(&mut stack).contains("try again"));
+        assert!(refuse(&mut stack).contains("removed"));
+        assert_eq!(stack.undo_len(), 0);
     }
 }
