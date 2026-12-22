@@ -252,7 +252,6 @@ pub fn compute_multi_rename_plan(
         );
         let prefix = spec.prefix.replace("[N]", &counter_str);
         let suffix = spec.suffix.replace("[N]", &counter_str);
-        let replace = spec.replace.replace("[N]", &counter_str);
 
         let (base_part, ext_part) = if spec.apply_to_extension {
             (item.name.as_str(), "")
@@ -263,8 +262,21 @@ pub fn compute_multi_rename_plan(
         let replaced_base = if spec.find.is_empty() {
             base_part.to_string()
         } else if let Some(ref re) = compiled_regex {
-            re.replace_all(base_part, replace.as_str()).into_owned()
+            // The parts around a counter are expanded one by one. In one piece, the digits of the
+            // counter would belong to a group reference in front of it: "$1[N]" to "$101".
+            re.replace_all(base_part, |caps: &regex_lite::Captures| {
+                let mut out = String::new();
+                for (i, part) in spec.replace.split("[N]").enumerate() {
+                    if i > 0 {
+                        out.push_str(&counter_str);
+                    }
+                    caps.expand(part, &mut out);
+                }
+                out
+            })
+            .into_owned()
         } else {
+            let replace = spec.replace.replace("[N]", &counter_str);
             replace_literal(base_part, &spec.find, &replace, spec.case_sensitive)
         };
 
@@ -1356,6 +1368,36 @@ mod tests {
         let bad_plan = compute_multi_rename_plan(&items, &existing, &bad_spec);
         assert!(bad_plan.regex_error.is_some());
         assert!(!bad_plan.can_apply());
+    }
+
+    #[test]
+    fn bl088_a_counter_next_to_a_regex_group_stays_apart_from_it() {
+        let renamed = |name: &str, find: &str, replace: &str| {
+            let spec = MultiRenameSpec {
+                find: find.into(),
+                replace: replace.into(),
+                use_regex: true,
+                ..Default::default()
+            };
+            let plan = compute_multi_rename_plan(&[file(name)], &[name.to_string()], &spec);
+            plan.entries[0].new_name.clone()
+        };
+        let n = format_counter(
+            MultiRenameSpec::default().counter_start,
+            1,
+            0,
+            MultiRenameSpec::default().counter_digits,
+        );
+        assert_eq!(renamed("abc.txt", "(b)", "$1[N]"), format!("ab{n}c.txt"));
+        assert_eq!(
+            renamed("abc.txt", "(?<x>b)", "$x[N]-${x}[N]"),
+            format!("ab{n}-b{n}c.txt")
+        );
+        assert_eq!(renamed("abc.txt", "(b)", "[N]$1"), format!("a{n}bc.txt"));
+        assert_eq!(renamed("abc.txt", "(b)", "$[N]"), format!("a${n}c.txt"));
+        assert_eq!(renamed("abc.txt", "(b)", "$$[N]"), format!("a${n}c.txt"));
+        // Text from the file name is never read as a group or a counter.
+        assert_eq!(renamed("a$1[N].txt", "^(a)(.*)$", "$2$1"), "$1[N]a.txt");
     }
 
     #[test]

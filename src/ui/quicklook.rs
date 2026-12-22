@@ -7,6 +7,7 @@ use crate::model::location::WidePath;
 use crate::settings::{center_and_clamp_dialog, center_and_clamp_dialog_in_work_area};
 use crate::shell::companions::{file_ext_lower, is_lightpad_text_ext};
 use crate::shell::file_ops::strip_extended_prefix_string;
+use crate::ui::accessibility::focus_next_control;
 use crate::ui::listview::format_thousands;
 use crate::ui::quicklook_media::{PdfRenderResult, PdfSession, VideoPlayer};
 use crate::ui::quicklook_render::{
@@ -17,7 +18,7 @@ use crate::ui::theme::{
     Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
     read_text_scale_factor,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -54,20 +55,20 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SPACE, VK_UP,
+    EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
     DestroyWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IsIconic, IsZoomed, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassExW, SB_ENDSCROLL, SB_TOP, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    GetDlgCtrlID, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IsIconic, IsZoomed,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SB_ENDSCROLL, SB_TOP, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND, WM_HSCROLL, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER,
+    WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1118,6 +1119,8 @@ fn stream_rtf_into_richedit(hwnd_rich: HWND, rtf: &str) {
 pub struct QuickLookWindow {
     hwnd: HWND,
     inner: Rc<RefCell<QuickLookInner>>,
+    /// The control that the Tab key gave the focus to last.
+    tabbed_to: Cell<Option<HWND>>,
 }
 
 impl QuickLookWindow {
@@ -1306,13 +1309,8 @@ impl QuickLookWindow {
             Ok(b)
         };
 
-        let btn_open = make_btn(ID_QL_OPEN, "Open", true, true)?;
-        let btn_close = make_btn(ID_QL_CLOSE, "Close", false, true)?;
-        let btn_toggle_view = make_btn(ID_QL_TOGGLE_VIEW, "Raw (R)", false, false)?;
-        let btn_pdf_prev = make_btn(ID_QL_PDF_PREV, "◀ Prev", false, false)?;
-        let btn_pdf_next = make_btn(ID_QL_PDF_NEXT, "Next ▶", false, false)?;
+        // Tab follows the order in which the controls are created.
         let btn_video_play = make_btn(ID_QL_VIDEO_PLAY, "Pause", false, false)?;
-        let btn_video_mute = make_btn(ID_QL_VIDEO_MUTE, "Mute", false, false)?;
 
         let hwnd_video_scrub = unsafe {
             CreateWindowExW(
@@ -1334,6 +1332,12 @@ impl QuickLookWindow {
             .map_err(|e| format!("Failed to create Quick Look scrub bar: {e}"))?
         };
         apply_control_theme(hwnd_video_scrub, palette.kind == ThemeKind::Dark);
+        let btn_video_mute = make_btn(ID_QL_VIDEO_MUTE, "Mute", false, false)?;
+        let btn_toggle_view = make_btn(ID_QL_TOGGLE_VIEW, "Raw (R)", false, false)?;
+        let btn_pdf_prev = make_btn(ID_QL_PDF_PREV, "◀ Prev", false, false)?;
+        let btn_pdf_next = make_btn(ID_QL_PDF_NEXT, "Next ▶", false, false)?;
+        let btn_open = make_btn(ID_QL_OPEN, "Open", true, true)?;
+        let btn_close = make_btn(ID_QL_CLOSE, "Close", false, true)?;
 
         let inner = unsafe {
             Rc::new(RefCell::new(QuickLookInner {
@@ -1400,7 +1404,11 @@ impl QuickLookWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         }
 
-        Ok(Self { hwnd, inner })
+        Ok(Self {
+            hwnd,
+            inner,
+            tabbed_to: Cell::new(None),
+        })
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -1578,6 +1586,30 @@ impl QuickLookWindow {
     }
 
     pub fn handle_keydown(&self, msg_hwnd: HWND, vk: u16) -> bool {
+        let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
+        if vk == VK_TAB.0 && !is_down(VK_CONTROL) {
+            let to = focus_next_control(self.hwnd, msg_hwnd, is_down(VK_SHIFT));
+            self.tabbed_to.set(to);
+            return true;
+        }
+        // Enter, Space and the arrow keys belong to a control only if the user went there with
+        // Tab. After a mouse click they still open, close and step.
+        if self.tabbed_to.get() == Some(msg_hwnd) {
+            let id = unsafe { GetDlgCtrlID(msg_hwnd) } as u16;
+            if id == ID_QL_VIDEO_SCRUB as u16 {
+                let moves = [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT];
+                if moves.iter().any(|key| key.0 == vk) {
+                    return false;
+                }
+            } else if ![ID_QL_TEXT as u16, ID_QL_RICH as u16].contains(&id)
+                && (vk == VK_RETURN.0 || vk == VK_SPACE.0)
+            {
+                let clicked = WPARAM(id as usize | (BN_CLICKED as usize) << 16);
+                let button = LPARAM(msg_hwnd.0 as isize);
+                unsafe { SendMessageW(self.hwnd, WM_COMMAND, Some(clicked), Some(button)) };
+                return true;
+            }
+        }
         let (
             owner,
             hwnd_text,
@@ -3538,6 +3570,75 @@ mod tests {
         ql.show_message("a.txt", "No preview available", "Too large");
         paint();
         assert!(ql.shown_text().unwrap().contains("Too large"));
+        ql.close();
+    }
+
+    #[test]
+    fn bl088_tab_reaches_every_visible_control_and_shows_where_it_is() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::{UISF_HIDEFOCUS, WM_QUERYUISTATE};
+        let ql =
+            QuickLookWindow::create(HWND::default(), Palette::light(), Arc::default()).unwrap();
+        let (text, toggle, open, close, scrub) = {
+            let st = ql.inner.borrow();
+            for shown in [st.hwnd_text, st.btn_toggle_view] {
+                unsafe {
+                    let _ = ShowWindow(shown, SW_SHOW);
+                }
+            }
+            (
+                st.hwnd_text,
+                st.btn_toggle_view,
+                st.btn_open,
+                st.btn_close,
+                st.hwnd_video_scrub,
+            )
+        };
+        let focus = || unsafe { GetFocus() };
+        let press = |vk: VIRTUAL_KEY| ql.handle_keydown(focus(), vk.0);
+
+        // The order on screen, and also out of the text box, which would like to keep the key.
+        for want in [text, toggle, open, close, text] {
+            assert!(press(VK_TAB));
+            assert_eq!(focus(), want);
+        }
+        let ui_state = unsafe { SendMessageW(open, WM_QUERYUISTATE, None, None) }.0 as u32;
+        assert_eq!(ui_state & UISF_HIDEFOCUS, 0, "the focus must be visible");
+        for want in [close, open, toggle] {
+            assert_eq!(focus_next_control(ql.hwnd, focus(), true), Some(want));
+            assert_eq!(focus(), want);
+        }
+
+        // Enter and Space work a button only if Tab led there. Without an owner window the
+        // messages for opening and closing come to this thread.
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+        let sent = || {
+            let (mut msg, mut found) = (MSG::default(), Vec::new());
+            let (first, last) = (WM_APP_QUICKLOOK_OPEN, WM_APP_QUICKLOOK_CLOSE);
+            let (first, last) = (first.min(last), first.max(last));
+            while unsafe { PeekMessageW(&mut msg, None, first, last, PM_REMOVE) }.as_bool() {
+                found.push(msg.message);
+            }
+            found
+        };
+        sent();
+        assert!(ql.handle_keydown(close, VK_RETURN.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_OPEN]);
+        ql.tabbed_to.set(Some(close));
+        assert!(ql.handle_keydown(close, VK_RETURN.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_CLOSE]);
+        ql.tabbed_to.set(Some(open));
+        assert!(ql.handle_keydown(open, VK_SPACE.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_OPEN]);
+        assert!(ql.handle_keydown(open, VK_ESCAPE.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_CLOSE]);
+        ql.tabbed_to.set(Some(text));
+        assert!(ql.handle_keydown(text, VK_SPACE.0));
+        assert_eq!(sent(), [WM_APP_QUICKLOOK_CLOSE]);
+
+        assert!(ql.handle_keydown(scrub, VK_LEFT.0), "steps to another item");
+        ql.tabbed_to.set(Some(scrub));
+        assert!(!ql.handle_keydown(scrub, VK_LEFT.0), "moves the slider");
         ql.close();
     }
 

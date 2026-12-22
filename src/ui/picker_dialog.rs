@@ -94,6 +94,28 @@ fn header_text(mode: PickerDialogMode) -> String {
     }
 }
 
+/// What the text box asks for.
+fn query_cue_text(mode: PickerDialogMode) -> &'static str {
+    match mode {
+        PickerDialogMode::CommandPalette => "Type a command or shortcut…",
+        _ => "Type folder name or paste a path…",
+    }
+}
+
+/// Shown when nothing matches: a headline and a hint.
+fn no_match_text(mode: PickerDialogMode) -> (&'static str, &'static str) {
+    match mode {
+        PickerDialogMode::CommandPalette => (
+            "No matching commands",
+            "Try another word or part of a shortcut",
+        ),
+        _ => (
+            "No matching folders",
+            "Try another name or paste a folder path",
+        ),
+    }
+}
+
 fn footer_hint_text(mode: PickerDialogMode) -> &'static str {
     match mode {
         PickerDialogMode::GoTo => {
@@ -870,6 +892,7 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
 
     // 4. Results list
     if items.is_empty() {
+        let (headline, hint) = no_match_text(state.mode);
         let empty_title_rc = RECT {
             left: lay.list_rect.left + d.scale(16),
             top: lay.list_rect.top + d.scale(36),
@@ -881,7 +904,7 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
             g.font_title,
             p.secondary,
             empty_title_rc,
-            "No matching folders",
+            headline,
             DT_CENTER | DT_VCENTER,
         );
         let empty_sub_rc = RECT {
@@ -895,7 +918,7 @@ fn paint_picker(hdc: HDC, rc: &RECT, state: &PickerDialogState<'_>) {
             g.font_sub,
             p.disabled,
             empty_sub_rc,
-            "Try another name or paste a folder path",
+            hint,
             DT_CENTER | DT_VCENTER,
         );
     } else {
@@ -1245,7 +1268,7 @@ where
 
     if !edit_hwnd.0.is_null() {
         apply_control_theme(edit_hwnd, p.kind == ThemeKind::Dark);
-        let cue = wide_z("Type folder name or paste a path…");
+        let cue = wide_z(query_cue_text(mode));
         unsafe {
             let _ = SendMessageW(
                 edit_hwnd,
@@ -1516,6 +1539,20 @@ mod tests {
             row_accessible_name(&item),
             r"releases, C:\Users\dev\LightCommander\releases"
         );
+    }
+
+    #[test]
+    fn bl088_the_command_palette_does_not_talk_about_folders() {
+        let texts = |mode| {
+            let (headline, hint) = no_match_text(mode);
+            [query_cue_text(mode), headline, hint].map(str::to_lowercase)
+        };
+        for text in texts(PickerDialogMode::CommandPalette) {
+            assert!(!text.contains("folder") && !text.contains("path"), "{text}");
+        }
+        for text in texts(PickerDialogMode::MoveTo { count: 1 }) {
+            assert!(text.contains("folder"), "{text}");
+        }
     }
 
     #[test]

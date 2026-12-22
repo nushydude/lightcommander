@@ -4,6 +4,7 @@ use crate::shell::transfer::{
     ConflictDecision, ConflictPrompt, ConflictResolution, TransferControl, TransferPhase,
     TransferSnapshot, format_eta, format_transfer_bytes, format_transfer_speed,
 };
+use crate::ui::accessibility::focus_next_control;
 use crate::ui::theme::{
     Palette, ThemeKind, apply_control_theme, apply_immersive_dark_titlebar, load_app_icon,
     read_text_scale_factor,
@@ -25,7 +26,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, IsWindowEnabled, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_RETURN,
+    VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetDlgCtrlID,
@@ -551,6 +555,27 @@ impl TransferProgressWindow {
             SetTimer(Some(hwnd), IDT_PROGRESS_POLL, 65, None);
         }
         Some(Self { hwnd, queued_count })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Tab moves between the buttons and Enter presses the one with the focus. Space does that
+    /// without help.
+    pub fn handle_keydown(&self, msg_hwnd: HWND, vk: u16) -> bool {
+        let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
+        if vk == VK_TAB.0 && !is_down(VK_CONTROL) {
+            focus_next_control(self.hwnd, msg_hwnd, is_down(VK_SHIFT));
+            return true;
+        }
+        if vk == VK_RETURN.0 && msg_hwnd != self.hwnd {
+            let id = unsafe { GetDlgCtrlID(msg_hwnd) } as usize;
+            let button = LPARAM(msg_hwnd.0 as isize);
+            unsafe { SendMessageW(self.hwnd, WM_COMMAND, Some(WPARAM(id)), Some(button)) };
+            return true;
+        }
+        false
     }
 
     pub fn set_queued_count(&self, count: usize) {
@@ -1513,6 +1538,32 @@ mod tests {
             is_cancelled: false,
             queued_count: 0,
         }
+    }
+
+    #[test]
+    fn bl088_tab_and_enter_work_the_buttons_of_the_transfer_window() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        let control = TransferControl::new(WriteVerb::Copy, "C:\\a".into(), "C:\\b".into());
+        let palette = Palette::light();
+        let window =
+            TransferProgressWindow::create(HWND::default(), Arc::clone(&control), palette).unwrap();
+        unsafe {
+            let _ = SetFocus(Some(window.hwnd()));
+        }
+        let focus = || unsafe { GetFocus() };
+        let id = || unsafe { GetDlgCtrlID(focus()) } as usize;
+        assert!(!window.handle_keydown(focus(), VK_RETURN.0));
+        for want in [IDC_PROGRESS_PAUSE, IDC_PROGRESS_CANCEL, IDC_PROGRESS_PAUSE] {
+            assert!(window.handle_keydown(focus(), VK_TAB.0));
+            assert_eq!(id(), want);
+        }
+        assert!(window.handle_keydown(focus(), VK_RETURN.0));
+        assert!(control.is_paused());
+        focus_next_control(window.hwnd(), focus(), true);
+        assert_eq!(id(), IDC_PROGRESS_CANCEL);
+        assert!(window.handle_keydown(focus(), VK_RETURN.0));
+        assert!(control.is_cancelled());
+        window.close();
     }
 
     #[test]

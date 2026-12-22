@@ -1,16 +1,35 @@
-//! Speaks keyboard focus moves inside controls that draw their own items.
+//! Speaks keyboard focus moves inside controls that draw their own items, and moves the focus
+//! between the controls of windows that are not dialogs.
 //!
 //! The toolbar, popup menus and picker rows are pictures in one window, so a screen reader sees
 //! no focus change when the user moves between them. A UI Automation notification hands it the
 //! text to speak. It needs no element for each item: the provider that Windows has for the
 //! window sends it, so nothing of ours can be asked questions after a menu is gone.
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, WPARAM};
 use windows::Win32::UI::Accessibility::{
     NotificationKind_Other, NotificationProcessing_ImportantMostRecent, UiaClientsAreListening,
     UiaHostProviderFromHwnd, UiaRaiseNotificationEvent,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetNextDlgTabItem, SendMessageW, UIS_CLEAR, UISF_HIDEFOCUS, WM_CHANGEUISTATE,
+};
 use windows::core::BSTR;
+
+/// Does for `window` what a dialog does for Tab, or for Shift+Tab with `backwards`: moves the
+/// focus on from the child `from`, and lets the controls show their focus rectangles, which stay
+/// hidden until then. A multi-line text box would keep the key to itself in a real dialog.
+pub fn focus_next_control(window: HWND, from: HWND, backwards: bool) -> Option<HWND> {
+    let from = (from != window).then_some(from);
+    unsafe {
+        let next = GetNextDlgTabItem(window, from, backwards).ok()?;
+        let show_focus = WPARAM((UISF_HIDEFOCUS << 16 | UIS_CLEAR) as usize);
+        SendMessageW(window, WM_CHANGEUISTATE, Some(show_focus), None);
+        let _ = SetFocus(Some(next));
+        Some(next)
+    }
+}
 
 /// Joins the parts of an item's description that are not empty.
 pub fn spoken_text(parts: &[&str]) -> String {
@@ -87,7 +106,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::Foundation::LPARAM;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
         CoInitializeEx, CoUninitialize,

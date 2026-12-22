@@ -134,7 +134,7 @@ fn main() {
                 if root == window.hwnd() && window.handle_global_keydown(vk, msg.lParam, focus) {
                     continue;
                 }
-                if window.handle_quicklook_keydown(root, msg.hwnd, vk) {
+                if window.handle_side_window_keydown(root, msg.hwnd, vk) {
                     continue;
                 }
             }

@@ -2022,8 +2022,14 @@ impl AppWindow {
         true
     }
 
-    pub fn handle_quicklook_keydown(&self, root: HWND, msg_hwnd: HWND, vk: u16) -> bool {
+    /// Keys for the windows beside the main one that are open while it stays usable.
+    pub fn handle_side_window_keydown(&self, root: HWND, msg_hwnd: HWND, vk: u16) -> bool {
         let inner = self.state.borrow();
+        if let Some(ref tw) = inner.transfer_win
+            && tw.hwnd() == root
+        {
+            return tw.handle_keydown(msg_hwnd, vk);
+        }
         if let Some(ref ql) = inner.quicklook
             && ql.hwnd() == root
         {
