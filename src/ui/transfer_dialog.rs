@@ -9,6 +9,7 @@ use crate::ui::theme::{
     read_text_scale_factor,
 };
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use windows::Win32::Foundation::{FILETIME, HINSTANCE, HWND, LPARAM, RECT, SYSTEMTIME, WPARAM};
@@ -21,19 +22,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetMessageW,
-    GetWindowLongPtrW, HMENU, IDC_ARROW, IDCANCEL, IsDialogMessageW, IsWindow, KillTimer,
-    LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT,
-    WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetDlgCtrlID,
+    GetLastActivePopup, GetMessageW, GetWindowLongPtrW, HMENU, IDC_ARROW, IDCANCEL, IsChild,
+    IsDialogMessageW, IsWindow, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -317,6 +320,28 @@ impl Drop for ProgressWndState {
     }
 }
 
+/// The progress window appears shortly after a transfer starts, often while the conflict
+/// or locked-file dialog is already waiting for an answer. It then has to open behind that
+/// dialog, or it would cover it and take the keyboard away.
+fn show_progress_window(hwnd: HWND, owner: HWND) {
+    unsafe {
+        let dialog = GetLastActivePopup(owner);
+        if IsWindowEnabled(owner).as_bool() || dialog.is_invalid() || dialog == owner {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(dialog),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
 pub struct TransferProgressWindow {
     hwnd: HWND,
     queued_count: Arc<AtomicUsize>,
@@ -497,7 +522,7 @@ impl TransferProgressWindow {
         let raw_ptr = Box::into_raw(state) as isize;
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            show_progress_window(hwnd, owner);
             SetTimer(Some(hwnd), IDT_PROGRESS_POLL, 65, None);
         }
         Some(Self { hwnd, queued_count })
@@ -982,6 +1007,62 @@ fn format_conflict_comparison_tags(
     }
 }
 
+/// The button that Enter and Space press when the dialog opens. For files it must not
+/// overwrite anything; merging folders still asks about each file inside.
+fn default_conflict_button(is_folder_merge: bool) -> i32 {
+    if is_folder_merge {
+        ID_CONFLICT_REPLACE
+    } else {
+        ID_CONFLICT_SKIP
+    }
+}
+
+/// How long the conflict dialog ignores the keyboard after it appears.
+const CONFLICT_KEY_GUARD_MS: i32 = 500;
+
+/// Drops key presses that were meant for the window the conflict dialog appeared over:
+/// everything pressed before the guard time is over, and the repeats and release of a key
+/// that was already down.
+struct KeyGuard {
+    shown_at: u32,
+    accepted: HashSet<u16>,
+}
+
+impl KeyGuard {
+    fn new(shown_at: u32) -> Self {
+        Self {
+            shown_at,
+            accepted: HashSet::new(),
+        }
+    }
+
+    /// `time` is the message time, so keys that waited in the queue count as pressed early.
+    fn accepts(&mut self, vk: u16, is_down: bool, is_repeat: bool, time: u32) -> bool {
+        if !is_down {
+            return self.accepted.remove(&vk);
+        }
+        if is_repeat {
+            return self.accepted.contains(&vk);
+        }
+        // Tick counts wrap, so compare the signed distance.
+        if (time.wrapping_sub(self.shown_at) as i32) < CONFLICT_KEY_GUARD_MS {
+            self.accepted.remove(&vk);
+            return false;
+        }
+        self.accepted.insert(vk);
+        true
+    }
+
+    fn accepts_message(&mut self, msg: &MSG) -> bool {
+        let is_down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if !is_down && !matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) {
+            return true;
+        }
+        let is_repeat = msg.lParam.0 & (1 << 30) != 0;
+        self.accepts(msg.wParam.0 as u16, is_down, is_repeat, msg.time)
+    }
+}
+
 pub fn show_conflict_dialog(
     owner: HWND,
     prompt: &ConflictPrompt,
@@ -1211,19 +1292,21 @@ pub fn show_conflict_dialog_ex(
     let start_x = (client_w - pad - total_bw).max(pad);
 
     let defs = [
-        (ID_CONFLICT_REPLACE, primary_label, true),
-        (ID_CONFLICT_KEEPBOTH, "Keep both", false),
-        (ID_CONFLICT_SKIP, "Skip", false),
-        (IDCANCEL.0, "Cancel", false),
+        (ID_CONFLICT_REPLACE, primary_label),
+        (ID_CONFLICT_KEEPBOTH, "Keep both"),
+        (ID_CONFLICT_SKIP, "Skip"),
+        (IDCANCEL.0, "Cancel"),
     ];
-    let mut first_btn = HWND::default();
-    for (i, (id, lbl, is_def)) in defs.iter().enumerate() {
+    let default_id = default_conflict_button(is_folder_merge);
+    let mut default_btn = HWND::default();
+    for (i, (id, lbl)) in defs.iter().enumerate() {
+        let is_def = *id == default_id;
         let bx = start_x + (i as i32) * (btn_w + gap);
         let lw = wide_z(lbl);
         let style = WS_CHILD
             | WS_VISIBLE
             | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(if *is_def {
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(if is_def {
                 BS_DEFPUSHBUTTON as u32
             } else {
                 BS_PUSHBUTTON as u32
@@ -1255,8 +1338,8 @@ pub fn show_conflict_dialog_ex(
                     Some(LPARAM(0)),
                 );
             }
-            if *is_def {
-                first_btn = b;
+            if is_def {
+                default_btn = b;
             }
         }
     }
@@ -1277,11 +1360,12 @@ pub fn show_conflict_dialog_ex(
         }
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
-        if !first_btn.is_invalid() {
-            let _ = SetFocus(Some(first_btn));
+        if !default_btn.is_invalid() {
+            let _ = SetFocus(Some(default_btn));
         }
     }
 
+    let mut key_guard = KeyGuard::new(unsafe { GetTickCount() });
     let mut msg = MSG::default();
     while !dlg_state.done.get() {
         let gm = unsafe { GetMessageW(&mut msg, None, 0, 0).0 };
@@ -1293,6 +1377,10 @@ pub fn show_conflict_dialog_ex(
         }
         if gm == -1 {
             break;
+        }
+        let is_for_dialog = msg.hwnd == hwnd || unsafe { IsChild(hwnd, msg.hwnd).as_bool() };
+        if is_for_dialog && !key_guard.accepts_message(&msg) {
+            continue;
         }
         if unsafe { IsDialogMessageW(hwnd, &msg).as_bool() } {
             continue;
@@ -1341,6 +1429,44 @@ mod tests {
             "  [Larger]"
         );
         assert_eq!(format_conflict_comparison_tags(100, 100, 400, 400), "");
+    }
+
+    #[test]
+    fn conflict_dialog_defaults_to_skip_for_files_only() {
+        assert_eq!(default_conflict_button(false), ID_CONFLICT_SKIP);
+        assert_eq!(default_conflict_button(true), ID_CONFLICT_REPLACE);
+    }
+
+    #[test]
+    fn key_guard_drops_keys_meant_for_the_file_list() {
+        const ENTER: u16 = 0x0D;
+        const SPACE: u16 = 0x20;
+        let after = 1000 + CONFLICT_KEY_GUARD_MS as u32;
+        let mut guard = KeyGuard::new(1000);
+
+        // Pressed before the dialog was shown, and right after it.
+        assert!(!guard.accepts(ENTER, true, false, 990));
+        assert!(!guard.accepts(ENTER, true, false, after - 1));
+        // Still held when the guard time ends: neither the repeats nor the release count.
+        assert!(!guard.accepts(ENTER, true, true, after + 200));
+        assert!(!guard.accepts(ENTER, false, false, after + 210));
+        // A key held since before the dialog appeared only ever sends repeats.
+        assert!(!guard.accepts(SPACE, true, true, after + 300));
+        assert!(!guard.accepts(SPACE, false, false, after + 310));
+
+        // New presses work normally, including holding a key down.
+        assert!(guard.accepts(SPACE, true, false, after + 400));
+        assert!(guard.accepts(SPACE, true, true, after + 430));
+        assert!(guard.accepts(SPACE, false, false, after + 440));
+        assert!(guard.accepts(ENTER, true, false, after));
+    }
+
+    #[test]
+    fn key_guard_survives_tick_count_wrap() {
+        let shown = u32::MAX - 100;
+        let mut guard = KeyGuard::new(shown);
+        assert!(!guard.accepts(0x0D, true, false, 50));
+        assert!(guard.accepts(0x0D, true, false, CONFLICT_KEY_GUARD_MS as u32));
     }
 
     fn snap_for(verb: WriteVerb) -> TransferSnapshot {
