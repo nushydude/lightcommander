@@ -1420,6 +1420,11 @@ impl OpsStaHost {
         Ok(op_id)
     }
 
+    /// Whether a finished operation has not been handled with `pop_result` yet.
+    pub fn has_results(&self) -> bool {
+        self.results_queue.lock().is_ok_and(|q| !q.is_empty())
+    }
+
     pub fn pop_result(&self) -> Option<WriteResult> {
         self.results_queue
             .lock()

@@ -108,6 +108,31 @@ impl UndoOp {
             }
         }
     }
+
+    /// Every path that Undo or Redo of this step takes an item from or puts one at, except in the
+    /// Recycle Bin.
+    pub fn paths(&self) -> Vec<WidePath> {
+        let child =
+            |dir: &WidePath, name: &str| dir.join_child(&name.encode_utf16().collect::<Vec<u16>>());
+        match self {
+            UndoOp::Rename {
+                dir,
+                old_name,
+                new_name,
+                ..
+            } => vec![child(dir, old_name), child(dir, new_name)],
+            UndoOp::BatchRename { dir, items, .. } => items
+                .iter()
+                .flat_map(|(old_name, new_name)| [child(dir, old_name), child(dir, new_name)])
+                .collect(),
+            UndoOp::Move { items, .. } => items
+                .iter()
+                .flat_map(|(from, to)| [from.clone(), to.clone()])
+                .collect(),
+            UndoOp::NewFolder { path, .. } | UndoOp::NewFile { path, .. } => vec![path.clone()],
+            UndoOp::Recycle { pairs, .. } => pairs.iter().map(|(from, _)| from.clone()).collect(),
+        }
+    }
 }
 
 fn leaf_name(path: &WidePath) -> String {
@@ -179,6 +204,10 @@ impl UndoStack {
 
     pub fn peek_undo(&self) -> Option<&UndoOp> {
         self.undo.back()
+    }
+
+    pub fn peek_redo(&self) -> Option<&UndoOp> {
+        self.redo.back()
     }
 
     pub fn peek_undo_label(&self) -> Option<String> {

@@ -6968,41 +6968,46 @@ impl WindowInner {
         }
     }
 
-    fn refuse_while_history_step_pending(&mut self) -> bool {
-        let pending = self.is_history_step_pending();
-        if pending {
-            self.status_banner_notice =
-                Some("Wait for the current undo or redo to finish.".to_string());
-            self.pending_sync.repaint_main = true;
-        }
-        pending
+    /// Keep an Undo or Redo step in the history, with a notice, while another operation could get
+    /// in its way: one that has not reported back, or one that runs or waits for the same files.
+    fn must_history_step_wait(&mut self, step: Option<&UndoOp>) -> bool {
+        let Some(step) = step else {
+            return true;
+        };
+        let in_flight = self.in_flight_ops();
+        let bin_items: Vec<WidePath> = match step {
+            UndoOp::Recycle { pairs, .. } => pairs.iter().map(|(_, bin)| bin.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let notice = if self.is_history_step_pending() {
+            "Wait for the current undo or redo to finish."
+        } else if in_flight.blocks_selection(&step.paths(), true)
+            || in_flight.blocks_recycle_items(&bin_items)
+        {
+            "Cannot undo or redo while a file operation uses the same files. Try again when it is \
+             finished."
+        } else if self.ops_sta.as_ref().is_some_and(|o| o.has_results()) {
+            // It may have been a merge, after which older steps are not safe.
+            "Wait for the current file operation to finish."
+        } else {
+            return false;
+        };
+        self.status_banner_notice = Some(notice.to_string());
+        self.pending_sync.repaint_main = true;
+        true
     }
 
     fn perform_undo(&mut self) {
-        if self.refuse_while_history_step_pending() {
+        let step = self.undo_stack.peek_undo().cloned();
+        if self.must_history_step_wait(step.as_ref()) {
             return;
         }
-        // Waiting is enough here, so the step is not even tried.
-        let must_wait = match self.undo_stack.peek_undo() {
-            Some(UndoOp::NewFolder { path, .. })
-                if self.in_flight_ops().blocks_rename(path, None) =>
-            {
-                Some(format!(
-                    "'{}' was not removed because an active file operation is using it.",
-                    path.display_name()
-                ))
-            }
-            // The recycle request waits behind running operations, and the file could be edited
-            // after the check, so only undo when it can start right away.
-            Some(UndoOp::NewFile { .. }) if self.ops_is_busy() => {
-                Some("Wait for the current file operation to finish, then undo again.".to_string())
-            }
-            _ => None,
-        };
-        if let Some(msg) = must_wait {
+        // The recycle request waits behind running operations, and the file could be edited after
+        // the check, so only undo when it can start right away.
+        if matches!(step, Some(UndoOp::NewFile { .. })) && self.ops_is_busy() {
             self.deferred_ui = Some(DeferredUiAction::MessageError {
                 title: "Undo".to_string(),
-                msg,
+                msg: "Wait for the current file operation to finish, then undo again.".to_string(),
             });
             return;
         }
@@ -7100,7 +7105,8 @@ impl WindowInner {
     }
 
     fn perform_redo(&mut self) {
-        if self.refuse_while_history_step_pending() {
+        let step = self.undo_stack.peek_redo().cloned();
+        if self.must_history_step_wait(step.as_ref()) {
             return;
         }
         let Some(mut op) = self.undo_stack.pop_redo() else {
@@ -19879,6 +19885,152 @@ mod window_helper_tests {
         assert_eq!(inner.undo_stack.redo_len(), 1);
         assert_eq!(t.undo(&mut inner), None);
         assert!(!t.work.join("older").exists());
+    }
+
+    /// Runs `check` while a copy into `dest` is held back at its name conflict, then ends it.
+    fn during_a_copy(
+        t: &RefreshTestApp,
+        inner: &mut WindowInner,
+        source: &str,
+        dest: &str,
+        check: impl FnOnce(&mut WindowInner),
+    ) {
+        assert!(inner.dispatch_transfer(vec![t.wide(source)], t.wide(dest), false, None));
+        let ctrl = inner.ops_sta.as_ref().unwrap().active_transfer().unwrap();
+        let deadline = Instant::now() + 3 * REFRESH_WAIT_MAX;
+        while ctrl.take_pending_conflict().is_none() {
+            assert!(Instant::now() < deadline, "no conflict question");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        check(inner);
+        ctrl.request_cancel();
+        while inner.ops_is_busy() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        inner.handle_ops_done();
+        inner.deferred_ui = None;
+    }
+
+    #[test]
+    fn bl093_undo_and_redo_are_refused_while_an_operation_uses_the_same_folders() {
+        let t = RefreshTestApp::new("undo-inflight", 0);
+        let mut inner = t.app.state.borrow_mut();
+        for d in ["src\\X", "dest\\X", "origin"] {
+            std::fs::create_dir_all(t.root.join(d)).unwrap();
+        }
+        std::fs::write(t.root.join("src\\X\\new.txt"), "new").unwrap();
+        let id = |rel: &str| capture_file_identity(&t.wide(rel));
+        std::fs::write(t.root.join("dest\\r2"), "r").unwrap();
+        // Each step uses the folder that the copy goes into, one of its parents, or its source.
+        let steps = |name: &str| match name {
+            "move" => UndoOp::Move {
+                items: vec![(t.wide("origin\\X"), t.wide("dest\\X"))],
+                identities: vec![id("dest\\X")],
+            },
+            "move of the destination" => UndoOp::Move {
+                items: vec![(t.wide("origin\\dest"), t.wide("dest"))],
+                identities: vec![id("dest")],
+            },
+            "rename of the source" => UndoOp::Rename {
+                dir: t.wide("src"),
+                old_name: "older".into(),
+                new_name: "X".into(),
+                identity: id("src\\X"),
+            },
+            "multi-rename of the destination" => UndoOp::BatchRename {
+                dir: WidePath::from_os_str(t.root.as_os_str()),
+                items: vec![("d1".into(), "dest".into())],
+                identities: vec![id("dest")],
+            },
+            "new folder" => UndoOp::NewFolder {
+                path: t.wide("dest\\X"),
+                identity: id("dest\\X"),
+            },
+            "delete" => UndoOp::Recycle {
+                pairs: vec![(t.wide("dest\\X\\a.txt"), WidePath::from_slice(&[]))],
+                identities: Vec::new(),
+            },
+            _ => panic!("no such step"),
+        };
+        let names = [
+            "move",
+            "move of the destination",
+            "rename of the source",
+            "multi-rename of the destination",
+            "new folder",
+            "delete",
+        ];
+        during_a_copy(&t, &mut inner, "src\\X", "dest", |inner| {
+            for name in names {
+                for is_undo in [true, false] {
+                    inner.undo_stack.clear();
+                    inner.status_banner_notice = None;
+                    if is_undo {
+                        inner.undo_stack.push(steps(name));
+                        inner.perform_undo();
+                    } else {
+                        inner.undo_stack.push_redo(steps(name));
+                        inner.perform_redo();
+                    }
+                    let tag = format!("{name}, undo: {is_undo}");
+                    let notice = inner.status_banner_notice.take().unwrap_or_default();
+                    assert!(notice.contains("same files"), "{tag}: {notice}");
+                    assert!(!inner.is_history_step_pending(), "{tag}");
+                    let left = (inner.undo_stack.undo_len(), inner.undo_stack.redo_len());
+                    assert_eq!(left, if is_undo { (1, 0) } else { (0, 1) }, "{tag}");
+                    assert!(t.root.join("dest\\X").is_dir(), "{tag}");
+                    assert!(t.root.join("src\\X\\new.txt").is_file(), "{tag}");
+                }
+            }
+            // A step elsewhere is not held up.
+            inner.undo_stack.clear();
+            let dir = create_new_folder(&t.work_path(), "elsewhere").unwrap();
+            inner.undo_stack.push(UndoOp::NewFolder {
+                identity: capture_file_identity(&dir),
+                path: dir,
+            });
+            inner.perform_undo();
+            assert!(!t.work.join("elsewhere").exists());
+            // Used once the copy is over.
+            inner.undo_stack.push(steps("move"));
+        });
+        assert_eq!(t.undo(&mut inner), None);
+        assert!(t.root.join("origin\\X").is_dir());
+    }
+
+    #[test]
+    fn bl093_undo_waits_for_the_result_of_a_merge_that_just_finished() {
+        let t = RefreshTestApp::new("undo-merged", 0);
+        let mut inner = t.app.state.borrow_mut();
+        for d in ["src\\X", "dest\\X", "origin"] {
+            std::fs::create_dir_all(t.root.join(d)).unwrap();
+        }
+        std::fs::write(t.root.join("src\\X\\new.txt"), "new").unwrap();
+        inner.undo_stack.push(UndoOp::Move {
+            items: vec![(t.wide("origin\\X"), t.wide("dest\\X"))],
+            identities: vec![capture_file_identity(&t.wide("dest\\X"))],
+        });
+        assert!(inner.dispatch_transfer(vec![t.wide("src\\X")], t.wide("dest"), false, None));
+        let ops = Arc::clone(inner.ops_sta.as_ref().unwrap());
+        let ctrl = ops.active_transfer().unwrap();
+        let deadline = Instant::now() + 3 * REFRESH_WAIT_MAX;
+        while ctrl.take_pending_conflict().is_none() {
+            assert!(Instant::now() < deadline, "no conflict question");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        ctrl.resolve_conflict(crate::shell::transfer::ConflictDecision {
+            resolution: crate::shell::transfer::ConflictResolution::Replace,
+            apply_all: false,
+        });
+        while ops.is_busy() {
+            assert!(Instant::now() < deadline, "the copy did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        inner.perform_undo();
+        assert_eq!(inner.undo_stack.undo_len(), 1);
+        assert_eq!(t.finish_ops(&mut inner), None);
+        assert_eq!(inner.undo_stack.undo_len(), 0, "a merge clears the history");
+        assert_eq!(t.read("dest\\X\\new.txt").as_deref(), Some("new"));
     }
 
     #[test]
