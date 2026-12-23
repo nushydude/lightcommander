@@ -15,13 +15,29 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      # On a schedule the action opens one issue for each new advisory instead of failing.
+      # The job opens one issue for each new advisory instead of failing.
       issues: write
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Audit Cargo.lock against RustSec
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Open an issue for each new advisory
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Findings also end the audit with an error, so judge it by its report.
+          bash scripts/cargo-audit.sh --json > audit.json || true
+          jq --exit-status 'has("vulnerabilities")' audit.json > /dev/null
+          jq --raw-output '
+            [.vulnerabilities.list[], (.warnings // {} | .[][])]
+            | map(select(.advisory)) | unique_by(.advisory.id)[]
+            | [.advisory.id, .package.name, .package.version, .advisory.title] | @tsv
+          ' audit.json > findings.tsv
+          while IFS=$'\t' read -r id package version title; do
+            # A closed issue counts too: the advisory was dealt with or accepted.
+            known="$(gh issue list --repo "$GITHUB_REPOSITORY" --state all --search "$id in:title" --json number --jq length)"
+            if [ "$known" = 0 ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$id: $package $version" \
+                --body "$title"$'\n\n'"https://rustsec.org/advisories/$id"
+            fi
+          done < findings.tsv

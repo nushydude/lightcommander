@@ -124,6 +124,7 @@ const IDM_CMD_SELECT_PATTERN: u32 = 12_349;
 const IDM_CMD_MULTI_RENAME: u32 = 12_350;
 const IDM_CMD_RECYCLE_BIN_PROPS: u32 = 12_351;
 pub(super) const IDM_CMD_RUN: u32 = 12_352;
+const IDM_VIEW_CLIPBOARD_FOLDER: u32 = 12_353;
 const IDM_TAB_DUPLICATE: u32 = 12_401;
 const IDM_TAB_CLOSE: u32 = 12_402;
 const IDM_TAB_CLOSE_OTHERS: u32 = 12_403;
@@ -815,6 +816,14 @@ impl WindowInner {
             PopupMenuItem::new(IDM_VIEW_REOPEN_TABS, "Reopen previous tabs on startup")
                 .checked(self.settings.reopen_previous_tabs)
                 .into(),
+        );
+        items.push(
+            PopupMenuItem::new(
+                IDM_VIEW_CLIPBOARD_FOLDER,
+                "Offer to open copied folder paths",
+            )
+            .checked(self.settings.offer_clipboard_folder)
+            .into(),
         );
         let is_default_explorer = std::env::current_exe()
             .ok()
@@ -2602,6 +2611,14 @@ impl WindowInner {
             IDM_VIEW_CONFIRM_RECYCLE => {
                 self.settings.confirm_recycle_delete = !self.settings.confirm_recycle_delete;
                 self.dirty_settings.confirm_recycle_delete = true;
+                self.request_settings_save();
+            }
+            IDM_VIEW_CLIPBOARD_FOLDER => {
+                self.settings.offer_clipboard_folder = !self.settings.offer_clipboard_folder;
+                self.dirty_settings.offer_clipboard_folder = true;
+                if !self.settings.offer_clipboard_folder {
+                    self.set_clipboard_offer(None);
+                }
                 self.request_settings_save();
             }
             IDM_VIEW_REOPEN_TABS => {

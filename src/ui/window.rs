@@ -1,3 +1,4 @@
+mod clipboard_offer;
 mod deferred;
 mod inline_edit;
 mod menus;
@@ -462,6 +463,10 @@ struct WindowInner {
     last_transfer_reveal: Option<(WidePath, Vec<EntryKey>)>,
     pending_transfer_dest: Option<(u64, WidePath)>,
     status_action_label: Option<String>,
+    /// The copied folder that the status bar offers to open.
+    clipboard_offer: Option<WidePath>,
+    /// The clipboard content that was last looked at for a folder path.
+    clipboard_checked: u32,
     scroll_top_visible: bool,
     tab_drag: Option<TabDragState>,
     pin_drag: Option<PinDragState>,
@@ -827,6 +832,8 @@ impl AppWindow {
             last_transfer_reveal: None,
             pending_transfer_dest: None,
             status_action_label: None,
+            clipboard_offer: None,
+            clipboard_checked: 0,
             scroll_top_visible: false,
             tab_drag: None,
             pin_drag: None,
@@ -1889,7 +1896,7 @@ impl WindowInner {
             update_label.as_deref(),
             self.settings.view_mode,
         );
-        let action_label = self.status_action_label.clone();
+        let action_label = self.status_action_text();
         self.scroll_top_visible = self.should_show_scroll_top();
         self.chrome.set_scroll_top(w, &d, self.scroll_top_visible);
         self.chrome
@@ -2306,6 +2313,7 @@ impl WindowInner {
             self.cancel_pending_click_rename();
         }
         if is_active && pending_refresh.is_none() {
+            self.clipboard_offer = None;
             self.close_quicklook();
             if !self.tabs[tab_idx].is_showing_search_results() {
                 self.read_active_list_state();
@@ -2605,6 +2613,9 @@ impl WindowInner {
                 probe_gen,
                 folder,
             } => self.handle_link_resolved(tab_id, probe_gen, folder),
+            JobEvent::ClipboardFolder { folder, number } => {
+                self.handle_clipboard_folder(folder, number);
+            }
             JobEvent::ReopenResolved {
                 tab_id,
                 probe_gen,
@@ -6408,6 +6419,7 @@ impl WindowInner {
                     ));
                     self.last_transfer_reveal = Some((dest_dir, keys));
                     self.status_action_label = Some("Show files".to_string());
+                    self.clipboard_offer = None;
                 }
             } else if matches!(
                 res.verb,
@@ -6436,6 +6448,7 @@ impl WindowInner {
                         ));
                         self.last_transfer_reveal = Some((dest_dir, keys));
                         self.status_action_label = Some("Show files".to_string());
+                        self.clipboard_offer = None;
                     }
                 } else {
                     let arch_path = res
@@ -6458,6 +6471,7 @@ impl WindowInner {
                             .unwrap_or_default();
                         self.last_transfer_reveal = Some((dir, keys));
                         self.status_action_label = Some("Show files".to_string());
+                        self.clipboard_offer = None;
                     } else {
                         self.last_transfer_reveal = None;
                         self.status_action_label = None;
@@ -8377,7 +8391,7 @@ impl WindowInner {
             }
             ChromeTarget::BreadcrumbElided => self.prepare_elided_breadcrumbs_menu(),
             ChromeTarget::BreadcrumbEmptySpace => self.set_address_editing(true),
-            ChromeTarget::StatusAction => self.execute_command(Command::ShowLastTransferFiles),
+            ChromeTarget::StatusAction => self.run_status_action(),
             ChromeTarget::NarrowSearchToggle => {
                 self.narrow_filter_swapped = true;
                 self.address_editing = false;

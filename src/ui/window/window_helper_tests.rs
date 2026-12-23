@@ -4856,3 +4856,48 @@ fn recent_op_history_enforces_entry_detail_and_reveal_bounds() {
     hist.clear();
     assert!(hist.entries().is_empty());
 }
+
+#[test]
+fn returning_to_the_window_shows_files_that_no_watcher_reported() {
+    let t = RefreshTestApp::new("focus-recheck", 10);
+    {
+        let mut inner = t.app.state.borrow_mut();
+        // As after a watcher error.
+        inner.watcher = None;
+        inner.watched_dir = None;
+        std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+        inner.eject_busy = true;
+        inner.recheck_folder_on_return();
+        assert!(inner.refresh.is_none() && inner.watcher.is_none());
+        inner.eject_busy = false;
+        inner.recheck_folder_on_return();
+    }
+    t.pump_until("the new file", |inner| {
+        shown(inner).ordered_indices.len() == 11
+    });
+    assert!(t.app.state.borrow().watcher.is_some());
+}
+
+#[test]
+fn a_copied_folder_is_offered_and_opens_in_a_new_tab() {
+    let t = RefreshTestApp::new("clipboard-offer", 1);
+    let other = t.root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let other = WidePath::from_os_str(other.as_os_str());
+    let mut inner = t.app.state.borrow_mut();
+    // Off by default.
+    inner.handle_clipboard_folder(other.clone(), crate::shell::clipboard::clipboard_number());
+    assert!(inner.clipboard_offer.is_none());
+
+    inner.status_action_label = Some("Show files".to_string());
+    inner.set_clipboard_offer(Some(other.clone()));
+    let label = inner.chrome.status_action_label.clone();
+    assert_eq!(label.as_deref(), Some("Open \"other\""));
+    inner.run_status_action();
+    assert_eq!(inner.tabs.len(), 2);
+    assert_eq!(
+        inner.active_tab().visible_location().as_fs_path(),
+        Some(&other)
+    );
+    assert_eq!(inner.status_action_text().as_deref(), Some("Show files"));
+}

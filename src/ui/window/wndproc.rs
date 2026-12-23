@@ -130,6 +130,11 @@ pub(super) unsafe fn wnd_proc_inner(
                     if matches!(inner.active_tab().visible_location(), Location::ThisPc) {
                         inner.maybe_refresh_drives(false);
                     }
+                    // Null if the focus comes from another program, not from one of our dialogs.
+                    if lparam.0 == 0 {
+                        inner.recheck_folder_on_return();
+                        inner.check_clipboard_for_folder();
+                    }
                 }
                 updated = true;
             }
@@ -1128,6 +1133,7 @@ pub(super) unsafe fn wnd_proc_inner(
                     inner.cut_paths.clear();
                     inner.pending_sync.repaint_lv = true;
                 }
+                inner.clipboard_offer = None;
                 inner.refresh_chrome_only();
             }
             flush_win_sync(&state);
