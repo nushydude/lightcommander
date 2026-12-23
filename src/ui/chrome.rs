@@ -8,9 +8,9 @@ use crate::ui::listview::{format_thousands, format_total_size_human};
 use crate::ui::theme::{Palette, ThemeResources};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, FillRect, FrameRect, HDC, HGDIOBJ, RectVisible, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, DrawTextW, FillRect, FrameRect, HDC, HGDIOBJ, RectVisible, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1556,7 +1556,7 @@ impl ChromeLayout {
                     hdc,
                     &mut lw,
                     &mut trc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
 

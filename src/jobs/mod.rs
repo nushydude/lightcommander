@@ -34,6 +34,7 @@ use crate::model::sort::{SortContext, SortSpec};
 use crate::model::tab::SearchBackend;
 use crate::settings::EverythingMode;
 use crate::shell::clipboard::read_clipboard_paths;
+use crate::shell::clipboard::{folder_path_in_text, read_clipboard_text};
 use crate::shell::columns::{
     ColumnDescriptor, enumerate_os_column_descriptors, read_shell_properties_for_file,
 };
@@ -243,6 +244,11 @@ pub enum JobEvent {
         tab_id: u64,
         probe_gen: u64,
         folder: Option<WidePath>,
+    },
+    /// An existing folder whose path is on the clipboard, and the number of that content.
+    ClipboardFolder {
+        folder: WidePath,
+        number: u32,
     },
     /// Where a reopened tab goes instead of `original`, which could not be read.
     ReopenResolved {
@@ -2166,6 +2172,25 @@ impl JobRuntime {
             }))
         });
         self.path_probes.request(ProbeKey::Tab(tab_id), step);
+    }
+
+    /// Finds out whether the text on the clipboard is the path of an existing folder. Reading it
+    /// waits for the program that copied it, so that has a place of its own among the lookups.
+    pub fn request_clipboard_folder(&self) {
+        let send = self.probe_event_sender();
+        let step = ProbeStep::new(&WidePath::from_str_lossless("clipboard"), move |_| {
+            let (text, number) = read_clipboard_text()?;
+            let folder = folder_path_in_text(&text)?;
+            let probed = folder.clone();
+            Some(ProbeStep::new(&probed, move |cancel| {
+                let attrs = file_attributes(&folder);
+                if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                    send(JobEvent::ClipboardFolder { folder, number }, cancel);
+                }
+                None
+            }))
+        });
+        self.path_probes.request(ProbeKey::Clipboard, step);
     }
 
     /// Runs `find`, which looks at `path` and its parents, and delivers what it returns.

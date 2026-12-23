@@ -117,6 +117,9 @@ pub struct Settings {
     pub confirm_recycle_delete: bool,
     #[serde(default)]
     pub sync_tree_to_folder: bool,
+    /// Offer to open the folder whose path is on the clipboard when the window gets the focus.
+    #[serde(default)]
+    pub offer_clipboard_folder: bool,
     #[serde(default)]
     pub reopen_previous_tabs: bool,
     #[serde(default)]
@@ -158,6 +161,7 @@ impl Default for Settings {
             show_protected_system: false,
             confirm_recycle_delete: false,
             sync_tree_to_folder: false,
+            offer_clipboard_folder: false,
             reopen_previous_tabs: false,
             last_session_tabs: Vec::new(),
             col_widths_dip: [320, 190, 175, 110],
@@ -193,6 +197,7 @@ pub struct DirtyFields {
     pub show_protected_system: bool,
     pub confirm_recycle_delete: bool,
     pub sync_tree_to_folder: bool,
+    pub offer_clipboard_folder: bool,
     pub session_tabs: bool,
     pub col_widths_dip: bool,
     pub details_columns: bool,
@@ -217,6 +222,7 @@ impl DirtyFields {
             || self.show_protected_system
             || self.confirm_recycle_delete
             || self.sync_tree_to_folder
+            || self.offer_clipboard_folder
             || self.session_tabs
             || self.col_widths_dip
             || self.details_columns
@@ -240,6 +246,7 @@ impl DirtyFields {
         self.show_protected_system |= other.show_protected_system;
         self.confirm_recycle_delete |= other.confirm_recycle_delete;
         self.sync_tree_to_folder |= other.sync_tree_to_folder;
+        self.offer_clipboard_folder |= other.offer_clipboard_folder;
         self.session_tabs |= other.session_tabs;
         self.col_widths_dip |= other.col_widths_dip;
         self.details_columns |= other.details_columns;
@@ -283,6 +290,9 @@ impl DirtyFields {
         }
         if written.sync_tree_to_folder {
             self.sync_tree_to_folder = false;
+        }
+        if written.offer_clipboard_folder {
+            self.offer_clipboard_folder = false;
         }
         if written.session_tabs {
             self.session_tabs = false;
@@ -816,6 +826,9 @@ pub fn save_settings_merged(
     }
     if dirty.sync_tree_to_folder {
         base.sync_tree_to_folder = local.sync_tree_to_folder;
+    }
+    if dirty.offer_clipboard_folder {
+        base.offer_clipboard_folder = local.offer_clipboard_folder;
     }
     if dirty.session_tabs {
         // Every closing window hands in its tabs. That must not undo a switch in another window.
@@ -1605,6 +1618,7 @@ mod tests {
         assert!(!parsed.show_protected_system);
         assert!(!parsed.confirm_recycle_delete);
         assert!(!parsed.sync_tree_to_folder);
+        assert!(!parsed.offer_clipboard_folder);
         assert!(!parsed.reopen_previous_tabs);
         assert!(parsed.last_session_tabs.is_empty());
     }

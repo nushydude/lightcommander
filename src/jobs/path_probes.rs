@@ -20,6 +20,7 @@ pub enum ProbeKey {
     Tab(u64),
     Properties,
     QuickLook,
+    Clipboard,
 }
 
 type Work = Box<dyn FnOnce(&AtomicBool) -> Option<ProbeStep> + Send>;

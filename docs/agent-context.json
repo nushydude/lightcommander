@@ -226,6 +226,7 @@
         "src/ui/window/wndproc.rs",
         "src/ui/window/deferred.rs",
         "src/ui/window/menus.rs",
+        "src/ui/window/clipboard_offer.rs",
         "src/ui/window/inline_edit.rs",
         "src/ui/window/refresh.rs",
         "src/ui/window/win_sync.rs",

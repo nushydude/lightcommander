@@ -1,9 +1,11 @@
-use crate::model::location::WidePath;
+use crate::fs::drives::drive_letter;
+use crate::model::location::{Location, WidePath, parse_address_input};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::Com::{IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -15,6 +17,7 @@ use windows::Win32::UI::Shell::{
     CFSTR_PASTESUCCEEDED, CFSTR_PERFORMEDDROPEFFECT, CFSTR_PREFERREDDROPEFFECT, DROPFILES,
     DragQueryFileW, HDROP,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::{PCWSTR, w};
 
 const CF_HDROP_ID: u32 = 15;
@@ -183,6 +186,66 @@ fn open_clipboard_paths() -> Option<Vec<WidePath>> {
         }
     }
     Some(paths)
+}
+
+/// Changes with every new clipboard content.
+pub fn clipboard_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Whether a window of this process put the current content on the clipboard.
+pub fn clipboard_is_ours() -> bool {
+    let mut pid = 0;
+    unsafe {
+        if let Ok(owner) = GetClipboardOwner() {
+            GetWindowThreadProcessId(owner, Some(&mut pid));
+        }
+    }
+    pid == std::process::id()
+}
+
+/// The text on the clipboard with the number of that content. `None` if there is none, if it is
+/// longer than any path, or if files are on the clipboard as well: those are there to be pasted.
+/// This waits for the program that put it there, so call it on a thread that nothing else needs.
+pub fn read_clipboard_text() -> Option<(String, u32)> {
+    const MAX_UNITS: usize = 32_768;
+    if has_clipboard_files() {
+        return None;
+    }
+    unsafe {
+        IsClipboardFormatAvailable(CF_UNICODETEXT_ID).ok()?;
+        open_clipboard_retry(HWND::default()).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT_ID).ok().and_then(|h| {
+            let hg = windows::Win32::Foundation::HGLOBAL(h.0);
+            let units = GlobalSize(hg) / 2;
+            let ptr = GlobalLock(hg) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let all = std::slice::from_raw_parts(ptr, units.min(MAX_UNITS));
+            let end = all.iter().position(|&c| c == 0);
+            let text = end.map(|end| String::from_utf16_lossy(&all[..end]));
+            let _ = GlobalUnlock(hg);
+            text
+        });
+        // Read after the data: a program that delivers its data late changes the number then.
+        let number = GetClipboardSequenceNumber();
+        let _ = CloseClipboard();
+        Some((text?, number))
+    }
+}
+
+/// The path that `text` consists of, if it is on a drive. Paths on a server are left out: looking
+/// at one signs in there, and the text may come from anywhere, such as a web page.
+pub fn folder_path_in_text(text: &str) -> Option<WidePath> {
+    let text = text.trim();
+    if text.contains(char::is_control) {
+        return None;
+    }
+    match parse_address_input(text, None) {
+        Ok(Location::FsPath(path)) if drive_letter(&path).is_some() => Some(path),
+        _ => None,
+    }
 }
 
 /// Only the paths of the files on the clipboard, or `None` if they cannot be read. This waits for
@@ -378,6 +441,20 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_path_on_a_drive_counts_as_a_copied_folder() {
+        let path = |text| folder_path_in_text(text).map(|p| p.to_string_lossy());
+        assert_eq!(
+            path(" \"C:\\My Files\"\r\n").as_deref(),
+            Some("C:\\My Files")
+        );
+        assert_eq!(path("C:\\a\r\nC:\\b"), None);
+        assert_eq!(path("some text"), None);
+        assert_eq!(path("This PC"), None);
+        assert_eq!(path("\\\\server\\share"), None);
+        assert_eq!(path("//server/share"), None);
+    }
 
     #[test]
     fn validate_transfer_targets_rules() {
