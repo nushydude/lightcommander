@@ -4856,3 +4856,24 @@ fn recent_op_history_enforces_entry_detail_and_reveal_bounds() {
     hist.clear();
     assert!(hist.entries().is_empty());
 }
+
+#[test]
+fn returning_to_the_window_shows_files_that_no_watcher_reported() {
+    let t = RefreshTestApp::new("focus-recheck", 10);
+    {
+        let mut inner = t.app.state.borrow_mut();
+        // As after a watcher error.
+        inner.watcher = None;
+        inner.watched_dir = None;
+        std::fs::write(t.work.join("new.txt"), b"x").unwrap();
+        inner.eject_busy = true;
+        inner.recheck_folder_on_return();
+        assert!(inner.refresh.is_none() && inner.watcher.is_none());
+        inner.eject_busy = false;
+        inner.recheck_folder_on_return();
+    }
+    t.pump_until("the new file", |inner| {
+        shown(inner).ordered_indices.len() == 11
+    });
+    assert!(t.app.state.borrow().watcher.is_some());
+}

@@ -130,6 +130,10 @@ pub(super) unsafe fn wnd_proc_inner(
                     if matches!(inner.active_tab().visible_location(), Location::ThisPc) {
                         inner.maybe_refresh_drives(false);
                     }
+                    // Null if the focus comes from another program, not from one of our dialogs.
+                    if lparam.0 == 0 {
+                        inner.recheck_folder_on_return();
+                    }
                 }
                 updated = true;
             }

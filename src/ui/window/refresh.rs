@@ -202,6 +202,20 @@ impl WindowInner {
         }
     }
 
+    /// The user came back from another program, which may have changed the folder without a report:
+    /// some drives send none, and a watcher that failed is only started again by a refresh.
+    pub(super) fn recheck_folder_on_return(&mut self) {
+        // An open folder handle would make a running eject fail.
+        if self.refresh.is_none()
+            && !self.eject_busy
+            && self.fake_mode.is_none()
+            && self.active_tab().visible_location().as_fs_path().is_some()
+            && self.can_refresh_off_screen(self.active_tab)
+        {
+            self.active_folder_changed(false);
+        }
+    }
+
     /// Refresh the active tab now, or once the wait after its last load is over. The timer makes
     /// sure that the last change is always picked up.
     pub(super) fn refresh_when_due(&mut self, tab_idx: usize) {
